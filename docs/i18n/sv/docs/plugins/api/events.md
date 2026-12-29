@@ -1596,13 +1596,27 @@ Utlöses före varje kommando på den sida som spelaren klickade på, om skylten
 | `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
 | `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |
 
+## player_natural_spawning
+
+Anropas högst en gång per tick för varje spelare som inte är åskådare, före naturlig spawning och bara när någon sorts mob ligger under sin gräns. En spelare som håller på att koppla från tillfrågas inte och räknas med standardradien. Om händelsen avbryts utgår spelarens bidrag för den här ticken. En annan spelare kan fortfarande tillåta samma chunk.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, även i kreativt läge. |
+| `world` | [`handle:world`](README.md#handles) | nej | Spelarens värld. |
+| `radius` | `i32` | ja | Radien i chunkar, från början 8. Heltal från 0 till 8 godtas. Noll bidrar inte med några chunkar. En grupp kan bara börja i en tillåten chunk där det horisontella avståndet till mitten i block är mindre än 16 gånger radien. |
+
 ## fishing_hook_state
 
 En fiskekrok är på väg att byta tillstånd. Ändringen kan inte avbrytas. Inget meddelande skickas när kroken kastas ut eller tas bort.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 101 | 1.81 | region | nej | `core` |
+| 102 | 1.87 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

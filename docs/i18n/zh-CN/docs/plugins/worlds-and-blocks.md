@@ -296,6 +296,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 流体高度 {#fluid-height}
+
+`FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
+
+`own_height()` 将流体的量换算为高度，每单位相当于方块高度的九分之一。如果正上方的方块中有相同的流体，`height(above)` 返回 1，否则返回当前方块中流体自身的高度。流体源及其流动状态共用同一个注册表条目。含水方块中的水也算作水。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
@@ -496,6 +515,10 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 `Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
+
+对于 `rows_in` 返回的每一行，可以用 `edit.row(row)` 保留，也可以跳过。跳过 `ROW_ADD_ENTITY` 就不会放置所复制的实体。如果一行至少有五个方块，`edit.row(try row.block_span(3, 2))` 会在旋转前从西向东保留第四和第五个方块。用 `edit.row(try row.block_span(3, 1, some(stone)))` 替换第四个方块。单个方块的偏移量为 0。结果会保留 `expect`，只有状态改变时才会丢弃方块实体数据。要转动箱子并保留其中的物品，请用 `data: row.data.copy()` 放回数据。
+
+`calcite.world_tools` 中的 `tree_rows(bytes, origin)` 按顺序读取已有的 `live_tree` 结果，包括空气。将树苗的位置作为 `origin` 传入可得到世界坐标，省略则得到相对偏移。调用 `live_tree` 会推进世界的随机数生成器。读取这些行不会改变它的状态。这些行只包含方块状态，因此蜂巢会是空的。
 
 要将某个区域恢复为最初生成时的样子，请用 `world_like` 打开一个临时世界（它会在上面的设置中使用 `like`），并对其中相同的框使用 `copy_area`。将各行原位粘贴到真实世界，然后用 `world_delete` 删除临时世界。这需要 `dynamic_worlds` 能力。
 
@@ -890,6 +913,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
+
+在区域调用或 `whole_world` 调用中，可用 `calcite.chunk_view.ChunkView` 保存已加载区块的副本。用 `ChunkView.section(ctx, world, cx, sy, cz)` 读取单个区段，其中 `sy = y >> 4`。`ChunkView.capture(ctx, world, cx, cz)` 依次读取所有区段。两者都不会加载地形。任何一次读取失败都会中止整个操作。
+
+`state(x, y, z)` 和 `biome(x, y, z)` 使用 0 到 15 的局部 X、Z 坐标和世界 Y 坐标。超出副本范围时返回 `none`。`section_non_air(sy)` 统计区段内的非空气方块。`contains_state` 和 `contains_biome` 在副本中查找。这些查询都不会再次读取世界。
+
+如需各列的高度，可将 `some(HEIGHTMAP_WORLD_SURFACE)` 作为 `capture` 的最后一个参数。这会多读取 256 次。`top_y(x, z)` 返回符合条件的最高方块上方一格的 Y 坐标。没有高度图或坐标超出区块时返回 `none`。
 
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 

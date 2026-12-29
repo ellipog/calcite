@@ -340,6 +340,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
 | `live_entity_hurt_animation` | Viser treffet med en gang uten å gi skade. Tar de samme argumentene som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Å ri, hvem som rir, hvor en rytter sitter. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Sjekk `raid_status` før du bruker raidets ID. Forlat gjeldende raid før du blir med i et annet. Oppgi false til `live_raider_leave` for at et raid i nærheten ikke skal ta angriperen tilbake. En beskyttelsesregel ved angriperen eller i sentrum av raidet kan hindre endringen. |
 | `live_entity_stack`, `live_entity_stack_set` | Det den holder, har på seg eller er, etter en `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det klientene får vite om den: synkroniserte verdier, data når de begynner å se den, en egen spawn-pakke fra moden, synkroniserte verdier på entiteter som ikke er pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Boksen dens, en blokk den går gjennom, og det blokkene den er i, gjør med den. |
@@ -405,6 +406,23 @@ For at instansen til en annen plugin skal nå pluginens ressurslager, har blokke
 
 Instansene til andre plugins når lageret med `live_storage_read` og `live_storage_move`, med 6 som side når de ikke oppgir noen, og en `StorageKind`. En ekte flytting (`simulate` usann) på en beskyttet blokk gir `conflict` før eieren blir spurt. Lesing og simulering gjør ikke det. Mens instansen svarer, kan den ikke se i lageret til en tredje plugin: Det gir `not_found`, og det gjør også et av pluginens egne lagre. `not_found` kan også bety at tiden i tikket for andre pluginers lagre er brukt opp, så prøv igjen i et senere tikk. Eiere bør sjekke først og skrive sist: En kaller kan ikke ta `not_found` fra `live_storage_move` som bevis på at ingenting ble flyttet, fordi en eier kan flytte og så feile, og ingen transaksjon angrer det. Å nå lageret til en annen plugin er mulig fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045` (1.69).
 
+En plugin som bruker lageret til en annen plugin, kan bruke `calcite.transfer` i stedet for bytene. `ItemStorage`, `FluidStorage` og `EnergyStorage` angir en blokk og en side, og `views`, `insert` og `extract` bruker typede verdier. Sammenlign varianter med `same`, siden komponentene kommer i vilkårlig rekkefølge. For å flytte en væske fra én tank til en annen simulerer du begge endene først:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den.
+
 ## Menyer {#menus}
 
 `live_menu_open(player, menu, title)` åpner en meny og gir vindusnummeret. `menu` er en hvilken som helst menytype: de i vanilla, som `generic_9x1` fra `REGISTRY_MENU`, virker for alle klienter. En egen type fra pluginen krever en klient med moden, og er `unsupported` for andre. Med en tom tittel sender serveren ingenting, for en plugin som åpner skjermen med en egen payload.
@@ -444,6 +462,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_light`, `live_biome` | Lys og biom på en posisjon. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
+| `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |
 | `live_loot` | Trekker fra en loot table. |
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
@@ -481,6 +500,10 @@ For at et klikk med et kart skal sette eller fjerne et merke, som med et banner,
 | `live_data_fix` | Oppdaterer en struktur, en tekst, en blokktilstand eller en stabel fra en eldre versjon av spillet til denne. |
 
 Les det du trenger ved `start` og på nytt ved `reload`, ikke hver tick. De to første kan lese pluginens egne filer som vanilla ikke bruker, som oppskriftene til egne maskiner. Et navn ingenting har, gir `not_found`, og det er lett å logge det og aldri se etter, så ha en test som slår opp hver tagg, lyd og advancement koden nevner.
+
+I `calcite.pack_entries` lister `pack_files(ctx, "recipe")` hver valgte fil én gang i rekkefølge etter fil-ID, også filer i undermapper. Send en fullstendig ID som `probe:recipe/turning/cog.json` til `ctx.live_resource` for å lese filen fra pakken med høyest prioritet som inneholder den.
+
+`pack_keys(ctx, "recipe")` lister gyldige nøkler for JSON-oppføringer i samme rekkefølge uten å lese innholdet. Eksemplet gir `probe:turning/cog`. Med `pack_keys(ctx, "recipe/turning")` blir nøkkelen `probe:cog`. Bruk den i `pack_value(ctx, "recipe/turning", "probe:cog")`. Bare den siste endelsen `.json` fjernes. En tom mappe gir en tom liste.
 
 ### Dyrevarianter {#animal-variants}
 

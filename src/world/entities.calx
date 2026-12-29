@@ -114,7 +114,7 @@ import world.loot.{Asks, Attacked, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Doser, HOOK_BOBBING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, fishing_limit, mark_hurt, pass_by}
+import world.thrown.{Doser, HOOK_BOBBING, HOOK_FLYING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, fishing_limit, mark_hurt, pass_by}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -4698,6 +4698,99 @@ impl Entities {
             a.flies_on = true
         }
         self.give_back_arrow(a)
+    }
+
+    /// What a hit that a plugin asks of the projectile `id` on `target` lands on: the target, or
+    /// the body of an ender dragon, whose parts are what a projectile hits. None where it couldn't
+    /// hit the target in flight, wherever the two were: what its flight leaves out, what it already
+    /// passed or pierced, and a projectile that hits nothing now, such as one stuck in a block.
+    pub fn projectile_meets(self, id: i32, target: i32, players: List<Follower>) -> i32? {
+        if id == target or self.hit_waits() { return none }
+        let i = self.at.get(id) else return none
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        var met = target
+        var bounds = self.bounds_of(target)
+        let parts = self.parts_of_dragon(target)
+        let dragon = parts.len() > BODY
+        if dragon {
+            met = parts[BODY]
+            let part = self.part_picking(met) else return none
+            if not part.alive { return none }
+            bounds = some(part.bounds)
+        }
+        for p in players {
+            if p.id == target { bounds = p.bounds }
+        }
+        let reach = bounds else return none
+        var passed: List<i32>? = none
+        // What its owner rides or carries, which it can't hit before it has left them.
+        var spared: i32? = none
+        let found = match row.value! {
+            Entity.Arrow(a) => {
+                if a.body.removed or a.in_ground() or a.body.no_physics or (a.trident and a.dealt_damage) { return none }
+                if not a.may_hit(met, false, none, true) { return none }
+                let owner = self.owner_of(a.owner, players)
+                spared = self.unleft_root(owner, a.left_owner)
+                self.targets_of(a, owner, players, some(reach))
+            },
+            Entity.Thrown(p) => {
+                if p.body.removed { return none }
+                passed = p.passed.copy()
+                if p.bobber {
+                    if p.hook_state != HOOK_FLYING or p.hooked != none { return none }
+                    let (owner, _) = self.hook_owner(p.owner, players)
+                    spared = self.unleft_root(owner, p.left_owner)
+                    self.hook_targets(p, owner, players, some(reach))
+                } else {
+                    let owner = self.owner_of(p.owner, players)
+                    spared = self.unleft_root(owner, p.left_owner)
+                    self.thrown_targets(p, owner, players, some(reach))
+                }
+            },
+            Entity.Fireball(b) => {
+                if b.body.removed { return none }
+                passed = b.passed.copy()
+                let owner = self.owner_of(b.owner, players)
+                spared = self.unleft_root(owner, b.left_owner)
+                if b.kind == SHULKER_BULLET { self.bullet_targets(b, owner, players, some(reach)) } else { self.fireball_targets(b, owner, players, some(reach)) }
+            },
+            _ => return none,
+        }
+        if let ids = passed {
+            if ids.contains(met) { return none }
+        }
+        // The targets have a dragon's parts as its last tick left them, so go by the part itself.
+        if dragon { return if spared == some(self.root_of(target)) { none } else { some(met) } }
+        return if found.any(|t| t.id == met) { some(met) } else { none }
+    }
+
+    fn unleft_root(self, owner: OwnerView?, left: bool) -> i32? {
+        if left { return none }
+        let o = owner else return none
+        return some(self.root_of(o.id))
+    }
+
+    /// Deal just the hit of a fireball or a thrown item. There is no step of
+    /// its flight here, so its motion, age and ticket timers don't advance.
+    pub fn hit_thrown<B: CollisionBlocks>(mut self, id: i32, hit: ThrownHit, cancelled: bool, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+        let i = self.at.get(id) else return
+        if self.is_fireball(id) {
+            var b = self.lend_fireball(id) else return
+            if b.kind == SHULKER_BULLET {
+                self.bullet_met(mut b, some(hit), cancelled, f, blocks, mut sounds)
+            } else {
+                self.fireball_met(mut b, some(hit), cancelled, f, blocks, none, mut sounds, ticking: false)
+            }
+            self.fireball_done(i, b, sounds.len())
+            return
+        }
+        var p = self.lend_thrown(id) else return
+        if p.bobber {
+            self.hook_contact(mut p, hit, cancelled, mut sounds)
+        } else {
+            self.thrown_met(mut p, some(hit), cancelled, f, m, blocks, players, mut sounds, ticking: false)
+        }
+        self.thrown_done(i, p, (0, 0), sounds.len(), ticking: false)
     }
 
     /// Whether the arrow `id` is still here and doesn't fly past `target`, `passed`.
@@ -26228,7 +26321,7 @@ impl Entities {
     // What any other fireball or wind charge `b` met, `hit` the entity and `owner` its owner,
     // `fireball_hit`; where plugins had that come to nothing, `cancelled`, as `bullet_met`
     // (CAL-2763).
-    fn fireball_met<B: CollisionBlocks>(mut self, b: mut Fireball, hit: ThrownHit?, cancelled: bool, f: Facts, blocks: B, owner: OwnerView?, sounds: mut List<EntitySound>) {
+    fn fireball_met<B: CollisionBlocks>(mut self, b: mut Fireball, hit: ThrownHit?, cancelled: bool, f: Facts, blocks: B, owner: OwnerView?, sounds: mut List<EntitySound>, ticking: bool = true) {
         // A breeze it hit turns it back, and it hits nothing, `hitTargetOrDeflectSelf` (CAL-421).
         // `WindCharge.deflect` refuses while `noDeflectTicks > 0`, before `WindCharge.tick`
         // decrements it (CAL-1423).
@@ -26247,7 +26340,7 @@ impl Entities {
         if not cancelled and not deflected {
             self.fireball_hit(mut b, f, blocks, hit, owner, sounds.len())
         }
-        if b.no_deflect > 0 {
+        if ticking and b.no_deflect > 0 {
             b.no_deflect -= 1
         }
     }
@@ -26344,8 +26437,8 @@ impl Entities {
     // redirectable projectiles among them, which it redirects (CAL-182, CAL-416); and the
     // boats and minecarts, which it hits (CAL-417). Nothing that goes through blocks, `noPhysics`,
     // `AbstractHurtingProjectile.canHitEntity`: a shulker's bullet, a vex (CAL-897).
-    fn fireball_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
-        let reach = b.reach()
+    fn fireball_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>, within: Aabb? = none) -> List<Target> {
+        let reach = within ?? b.reach()
         let wind = wind_kind(b.kind)
         var kept = List<Target>()
         for target in self.projectile_targets(reach, b.body.id, b.left_owner, owner, players, true, true) {
@@ -26366,9 +26459,9 @@ impl Entities {
     // What a shulker's bullet may hit along its way (CAL-200): what any projectile may,
     // `projectile_targets`, but what goes through blocks, `noPhysics`, as a vex,
     // `ShulkerBullet.canHitEntity`.
-    fn bullet_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
+    fn bullet_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>, within: Aabb? = none) -> List<Target> {
         var kept = List<Target>()
-        for target in self.projectile_targets(b.reach(), b.body.id, b.left_owner, owner, players, true, true) {
+        for target in self.projectile_targets(within ?? b.reach(), b.body.id, b.left_owner, owner, players, true, true) {
             if not self.passes_through(target.id) {
                 kept.push(target)
             }
@@ -26951,7 +27044,7 @@ impl Entities {
     // its move; a firework rocket's, `rocket_hit`, and its life; or any other's, `thrown_hit`.
     // Where plugins had that come to nothing, `cancelled`, it goes past the entity, or is gone at
     // the block with nothing of it, but a rocket flies on (CAL-2763).
-    fn thrown_met<B: CollisionBlocks>(mut self, p: mut ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn thrown_met<B: CollisionBlocks>(mut self, p: mut ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>, ticking: bool = true) {
         var deflected = false
         if let h = hit {
             if cancelled {
@@ -26967,21 +27060,45 @@ impl Entities {
             if not cancelled and not deflected {
                 self.spit_hit(mut p, f, blocks, hit, sounds.len())
             }
-            let origin = (p.body.x, p.body.y, p.body.z)
-            p.spit_end(f, blocks)
-            self.projectile_liquids(f, blocks, origin, (p.body.x, p.body.y, p.body.z), mut p.acted, mut p.acted_after, sounds.len())
+            if ticking {
+                let origin = (p.body.x, p.body.y, p.body.z)
+                p.spit_end(f, blocks)
+                self.projectile_liquids(f, blocks, origin, (p.body.x, p.body.y, p.body.z), mut p.acted, mut p.acted_after, sounds.len())
+            }
         } else if p.rocket {
             if deflected {
                 p.body.needs_sync = true
             } else if not cancelled {
                 self.rocket_hit(mut p, f, m, blocks, players, hit, sounds.len())
             }
-            if p.rocket_end(mut sounds) {
+            if ticking and p.rocket_end(mut sounds) {
                 let seen = not p.body.removed
                 self.burst(mut p, f, m, blocks, players, seen, none, sounds.len())
             }
         } else if not cancelled and not deflected {
             self.thrown_hit(mut p, f, blocks, hit, sounds.len())
+        }
+    }
+
+    fn hook_contact(self, p: mut ThrownItem, h: ThrownHit, cancelled: bool, sounds: mut List<EntitySound>) {
+        if cancelled {
+            pass_by(mut p.passed, self.passed_with(h.target))
+        } else {
+            // A breeze it hit turns it back, and it hooks nothing, `hitTargetOrDeflectSelf`
+            // (CAL-421).
+            let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
+            if not met {
+                // A projectile of `#redirectable_projectile` it hit sent on first,
+                // `onRedirectProjectile`, by its owner, then hooked (CAL-416, CAL-1358).
+                if self.redirects(h.target) {
+                    p.acted.push(Acted.Redirected((h.target, p.owner)))
+                    p.acted_after.push(sounds.len())
+                }
+                p.set_hooked(some(h.target))
+                // `Projectile.onHit`'s `PROJECTILE_LAND` at the hit, made by it (CAL-275).
+                p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, some(h), (p.way.bx, p.way.by, p.way.bz), 0))
+                p.acted_after.push(sounds.len())
+            }
         }
     }
 
@@ -26991,25 +27108,7 @@ impl Entities {
     fn hook_met<B: CollisionBlocks + Rain + Gateways + MobLight>(mut self, i: usize, hook: own ThrownItem, hit: ThrownHit?, cancelled: bool, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
         var p = hook
         if let h = hit {
-            if cancelled {
-                pass_by(mut p.passed, self.passed_with(h.target))
-            } else {
-                // A breeze it hit turns it back, and it hooks nothing, `hitTargetOrDeflectSelf`
-                // (CAL-421).
-                let (met, _) = self.deflects(h.target, false, mut p.body, mut sounds)
-                if not met {
-                    // A projectile of `#redirectable_projectile` it hit sent on first,
-                    // `onRedirectProjectile`, by its owner, then hooked (CAL-416, CAL-1358).
-                    if self.redirects(h.target) {
-                        p.acted.push(Acted.Redirected((h.target, p.owner)))
-                        p.acted_after.push(sounds.len())
-                    }
-                    p.set_hooked(some(h.target))
-                    // `Projectile.onHit`'s `PROJECTILE_LAND` at the hit, made by it (CAL-275).
-                    p.acted.push(land_event(EventSource { id: p.body.id, uuid: some(p.body.uuid), owner: p.owner }, some(h), (p.way.bx, p.way.by, p.way.bz), 0))
-                    p.acted_after.push(sounds.len())
-                }
-            }
+            self.hook_contact(mut p, h, cancelled, mut sounds)
         } else {
             let state = blocks.collision_state(p.way.bx, p.way.by, p.way.bz) ?? 0
             if let s = p.hook_hit_block(f, state) {
@@ -27082,13 +27181,13 @@ impl Entities {
 
     // The end of a thrown item's tick, `thrown` at `i`, which began in the chunk `from`, `heard`
     // its sounds.
-    fn thrown_done(mut self, i: usize, thrown: own ThrownItem, from: (i32, i32), heard: usize) {
+    fn thrown_done(mut self, i: usize, thrown: own ThrownItem, from: (i32, i32), heard: usize, ticking: bool = true) {
         var p = thrown
         // Then, still here, its ticket put again about the chunk it's in, `ENDER_PEARL`, where its
         // owner's a player, once its timer's out or it's come into another chunk, `ticketTimer`
         // then its ticket's ticks less one (D579), and it's among their pearls,
         // `registerAndUpdateEnderPearlTicket` (D580).
-        if p.pearl and not p.body.removed {
+        if ticking and p.pearl and not p.body.removed {
             p.ticket_timer -= 1
             let (nx, nz) = (i32.saturate(p.body.x.floor()) >> 4, i32.saturate(p.body.z.floor()) >> 4)
             if let o = self.pearl_owner_of(p.owner) {
@@ -27442,8 +27541,8 @@ impl Entities {
 
     // What the thrown potion `p` may hit along its way, `getEntityHitResult`'s candidates (D527),
     // `projectile_targets`, boats and minecarts among them (CAL-417).
-    fn thrown_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
-        return self.projectile_targets(p.reach(), p.body.id, p.left_owner, owner, players, true, true)
+    fn thrown_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>, within: Aabb? = none) -> List<Target> {
+        return self.projectile_targets(within ?? p.reach(), p.body.id, p.left_owner, owner, players, true, true)
     }
 
     // What the fishing hook's hooked in, the entity `id`, is to it (CAL-214): a player of
@@ -27648,8 +27747,8 @@ impl Entities {
     // potion may, then the items alive whose boxes meet its reach. The wind charges and large
     // fireballs among them, which it redirects and hooks (CAL-416), and the boats and minecarts,
     // `VehicleEntity.isPickable` (CAL-418).
-    fn hook_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
-        let reach = p.reach()
+    fn hook_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>, within: Aabb? = none) -> List<Target> {
+        let reach = within ?? p.reach()
         var out = self.projectile_targets(reach, p.body.id, p.left_owner, owner, players, true, true)
         for found in self.ordered_found(reach, p.body.id, 1) {
             let slot = self.stores[self.source(self.at[found])].rows[self.offset[self.at[found]]] else continue
@@ -28418,8 +28517,8 @@ impl Entities {
     // the boats and minecarts, `VehicleEntity`'s, not gone (CAL-417). Where it hasn't left its
     // owner, nothing that rides at bottom what they do, `isPassengerOfSameVehicle`: not them, what
     // they ride nor what rides with them (CAL-418).
-    fn targets_of(self, a: Arrow, owner: OwnerView?, players: List<Follower>) -> List<Target> {
-        let reach = a.reach()
+    fn targets_of(self, a: Arrow, owner: OwnerView?, players: List<Follower>, within: Aabb? = none) -> List<Target> {
+        let reach = within ?? a.reach()
         var out = List<Target>()
         var own_root: i32? = none
         if let o = owner {

@@ -1,0 +1,247 @@
+/// The permission nodes and namespaces plugins register, including those nobody has checked yet.
+module permissions
+
+import calcite.{AbiError, GlobalCtx, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, ServerCtx}
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
+
+pub struct PermissionRegistration {
+    pub name: String
+    /// The ID of the plugin that registered this node or namespace.
+    pub plugin: String
+    /// The declared PermissionDefault, before a provider answers a check. It can be one a later
+    /// version adds.
+    pub granted_to: u32
+    /// A namespace sets a default for descendants of its name.
+    pub is_namespace: bool
+}
+
+pub struct PermissionPage {
+    /// All registered nodes and namespaces, including those on earlier and later pages.
+    pub total: u32
+    pub rows: List<PermissionRegistration>
+}
+
+/// Finds the declaration for one node in the registration pages a plugin reads in a single call.
+/// This never asks a provider or checks a player's permissions.
+pub struct PermissionLookup {
+    node: String
+    best: PermissionRegistration? = none
+}
+
+impl PermissionLookup {
+    /// A node has 1 to 128 bytes of lowercase letters, digits, underscores and hyphens in
+    /// dot-separated parts. A malformed name fails with `bad_argument`.
+    pub fn new(node: String) -> PermissionLookup ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+        if node.is_empty() or node.len() > 128 or node.starts_with(".") or node.ends_with(".") or node.contains("..") {
+            fail bad
+        }
+        for b in node.to_bytes() {
+            let valid = (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.'
+            if not valid { fail bad }
+        }
+        return PermissionLookup { node: node.copy() }
+    }
+
+    /// Add a page from `registrations`. An explicit node wins over every namespace.
+    /// Of the namespaces, the longest one followed by a dot in the node wins.
+    pub fn add(mut self, page: PermissionPage) {
+        if let best = self.best {
+            if not best.is_namespace { return }
+        }
+        for row in page.rows {
+            if not row.is_namespace {
+                if row.name == self.node {
+                    self.best = some(row.copy())
+                    return
+                }
+                continue
+            }
+            let n = row.name.len()
+            if n == 0 or n >= self.node.len() or self.node.byte_at(n) != b'.' or not self.node.starts_with(row.name) { continue }
+            if let best = self.best {
+                if best.name.len() >= n { continue }
+            }
+            self.best = some(row.copy())
+        }
+    }
+
+    /// The best match so far, or `none` if no page has supplied one. A namespace never
+    /// applies to its own name. The raw declared default can be one a later host adds.
+    pub fn found(self) -> PermissionRegistration? {
+        if let row = self.best { return some(row.copy()) }
+        return none
+    }
+}
+
+/// A call that can list registrations: global, server or live.
+pub interface ListCtx {
+    /// The page `permission_list` gives.
+    fn listed(self, in_namespaces: bool, after: String, limit: u32) -> List<u8> ! AbiError
+}
+
+impl ListCtx for GlobalCtx {
+    fn listed(self, in_namespaces: bool, after: String, limit: u32) -> List<u8> ! AbiError {
+        return try self.permission_list(in_namespaces, after, limit)
+    }
+}
+
+impl ListCtx for ServerCtx {
+    fn listed(self, in_namespaces: bool, after: String, limit: u32) -> List<u8> ! AbiError {
+        return try self.permission_list(in_namespaces, after, limit)
+    }
+}
+
+impl ListCtx for LiveCtx {
+    fn listed(self, in_namespaces: bool, after: String, limit: u32) -> List<u8> ! AbiError {
+        return try self.permission_list(in_namespaces, after, limit)
+    }
+}
+
+/// Read up to `limit` registrations (1 to 128), explicit nodes first, then namespaces, each by name.
+/// Start with `false` and an empty string. Continue with the last row's `is_namespace` and `name`.
+/// An empty page ends the list. Read all pages in one callback, since a reload can change the
+/// list between callbacks. While plugins load, it has only what has been registered so far.
+pub fn registrations<C: ListCtx>(c: C, in_namespaces: bool, after: String, limit: u32) -> PermissionPage ! AbiError {
+    let bytes = try c.listed(in_namespaces, after, limit)
+    return try read_page(bytes, in_namespaces, after, limit)
+}
+
+fn read_page(bytes: List<u8>, in_namespaces: bool, after: String, limit: u32) -> PermissionPage ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if bytes.len() < 8 { fail bad }
+    let total = u32_le(bytes, 0)
+    let count = u32_le(bytes, 4)
+    if count > total or count > limit or count > 128 { fail bad }
+    var rows = List<PermissionRegistration>()
+    rows.reserve(usize(count))
+    var at = 8usize
+    for _ in 0..usize(count) {
+        if bytes.len() - at < 2 { fail bad }
+        let size = usize(u16_le(bytes, at))
+        at += 2
+        if size < 6 or size > bytes.len() - at { fail bad }
+        let end = at + size
+        let kind = bytes[at]
+        let granted_to = u32(bytes[at + 1])
+        let name_len = usize(u16_le(bytes, at + 2))
+        let plugin_len = usize(u16_le(bytes, at + 4))
+        at += 6
+        // A kind this SDK doesn't know, which can only come after the namespaces.
+        if kind > 1 {
+            at = end
+            continue
+        }
+        if name_len == 0 or name_len > 128 or plugin_len == 0 or plugin_len > 64 or name_len + plugin_len > end - at { fail bad }
+        let name = String.from_utf8(bytes[at..at + name_len]) else fail AbiError { code: STATUS_BAD_UTF8 }
+        at += name_len
+        let plugin = String.from_utf8(bytes[at..at + plugin_len]) else fail AbiError { code: STATUS_BAD_UTF8 }
+        at = end
+        let is_namespace = kind == 1
+        let first = rows.is_empty()
+        let previous_kind = if first { in_namespaces } else { rows[rows.len() - 1].is_namespace }
+        if previous_kind and not is_namespace { fail bad }
+        if previous_kind == is_namespace {
+            let backwards = if first { name <= after } else { name <= rows[rows.len() - 1].name }
+            if backwards { fail bad }
+        }
+        rows.push(PermissionRegistration { name: name, plugin: plugin, granted_to: granted_to, is_namespace: is_namespace })
+    }
+    if at != bytes.len() { fail bad }
+    return PermissionPage { total: total, rows: rows }
+}
+
+fn row_bytes(kind: u8, granted: u8, name: str, plugin: str, more: usize) -> List<u8> {
+    var out = List<u8>()
+    put_u16_le(mut out, u16.wrap(6 + name.len() + plugin.len() + more))
+    out.push(kind)
+    out.push(granted)
+    put_u16_le(mut out, u16.wrap(name.len()))
+    put_u16_le(mut out, u16.wrap(plugin.len()))
+    out.extend(name.to_bytes())
+    out.extend(plugin.to_bytes())
+    for _ in 0..more { out.push(9) }
+    return out
+}
+
+fn page_bytes(total: u32, rows: List<List<u8>>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, total)
+    put_u32_le(mut out, u32.wrap(rows.len()))
+    for r in rows { out.extend(r) }
+    return out
+}
+
+@test
+fn a_later_host_may_add_to_rows_and_kinds() {
+    let bytes = page_bytes(3, [row_bytes(0, 9, "a.b", "a", 5), row_bytes(1, 2, "a", "a", 0), row_bytes(2, 0, "z", "a", 3)])
+    let page = read_page(bytes, false, "", 3)!
+    assert(page.total == 3 and page.rows.len() == 2)
+    assert(page.rows[0].name == "a.b" and page.rows[0].granted_to == 9 and not page.rows[0].is_namespace)
+    assert(page.rows[1].name == "a" and page.rows[1].is_namespace)
+}
+
+@test
+fn the_node_wins_then_the_longest_namespace() {
+    let nodes = read_page(page_bytes(3, [row_bytes(0, 9, "land.home.visit", "guest", 2)]), false, "", 1)!
+    let parent = read_page(page_bytes(3, [row_bytes(1, 0, "land", "land", 0)]), false, "land.home.visit", 1)!
+    let child = read_page(page_bytes(3, [row_bytes(1, 5, "land.home", "land", 0)]), true, "land", 1)!
+    var lookup = PermissionLookup.new("land.home.visit")!
+    assert(lookup.found() == none)
+    lookup.add(parent)
+    assert(lookup.found()!.name == "land")
+    lookup.add(child)
+    lookup.add(parent)
+    assert(lookup.found()!.name == "land.home")
+    lookup.add(nodes)
+    lookup.add(child)
+    let exact = lookup.found()!
+    assert(not exact.is_namespace and exact.name == "land.home.visit")
+    assert(exact.plugin == "guest" and exact.granted_to == 9)
+
+    var same = PermissionLookup.new("land.home")!
+    same.add(child)
+    assert(same.found() == none)
+    same.add(parent)
+    assert(same.found()!.name == "land")
+    var other = PermissionLookup.new("land.homestead.visit")!
+    other.add(child)
+    assert(other.found() == none)
+}
+
+@test
+fn a_lookup_takes_a_valid_node() {
+    _ = PermissionLookup.new("area-9.room_2")!
+    for name in ["", "Land.home", "land.Home", ".land", "land.", "land..home", "land.*", "land.home/visit", "land.hôme"] {
+        let err(e) = PermissionLookup.new(String(name)) else panic("accepted {name}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    var limit = String()
+    for _ in 0..128 { limit.push_str("a") }
+    _ = PermissionLookup.new(limit)!
+    limit.push_str("a")
+    let err(e) = PermissionLookup.new(limit) else panic("accepted 129 bytes")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn a_broken_page_is_refused() {
+    let whole = page_bytes(1, [row_bytes(0, 2, "a.b", "a", 0)])
+    assert(read_page(whole, false, "", 1)!.rows.len() == 1)
+    for n in 0..whole.len() {
+        var part = List<u8>()
+        part.extend(whole[0..n])
+        let err(e) = read_page(part, false, "", 1) else panic("read {n} bytes")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for (bytes, after, limit) in [
+        (page_bytes(1, [row_bytes(0, 2, "a.b", "a", 0)]), "a.b", 1u32),
+        (page_bytes(2, [row_bytes(1, 2, "a", "a", 0), row_bytes(0, 2, "b", "a", 0)]), "", 2u32),
+        (page_bytes(2, [row_bytes(0, 2, "a", "a", 0), row_bytes(0, 2, "b", "a", 0)]), "", 1u32),
+        (page_bytes(2, [row_bytes(0, 2, "a", "a", 0), row_bytes(0, 3, "a", "a", 0)]), "", 2u32),
+        (page_bytes(1, [row_bytes(0, 2, "", "a", 0)]), "", 1u32),
+    ] {
+        let err(e) = read_page(bytes, false, String(after), limit) else panic("read a bad page")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}

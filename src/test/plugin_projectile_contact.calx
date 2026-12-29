@@ -1,0 +1,280 @@
+/// A hit requested from a player command. The projectile cannot meet the
+/// target in flight. Cancellation, piercing and later orders still apply, and so does what a
+/// flight leaves out. Then one requested in a hit's handler, with the level's entities split.
+module test.plugin_projectile_contact
+
+import plugin.abi_v1.{CAP_WORLD_WRITE, CtxToken, FEATURES_ALL, FN_PROJECTILE_HIT_ENTITY, Invocation, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_WRONG_PHASE, check_call}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockBox, Entity, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, Vec3}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text}
+
+@plugin(id: "contact", api: "1.86")
+pub struct Contact {
+    touch: Touch
+    hit: Hit
+}
+
+fn kind(ctx: RegionCtx, value: u64) -> String ! AbiError {
+    let seen = try ctx.entity_snapshot(Entity { raw: value })
+    return (try ctx.id_name(RegistryEntry { raw: seen.kind })).replace("minecraft:", "")
+}
+
+// The projectile and the target of a scene, but for the snowball that met the cow.
+fn others(ctx: RegionCtx) -> (Entity, Entity) ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let box = BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 14, max_y: -45, max_z: 14 }
+    var shot = Entity { raw: 0 }
+    var target = Entity { raw: 0 }
+    for s in try ctx.entities_in_box(world, box) {
+        match try kind(ctx, s.entity) {
+            "iron_golem" => { target = Entity { raw: s.entity } },
+            "arrow" | "trident" | "small_fireball" => { shot = Entity { raw: s.entity } },
+            _ => {},
+        }
+    }
+    return (shot, target)
+}
+
+@on("projectile_hit")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let target = e.get<u64>("entity") else return
+    let name = try kind(ctx, target)
+    let shot = e.get<u64>("projectile")!
+    if name == "cow" {
+        let (other, golem) = try others(ctx)
+        let point = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        try ctx.projectile_hit_entity(other, golem, false, point)
+        try ctx.projectile_hit_entity(other, golem, false, point)
+    }
+    if name == "sheep" or name == "ender_dragon" {
+        try Event.cancel(ctx, true)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{try kind(ctx, shot)} met {name}")
+}
+
+@command("touch")
+pub fn touch(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
+    let me = src.player() else fail Text.plain("player required")
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let box = BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 14, max_y: -45, max_z: 14 }
+    var shot = Entity { raw: 0 }
+    var target = Entity { raw: 0 }
+    let targets: List<String> = ["minecraft:pig", "minecraft:sheep", "minecraft:iron_golem", "minecraft:item", "minecraft:ender_dragon"]
+    for s in try ctx.entities_in_box(world, box) {
+        let name = try ctx.id_name(RegistryEntry { raw: s.kind })
+        if targets.contains(name) {
+            target = Entity { raw: s.entity }
+        } else if name != "minecraft:player" {
+            shot = Entity { raw: s.entity }
+        }
+    }
+    if mode == "player" { target = try ctx.player_entity(me) }
+    if mode == "spawn" {
+        let snowball = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:snowball")
+        shot = try ctx.entity_spawn(world, snowball, Vec3 { x: 3.5, y: -52.5, z: 3.5 }, [])
+    }
+    if shot.raw == 0 or target.raw == 0 { fail Text.plain("missing a participant") }
+    let point = Vec3 { x: 6.0, y: -53.5, z: 8.0 }
+    if mode == "check" {
+        let err(self_hit) = ctx.projectile_hit_entity(shot, shot, false, point) else fail Text.plain("hit itself")
+        let err(swapped) = ctx.projectile_hit_entity(target, shot, false, point) else fail Text.plain("pig as projectile")
+        assert(self_hit.code == STATUS_BAD_ARGUMENT and swapped.code == STATUS_BAD_ARGUMENT)
+        for x in [30000000.0, f64.NAN, f64.INFINITY] {
+            let err(bad) = ctx.projectile_hit_entity(shot, target, true, Vec3 { x: x, y: 1.0, z: 2.0 }) else fail Text.plain("bad point")
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+        }
+    } else {
+        if mode == "stale" { try ctx.entity_remove(target) }
+        try ctx.projectile_hit_entity(shot, target, mode == "point", point)
+        if mode == "twice" { try ctx.projectile_hit_entity(shot, target, false, point) }
+    }
+    return Text.plain("asked {mode}")
+}
+"#
+
+fn logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var heard = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => heard.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn expect(rig: mut Rig, test: String) {
+    let said = answer(mut rig, "execute {test}")
+    assert(said.contains("Test passed"), "{test} gave {said}")
+}
+
+fn ask(rig: mut Rig, steve: usize, mode: str, want: List<String>) {
+    let message = typed(mut rig, steve, "contact:touch {mode}")
+    assert(message.contains("asked {mode}"), message)
+    let heard = logs(mut rig)
+    assert(heard == want, "heard {heard} for {mode}, expected {want}")
+}
+
+fn setup(rig: mut Rig, projectile: str, target: str, more: str = "", item: str = "") {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(24)
+    _ = logs(mut rig)
+    if target != "player" { rig.console("summon {target} 9.5 -53 8.5 \{NoAI:1b,NoGravity:1b{item}\}") }
+    if projectile == "" { return }
+    rig.console("summon {projectile} 2.5 -52.5 2.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.25d]{more}\}")
+}
+
+fn scene(rig: mut Rig) {
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    setup(mut rig, "snowball", "pig")
+    ask(mut rig, steve, "check", [])
+    expect(mut rig, "if entity @e[type=snowball]")
+    ask(mut rig, steve, "point", ["snowball met pig"])
+    expect(mut rig, "unless entity @e[type=snowball]")
+    setup(mut rig, "snowball", "sheep")
+    ask(mut rig, steve, "twice", ["snowball met sheep"])
+    expect(mut rig, "if entity @e[type=snowball]")
+    setup(mut rig, "snowball", "player")
+    ask(mut rig, steve, "player", ["snowball met player"])
+    expect(mut rig, "unless entity @e[type=snowball]")
+    setup(mut rig, "snowball", "pig")
+    ask(mut rig, steve, "stale", [])
+    expect(mut rig, "if entity @e[type=snowball]")
+    setup(mut rig, "arrow", "pig", ",damage:8.0d,PierceLevel:1b")
+    ask(mut rig, steve, "twice", ["arrow met pig"])
+    expect(mut rig, "unless entity @e[type=pig,nbt=\{Health:10.0f\}]")
+    expect(mut rig, "if entity @e[type=arrow]")
+    setup(mut rig, "small_fireball", "sheep")
+    ask(mut rig, steve, "twice", ["small_fireball met sheep"])
+    expect(mut rig, "if entity @e[type=small_fireball]")
+    setup(mut rig, "small_fireball", "pig")
+    ask(mut rig, steve, "point", ["small_fireball met pig"])
+    expect(mut rig, "unless entity @e[type=small_fireball]")
+    expect(mut rig, "unless entity @e[type=pig,nbt=\{Health:10.0f\}]")
+
+    // A trident deals its damage once, also when asked again after the target can be hurt.
+    setup(mut rig, "trident", "iron_golem")
+    ask(mut rig, steve, "twice", ["trident met iron_golem"])
+    expect(mut rig, "if entity @e[type=iron_golem,nbt=\{Health:92.0f\}]")
+    rig.tick_n(12)
+    ask(mut rig, steve, "once", [])
+    expect(mut rig, "if entity @e[type=iron_golem,nbt=\{Health:92.0f\}]")
+    // What a flight leaves out: an item, and an arrow in a block.
+    setup(mut rig, "snowball", "item", "", ",Item:\{id:\"minecraft:stone\",count:1\}")
+    ask(mut rig, steve, "once", [])
+    expect(mut rig, "if entity @e[type=snowball]")
+    setup(mut rig, "", "pig")
+    rig.console("setblock 2 -53 2 minecraft:stone")
+    rig.console("summon arrow 2.5 -51.5 2.5 \{Motion:[0.0d,-0.5d,0.0d]\}")
+    rig.tick_n(12)
+    _ = logs(mut rig)
+    ask(mut rig, steve, "once", [])
+    expect(mut rig, "if entity @e[type=arrow]")
+    rig.console("setblock 2 -53 2 minecraft:air")
+    // One spawned in the same call.
+    setup(mut rig, "", "pig")
+    ask(mut rig, steve, "spawn", ["snowball met pig"])
+    expect(mut rig, "unless entity @e[type=snowball]")
+    // An arrow let past a dragon also flies past its parts.
+    setup(mut rig, "arrow", "ender_dragon")
+    ask(mut rig, steve, "twice", ["arrow met ender_dragon"])
+    rig.console("execute as @e[type=arrow] run data merge entity @s \{Motion:[1.0d,0.0d,0.857d]\}")
+    rig.tick_n(6)
+    let heard = logs(mut rig)
+    assert(heard.is_empty(), "a cancelled arrow met the dragon again: {heard}")
+    expect(mut rig, "if entity @e[type=arrow]")
+}
+
+// A snowball's hit on a cow asks for another projectile's, which waits for the end of the entities'
+// turns and is dealt once.
+fn in_turn(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    for split in [false, true] {
+        if split {
+            rig.server.split_entities_for_test()
+            rig.tick_n(2)
+        }
+        for shot in ["arrow", "trident", "small_fireball"] {
+            setup(mut rig, shot, "iron_golem")
+            rig.console("summon cow 5.5 -53 12.5 \{NoAI:1b,NoGravity:1b\}")
+            rig.console("summon snowball 3.5 -52.3 12.5 \{NoGravity:1b,Motion:[1.5d,0.0d,0.0d]\}")
+            rig.tick_n(3)
+            let heard = logs(mut rig)
+            assert(heard == ["snowball met cow", "{shot} met iron_golem"], "{shot}, split {split}: {heard}")
+            expect(mut rig, "unless entity @e[type=iron_golem,nbt=\{Health:100.0f\}]")
+        }
+    }
+}
+fn scopes() {
+    for scope in [SCOPE_REGION, SCOPE_SERVER] {
+        let token = CtxToken.make(scope, false, 1, 1)
+        let grant = 1u64 << u64(CAP_WORLD_WRITE)
+        assert(check_call(FN_PROJECTILE_HIT_ENTITY, token, Invocation { token: token, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+        assert(check_call(FN_PROJECTILE_HIT_ENTITY, token, Invocation { token: token, granted: grant, features: FEATURES_ALL, query: true }) == STATUS_WRONG_PHASE)
+        assert(check_call(FN_PROJECTILE_HIT_ENTITY, token, Invocation { token: token, granted: grant, features: FEATURES_ALL }) == STATUS_OK)
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_CONTACT_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["contact"], join(dir.copy(), "world"), exists("{dir}/plugins/contact.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_CONTACT_TURN") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["contact"], join(dir.copy(), "world-turn"), exists("{dir}/plugins/contact.wasm"))
+        var rig = start
+        in_turn(mut rig)
+        stopped(mut rig)
+        return
+    }
+    if let dir = variable("CALCITE_CONTACT_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["contact"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/contact.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    scopes()
+    let prebuilt = variable("CALCITE_CONTACT_FIXTURES")
+    let publish = "CALCITE_BUILD_CONTACT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["contact"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "contact", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.86"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_projectile_contact", "CALCITE_CONTACT_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_projectile_contact", "CALCITE_CONTACT_REPLAY", dir.copy(), workers, true)
+        }
+        run_child_on("plugin_projectile_contact", "CALCITE_CONTACT_TURN", dir.copy(), 4, true)
+        remove_dir_all(dir)!
+        println("{runtime} projectile contact and 1 and 4 worker replay")
+    }
+    println("ok")
+}

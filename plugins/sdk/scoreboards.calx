@@ -1,0 +1,231 @@
+/// Per-viewer scoreboards for `virtual_create` and `virtual_update` with
+/// `VIRTUAL_KIND_SCOREBOARD`. Set a title on creation. An update keeps omitted
+/// fields and replaces each supplied list, including an empty one.
+module scoreboards
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+import item_nbt.{item_size}
+import kit.{to_bytes}
+import pack_entries.{tag_component}
+import std.nbt.{Tag}
+
+// The host checks the merged object too, including component shapes and depth.
+const MAX_SPEC: usize = 262144
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn fields(mode: str, title: Tag?) -> LinkedMap<String, Tag> ! AbiError {
+    var out = LinkedMap<String, Tag>()
+    out.insert("mode", Tag.String(String(mode)))
+    if let t = title { out.insert("title", try tag_component(t)) }
+    return out
+}
+
+fn encode(parts: own LinkedMap<String, Tag>) -> List<u8> ! AbiError {
+    let tag = Tag.Compound(parts)
+    if (try item_size(tag)) > MAX_SPEC { fail invalid() }
+    return to_bytes(tag)
+}
+
+fn check_holder(name: String) ! AbiError {
+    if name.is_empty() or name.len() > 40 { fail invalid() }
+}
+
+/// Who sees a member's name tag.
+pub enum NameTagVisibility {
+    Always
+    Never
+    HideForOtherTeams
+    HideForOwnTeam
+}
+
+impl NameTagVisibility {
+    fn name(self) -> str {
+        return match self {
+            NameTagVisibility.Always => "always",
+            NameTagVisibility.Never => "never",
+            NameTagVisibility.HideForOtherTeams => "hideForOtherTeams",
+            NameTagVisibility.HideForOwnTeam => "hideForOwnTeam",
+        }
+    }
+}
+
+/// The collision rule sent to the viewer. Server physics still uses the real team.
+pub enum CollisionRule {
+    Always
+    Never
+    PushOtherTeams
+    PushOwnTeam
+}
+
+impl CollisionRule {
+    fn name(self) -> str {
+        return match self {
+            CollisionRule.Always => "always",
+            CollisionRule.Never => "never",
+            CollisionRule.PushOtherTeams => "pushOtherTeams",
+            CollisionRule.PushOwnTeam => "pushOwnTeam",
+        }
+    }
+}
+
+/// A team overlay. The server's memberships, alliances and combat rules stay
+/// unchanged. Titles, prefixes and suffixes take literal strings or components.
+pub struct TeamView {
+    pub title: Tag? = none
+    pub prefix: Tag? = none
+    pub suffix: Tag? = none
+    /// A team color from 0 to 15, or -1 to reset it.
+    pub color: i32? = none
+    /// Up to 64 distinct score holders, each 1 to 40 bytes.
+    pub members: List<String>? = none
+    pub name_tag_visibility: NameTagVisibility? = none
+    pub collision_rule: CollisionRule? = none
+    pub friendly_fire: bool? = none
+    pub see_friendly_invisibles: bool? = none
+}
+
+impl TeamView {
+    /// A new team with a literal title.
+    pub fn named(title: String) -> TeamView {
+        return TeamView { title: some(Tag.String(title.copy())) }
+    }
+
+    pub fn spec(self) -> List<u8> ! AbiError {
+        var out = try fields("team", self.title)
+        if let t = self.prefix { out.insert("prefix", try tag_component(t)) }
+        if let t = self.suffix { out.insert("suffix", try tag_component(t)) }
+        if let n = self.color {
+            if n < -1 or n > 15 { fail invalid() }
+            out.insert("color", Tag.Int(n))
+        }
+        if let names = self.members {
+            if names.len() > 64 { fail invalid() }
+            var seen = Set<String>()
+            var members = List<Tag>()
+            for name in names {
+                try check_holder(name)
+                if seen.contains(name) { fail invalid() }
+                seen.insert(name.copy())
+                members.push(Tag.String(name.copy()))
+            }
+            out.insert("members", Tag.List(members))
+        }
+        if let v = self.name_tag_visibility { out.insert("name_tag_visibility", Tag.String(String(v.name()))) }
+        if let v = self.collision_rule { out.insert("collision_rule", Tag.String(String(v.name()))) }
+        if let on = self.friendly_fire { out.insert("friendly_fire", Tag.Byte(if on { 1i8 } else { 0i8 })) }
+        if let on = self.see_friendly_invisibles { out.insert("see_friendly_invisibles", Tag.Byte(if on { 1i8 } else { 0i8 })) }
+        return try encode(out)
+    }
+}
+
+/// Where the viewer sees the scores.
+pub enum ScoreSlot {
+    PlayerList
+    BelowName
+}
+
+/// A player-list or below-name objective. Keep the same slot on updates.
+pub struct ScoreView {
+    pub slot: ScoreSlot
+    pub title: Tag? = none
+    /// Up to 64 score holders, each 1 to 40 bytes. Scores may be negative.
+    pub scores: LinkedMap<String, i32>? = none
+}
+
+impl ScoreView {
+    pub fn spec(self) -> List<u8> ! AbiError {
+        let mode = match self.slot {
+            ScoreSlot.PlayerList => "list",
+            ScoreSlot.BelowName => "below_name",
+        }
+        var out = try fields(mode, self.title)
+        if let scores = self.scores {
+            if scores.len() > 64 { fail invalid() }
+            var values = LinkedMap<String, Tag>()
+            for (name, score) in scores {
+                try check_holder(name)
+                values.insert(name.copy(), Tag.Int(score))
+            }
+            out.insert("scores", Tag.Compound(values))
+        }
+        return try encode(out)
+    }
+}
+
+/// Hide the number, style it, or replace it with text.
+pub enum ScoreFormat {
+    Blank
+    Styled(LinkedMap<String, Tag>)
+    Fixed(Tag)
+}
+
+impl ScoreFormat {
+    fn tag(self) -> Tag ! AbiError {
+        var out = LinkedMap<String, Tag>()
+        match self {
+            ScoreFormat.Blank => out.insert("mode", Tag.String("blank")),
+            ScoreFormat.Styled(style) => {
+                out.insert("mode", Tag.String("styled"))
+                out.insert("style", Tag.Compound(style.copy()))
+            },
+            ScoreFormat.Fixed(text) => {
+                out.insert("mode", Tag.String("fixed"))
+                out.insert("text", try tag_component(text))
+            },
+        }
+        return Tag.Compound(out)
+    }
+}
+
+pub struct SidebarEntry {
+    pub label: Tag
+    pub score: i32
+    /// Leave this out to show the score as a plain integer.
+    pub format: ScoreFormat? = none
+}
+
+/// Plain lines in the given order with hidden numbers, or explicitly scored
+/// entries with individual labels and formats.
+pub enum SidebarRows {
+    Lines(List<String>)
+    Entries(List<SidebarEntry>)
+}
+
+pub struct Sidebar {
+    pub title: Tag? = none
+    /// Up to 15 rows. Either form can replace the other on an update.
+    pub rows: SidebarRows? = none
+}
+
+impl Sidebar {
+    /// A new sidebar with a literal title and text lines.
+    pub fn plain(title: String, lines: own List<String>) -> Sidebar {
+        return Sidebar { title: some(Tag.String(title.copy())), rows: some(SidebarRows.Lines(lines)) }
+    }
+
+    pub fn spec(self) -> List<u8> ! AbiError {
+        var out = try fields("sidebar", self.title)
+        if let rows = self.rows {
+            match rows {
+                SidebarRows.Lines(lines) => {
+                    if lines.len() > 15 { fail invalid() }
+                    out.insert("lines", Tag.List(lines.map(|line| Tag.String(line.copy()))))
+                },
+                SidebarRows.Entries(entries) => {
+                    if entries.len() > 15 { fail invalid() }
+                    var list = List<Tag>()
+                    for entry in entries {
+                        var row = LinkedMap<String, Tag>()
+                        row.insert("label", try tag_component(entry.label))
+                        row.insert("score", Tag.Int(entry.score))
+                        if let format = entry.format { row.insert("number_format", try format.tag()) }
+                        list.push(Tag.Compound(row))
+                    }
+                    out.insert("entries", Tag.List(list))
+                },
+            }
+        }
+        return try encode(out)
+    }
+}

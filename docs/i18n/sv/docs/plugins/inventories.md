@@ -336,6 +336,32 @@ Ett lyckat anrop förbereder bara planen. Om kommandot misslyckas, användningen
 
 Börja med `player_item_sequence(player)` plus ett. Ha bara en väntande begäran per insticksprogram och spelare. Kontrollera numret i ett senare anrop och använd samma nummer om du upprepar samma begäran. Servern sparar kvittot med inventariet. En krasch före nästa sparning eller återställning av en säkerhetskopia kan återställa båda till ett tidigare läge. Vanilla tar bort kvittona när spelet sparas. Insticksprogrammets data, kommandon och externa betalningar är separata.
 
+### Planera en del av en överföring {#planning-a-partial-transfer}
+
+Skicka oförändrade ögonblicksbilder från `inventory_get` för en och samma spelare till `StoragePlan.of`. Välj olika platser från 0 till 35 i den ordning de ska användas. Hoppa över reserverade platser. Exemplet försöker få plats med 80 äpplen på bara tre platser.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` fyller först på matchande staplar och använder sedan tomma platser. Det lägsta värdet av föremålets `max_stack_size` och den valfria gränsen per plats (1 till 99, normalt 99) gäller. `remove` tar matchande föremål i angiven ordning. Båda använder det begärda antalet, bortser från antalet i provet och returnerar antalet som flyttades. Privata data, antal i inneslutna staplar och inaktiva förtrollningar måste stämma. `stack(slot)` läser det planerade resultatet.
+
+Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` värdet `none`. Bygg annars begäran och skicka den med `player_item_transaction` för samma spelare. Bara ändrade platser jämförs med ögonblicksbilden. Varje ögonblicksbild får vara högst 262144 byte. Gränsen ovan gäller fortfarande hela begäran.
+
 ## Ge ett helt paket {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` ger en spelare flera stackar, eller inga om inte alla får plats. Det fungerar bara i ett kommando som spelaren kör i sin egen region (`denied` någon annanstans) och kräver `world_write`.

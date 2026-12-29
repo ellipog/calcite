@@ -9,6 +9,10 @@ description: プレイヤーの検索、プレイヤーの位置の読み取り�
 
 死亡画面のプレイヤーはまだオンラインです。インベントリ、満腹度、経験値、進捗は読み取れますが、それらを変更する呼び出しやプレイヤーのエンティティを使う呼び出しは、リスポーンするまで `stale_handle` で失敗します。古いバージョンの Calcite では読み取りも失敗します。
 
+生きているプレイヤーの状態を取得するには、`calcite.player_history.{PlayerHistory}` をインポートし、リージョン、サーバー、またはライブのハンドラーで `try PlayerHistory.read(ctx, player)` を呼びます。死亡画面のスコア、睡眠時間、消耗度、既知の場合は前のゲームモード、エンドロールを見たかどうか、スカルクシュリーカーの警告情報を取得できます。最後に死亡した場所と指定したリスポーン地点はそれぞれ存在しないことがあります。ディメンション ID とブロックの位置だけでは、安全にリスポーンできるかどうかは分かりません。
+
+エンティティの複合タグ全体を一度読み取ります。`entity_nbt_read` と同じリージョンの制限と 1 MiB の上限があります。呼び出し中は結果を再利用してください。複合タグが手元にある場合は `PlayerHistory.from_nbt(tag)` を使います。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -107,6 +111,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 | `player_teleport_cost_points(player, to, points)` | 経験値を `points` ポイント消費するテレポートをキューに入れます。ポイントの価値はどのレベルでも同じです。`total` ではなく、現在のレベルまでのポイントとバーの分を数えます。その他は `player_teleport_cost` と同じで、到着時のみ消費し、`world_write` が必要です。 | `player_teleport_cost` のエラー。要求時にポイントが不足していれば `denied`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_heal(player, amount)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーを現在の最大体力まで回復する。`world_write` が必要。変更は通常の体力パケットで通知される。`item_consumed` から呼び出せる。 | 負の値や有限でない値は `bad_argument`。死亡したプレイヤーは復活しない。 |
+| `player_spin_attack(player, ticks, damage, item)` | 呼び出しに成功すると、生存中のプレイヤーの回転攻撃を 1 から 1200 ティックの間開始します。新しい回転は、トライデントによるものも含めて前の回転を置き換え、0 ティックを指定すると回転を終了します。0 以上の有限な基本ダメージを指定します。NBT スタックを渡し、素手の場合は空のバイト列を渡します。コピーを使うので両手のアイテムの耐久値は減りません。このように渡した斧は盾を無効化しません。素手の回転でも、メインハンドの剣による範囲攻撃は起こることがあります。この呼び出しだけでは加速、浮き上がり、効果音は発生しません。衝突、時間切れ、または観戦者への変更で回転が終了します。`world_write` が必要です。 | 観戦者または乗り物に乗っているプレイヤーの場合は、0 ティックを除き `denied` です。値が不正な場合は `bad_argument`、NBT ではないバイト列の場合は `bad_layout` です。死亡または退出中のプレイヤーは `stale_handle`、ここにいないプレイヤーは `out_of_region`、エンティティがない場合は `unsupported` です。サーバーがまだスタックを読み取れない場合は `wrong_phase` です。呼び出しの失敗、リスポーン、ワールド移動で要求は破棄されます。 |
 | `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <player> <points> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_give_levels(player, levels)` | 呼び出しに成功すると、`/xp add <player> <levels> levels` と同じくレベルを与えます。バーの割合は変わりません。負の `levels` はレベルを減らし、下限はレベル 0 と空のバーです。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_set_experience(player, experience)` | レベル、バー、保存済みの合計値を置き換えます。以前に読んだ `ExperienceStatus` を渡すと、ミニゲームの後などにそのまま元へ戻せます。レベルアップの音は鳴りません。`world_write` が必要です。 | レベルが 0 から 238609311 の範囲外、進行度が 0 以上 1 未満でない、または合計が負なら `bad_argument`。 |

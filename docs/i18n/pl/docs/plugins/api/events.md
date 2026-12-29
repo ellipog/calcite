@@ -1596,13 +1596,27 @@ Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli mo�
 | `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
 | `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
 
+## player_natural_spawning
+
+Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed naturalnym pojawianiem się mobów i tylko wtedy, gdy któryś rodzaj mobów jest poniżej swojego limitu. Serwer nie pyta o gracza, który się rozłącza, i liczy go z domyślnym promieniem. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
+| `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |
+
 ## fishing_hook_state
 
 Haczyk za chwilę zmieni stan. Zmiany nie można anulować. Zarzucenie wędki ani usunięcie haczyka nie wywołuje powiadomienia.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 101 | 1.81 | region | nie | `core` |
+| 102 | 1.87 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

@@ -296,6 +296,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
 
+### 流体の高さ {#fluid-height}
+
+`FluidState.of(info)` はサーバーを呼び出さずに `BlockInfo` を読み取ります。流体のないブロックでは `entry` は `none`、`amount` は 0 です。流体源（`source`）も落下中の流体も量は 8 です。落下中かどうかは `is_falling()` で確認できます。
+
+`own_height()` は流体の量を 1 ブロックの 9 分の 1 単位で高さに換算します。`height(above)` は真上のブロックに同じ流体があれば 1 を、それ以外ではそのブロック自体の流体の高さを返します。流体源とそこから流れる流体は同じレジストリエントリを使います。水没したブロック内の水も水として扱います。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -496,6 +515,10 @@ API 1.42 以降、`held` を指定すると、額縁、防具立て、チェス�
 `Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集が同じブロックを 2 回設定し、取り消しが 1 ページに収まらない場合は、前のページの編集が終わってから次のページをキューに入れてください。そうしないと、そのブロックの一部が元に戻りません。編集はサーバーの停止後には続きません。ほかのプラグインの範囲で保護されたブロックは競合として数えます。API 1.31 以降、`stream: true` のときだけこの競合を `refused` にも数え、それ以外は 0 のままです。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。取り消し用の行を残す編集でブロックエンティティの NBT を書き込めない場合、ブロックをそのまま残し、`failed` に数えます。`stream: true` の場合に限り、取り消し用の行と 64 バイトのページヘッダーの合計が 1 MiB を超えるブロックやエンティティも飛ばし、失敗に数えます。取り除いた壁に付いていた松明や、ドアの残り半分など、編集に伴って壊れたものは、取り消しに含まれません。`flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` を渡すと、それらはそのまま残ります。
 
 `copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。編集やコピーが進んでいる間、そのワールドの絵画と額縁は壁がなくても落ちないので、壁より先に貼り付けられます。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。`stream: true` の場合、64 バイトのページヘッダーと合わせて 1 MiB を超える行の手前でコピーが止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
+
+`rows_in` が返す各行は、`edit.row(row)` で残すか、読み飛ばせます。`ROW_ADD_ENTITY` を飛ばすと、コピーしたエンティティは配置されません。5 ブロック以上の列で `edit.row(try row.block_span(3, 2))` を使うと、回転前に東へ数えて 4 番目と 5 番目のブロックを残せます。4 番目を置き換えるには `edit.row(try row.block_span(3, 1, some(stone)))` を使います。単一のブロックのオフセットは 0 です。結果には `expect` が残り、状態が変わったときだけブロックエンティティのデータが取り除かれます。チェストの向きを変えて中身を残すには、`data: row.data.copy()` でデータを戻してください。
+
+`calcite.world_tools` の `tree_rows(bytes, origin)` は、空気を含む `live_tree` の既存の結果を順に読み取ります。`origin` に苗木の位置を指定するとワールド座標が、省略すると相対位置が得られます。`live_tree` を呼ぶとワールドの乱数生成器が進みますが、行を読み取るだけでは進みません。行に含まれるのはブロックの状態だけなので、ミツバチの巣は空になります。
 
 ある範囲を生成されたときの状態に戻すには、上の設定の `like` を使う `world_like` で一時的なワールドを開き、同じ範囲に `copy_area` を使います。行を動かさずに元のワールドへ貼り付け、`world_delete` で一時的なワールドを削除します。`dynamic_worlds` の権限が必要です。
 
@@ -890,6 +913,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
+
+リージョンまたは `whole_world` の呼び出しでは、`calcite.chunk_view.ChunkView` で読み込み済みチャンクのコピーを保持できます。1 セクションだけなら `sy = y >> 4` として `ChunkView.section(ctx, world, cx, sy, cz)` を使います。`ChunkView.capture(ctx, world, cx, cz)` は全セクションを順に読み取ります。どちらも地形をロードしません。途中で読み取りに失敗すると取得全体が失敗します。
+
+`state(x, y, z)` と `biome(x, y, z)` は 0 から 15 のローカル X、Z 座標とワールドの Y 座標を取ります。コピーの範囲外なら `none` を返します。`section_non_air(sy)` はセクション内の空気以外のブロック数を返します。`contains_state` と `contains_biome` はコピーを検索します。これらの操作でワールドを再度読み取ることはありません。
+
+列の高さが必要なら `capture` の最後の引数に `some(HEIGHTMAP_WORLD_SURFACE)` を渡します。読み取りが 256 回増えます。`top_y(x, z)` は条件に合う最も高いブロックの 1 つ上の Y 座標を返します。高さマップがない場合やチャンクの範囲外では `none` を返します。
 
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 

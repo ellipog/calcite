@@ -2519,13 +2519,90 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 
 Returns 0 on success.
 
+## live_minecart_explode
+
+Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already going off, another region owns it this tick, or its own motion or power isn't finite. Gives `not_found` in a chunk that isn't fully loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | A TNT minecart. |
+| `igniter` | [`handle:entity`](README.md#handles) | Who gets the credit for the damage, or 0 for whoever lit the cart. May be the null handle. |
+| `speed` | `f64` | The speed in blocks per tick. More speed gives a stronger blast, up to 5. Pass -1 for the cart's own horizontal speed. Another negative value, or one that isn't finite, gives `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_raider
+
+Reads the current raid of a loaded raider. A pending change can give `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A witch, an illager or a ravager. |
+
+Result: [`layout:LiveRaider`](types.md#liveraider). The raider's world and membership.
+
+## live_raider_join
+
+Puts a raider in the last wave of a raid, as the game does when it recruits one. It never becomes the wave's leader. Returns false if the raid already counts it. Gives `not_found` if there is no such raid, or if the chunk of the raider or of the raid's center isn't fully loaded. Gives `conflict` if a guard refuses, another raid counts the raider, the raid is over, inactive or not the nearest within 96 blocks, the `raids` rule is off, the raider is in another world, may not be recruited or has been idle for over 2,400 ticks, or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `world` | [`handle:world`](README.md#handles) | The world of both the raider and the raid. |
+| `raid` | `i32` | The raid ID. |
+
+Returns 1 for yes and 0 for no.
+
+## live_raider_leave
+
+Takes a raider out of its raid, with credit to nobody. Returns false if no raid counted it. Gives `not_found` if its chunk isn't fully loaded, and `conflict` if a guard at the raider or the raid's center refuses or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `may_rejoin` | `bool` | Whether it may be recruited again. With true, a raid close by can take it back within a second. Applies to a raider outside a raid too. |
+
+Returns 1 for yes and 0 for no.
+
 ## live_player_hook
 
 Finds the player's current fishing hook in this world. Gives `not_found` if the player has no line out.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | live | `live` | `live` | version-resilient |
+| 476 | 1.87 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -2543,7 +2620,7 @@ Tugs the catch toward the angler and leaves the line out. Returns false when not
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.81 | live | `live` | `live` | version-resilient |
+| 477 | 1.87 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
@@ -2561,7 +2638,7 @@ Retrieves this hook and returns what the rod would lose in durability. Leaves th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 471 | 1.81 | live | `live` | `live` | version-resilient |
+| 478 | 1.87 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
