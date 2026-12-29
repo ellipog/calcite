@@ -895,6 +895,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 
+リージョンまたは `whole_world` の呼び出しでは、`calcite.chunk_view.ChunkView` で読み込み済みチャンクのコピーを保持できます。1 セクションだけなら `sy = y >> 4` として `ChunkView.section(ctx, world, cx, sy, cz)` を使います。`ChunkView.capture(ctx, world, cx, cz)` は全セクションを順に読み取ります。どちらも地形をロードしません。途中で読み取りに失敗すると取得全体が失敗します。
+
+`state(x, y, z)` と `biome(x, y, z)` は 0 から 15 のローカル X、Z 座標とワールドの Y 座標を取ります。コピーの範囲外なら `none` を返します。`section_non_air(sy)` はセクション内の空気以外のブロック数を返します。`contains_state` と `contains_biome` はコピーを検索します。これらの操作でワールドを再度読み取ることはありません。
+
+列の高さが必要なら `capture` の最後の引数に `some(HEIGHTMAP_WORLD_SURFACE)` を渡します。読み取りが 256 回増えます。`top_y(x, z)` は条件に合う最も高いブロックの 1 つ上の Y 座標を返します。高さマップがない場合やチャンクの範囲外では `none` を返します。
+
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` は、`blocks_read` がボックスについて返したバイト列を受け取り、反転してから回転し、`blocks_write` に渡すバイト列を返します。階段やドアなどは、バニラの構造物と同じように、ボックスと一緒に向きが変わります。ブロックは変更しません。ブロックエンティティとエンティティはバイト列に含まれないので、チェストは空になります。

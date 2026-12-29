@@ -3800,4 +3800,44 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
     return t->permission_list(t->host, ctx, in_namespaces, after_ptr, after_len, limit, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 470u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_minecart_explode) + sizeof(t->live_minecart_explode) || t->live_minecart_explode == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_minecart_explode(t->host, ctx, cart, igniter, speed);
+}
+
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 471u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider) + sizeof(t->live_raider) || t->live_raider == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider(t->host, ctx, entity, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 472u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_join) + sizeof(t->live_raider_join) || t->live_raider_join == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider_join(t->host, ctx, entity, world, raid);
+}
+
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 473u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_leave) + sizeof(t->live_raider_leave) || t->live_raider_leave == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider_leave(t->host, ctx, entity, may_rejoin);
+}
+
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 474u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_spin_attack) + sizeof(t->player_spin_attack) || t->player_spin_attack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_spin_attack(t->host, ctx, player, ticks, damage, item_ptr, item_len);
+}
+
 #endif

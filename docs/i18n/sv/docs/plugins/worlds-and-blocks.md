@@ -895,6 +895,12 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
 
+I ett regionanrop eller ett `whole_world`-anrop sparar `calcite.chunk_view.ChunkView` en kopia av en inläst chunk. Använd `ChunkView.section(ctx, world, cx, sy, cz)` för en sektion där `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` läser alla sektioner i tur och ordning. Inget av anropen läser in terräng. Om en läsning misslyckas avbryts kopieringen.
+
+`state(x, y, z)` och `biome(x, y, z)` tar lokala X- och Z-koordinater från 0 till 15 och världens Y-koordinat. De ger `none` utanför kopian. `section_non_air(sy)` räknar block i sektionen som inte är luft. `contains_state` och `contains_biome` söker i kopian. Dessa anrop läser aldrig från världen igen.
+
+För att få kolumnhöjder anger du `some(HEIGHTMAP_WORLD_SURFACE)` som sista argument till `capture`. Det ger 256 extra läsningar. `top_y(x, z)` ger Y-koordinaten precis ovanför det högsta matchande blocket, eller `none` om höjdkartan saknas eller kolumnen ligger utanför chunken.
+
 ## Spegla och vrida ett urval {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` tar bytes som `blocks_read` gav för en låda, speglar dem, vrider dem sedan och ger tillbaka bytes för `blocks_write`. Trappor, dörrar och liknande vrids med lådan, som i vanillas strukturer. Anropet ändrar inga block. Blockentiteter och entiteter finns inte med i dessa bytes, så en kista blir tom.

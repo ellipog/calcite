@@ -477,6 +477,7 @@ Niektóre błędy panic przerywają tylko operację, w której wystąpiły, a se
 | Analiza składni polecenia | Osoba, która wydała polecenie, widzi komunikat „An unexpected error occurred while trying to execute that command” |
 | Obliczanie oświetlenia chunków | Serwer ponownie uruchamia mechanizm oświetlenia w danym wymiarze i od nowa oblicza oświetlenie wszystkich wczytanych chunków. Do tego czasu chunki zachowują dotychczasowe oświetlenie. Chunki zapisane w międzyczasie trafiają na dysk bez danych o oświetleniu. Serwer obliczy je ponownie przy następnym wczytaniu. |
 | Konsultowanie trafienia lub leczenia z wtyczkami w trakcie [wywołania live](plugins/live-instance.md) | Serwer obsługuje trafienie lub leczenie tak, jakby nie pytał żadnej wtyczki |
+| Sterowanie graczem agenta AI | Gracz opuszcza grę, a jego agent dostaje o tym informację. Po 20 takich przypadkach gracze agentów nie mogą dołączyć do ponownego uruchomienia serwera |
 
 Dla każdego takiego błędu serwer zapisuje raport w `crash-reports/contained-<time>-<where>.txt`, a w przypadku chunka w `debug/`. Lokalizację raportu podaje w logu. Ponad 20 takich błędów w ciągu minuty w jednym miejscu lub ponad 3 w mechanizmie oświetlenia oznacza awarię serwera. Błąd panic w każdym innym miejscu również powoduje awarię.
 

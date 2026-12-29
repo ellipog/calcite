@@ -1440,3 +1440,24 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | El jugador en esta región. |
 
 Resultado: `bytes`. Todos los valores van en little-endian: el tamaño de la cabecera como `u32` (ahora 32), la distancia de visión como `i32`, el identificador del mundo como `u64`, luego el centro X, el centro Z y el ancho como `i32` y 4 bytes a cero. Tras la cabecera hay un bit por chunk, primero el bit más bajo de cada byte, con relleno hasta 8 bytes: filas por X y dentro de cada fila por Z, desde el centro menos la mitad del ancho, redondeada hacia abajo. Un bit activo es un chunk enviado. Un ancho de 0 indica que aún no hay vista. Una versión posterior puede alargar la cabecera, así que salta tantos bytes como indique. `SentChunks.read` lo lee.
+
+## player_spin_attack
+
+Inicia el ataque giratorio del jugador cuando la llamada termina bien, o lo termina. El impulso, la elevación y el sonido del tridente son independientes. Devuelve `denied` si el jugador es espectador o va montado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Un jugador vivo en esta región. |
+| `ticks` | `i32` | Duración en ticks, de 1 a 1200, o 0 para terminar el giro actual. |
+| `damage` | `f32` | Daño base finito y no negativo, antes del tiempo de recarga y los demás modificadores. |
+| `item` | `bytes` | Una pila NBT como arma independiente o una secuencia vacía de bytes si el jugador gira desarmado. |
+
+Devuelve 0 si la operación se completa correctamente.

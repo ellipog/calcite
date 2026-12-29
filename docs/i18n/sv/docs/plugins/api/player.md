@@ -1440,3 +1440,24 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
 
 Resultat: `bytes`. Alla värden är little-endian: huvudets storlek som `u32` (nu 32), synavståndet som `i32`, världens handtag som `u64`, sedan mittpunktens X, mittpunktens Z och bredden som `i32` och 4 nollbyte. Efter huvudet kommer en bit per chunk, den lägsta biten i varje byte först, utfyllt till 8 byte: rader efter X och inom en rad efter Z, båda från mittpunkten minus halva bredden, avrundad nedåt. En satt bit är en skickad chunk. Bredd 0 betyder att det inte finns någon vy ännu. En senare version kan göra huvudet längre, så hoppa över så många byte som det anger. `SentChunks.read` läser detta.
+
+## player_spin_attack
+
+Startar spelarens snurrattack efter ett lyckat anrop, eller avslutar den. Treuddens knuff, lyft och ljud hanteras separat. Returnerar `denied` för åskådare och spelare som rider.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | En levande spelare i den här regionen. |
+| `ticks` | `i32` | Varaktighet i tick, 1 till 1200, eller 0 för att avsluta den pågående snurren. |
+| `damage` | `f32` | Ändlig, icke-negativ grundskada före återhämtning och andra justeringar. |
+| `item` | `bytes` | En NBT-stack som separat vapen, eller en tom byteföljd för en obeväpnad attack. |
+
+Returnerar 0 vid framgång.

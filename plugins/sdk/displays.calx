@@ -1,0 +1,437 @@
+/// Real displays and interactions. Changes use the entity queue and survive a world save.
+/// For a different picture per viewer, use a virtual object instead.
+module displays
+
+import block_data.{BlockCtx, BlockData}
+import calcite.{AbiError, Entity, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Uuid, Vec3, World}
+import item_nbt.{item_bytes}
+import items.{ItemEdit}
+import kit.{Nbt, Text, one_tag}
+import std.nbt.{Tag}
+import std.text.mutf8
+
+/// The kind to spawn. Give an item display a complete stack, or none for an empty display.
+pub enum DisplayKind {
+    Block
+    Item(ItemEdit?)
+    Text
+}
+
+pub enum Billboard {
+    Fixed
+    Vertical
+    Horizontal
+    Center
+}
+
+/// Override both light levels together, from 0 to 15 each.
+pub struct Brightness {
+    pub block: i32
+    pub sky: i32
+}
+
+/// Components in local coordinates. Each rotation is a quaternion in x, y, z, w order.
+pub struct Transformation {
+    pub translation: [f32; 3] = [0.0, 0.0, 0.0]
+    pub left_rotation: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    pub scale: [f32; 3] = [1.0, 1.0, 1.0]
+    pub right_rotation: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+}
+
+/// All the style fields together. Opacity is unsigned, the background is packed ARGB,
+/// and alignment is "left", "center" or "right".
+pub struct TextStyle {
+    pub line_width: i32 = 200
+    pub background: i32 = 1073741824
+    pub opacity: u8 = 255
+    pub shadow: bool = false
+    pub see_through: bool = false
+    pub default_background: bool = false
+    pub alignment: String = "center"
+}
+
+/// The block with its properties, the item context and stack (empty bytes if empty),
+/// or the text component as `text_plain` takes it and its style.
+pub enum DisplayContent {
+    Block(BlockData)
+    Item(String, List<u8>)
+    Text(List<u8>, TextStyle)
+}
+
+/// A snapshot. Width and height are the display's culling dimensions in blocks.
+/// The start delay only goes to viewers when the transformation is sent.
+pub struct DisplayState {
+    pub transformation: Transformation
+    pub interpolation_duration: i32
+    pub teleport_duration: i32
+    pub billboard: Billboard
+    /// Absent when lit by the world.
+    pub brightness: Brightness?
+    pub view_range: f32
+    pub shadow_radius: f32
+    pub shadow_strength: f32
+    pub width: f32
+    pub height: f32
+    pub glow_color_override: i32
+    pub content: DisplayContent
+}
+
+/// Supply just the fields to change. `text` and `style` are independent. `item_display`
+/// changes how a stack is displayed and leaves the stack alone.
+pub struct DisplayEdit {
+    pub transformation: Transformation? = none
+    pub interpolation_duration: i32? = none
+    pub teleport_duration: i32? = none
+    pub billboard: Billboard? = none
+    pub brightness: Brightness? = none
+    /// Remove the brightness override, so the world lights the display again. Leave
+    /// `brightness` out then.
+    pub clear_brightness: bool = false
+    pub view_range: f32? = none
+    pub shadow_radius: f32? = none
+    pub shadow_strength: f32? = none
+    pub width: f32? = none
+    pub height: f32? = none
+    pub glow_color_override: i32? = none
+    pub block: BlockData? = none
+    pub item_display: String? = none
+    pub text: Text? = none
+    pub style: TextStyle? = none
+}
+
+/// A player and the game time of the action, in ticks.
+pub struct InteractionAction {
+    pub player: Uuid
+    pub timestamp: i64
+}
+
+pub struct Interaction {
+    pub width: f32
+    pub height: f32
+    pub response: bool
+    pub attack: InteractionAction?
+    pub interaction: InteractionAction?
+}
+
+/// Change the hit box or response without writing either player's history.
+pub struct InteractionEdit {
+    pub width: f32? = none
+    pub height: f32? = none
+    pub response: bool? = none
+}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+// The host saves an entity without its type. A marker or a player must never be
+// mistaken for a display just because it has a similarly named field.
+fn type_name(ctx: RegionCtx, entity: Entity) -> String ! AbiError {
+    let current = try ctx.entity_snapshot(entity)
+    return try ctx.id_name(RegistryEntry { raw: current.kind })
+}
+
+fn display_kind(ctx: RegionCtx, entity: Entity) -> DisplayKind ! AbiError {
+    return match try type_name(ctx, entity) {
+        "minecraft:block_display" => DisplayKind.Block,
+        "minecraft:item_display" => DisplayKind.Item(none),
+        "minecraft:text_display" => DisplayKind.Text,
+        _ => fail invalid(),
+    }
+}
+
+fn saved(ctx: RegionCtx, entity: Entity) -> LinkedMap<String, Tag> ! AbiError {
+    let Tag.Compound(data) = try one_tag(try ctx.entity_nbt_read(entity)) else fail malformed()
+    return data
+}
+
+fn value<T: Nbt>(data: LinkedMap<String, Tag>, key: str) -> T ! AbiError {
+    let tag = data.find(String(key)) else fail malformed()
+    return match T.from_nbt(tag) {
+        ok(v) => v,
+        err(_) => fail malformed(),
+    }
+}
+
+fn word(data: LinkedMap<String, Tag>, key: str) -> String ! AbiError {
+    let Tag.String(s) = data.find(String(key)) else fail malformed()
+    return s.copy()
+}
+
+fn read_vector(data: LinkedMap<String, Tag>, key: str) -> [f32; 3] ! AbiError {
+    let v = try value<List<f32>>(data, key)
+    if v.len() != 3 { fail malformed() }
+    return [v[0], v[1], v[2]]
+}
+
+fn read_rotation(data: LinkedMap<String, Tag>, key: str) -> [f32; 4] ! AbiError {
+    let q = try value<List<f32>>(data, key)
+    if q.len() != 4 { fail malformed() }
+    return [q[0], q[1], q[2], q[3]]
+}
+
+fn read_block(ctx: RegionCtx, data: LinkedMap<String, Tag>) -> BlockData ! AbiError {
+    let state = data.find("block_state") else fail malformed()
+    if let Tag.String(name) = state { return try BlockData.parse(ctx, name.copy()) }
+    let Tag.Compound(block) = state else fail malformed()
+    let name = try word(block, "id")
+    if not block.contains("properties") { return try BlockData.parse(ctx, name) }
+    let Tag.Compound(properties) = block["properties"] else fail malformed()
+    var pairs = List<String>()
+    for (key, tag) in properties {
+        let Tag.String(s) = tag else fail malformed()
+        pairs.push("{key}={s}")
+    }
+    return try BlockData.parse(ctx, "{name}[{pairs.join(",")}]")
+}
+
+fn content(ctx: RegionCtx, kind: DisplayKind, data: LinkedMap<String, Tag>) -> DisplayContent ! AbiError {
+    return match kind {
+        DisplayKind.Block => DisplayContent.Block(try read_block(ctx, data)),
+        DisplayKind.Item(_) => {
+            let stack = if let item = data.find("item") { try item_bytes(item) } else { List<u8>() }
+            DisplayContent.Item(try word(data, "item_display"), stack)
+        },
+        DisplayKind.Text => {
+            let component = data.find("text") else fail malformed()
+            let style = TextStyle {
+                line_width: try value<i32>(data, "line_width"),
+                background: try value<i32>(data, "background"),
+                opacity: try value<u8>(data, "text_opacity"),
+                shadow: try value<bool>(data, "shadow"),
+                see_through: try value<bool>(data, "see_through"),
+                default_background: try value<bool>(data, "default_background"),
+                alignment: try word(data, "alignment"),
+            }
+            DisplayContent.Text(try item_bytes(component), style)
+        },
+    }
+}
+
+impl DisplayState {
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> DisplayState ! AbiError {
+        let region = ctx.blocks_ctx()
+        let kind = try display_kind(region, entity)
+        let data = try saved(region, entity)
+        let Tag.Compound(t) = data.find("transformation") else fail malformed()
+        let billboard = match try word(data, "billboard") {
+            "fixed" => Billboard.Fixed,
+            "vertical" => Billboard.Vertical,
+            "horizontal" => Billboard.Horizontal,
+            "center" => Billboard.Center,
+            _ => fail malformed(),
+        }
+        var brightness: Brightness? = none
+        if let light = data.find("brightness") {
+            let Tag.Compound(b) = light else fail malformed()
+            brightness = some(Brightness { block: try value<i32>(b, "block"), sky: try value<i32>(b, "sky") })
+        }
+        return DisplayState {
+            transformation: Transformation {
+                translation: try read_vector(t, "translation"),
+                left_rotation: try read_rotation(t, "left_rotation"),
+                scale: try read_vector(t, "scale"),
+                right_rotation: try read_rotation(t, "right_rotation"),
+            },
+            interpolation_duration: try value<i32>(data, "interpolation_duration"),
+            teleport_duration: try value<i32>(data, "teleport_duration"),
+            billboard: billboard, brightness: brightness,
+            view_range: try value<f32>(data, "view_range"),
+            shadow_radius: try value<f32>(data, "shadow_radius"),
+            shadow_strength: try value<f32>(data, "shadow_strength"),
+            width: try value<f32>(data, "width"), height: try value<f32>(data, "height"),
+            glow_color_override: try value<i32>(data, "glow_color_override"),
+            content: try content(region, kind, data),
+        }
+    }
+}
+
+fn rotation(q: [f32; 4]) -> Tag ! AbiError {
+    // The server normalizes with a single-precision squared length.
+    let norm = q[0] * q[0] + (q[1] * q[1] + (q[2] * q[2] + q[3] * q[3]))
+    if not norm.is_finite() or norm <= 0.0 { fail invalid() }
+    return q.to_list().to_nbt()
+}
+
+impl Transformation {
+    fn tag(self) -> Tag ! AbiError {
+        for n in self.translation { if not n.is_finite() { fail invalid() } }
+        for n in self.scale { if not n.is_finite() { fail invalid() } }
+        var t = LinkedMap<String, Tag>()
+        t.insert("translation", self.translation.to_list().to_nbt())
+        t.insert("left_rotation", try rotation(self.left_rotation))
+        t.insert("scale", self.scale.to_list().to_nbt())
+        t.insert("right_rotation", try rotation(self.right_rotation))
+        return Tag.Compound(t)
+    }
+}
+
+fn block_tag(block: BlockData) -> Tag {
+    // Compounds merge recursively. Supply even the default values of the new block's
+    // properties so an old axis or facing cannot carry across.
+    let fields = block.properties()
+    if fields.is_empty() { return Tag.String(block.name()) }
+    var properties = LinkedMap<String, Tag>()
+    for (key, v) in fields { properties.insert(key.copy(), Tag.String(v.copy())) }
+    var state = LinkedMap<String, Tag>()
+    state.insert("id", Tag.String(block.name()))
+    state.insert("properties", Tag.Compound(properties))
+    return Tag.Compound(state)
+}
+
+fn dimension(data: mut LinkedMap<String, Tag>, key: str, field: f32?) ! AbiError {
+    let v = field else return
+    if not v.is_finite() or v < 0.0 { fail invalid() }
+    data.insert(String(key), Tag.Float(v))
+}
+
+impl TextStyle {
+    fn write(self, data: mut LinkedMap<String, Tag>) ! AbiError {
+        if self.alignment != "left" and self.alignment != "center" and self.alignment != "right" {
+            fail invalid()
+        }
+        data.insert("line_width", Tag.Int(self.line_width))
+        data.insert("background", Tag.Int(self.background))
+        data.insert("text_opacity", self.opacity.to_nbt())
+        data.insert("shadow", self.shadow.to_nbt())
+        data.insert("see_through", self.see_through.to_nbt())
+        data.insert("default_background", self.default_background.to_nbt())
+        data.insert("alignment", Tag.String(self.alignment.copy()))
+    }
+}
+
+impl DisplayEdit {
+    fn patch(self, ctx: RegionCtx, kind: DisplayKind, delay: i32) -> LinkedMap<String, Tag> ! AbiError {
+        var data = LinkedMap<String, Tag>()
+        if let block = self.block {
+            let DisplayKind.Block = kind else fail invalid()
+            data.insert("block_state", block_tag(block))
+        }
+        if let context = self.item_display {
+            let DisplayKind.Item(_) = kind else fail invalid()
+            match context {
+                "none" | "thirdperson_lefthand" | "thirdperson_righthand" | "firstperson_lefthand" | "firstperson_righthand" | "head" | "gui" | "ground" | "fixed" | "on_shelf" => {},
+                _ => fail invalid(),
+            }
+            data.insert("item_display", Tag.String(context.copy()))
+        }
+        if let style = self.style {
+            let DisplayKind.Text = kind else fail invalid()
+            try style.write(mut data)
+        }
+        if let text = self.text {
+            let DisplayKind.Text = kind else fail invalid()
+            if mutf8.encoded_len(text.markup) > 65535 { fail invalid() }
+            // A one-component list replaces a compound. Merging two styled components
+            // directly could retain a colour or sibling of the previous text.
+            data.insert("text", Tag.List([try one_tag(try text.component(ctx))]))
+        }
+        if let t = self.transformation { data.insert("transformation", try t.tag()) }
+        if let ticks = self.interpolation_duration {
+            if ticks < 0 { fail invalid() }
+            data.insert("interpolation_duration", Tag.Int(ticks))
+        }
+        if let ticks = self.teleport_duration {
+            if ticks < 0 or ticks > 59 { fail invalid() }
+            data.insert("teleport_duration", Tag.Int(ticks))
+        }
+        data.insert("start_interpolation", Tag.Int(delay))
+        if let facing = self.billboard {
+            let name = match facing {
+                Billboard.Fixed => "fixed",
+                Billboard.Vertical => "vertical",
+                Billboard.Horizontal => "horizontal",
+                Billboard.Center => "center",
+            }
+            data.insert("billboard", Tag.String(String(name)))
+        }
+        if self.clear_brightness {
+            if self.brightness != none { fail invalid() }
+            // A merge can't delete a key. A value that isn't a compound reads as no override.
+            data.insert("brightness", Tag.Byte(0))
+        }
+        if let level = self.brightness {
+            if level.block < 0 or level.block > 15 or level.sky < 0 or level.sky > 15 { fail invalid() }
+            var light = LinkedMap<String, Tag>()
+            light.insert("block", Tag.Int(level.block))
+            light.insert("sky", Tag.Int(level.sky))
+            data.insert("brightness", Tag.Compound(light))
+        }
+        try dimension(mut data, "view_range", self.view_range)
+        try dimension(mut data, "shadow_radius", self.shadow_radius)
+        try dimension(mut data, "shadow_strength", self.shadow_strength)
+        try dimension(mut data, "width", self.width)
+        try dimension(mut data, "height", self.height)
+        if let color = self.glow_color_override { data.insert("glow_color_override", Tag.Int(color)) }
+        return data
+    }
+
+    /// Queue one merge. Each display load starts interpolation again. Choose a fresh
+    /// delay in ticks, including 0 for now. No snapshot contains the previous delay.
+    pub fn apply<C: BlockCtx>(self, ctx: C, entity: Entity, start_interpolation: i32) ! AbiError {
+        let region = ctx.blocks_ctx()
+        let kind = try display_kind(region, entity)
+        let data = try self.patch(region, kind, start_interpolation)
+        try region.entity_nbt_merge(entity, try item_bytes(Tag.Compound(data)))
+    }
+
+    /// Queue a new display. A complete stack can be supplied here because the new
+    /// display has no previous item components to merge with it.
+    pub fn spawn<C: BlockCtx>(self, ctx: C, kind: DisplayKind, world: World, at: Vec3, start_interpolation: i32 = 0) -> Entity ! AbiError {
+        let region = ctx.blocks_ctx()
+        var data = try self.patch(region, kind, start_interpolation)
+        let name = match kind {
+            DisplayKind.Block => "minecraft:block_display",
+            DisplayKind.Item(item) => {
+                if let stack = item { data.insert("item", try one_tag(try stack.build(region))) }
+                "minecraft:item_display"
+            },
+            DisplayKind.Text => "minecraft:text_display",
+        }
+        let entry = try region.id_resolve(REGISTRY_ENTITY_TYPE, String(name))
+        return try region.entity_spawn(world, entry, at, try item_bytes(Tag.Compound(data)))
+    }
+}
+
+fn action(data: LinkedMap<String, Tag>, key: str) -> InteractionAction? ! AbiError {
+    let tag = data.find(String(key)) else return none
+    let Tag.Compound(fields) = tag else fail malformed()
+    return some(InteractionAction {
+        player: try value<Uuid>(fields, "player"),
+        timestamp: try value<i64>(fields, "timestamp"),
+    })
+}
+
+impl Interaction {
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> Interaction ! AbiError {
+        let region = ctx.blocks_ctx()
+        if try type_name(region, entity) != "minecraft:interaction" { fail invalid() }
+        let data = try saved(region, entity)
+        return Interaction {
+            width: try value<f32>(data, "width"), height: try value<f32>(data, "height"),
+            response: try value<bool>(data, "response"),
+            attack: try action(data, "attack"), interaction: try action(data, "interaction"),
+        }
+    }
+}
+
+impl InteractionEdit {
+    fn bytes(self) -> List<u8> ! AbiError {
+        var data = LinkedMap<String, Tag>()
+        try dimension(mut data, "width", self.width)
+        try dimension(mut data, "height", self.height)
+        if let response = self.response { data.insert("response", response.to_nbt()) }
+        return try item_bytes(Tag.Compound(data))
+    }
+
+    pub fn apply<C: BlockCtx>(self, ctx: C, entity: Entity) ! AbiError {
+        let region = ctx.blocks_ctx()
+        if try type_name(region, entity) != "minecraft:interaction" { fail invalid() }
+        try region.entity_nbt_merge(entity, try self.bytes())
+    }
+
+    pub fn spawn<C: BlockCtx>(self, ctx: C, world: World, at: Vec3) -> Entity ! AbiError {
+        let region = ctx.blocks_ctx()
+        let entry = try region.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:interaction")
+        return try region.entity_spawn(world, entry, at, try self.bytes())
+    }
+}

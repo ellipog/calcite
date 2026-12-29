@@ -338,6 +338,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
 | `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |
 | `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
@@ -459,6 +460,7 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_light`, `live_biome` | La luz y el bioma en una posición. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sonidos, partículas, eventos de nivel y grietas, para los jugadores cercanos. |
 | `live_game_event`, `live_explode` | Avisan a los sensores de sculk, provocan una explosión. |
+| `live_minecart_explode` | Hace explotar una vagoneta con TNT. El daño se atribuye a `igniter` o, con `none`, a quien encendió la mecha. `speed` se da en bloques por tick, y `-1.0` usa la velocidad horizontal de la propia vagoneta. Con `tnt_explodes` desactivado, devuelve false y solo retira las vagonetas con la mecha encendida. Los controladores de daño pueden ejecutarse, pero no se emite un evento `explosion` anidado. |
 | `live_loot` | Tira una tabla de botín. |
 | `live_portal_exit` | Adónde lleva un portal del Nether. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |

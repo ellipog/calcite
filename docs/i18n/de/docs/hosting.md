@@ -477,6 +477,7 @@ Manche Panics lassen nur den betroffenen Vorgang scheitern. Der Server läuft we
 | Einlesen eines Befehls | Der Absender erhält „An unexpected error occurred while trying to execute that command“. |
 | Beleuchten von Chunks | Die Lichtberechnung der Dimension beginnt von vorn und beleuchtet alle geladenen Chunks neu. Bis dahin behalten sie ihre bisherige Beleuchtung. Inzwischen gespeicherte Chunks werden ohne Licht gespeichert und beim nächsten Laden neu beleuchtet. |
 | Abfrage von Plugins zu einem Treffer oder einer Heilung während eines [Live-Aufrufs](plugins/live-instance.md) eines Plugins | Der Treffer oder die Heilung wird so verarbeitet, als wäre kein Plugin gefragt worden. |
+| Den Spieler eines KI-Agenten steuern | Der Spieler verlässt das Spiel, und sein Agent erfährt es. Nach 20 Malen können Spieler von Agenten erst nach einem Neustart des Servers wieder beitreten |
 
 Jeder Fall erzeugt einen Bericht unter `crash-reports/contained-<time>-<where>.txt`, bei einem Chunk unter `debug/`. Der Pfad steht im Log. Mehr als 20 solcher Panics pro Minute an derselben Stelle führen zum Absturz, bei der Beleuchtung bereits mehr als 3. Eine Panic an jeder anderen Stelle führt sofort zum Absturz.
 

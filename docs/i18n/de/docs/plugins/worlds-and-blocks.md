@@ -895,6 +895,12 @@ Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an
 
 Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnlichen Regionsaufruf und einen vollständig geladenen Chunk in dieser Region. Schreibzugriffe werden erst nach erfolgreichem Aufruf wirksam. Lesezugriffe liefern die bereits übernommenen Daten. Ein von `chunk_at` zurückgegebenes Handle kannst du über mehrere Aufrufe hinweg behalten. Ein Handle aus einem Chunk-Ereignis gilt nur während des zugehörigen Callbacks. Bei jedem Lesezugriff prüft der Server, ob der Chunk noch vollständig in der aufrufenden Region geladen ist. Lies die unkomprimierten Anvil-NBT-Daten mit `scratch_read` und gib den Puffer mit `scratch_free` frei.
 
+Bei einem Regions- oder `whole_world`-Aufruf speichert `calcite.chunk_view.ChunkView` eine Kopie eines geladenen Chunks. Mit `ChunkView.section(ctx, world, cx, sy, cz)` liest du einen einzelnen Abschnitt bei `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` liest alle Abschnitte der Reihe nach. Beide Aufrufe laden kein Gelände nach. Scheitert ein Lesezugriff, bricht die Aufnahme ab.
+
+`state(x, y, z)` und `biome(x, y, z)` erwarten lokale X- und Z-Koordinaten von 0 bis 15 und die Y-Koordinate der Welt. Außerhalb der Kopie liefern sie `none`. `section_non_air(sy)` zählt die Blöcke im Abschnitt, die keine Luft sind. `contains_state` und `contains_biome` durchsuchen die Kopie. Diese Abfragen greifen nicht erneut auf die Welt zu.
+
+Für die Spaltenhöhen übergib `some(HEIGHTMAP_WORLD_SURFACE)` als letztes Argument an `capture`. Das erfordert 256 weitere Lesezugriffe. `top_y(x, z)` liefert die Y-Koordinate direkt über dem höchsten passenden Block, bei fehlender Höhenkarte oder außerhalb des Chunks `none`.
+
 ## Eine Auswahl spiegeln und drehen {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` übernimmt die Bytes, die `blocks_read` für einen Quader geliefert hat, spiegelt die Auswahl, dreht sie anschließend und gibt die Bytes für `blocks_write` zurück. Treppen, Türen und ähnliche Blöcke drehen sich wie bei Vanilla-Strukturen mit. Die Funktion selbst ändert keine Blöcke. Die Bytes enthalten weder Blockentitäten noch andere Entitäten. Eine kopierte Truhe ist daher leer.
