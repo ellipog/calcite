@@ -116,13 +116,16 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
 
-每个参数有 `name`、`parser` 和可选的 `props`；带有 `suggest: "ask_server"` 时，补全由插件给出。解析器是原版的：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3` 和 `word`。
+每个参数有 `name`、`parser` 和可选的 `props`；带有 `suggest: "ask_server"` 时，补全由插件给出。解析器是原版的：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3` 和 `word`。
 
 `props` 取决于解析器：
 
 - `integer`、`long`、`float` 和 `double` 接受 `min` 和 `max`，类型与解析器相同。两者都必须是有限值，且 `min` 不能大于 `max`。客户端会在发送之前拒绝超出范围的数字。
 - `entity` 接受字节 `single`（只能匹配一个）和 `players`（仅限玩家）。
 - `resource` 接受 `registry`，即 ID 必须所在的注册表。
+- `pattern` 在客户端和服务器上检查 `props.pattern`。可选的 `props.error` 接受带标记的文本，最多为 256 个 UTF-8 字节。SDK 函数 `pattern_arg(name, pattern, error, ask_server)` 接受 `Text` 或 `none`，默认不请求补全建议。用 `arg_text` 读取匹配结果，或用 `arg_parsed<T>` 转换结果。请先响应补全请求，再解析尚未输完的内容。
+
+  模式及其最长匹配结果均不得超过 128 个 ASCII 字符。可以使用字母、数字、`_`、`-`、`:`、`/` 和 `#`。字符类 `[...]` 中还可使用 `.` 和位于 `a-z`、`A-Z` 或 `0-9` 内的升序范围。表示连字符本身时，将其放在字符类末尾。用 `{n}` 或 `{min,max}` 指定字符或字符类的重复次数。次数必须是无前导零的十进制正整数，且 `min` 不大于 `max`。重复次数可变时，紧随其后的字符或字符类不能与其包含相同字符。例如，`[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` 可以匹配 `vault:main/blue-2.0`。
 
 下面的组件注册 `/kit give <player> <count>`，数量为 1 到 64：
 

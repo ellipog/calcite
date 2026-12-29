@@ -116,13 +116,16 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 
 Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 
-Cada argumento tem um `name`, um `parser`, `props` opcional e, com `suggest: "ask_server"`, sugestões do plugin. Os parsers são os do vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` e `word`.
+Cada argumento tem um `name`, um `parser`, `props` opcional e, com `suggest: "ask_server"`, sugestões do plugin. Os parsers são os do vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` e `word`.
 
 `props` depende do parser:
 
 - `integer`, `long`, `float` e `double` recebem `min` e `max`, no tipo do próprio parser. Os dois devem ser finitos, e `min` não pode ser maior que `max`. O cliente recusa um número fora deles antes de enviá-lo.
 - `entity` recebe os bytes `single` (só um resultado) e `players` (só jogadores).
 - `resource` recebe `registry`, o registro em que o ID precisa estar.
+- `pattern` valida `props.pattern` no cliente e no servidor. O campo opcional `props.error` aceita texto com marcação de até 256 bytes em UTF-8. A função do SDK `pattern_arg(name, pattern, error, ask_server)` recebe um `Text` ou `none` e por padrão não solicita sugestões. Leia a correspondência com `arg_text` ou converta-a com `arg_parsed<T>`. Responda aos pedidos de sugestões antes de analisar uma entrada parcial.
+
+  Tanto o padrão quanto a correspondência mais longa podem ter até 128 caracteres ASCII. Use letras, dígitos, `_`, `-`, `:`, `/` e `#`. Uma classe `[...]` também aceita `.` e intervalos crescentes dentro de `a-z`, `A-Z` ou `0-9`. Coloque o hífen literal no fim da classe. Repita um caractere ou uma classe com `{n}` ou `{min,max}` usando números decimais positivos sem zeros à esquerda, com `min` menor ou igual a `max`. Depois de uma repetição variável, o próximo caractere ou classe não pode ter caracteres em comum com ela. Por exemplo, `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` aceita `vault:main/blue-2.0`.
 
 Esta parte registra `/kit give <player> <count>`, com uma quantidade de 1 a 64:
 

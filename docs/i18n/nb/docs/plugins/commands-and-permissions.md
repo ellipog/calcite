@@ -116,13 +116,16 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 
-Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` og `word`.
+Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` og `word`.
 
 `props` avhenger av parseren:
 
 - `integer`, `long`, `float` og `double` tar `min` og `max` i samme type som parseren. Begge må være endelige, og `min` kan ikke være større enn `max`. Klienten avviser et tall utenfor grensene før det sendes.
 - `entity` tar bytene `single` (bare ett treff) og `players` (bare spillere).
 - `resource` tar `registry`, registeret ID-en må finnes i.
+- `pattern` kontrollerer `props.pattern` på klienten og serveren. Det valgfrie feltet `props.error` tar tekst med formatering på opptil 256 UTF-8-byte. SDK-funksjonen `pattern_arg(name, pattern, error, ask_server)` tar en `Text` eller `none` og ber som standard ikke om forslag. Les treffet med `arg_text` eller konverter det med `arg_parsed<T>`. Svar på forespørsler om forslag før du tolker ufullstendig inndata.
+
+  Både mønsteret og det lengste treffet kan ha opptil 128 ASCII-tegn. Bruk bokstaver, sifre, `_`, `-`, `:`, `/` og `#`. En klasse `[...]` tillater også `.` og stigende intervaller innenfor `a-z`, `A-Z` eller `0-9`. Sett en bokstavelig bindestrek sist i klassen. Gjenta et tegn eller en klasse med `{n}` eller `{min,max}`. Bruk positive desimaltall uten innledende nuller, der `min` er høyst `max`. Etter en variabel gjentakelse kan ikke det neste tegnet eller den neste klassen ha tegn til felles med den. For eksempel godtar `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` verdien `vault:main/blue-2.0`.
 
 Denne delen registrerer `/kit give <player> <count>`, med et antall fra 1 til 64:
 

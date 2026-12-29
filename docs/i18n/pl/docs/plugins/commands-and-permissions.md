@@ -116,13 +116,16 @@ Specyfikacja daje więcej możliwości niż atrybut `@command`. Pozwala na przyk
 
 Jeśli wywołanie polecenia zwróci `COMMAND_ANSWER_UNKNOWN`, oznacza to, że dla nadawcy takie polecenie nie istnieje. Otrzyma on standardową odpowiedź serwera na nieznane polecenie.
 
-Każdy argument ma pola `name` (nazwa) i `parser` (parser) oraz opcjonalne pole `props` (właściwości). Po ustawieniu `suggest: "ask_server"` podpowiedzi dostarcza wtyczka. Dostępne są parsery z podstawowej wersji gry, czyli `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` i `word`.
+Każdy argument ma pola `name` (nazwa) i `parser` (parser) oraz opcjonalne pole `props` (właściwości). Po ustawieniu `suggest: "ask_server"` podpowiedzi dostarcza wtyczka. Dostępne są parsery z podstawowej wersji gry, czyli `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` i `word`.
 
 Zawartość pola `props` zależy od parsera.
 
 - Parsery `integer`, `long`, `float` i `double` przyjmują wartości `min` i `max` tego samego typu co odczytywana liczba. Obie wartości muszą być skończone, a `min` nie może przekraczać `max`. Klient odrzuca liczbę spoza tego zakresu przed wysłaniem jej na serwer.
 - Parser `entity` przyjmuje dwa pola jednobajtowe, `single` (tylko jedno dopasowanie) i `players` (tylko gracze).
 - Parser `resource` przyjmuje pole `registry` wskazujące rejestr, w którym musi występować identyfikator.
+- `pattern` sprawdza `props.pattern` po stronie klienta i serwera. Opcjonalne `props.error` przyjmuje tekst ze znacznikami do 256 bajtów w UTF-8. Funkcja SDK `pattern_arg(name, pattern, error, ask_server)` przyjmuje `Text` lub `none` i domyślnie nie prosi o podpowiedzi. Odczytaj dopasowanie przez `arg_text` lub przekształć je przez `arg_parsed<T>`. Odpowiedz na żądania podpowiedzi przed analizą niepełnych danych.
+
+  Wzorzec i najdłuższe dopasowanie mogą mieć po 128 znaków ASCII. Dozwolone są litery, cyfry, `_`, `-`, `:`, `/` i `#`. Klasa `[...]` dopuszcza też `.` i rosnące zakresy w obrębie `a-z`, `A-Z` lub `0-9`. Dosłowny łącznik umieść na końcu klasy. Powtarzaj znak lub klasę za pomocą `{n}` lub `{min,max}`, podając dodatnie liczby dziesiętne bez zer wiodących, przy czym `min` nie przekracza `max`. Po powtórzeniu o zmiennej długości następny znak lub klasa nie może mieć z nim wspólnych znaków. Na przykład `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` dopuszcza `vault:main/blue-2.0`.
 
 Poniższy składnik wtyczki rejestruje polecenie `/kit give <player> <count>`, w którym można podać liczbę od 1 do 64.
 
