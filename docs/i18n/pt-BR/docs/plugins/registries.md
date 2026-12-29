@@ -87,6 +87,26 @@ Estas chamadas só funcionam na instância global enquanto o plugin carrega. `re
 
 `id_resolve` encontra as entradas personalizadas pelo nome, como encontra as do vanilla.
 
+Um `calcite.registry_sets.RegistrySet` guarda entradas de um registro na ordem em que foram adicionadas. `add` e `add_entry` retornam false se a entrada já existir. `names` dá uma cópia dos nomes. `entries` resolve os nomes para a chamada atual.
+
+Use `from_nbt` e `to_nbt` para predicados que aceitam um nome, uma lista de nomes ou uma tag como `#minecraft:logs`. A tag é preservada. `contains` consulta os pacotes atuais por meio de `id_in_tag`. A consulta pode falhar durante o carregamento ou se a tag for desconhecida. Para uma tag, `names` retorna `none` e `entries` retorna `unsupported`. `entries` retorna `not_found` se um recarregamento removeu um dos nomes. `contains` continua funcionando para os outros. Em uma [instância live](live-instance.md), `live_tag` lista o conteúdo de uma tag. Em um callback `"feature"` só é possível testar tags de blocos, e uma tag que não existe não contém nada.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## Eventos de jogo {#game-events}
+
+Em qualquer escopo, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obter o identificador de um passo. Passe esse identificador para `ctx.game_event_info` para ler o alcance (`range`) de 16 blocos e a frequência (`frequency`) de 1. A leitura dispensa permissões adicionais. Um plugin com instância ao vivo pode enviar o evento com `live_game_event`.
+
+O alcance determina quais seções de chunk o servidor pesquisa. Cada ouvinte também verifica a própria distância. Use `id_in_tag` para conferir as tags atuais dos pacotes de dados. Uma frequência de 0 significa que o evento não tem frequência de vibração. Eventos próprios de plugins retornam `unsupported`.
+
 ## O que pode ser registrado {#what-can-be-registered}
 
 | Registro | Chaves da definição |
@@ -109,7 +129,7 @@ As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host n
 
 Um bloco cuja definição tem `container` também só é alcançável pela instância live de outro plugin quando a definição tem `container_shared: 1b`; sem isso, essas chamadas dão `not_found` e a instância do bloco não é consultada, enquanto funis, liberadores e fabricadores continuam alcançando-o.
 
-Um bloco cuja definição tem `storage: 1b` permite que as instâncias de outros plugins acessem seu armazenamento de recursos com `live_storage_read` e `live_storage_move`, indicando um `StorageKind`: item, fluido ou energia. A instância dele responde `storage_read` e `storage_move`; para os tipos que não aceita, não responde nada. Sem `storage`, essas chamadas dão `not_found` e a instância do bloco não é consultada. A interface `container`, baseada em slots, continua separada, para funis e inventários.
+Um bloco cuja definição tem `storage: 1b` permite que as instâncias de outros plugins acessem seu armazenamento de recursos com `live_storage_read` e `live_storage_move`, indicando um `StorageKind`: item, fluido ou energia. A instância dele responde `storage_read` e `storage_move`; para os tipos que não aceita, não responde nada. Sem `storage`, essas chamadas dão `not_found` e a instância do bloco não é consultada. A interface `container`, baseada em slots, continua separada, para funis e inventários. Um plugin que faz as chamadas pode usar os armazenamentos tipados de [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Blocos que giram {#blocks-that-turn}
 

@@ -114,6 +114,12 @@ Wie alle Netzwerkaufrufe für einen Client belasten die Handler für seine Paket
 
 Fängt ein Plugin Handshakes ab, verarbeitet Calcite über alle Verbindungen hinweg höchstens 16 Handshakes pro Spieltick mit der Handlerkette. Danach warten die übrigen Handshakes samt Folgepaketen. In späteren Ticks kommen sie in der Reihenfolge zum Zug, in der die Verbindungen angenommen wurden. Ohne Handshake-Handler gilt diese Grenze nicht.
 
+Für virtuelle Hosts kannst du beim Abfangen des Handshakes `calcite.handshake` mit `raw_packets` und der passenden festgelegten Protokollversion verwenden. `server_hostname(ctx)` liest den Namen vor der Abfrage oder der ersten Markierung. `set_server_hostname(ctx, name)` ändert nur diesen Namen. Abfrage, Markierungen, Protokoll, Port und Verbindungsabsicht bleiben ebenso unverändert wie die Adresse der Gegenstelle, Identität und Sitzung. Beobachter können den Namen nicht ändern.
+
+`server_hostname` liefert die Adresse, mit der sich der Client verbunden hat. Hat die Domain einen SRV-Eintrag, ist das dessen Ziel, und `typed_host` aus `connection_info` ist der Name, den der Spieler eingegeben hat. Eine Änderung des Namens ändert `typed_host` nicht. Groß- und Kleinschreibung und ein Punkt am Ende bleiben so, wie der Client sie gesendet hat. Ignoriere beides beim Vergleichen. `set_server_hostname` geht vom Handshake aus, wie ihn der Aufruf erhalten hat, und ersetzt ein früheres `handshake_replace` im selben Aufruf.
+
+Der Name darf nicht leer sein und nur Unicode-Buchstaben und -Zahlen sowie `.`, `-` oder `_` enthalten. Das gesamte Feld einschließlich des vorhandenen Suffixes darf höchstens 1024 UTF-16-Codeeinheiten umfassen. Ein ungültiger Ersatz ergibt `bad_argument` und ein fehlerhafter Handshake `bad_layout`.
+
 | Aufruf | Wirkung | Mögliche Fehler |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Abonniert beim Laden einen Pakettyp und gibt das Abonnement zurück. | `unsupported` beim Login. `bad_argument` bei ungültigem Zustand, ungültiger Richtung, einer ID außerhalb der Paketliste für diesen Zustand und diese Richtung oder einer Priorität über `PRIORITY_OBSERVE`. `denied` bei den oben genannten Paketen und bei Serverpaketen, die [Calcite selbst verarbeitet](#what-an-interception-may-change). `wrong_phase` nach dem Laden. |
@@ -179,6 +185,28 @@ In einem Netzwerkaufruf geht das Paket nach der Rückkehr an die aktuelle Verbin
 | `stale_handle` | Im Netzwerkaufruf wurde eine andere Verbindung angegeben. Aus einer Region oder der globalen Instanz wurde das spezielle Handle der aktuellen Verbindung verwendet oder der Spieler trennt gerade die Verbindung bzw. hat sie bereits getrennt. |
 | `bad_handle` | `connection` ist kein Verbindungs-Handle. |
 | `budget_exceeded` | Die vorgemerkten Änderungen des Aufrufs überschreiten 8 MiB. |
+
+### Auf einer Karte zeichnen {#drawing-on-a-map}
+
+Mit `calcite.maps` sendest du einer Verbindung ein Rechteck aus Pixeln. Dafür brauchst du `raw_packets` und Protokoll 779. Markierungen und gespeicherte Kartendaten bleiben erhalten. Spätere Serveraktualisierungen können die Zeichnung überdecken. `filled_map(id)` erzeugt einen Gegenstand für eine vorhandene ID. `map_id(ctx, item)` liest sie. Maßstab und Sperrstatus liefert `live_map` in einer Live-Instanz.
+
+Verwende pro Ansicht ein eigenes `Canvas`. `Canvas.new()` beginnt transparent. `Canvas.new(base)` nimmt 16.384 Bytes in Zeilenfolge an. `none` zeigt bei `put` und `fill` den Hintergrund. Die Bytes 0–3 zeichnen transparent, 248–255 sind ungültig. `draw` prüft die gesamte Quelle und beschneidet die Zeichnung auf die Koordinaten 0–127. `packed` kombiniert `map_color` eines Blocks mit einer Helligkeitsstufe von 0 bis 3. Übergib `Palette.from_rgb` deine 244 Farben in der Reihenfolge der Bytes 4–247. `nearest` prüft bis zu 244 Farben und gibt bei einem Alphawert unter 128 den Wert 0 zurück.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` liefert die vollständige Ansicht. Sende sie zuerst, auch wenn das Canvas einen Hintergrund hat. `changes()` liefert ein Rechteck, das auch die Pixel zwischen den Änderungen enthält. Das Canvas kennt die Pixel der gespeicherten Karte nicht, ohne Hintergrund sind diese also transparent. Rufe `acknowledge(patch)` auf, sobald alle gewünschten Sendungen dieses Rechtecks in der Warteschlange stehen. Nach `changes()` geänderte Pixel bleiben ausstehend.
+
+Ein Canvas bleibt nur in einer Live-Instanz oder in einem `Global` eines Wasm-Plugins im Speicher. Der Speicher eines gewöhnlichen nativen Plugins wird nach jedem Aufruf geleert. Baue das Canvas dort neu auf und sende `snapshot()`.
 
 ## Kanäle für eigene Nutzdaten {#custom-payload-channels}
 
