@@ -78,6 +78,24 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | 玩家打开的交易界面对应的 `Merchant`：商人的 `entity`、村民的交易经验 `xp` 和等级 `level`，以及 `flags`（1 表示是村民而不是流浪商人；2 表示有工作站点）。流浪商人的 `xp` 和 `level` 为 0。 | 没有打开交易界面时返回 `not_found`。`out_of_region`、`stale_handle`。 |
 
+单个区块用 `player_chunk_sent(player, chunk_x, chunk_z)`。多个区块只需调用一次 `player_sent_chunks(player)`，再用 `contains(x, z)`、`contains_key(key)` 或 `next()`。即使服务器已开始跟踪其中的实体，仍在等待首次发送的区块也不会计入。这些调用不会加载区块或等待客户端。快照一经取得就不再变化。需要重新发送的区块在等待期间不算已发送。在 live 实例的 `chunk_watch` 中，即将发出的区块还不计入。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+`next()` 的每个结果含世界、X 和 Z。`key()` 把 X 放在低 32 位，Z 放在高 32 位。用 `rewind()` 从头开始。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
+
 ## 更改玩家 {#changing-a-player}
 
 | 调用 | 作用 | 失败情况 |
