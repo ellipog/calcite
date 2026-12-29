@@ -541,6 +541,22 @@ Por qué se movió un jugador. Hoy `player_move_block` solo informa de `walk`.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportRelative
+
+Qué partes del teletransporte son relativas al empezar el evento. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Desplazarse con respecto a la coordenada X actual del jugador. |
+| `y` | 2 | Desplazarse con respecto a la coordenada Y actual del jugador. |
+| `z` | 4 | Desplazarse con respecto a la coordenada Z actual del jugador. |
+| `yaw` | 8 | Girar con respecto a la orientación horizontal actual del jugador. |
+| `pitch` | 16 | Girar con respecto a la inclinación vertical actual del jugador. |
+| `velocity_x` | 32 | Conservar la velocidad en el eje X. |
+| `velocity_y` | 64 | Conservar la velocidad en el eje Y. |
+| `velocity_z` | 128 | Conservar la velocidad en el eje Z. |
+| `rotate_velocity` | 256 | Rotar el vector de velocidad según el cambio de orientación horizontal y vertical antes de conservar sus componentes. |
+
 ### TeleportCause
 
 Por qué se teletransporta a un jugador fuera de la reaparición.
@@ -996,7 +1012,7 @@ Dónde tiene una pila una entidad.
 | `head` | 5 | Su cabeza. |
 | `body` | 6 | Su cuerpo, como la armadura de un caballo. |
 | `saddle` | 7 | Su silla de montar. |
-| `item` | 8 | La pila que es una entidad de objeto, o el primer `item` de `data` en uno de los tipos del plugin. |
+| `item` | 8 | Un objeto tirado, el de un visualizador o marco, la pila que se recoge de una flecha o un tridente, la de una bola de fuego pequeña o grande o el primer campo `item` de un tipo del plugin. Antes de 1.93, solo el objeto tirado y el tipo del plugin: los demás daban `bad_argument`. |
 
 ### LiveActKind
 

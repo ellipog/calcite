@@ -5,6 +5,7 @@
 /// particles, level events and cracks, which reach the players near.
 module test.plugin_live_world
 
+import nbt.tag.{Tag}
 import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
 import protocol.ids.{DATA_PACK_MAJOR}
 import protocol.play.{ClientboundLevelParticles}
@@ -13,6 +14,7 @@ import protocol.wire.{Reader}
 import std.env.{variable}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, VANILLA_FEATURES}
 import world.modes.{Difficulty, GameType}
+import world.placing.{PlaceFacts}
 import protocol.ids.{PROTOCOL_VERSION}
 import std.fs.{append_text, make_dir_all, remove_file, write_text}
 import std.path.{join}
@@ -27,11 +29,12 @@ const IMPORTS: str = "AbiError, BlockBox, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_AN
 const CODE: str = #"
 import calcite.pack_entries.{bad_entry, json_field, pack_files, pack_keys, pack_value}
 import std.json.{Json}
-import calcite.sounds.{Instrument, JukeboxSong, SoundEvent, register_sound}
+import calcite.sounds.{BlockSoundSet, Instrument, JukeboxSong, SoundEvent, register_sound}
 import std.bytes.{u64_le}
 import calcite.artwork.{BannerPattern, DecoratedPotPattern, PaintingVariant, TrimMaterial, TrimPattern}
 
 import calcite.sulfur.{Archetype, DamageAmount, Items}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType, DeathMessageType}
 import calcite.maps.{Canvas, filled_map, map_id}
 
 struct Probe {
@@ -45,6 +48,68 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ITEM, "wrench", nbt("\{max_stack:1\}"))
     _ = try register_sound(ctx, "clank")
     _ = try ctx.registry_register(REGISTRY_PARTICLE_TYPE, "steam", nbt("\{\}"))
+}
+
+fn damage_types(ctx: LiveCtx, world: World) ! AbiError {
+    let fire = try DamageType.live(ctx, "on_fire")
+    if fire.message_id != "onFire" or fire.effects != DamageEffect.Burning { fail bad_entry() }
+    let key = String("probe:hazards/frost")
+    let frost = try DamageType.live(ctx, key)
+    if frost.message_id != "probe.frostBite" or frost.scaling != DamageScaling.Always or frost.exhaustion != 0.375f32 { fail bad_entry() }
+    if frost.effects != DamageEffect.Freezing or frost.death_message_type != DeathMessageType.FallVariants { fail bad_entry() }
+    if (try frost.json()) != (try pack_value(ctx, "damage_type", key)) { fail bad_entry() }
+
+    let quiet = try DamageType.live(ctx, "probe:quiet")
+    if quiet.scaling != DamageScaling.Never or quiet.exhaustion != 0.0f32 { fail bad_entry() }
+    if quiet.effects != DamageEffect.Hurt or quiet.death_message_type != DeathMessageType.Default { fail bad_entry() }
+    let Json.Object(fields) = try quiet.json() else fail bad_entry()
+    if fields.len() != 3 { fail bad_entry() }
+    var explicit = fields.copy()
+    explicit.insert("effects", Json.Str("hurt"))
+    explicit.insert("death_message_type", Json.Str("default"))
+    let defaults = try DamageType.read(Json.Object(explicit))
+    if defaults != quiet or (try defaults.json()) != (try quiet.json()) { fail bad_entry() }
+    var omitted = fields.copy()
+    omitted.insert("effects", Json.Null)
+    omitted.insert("death_message_type", Json.Null)
+    omitted.insert("extra", Json.Int(1))
+    if (try DamageType.read(Json.Object(omitted))) != quiet { fail bad_entry() }
+
+    for effect in [DamageEffect.Thorns, DamageEffect.Drowning, DamageEffect.Burning, DamageEffect.Poking] {
+        let kind = DamageType {
+            message_id: "onFire",
+            scaling: DamageScaling.WhenCausedByLivingNonPlayer,
+            exhaustion: -0.125f32,
+            effects: effect,
+            death_message_type: DeathMessageType.IntentionalGameDesign,
+        }
+        let back = try DamageType.read(try kind.json())
+        if back != kind { fail bad_entry() }
+    }
+    for bad in [f32.INFINITY, f32.NEG_INFINITY, f32.NAN] {
+        var invalid = quiet.copy()
+        invalid.exhaustion = bad
+        if let ok(_) = invalid.json() { fail bad_entry() }
+    }
+    if let ok(_) = DamageType.read(Json.Array([])) { fail bad_entry() }
+    for (field, value) in [
+        ("message_id", Json.Null), ("message_id", Json.Int(7)), ("scaling", Json.Null), ("scaling", Json.Str("Always")),
+        ("exhaustion", Json.Null), ("exhaustion", Json.Str("1")), ("exhaustion", Json.Float(1.0e100)),
+        ("effects", Json.Int(0)), ("effects", Json.Str("ice")), ("death_message_type", Json.Str("fall")), ("death_message_type", Json.Bool(false)),
+    ] {
+        var bad = fields.copy()
+        bad.insert(String(field), value.copy())
+        if let ok(_) = DamageType.read(Json.Object(bad)) { fail bad_entry() }
+    }
+    if let err(e) = DamageType.live(ctx, "probe:missing") { say(ctx, "missing damage: {e.name()}") }
+    if let err(e) = DamageType.live(ctx, "probe:../bad") { say(ctx, "damage path: {e.name()}") }
+
+    // The same key must reach combat through the loaded registry.
+    let at = Location { x: 5.5, y: -60.0, z: 5.5, yaw: 0.0f32, pitch: 0.0f32 }
+    let pig = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), at, nbt("\{NoAI:1b,Silent:1b,Health:7f\}"))
+    let hurt = try ctx.live_entity_hurt(pig, key, 2.0f32, none, none)
+    say(ctx, "frost {hurt} health {(try ctx.live_entity(pig)).health}")
+    try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
 }
 
 fn ids(bytes: List<u8>) -> List<u32> {
@@ -64,6 +129,48 @@ fn vec(x: f64, y: f64, z: f64) -> Vec3 {
 fn line(ctx: LiveCtx, world: World, y: f64, blocks: u32, fluids: u32) ! AbiError {
     let hit = try ctx.live_clip(world, vec(4.5, y, 0.5), vec(9.5, y, 0.5), blocks, fluids)
     say(ctx, "{hit.hit} at {hit.x} block {hit.block_x} {hit.block_y} {hit.block_z} side {hit.side} inside {hit.inside}")
+}
+
+fn sound_sets(ctx: LiveCtx) ! AbiError {
+    let set = try BlockSoundSet.live(ctx, "amethyst_block")
+    let written = try set.json()
+    if written != (try pack_value(ctx, "block_sound_set", "amethyst_block")) { fail bad_entry() }
+    let back = try BlockSoundSet.read(written)
+    let SoundEvent.Named(broken) = back.break_sound else fail bad_entry()
+    let SoundEvent.Named(walk) = back.step_sound else fail bad_entry()
+    let SoundEvent.Inline(place, range) = back.place_sound else fail bad_entry()
+    let SoundEvent.Named(hit) = back.hit_sound else fail bad_entry()
+    let SoundEvent.Inline(fall, distance) = back.fall_sound else fail bad_entry()
+    if range != some(12.5f32) or distance != none { fail bad_entry() }
+    say(ctx, "{back.volume} {back.pitch} {broken} {walk} {place} {hit} {fall}")
+
+    let quiet = try BlockSoundSet.live(ctx, "probe:pads/quiet")
+    let Json.Object(fields) = try quiet.json() else fail bad_entry()
+    if not fields.is_empty() or quiet.volume != 1.0f32 or quiet.pitch != 1.0f32 { fail bad_entry() }
+    for valid in [BlockSoundSet { volume: 0.00001f32, pitch: 0.00001f32 }, BlockSoundSet { volume: 10.0f32, pitch: 2.0f32 }] {
+        let decoded = try BlockSoundSet.read(try valid.json())
+        if decoded.volume != valid.volume or decoded.pitch != valid.pitch { fail bad_entry() }
+    }
+    for invalid in [
+        BlockSoundSet { volume: 0.000001f32 }, BlockSoundSet { volume: 10.01f32 },
+        BlockSoundSet { pitch: 0.0f32 }, BlockSoundSet { pitch: 2.01f32 },
+        BlockSoundSet { volume: f32.INFINITY }, BlockSoundSet { pitch: f32.NAN },
+        BlockSoundSet { hit_sound: some(SoundEvent.Named("bad key")) },
+        BlockSoundSet { fall_sound: some(SoundEvent.Inline("probe:ring", some(-1.0f32))) },
+    ] {
+        if let ok(_) = invalid.json() { fail bad_entry() }
+    }
+    if let ok(_) = BlockSoundSet.read(Json.Array([])) { fail bad_entry() }
+    for (key, value) in [
+        ("volume", Json.Int(11)), ("pitch", Json.Str("low")), ("pitch", Json.Float(0.0)),
+        ("step_sound", Json.Str("bad key")), ("break_sound", Json.Object(LinkedMap<String, Json>())),
+    ] {
+        var bad = LinkedMap<String, Json>()
+        bad.insert(String(key), value.copy())
+        if let ok(_) = BlockSoundSet.read(Json.Object(bad)) { fail bad_entry() }
+    }
+    if let err(e) = BlockSoundSet.live(ctx, "probe:no_such_set") { say(ctx, "missing set: {e.name()}") }
+    if let err(e) = BlockSoundSet.live(ctx, "../bad") { say(ctx, "bad set: {e.name()}") }
 }
 
 impl Probe {
@@ -145,6 +252,8 @@ impl Probe {
                 if let DamageAmount.Uniform(lo, hi) = damage.amount { say(ctx, "{damage.damage_type} {lo} {hi}") }
             }
             if let err(e) = Archetype.live(ctx, "probe:missing") { say(ctx, "missing cube: {e.name()}") }
+        } else if n == 19 {
+            try damage_types(ctx, world)
         } else if n == 5 {
             let wrench = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "probe:wrench")).raw)
             let coal = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "coal")).raw)
@@ -216,6 +325,8 @@ impl Probe {
             let active = patch.contains("\"minecraft:enchantments\":\{\"minecraft:unbreaking\":3\}")
             let inactive = patch.contains("\"calcite:inactive_enchantments\":\{\"minecraft:enchantments\":\{\"runes:edge\":2\}\}")
             say(ctx, "saved coal burns {try ctx.live_burn_time(coal)}, active {active}, inactive {inactive}")
+        } else if n == 18 {
+            try sound_sets(ctx)
         } else if n == 11 {
             let horn = try Instrument.live(ctx, "probe:signals/start")
             if let SoundEvent.Named(id) = horn.sound_event {
@@ -231,6 +342,18 @@ impl Probe {
     }
 }
 "#
+
+// The selected file must also supply the sound that placement resolves.
+fn check_sound_set(rig: Rig) {
+    let d = rig.server.driver.value else panic("no plugins")
+    let items = d.host.bindings.items else panic("no item codecs")
+    let state = items.value.state_of(Tag.Str("minecraft:amethyst_block")) else panic("no amethyst")
+    let (name, volume, pitch) = PlaceFacts.with_sound_sets(items.value).place_sound(state)
+    assert(name == "probe:clank" and volume == 0.75f32 and pitch == 1.5f32, "{name} {volume} {pitch}")
+    let quiet = items.value.synced_entry_tag("block_sound_set", "probe:pads/quiet") else panic("missing silent set")
+    let Tag.Compound(fields) = quiet else panic("bad silent set")
+    assert(fields.is_empty())
+}
 
 // The filter the plugin made at load uses the same runtime IDs as its data pack.
 fn crate_matches(rig: Rig) -> bool {
@@ -308,6 +431,8 @@ pub fn main() {
     write_text(join(layer, "data/zinc/pigment/tones/light.json"), String(#"{}"#))!
     let data = join(dir.copy(), "plugins/probe/data")
     for (path, text) in [
+        ("probe/damage_type/hazards/frost.json", #"{"message_id":"probe.frostBite","scaling":"always","exhaustion":0.375,"effects":"freezing","death_message_type":"fall_variants"}"#),
+        ("probe/damage_type/quiet.json", #"{"message_id":"probe.quiet","scaling":"never","exhaustion":0}"#),
         ("probe/pigment/tones/dusk.json.json", #"{}"#),
         ("probe/pigment/tones/ink.json/drop.json", #"{}"#),
         ("probe/pigment/tones/label.txt", "label"),
@@ -322,6 +447,8 @@ pub fn main() {
         ("probe/tags/item/tools.json", #"{"values":["probe:wrench","minecraft:stone"]}"#),
         ("probe/sulfur_cube_archetype/styles/tide.json", #"{"items":"minecraft:blue_wool","attribute_modifiers":[],"buoyant":true,"knockback_modifiers":{"horizontal_power":0.4,"vertical_power":0.2},"sound_settings":{"push_sound_impulse_threshold":0.2,"push_sound_cooldown":0.5},"contact_damage":{"damage_type":"minecraft:generic","amount":{"type":"minecraft:uniform","min_inclusive":1,"max_exclusive":2},"attribute_to_source":false}}"#),
         ("probe/tags/entity_type/things.json", #"{"values":["probe:crate"]}"#),
+        ("minecraft/block_sound_set/amethyst_block.json", #"{"volume":0.75,"pitch":1.5,"break_sound":"minecraft:block.stone.break","step_sound":"minecraft:block.stone.step","place_sound":{"sound_id":"probe:clank","range":12.5},"hit_sound":"minecraft:block.stone.hit","fall_sound":{"sound_id":"probe:ring"}}"#),
+        ("probe/block_sound_set/pads/quiet.json", #"{}"#),
         ("probe/instrument/signals/start.json", #"{"sound_event":"minecraft:block.note_block.pling","description":"Start","use_duration":0.25,"range":32,"durability_damage":2}"#),
         ("probe/jukebox_song/signals/start.json", #"{"sound_event":{"sound_id":"probe:clank","range":12},"description":{"text":"Start"},"length_in_seconds":2.5,"comparator_output":15}"#),
         ("probe/recipe/turning/cog.json", #"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stone"],"result":{"id":"probe:wrench"}}"#),
@@ -345,6 +472,11 @@ pub fn main() {
         got.push("{n}: {said} {hears(mut rig, steve).filter(|p| p != "block_update" and p != "section_blocks_update")}")
     }
     says(mut rig, steve, 10, ["saved coal burns 1600, active true, inactive true"])
+    check_sound_set(rig)
+    says(mut rig, steve, 18, [
+        "0.75 1.5 minecraft:block.stone.break minecraft:block.stone.step probe:clank minecraft:block.stone.hit probe:ring",
+        "missing set: not_found", "bad set: bad_argument",
+    ])
     says(mut rig, steve, 11, ["horn minecraft:block.note_block.pling 0.25 32.0 2", "song probe:clank true 2.5 15", "missing song: not_found", "bad key: bad_argument"])
     _ = hears(mut rig, steve)
     says(mut rig, steve, 17, ["map 7"])
@@ -354,6 +486,7 @@ pub fn main() {
         "5 label [probe:dusk.json, probe:ink.json/drop, probe:night, zinc:light] plugin",
         "nested true empty true", "folder: bad_argument",
     ])
+    says(mut rig, steve, 19, ["missing damage: not_found", "damage path: bad_argument", "frost true health 5.0"])
     remove_file(join(data.copy(), "probe/pigment/tones/night.json"))!
     remove_file(join(data.copy(), "probe/pigment/tones/dusk.json.json"))!
     let tag = join(data, "probe/tags/entity_type/things.json")

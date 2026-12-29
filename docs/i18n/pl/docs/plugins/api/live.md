@@ -2650,3 +2650,24 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
 
 Zwraca liczbę elementów. Koszt w punktach wytrzymałości.
+
+## live_craft_preview
+
+Sprawdza wynik pojedynczego wytworzenia zgodnie z kolejnością receptur, bez zmiany ekwipunku. Zwraca `not_found`, gdy nie ma wyniku, lub `pending`, gdy wcześniejsza receptura czeka na odpowiedź swojej wtyczki. Nie uruchamia wywołań zwrotnych. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym, a nie w wytwarzaczu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, z którego receptura mapy odczytuje dane map. |
+| `width` | `u32` | Szerokość siatki od 1 do 16. |
+| `height` | `u32` | Wysokość siatki od 1 do 16. |
+| `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
+
+Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.

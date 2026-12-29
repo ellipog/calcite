@@ -3880,4 +3880,28 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
     return t->player_teleport_request(t->host, ctx, player, to_ptr, to_len, out);
 }
 
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 480u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_crafting_remainder) + sizeof(t->item_crafting_remainder) || t->item_crafting_remainder == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_crafting_remainder(t->host, ctx, item, out);
+}
+
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 481u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_craft_preview) + sizeof(t->live_craft_preview) || t->live_craft_preview == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_craft_preview(t->host, ctx, world, width, height, grid_ptr, grid_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 482u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_entities_loaded) + sizeof(t->chunk_entities_loaded) || t->chunk_entities_loaded == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_entities_loaded(t->host, ctx, world, chunk_x, chunk_z);
+}
+
 #endif

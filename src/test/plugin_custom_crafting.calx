@@ -22,8 +22,9 @@ const ID: str = "carbon"
 // `ItemCopyingRecipe`: one written sheet and blank ones make as many copies and one more. An ink
 // and a blank sheet make one that says so.
 const CARBON: str = #"
-import calcite.{AbiError, CALL_KIND_LIVE, CALL_KIND_RELOAD, GlobalCtx, LIVE_CALL_CRAFT, LIVE_CALL_START, LOG_LEVEL_INFO, LiveCtx, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
+import calcite.{AbiError, CALL_KIND_LIVE, CALL_KIND_RELOAD, GlobalCtx, LIVE_CALL_CRAFT, LIVE_CALL_START, LOG_LEVEL_INFO, LiveCtx, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER, STATUS_PENDING}
 import calcite.abi
+import calcite.crafting.{CraftOverflow, preview}
 import std.bytes.{find, put_u32_le, u32_le}
 import std.nbt.{encode_any, parse_snbt}
 
@@ -102,10 +103,52 @@ impl abi.LiveInstance for Carbon {
     }
 }
 
+fn plain(item: u32, count: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, item)
+    put_u32_le(mut out, count)
+    return out
+}
+
+fn check_preview(ctx: LiveCtx, width: u32, height: u32, data: List<u8>) ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    // This grid is still waiting for us, including after a reload. A preview
+    // cannot ask us again or claim that a later match already won.
+    let err(waiting) = ctx.live_craft_preview(world, width, height, data) else panic("answered before the matcher")
+    assert(waiting.code == STATUS_PENDING)
+    if width != 1 or height != 1 or data.len() != 12 { return }
+    let item = u32_le(data, 4)
+    let log = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:oak_log")).raw)
+    let ink = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "carbon:ink")).raw)
+    let bottle = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:glass_bottle")).raw)
+    if item == log {
+        // The original call still finds the planks while the matcher is undecided.
+        let answer = try ctx.live_craft(world, 1, 1, data)
+        let at = 8 + usize(u32_le(answer, 0))
+        assert(u32_le(answer, at) == u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:oak_planks")).raw))
+        try ctx.log(LOG_LEVEL_INFO, "log pending")
+    } else if item == ink {
+        // A changed count reuses the answer that declined the log.
+        let planks = try preview(ctx, world, 1, 1, [plain(log, 2)])
+        assert(planks.result == plain(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:oak_planks")).raw), 4))
+        assert(planks.matrix == [plain(log, 1)] and planks.overflow.is_empty())
+        try ctx.log(LOG_LEVEL_INFO, "log resolved")
+    } else if item == bottle {
+        // The ink and sheet made a written sheet. A shifted copy with ink
+        // still in its slot must leave the bottle outside the grid.
+        let sheet = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "carbon:sheet")).raw)
+        let copy = try preview(ctx, world, 4, 1, [[], plain(ink, 2), plain(sheet, 1), []])
+        assert(copy.recipe == "carbon:copying" and u32_le(copy.result, 0) == sheet and copy.result.len() > 8)
+        assert(copy.matrix == [[], plain(ink, 1), [], []] and copy.overflow == [CraftOverflow { slot: 1, stack: plain(bottle, 1) }])
+        try ctx.log(LOG_LEVEL_INFO, "copy resolved")
+    }
+}
+
 fn craft(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
     let (width, height) = (u32_le(input, 0), u32_le(input, 4))
     let named = usize(u32_le(input, 8))
     let recipe = String.from_utf8(input[12..12 + named].copy())!
+    if recipe == "carbon:copying" { try check_preview(ctx, width, height, input[12 + named..]) }
     if recipe == "carbon:crafting_example" {
         let offset = 12 + named
         if width != 1 or height != 1 or input.len() != offset + 12 or u32_le(input, offset) != 8 { return [] }
@@ -390,7 +433,7 @@ fn a_plugin_crafts() {
     lines(mut rig, "blank ones left", ["carbon:copying 1x1 b"])
     rig.console(String("clear Steve"))
     put(mut rig, "player.crafting.0", "minecraft:oak_log")
-    lines(mut rig, "a log", ["carbon:copying 1x1 ?"])
+    lines(mut rig, "a log", ["log pending", "carbon:copying 1x1 ?"])
     click(mut rig, steve, 0, 0i16, 0i8, 0)
     passes(mut rig, String("items entity Steve player.cursor minecraft:oak_planks[minecraft:count=4]"))
     rig.console(String("clear Steve"))
@@ -398,12 +441,12 @@ fn a_plugin_crafts() {
     // What each item leaves, `getRemainingItems`.
     put(mut rig, "player.crafting.0", "carbon:ink")
     put(mut rig, "player.crafting.1", "carbon:sheet")
-    lines(mut rig, "ink and a sheet", ["carbon:copying 1x1 i", "carbon:copying 2x1 ib"])
+    lines(mut rig, "ink and a sheet", ["log resolved", "carbon:copying 1x1 i", "carbon:copying 2x1 ib"])
     click(mut rig, steve, 0, 0i16, 0i8, 0)
     passes(mut rig, String("items entity Steve player.cursor carbon:sheet[carbon:text=\"ink\",minecraft:count=1]"))
     passes(mut rig, String("items entity Steve player.crafting.0 minecraft:glass_bottle"))
     has_none(mut rig, String("items entity Steve player.crafting.1 *"))
-    lines(mut rig, "the bottle left", ["carbon:copying 1x1 ?"])
+    lines(mut rig, "the bottle left", ["copy resolved", "carbon:copying 1x1 ?"])
     rig.console(String("clear Steve"))
 
     // A crafting table, its result shift-clicked.
