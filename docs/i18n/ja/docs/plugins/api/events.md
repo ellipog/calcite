@@ -1537,7 +1537,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## player_fish
 
-プレイヤーが釣り竿を投げるか、引き上げます。投げるのをキャンセルすると浮きはワールドに入らず、それ以外をキャンセルすると浮きはその場に残ります。
+プレイヤーが釣り竿を投げるか引き上げたとき、または魚がかかったときです。投げるのをキャンセルすると浮きはワールドに入らず、かかったのをキャンセルすると魚は離れ、それ以外をキャンセルすると浮きはその場に残ります。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `hook` | [`handle:entity`](README.md#handles) | いいえ | 浮き。 |
-| `state` | `str` | いいえ | 投げるときは `fishing`、ほかに `caught_fish`、`caught_entity`、`in_ground`、`reel_in`。 |
+| `state` | `str` | いいえ | 投げるときは `fishing`、ほかに `caught_fish`、`caught_entity`、`in_ground`、`reel_in`、魚がかかったときは `bite`。 |
 | `caught` | [`handle:entity`](README.md#handles) | いいえ | 引き寄せるエンティティか、釣れたアイテム。アイテムはまだワールドになく、変更できます。 省略できます。 |
 | `xp` | `i32` | はい | 釣果で得られる経験値。0 未満にはできません。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 釣り竿を持つ手。 |

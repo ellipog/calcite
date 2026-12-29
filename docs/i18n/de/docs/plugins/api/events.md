@@ -1537,7 +1537,7 @@ Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel 
 
 ## player_fish
 
-Ein Spieler wirft eine Angel aus oder holt sie ein. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. In allen anderen Fällen bleibt der Haken, wo er ist.
+Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch beißt an. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. Bricht man das Anbeißen ab, lässt der Fisch los. In allen anderen Fällen bleibt der Haken, wo er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ Ein Spieler wirft eine Angel aus oder holt sie ein. Bricht man das Auswerfen ab,
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `hook` | [`handle:entity`](README.md#handles) | nein | Der Haken. |
-| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground` oder `reel_in`. |
+| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` oder, wenn ein Fisch anbeißt, `bite`. |
 | `caught` | [`handle:entity`](README.md#handles) | nein | Die herangezogene Entität oder der gefangene Gegenstand, der noch nicht in der Welt ist und geändert werden kann. Optional. |
 | `xp` | `i32` | ja | Die Erfahrung für einen Fang. Nicht unter 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Angel hält. |

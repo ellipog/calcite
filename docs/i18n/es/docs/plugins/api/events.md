@@ -1537,7 +1537,7 @@ Una criatura, un jugador, un objeto en el suelo o un orbe de experiencia ha empe
 
 ## player_fish
 
-Un jugador lanza una caña de pescar o la recoge. Cancelar un lanzamiento impide que el anzuelo entre en el mundo, y cancelar lo demás deja el anzuelo donde está.
+Un jugador lanza una caña de pescar o la recoge, o un pez pica. Cancelar un lanzamiento impide que el anzuelo entre en el mundo, cancelar una picada hace que el pez se suelte, y cancelar lo demás deja el anzuelo donde está.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ Un jugador lanza una caña de pescar o la recoge. Cancelar un lanzamiento impide
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
-| `state` | `str` | no | `fishing` al lanzar, `caught_fish`, `caught_entity`, `in_ground` o `reel_in`. |
+| `state` | `str` | no | `fishing` al lanzar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, o `bite` cuando pica un pez. |
 | `caught` | [`handle:entity`](README.md#handles) | no | La entidad que arrastra, o el objeto que ha pescado, que aún no está en el mundo y se puede cambiar. Opcional. |
 | `xp` | `i32` | sí | La experiencia que da una captura. No menos de 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene la caña. |

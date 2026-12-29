@@ -1537,7 +1537,7 @@ Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zac
 
 ## player_fish
 
-Gracz zarzuca wędkę lub ją zwija. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, a w pozostałych przypadkach haczyk zostaje na miejscu.
+Gracz zarzuca wędkę lub ją zwija albo ryba bierze. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, po anulowaniu brania ryba puszcza haczyk, a w pozostałych przypadkach haczyk zostaje na miejscu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ Gracz zarzuca wędkę lub ją zwija. Anulowanie zarzucenia sprawia, że haczyk n
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk. |
-| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground` lub `reel_in`. |
+| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` lub `bite`, gdy ryba bierze. |
 | `caught` | [`handle:entity`](README.md#handles) | nie | Przyciągany byt lub złowiony przedmiot, którego nie ma jeszcze w świecie i który można zmienić. Opcjonalne. |
 | `xp` | `i32` | tak | Doświadczenie za zdobycz. Nie mniej niż 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca wędkę. |

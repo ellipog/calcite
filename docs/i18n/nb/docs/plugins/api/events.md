@@ -1537,7 +1537,7 @@ En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr,
 
 ## player_fish
 
-En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, kommer kroken ikke inn i verdenen, og avbryter du resten, blir kroken der den er.
+En spiller kaster ut en fiskestang eller drar den inn, eller en fisk biter på kroken. Avbryter du et kast, kommer kroken ikke inn i verdenen, avbryter du et bitt, slipper fisken taket, og avbryter du resten, blir kroken der den er.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, komm
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `hook` | [`handle:entity`](README.md#handles) | nei | Kroken. |
-| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground` eller `reel_in`. |
+| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` når en fisk biter. |
 | `caught` | [`handle:entity`](README.md#handles) | nei | Entiteten de drar inn, eller gjenstanden de fikk, som ikke er i verdenen ennå og kan endres. Valgfritt. |
 | `xp` | `i32` | ja | Erfaringen en fangst gir. Ikke under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder stangen. |

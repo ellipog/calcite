@@ -1537,7 +1537,7 @@ A mob, a player, a dropped item or an experience orb has been set on fire, befor
 
 ## player_fish
 
-A player casts a fishing rod or reels it in. Cancelling a cast keeps the hook out of the world, and cancelling the rest leaves the hook where it is.
+A player casts a fishing rod or reels it in, or a fish bites at their hook. Cancelling a cast keeps the hook out of the world, cancelling a bite has the fish let go, and cancelling the rest leaves the hook where it is.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ A player casts a fishing rod or reels it in. Cancelling a cast keeps the hook ou
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `hook` | [`handle:entity`](README.md#handles) | no | The hook. |
-| `state` | `str` | no | `fishing` as they cast, `caught_fish`, `caught_entity`, `in_ground` or `reel_in`. |
+| `state` | `str` | no | `fishing` as they cast, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, or `bite` as a fish bites. |
 | `caught` | [`handle:entity`](README.md#handles) | no | The entity they pull in, or the item they caught, which isn't in the world yet and can be changed. Optional. |
 | `xp` | `i32` | yes | The experience a catch gives. Not below 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the rod. |

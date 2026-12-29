@@ -1537,7 +1537,7 @@ Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo
 
 ## player_fish
 
-Um jogador lança uma vara de pescar ou a recolhe. Cancelar um lançamento impede que o anzol entre no mundo, e cancelar o resto deixa o anzol onde está.
+Um jogador lança uma vara de pescar ou a recolhe, ou um peixe morde a isca. Cancelar um lançamento impede que o anzol entre no mundo, cancelar uma mordida faz o peixe se soltar, e cancelar o resto deixa o anzol onde está.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ Um jogador lança uma vara de pescar ou a recolhe. Cancelar um lançamento imped
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
-| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground` ou `reel_in`. |
+| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, ou `bite` quando um peixe morde a isca. |
 | `caught` | [`handle:entity`](README.md#handles) | não | A entidade que ele puxa, ou o item que pescou, que ainda não está no mundo e pode ser mudado. Opcional. |
 | `xp` | `i32` | sim | A experiência que uma captura dá. Não menos que 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a vara. |

@@ -1537,7 +1537,7 @@ En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat el
 
 ## player_fish
 
-En spelare kastar ut ett fiskespö eller drar in det. Att avbryta ett kast håller kroken utanför världen, och att avbryta resten låter kroken vara där den är.
+En spelare kastar ut ett fiskespö eller drar in det, eller en fisk nappar på kroken. Att avbryta ett kast håller kroken utanför världen, att avbryta ett napp får fisken att släppa taget, och att avbryta resten låter kroken vara där den är.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ En spelare kastar ut ett fiskespö eller drar in det. Att avbryta ett kast håll
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `hook` | [`handle:entity`](README.md#handles) | nej | Kroken. |
-| `state` | `str` | nej | `fishing` vid kastet, `caught_fish`, `caught_entity`, `in_ground` eller `reel_in`. |
+| `state` | `str` | nej | `fishing` vid kastet, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` när en fisk nappar. |
 | `caught` | [`handle:entity`](README.md#handles) | nej | Entiteten som dras in, eller föremålet som fångades, som inte är i världen än och kan ändras. Valfritt. |
 | `xp` | `i32` | ja | Erfarenheten en fångst ger. Inte under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller spöet. |

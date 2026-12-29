@@ -1537,7 +1537,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_fish
 
-玩家抛出或收回钓鱼竿。取消抛竿后浮漂不会进入世界；取消其他情况会让浮漂留在原处。
+玩家抛出或收回钓鱼竿，或有鱼咬钩。取消抛竿后浮漂不会进入世界；取消咬钩会让鱼松口；取消其他情况会让浮漂留在原处。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `hook` | [`handle:entity`](README.md#handles) | 否 | 浮漂。 |
-| `state` | `str` | 否 | 抛竿时为 `fishing`，其他为 `caught_fish`、`caught_entity`、`in_ground` 或 `reel_in`。 |
+| `state` | `str` | 否 | 抛竿时为 `fishing`，其他为 `caught_fish`、`caught_entity`、`in_ground` 或 `reel_in`，鱼咬钩时为 `bite`。 |
 | `caught` | [`handle:entity`](README.md#handles) | 否 | 玩家拉过来的实体，或钓到的物品；物品尚未进入世界，可以更改。 可选。 |
 | `xp` | `i32` | 是 | 钓获给予的经验。不小于 0。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持钓鱼竿的手。 |
