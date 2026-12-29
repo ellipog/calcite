@@ -274,6 +274,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | アイテムエンティティ。 |
 | `item` | `item` | いいえ | そのアイテムスタック。 |
+| `remaining` | `i32` | いいえ | ハンドラーの実行前のインベントリで、地面に残ると見込まれる個数。1.108 以降。 |
+| `show_pickup` | `bool` | はい | スタックをすべて拾ったときに、このアイテムを追跡するプレイヤーに回収アニメーションを送るかどうか。初期値は true。回収音もこのアニメーションと一緒に再生されます。1.108 以降。 |
 
 ## item_consumed
 
