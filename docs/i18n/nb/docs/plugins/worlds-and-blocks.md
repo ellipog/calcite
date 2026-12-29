@@ -401,6 +401,28 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 For spawneren er standardverdiene for `target_cooldown_length` og `required_player_range` henholdsvis 36 000 tikk og 14 blokker (1–128). For hvelvet er `activation_range` og `deactivation_range` som standard 4 og 4,5 blokker. Bruk `decode(state, bytes)` med tilhørende `BlockData` og hele den lagrede taggen fra samme tikk, opptil 1 MiB. Ulike typer gir `bad_argument`. Ugyldige tidsangivelser eller rekkevidder gir `bad_layout`.
 
+### Innstillinger for spawnere {#spawner-settings}
+
+Bruk `calcite.spawners` til å redigere et øyeblikksbilde. `SpawnerSettings.read` leser en vanlig mobspawner. `decode(bytes)` forventer hele den lagrede taggen med ID-en `minecraft:mob_spawner`. En forsinkelse på `-1` ber om en ny trekning. Med spillerrekkevidde `0` aktiveres ikke spawneren. En negativ verdi slår av avstandssjekken.
+
+`TrialSettings.read` holder `normal` og `ominous` adskilt. `TrialConfig.Named` beholder registernøkkelen. `TrialConfig.Inline` inneholder reglene for spawning og vektede belønninger. `targets(additional_players)` runder ned etter at spillerne utover den første er tatt med. Eksemplet forbereder bare en endring når den illevarslende varianten er angitt direkte.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+`patch()` validerer alle innstillinger og returnerer bare endrede felt eller en tom sammensatt tagg når ingenting er endret. Ekstra felt i vektede lister beholdes. Bruk `block_entity_nbt_merge` i samme tilbakekall for å legge endringen i kø. Både `world_write` og `console` kreves. En fletting erstatter hele lister og kan ikke slette nøkler. Serveren sjekker blokken og bruker sine egne lagringsregler.
+
 ## Gjenopprette endringer {#restoring-changes}
 
 API 1.5 legger til `world_restore(world, plan)`, som angrer en gruppe endringer som hører sammen, for eksempel en ødelagt kiste, itemene den mistet og det spillerne plukket opp av dem. Kallet endrer dem bare hvis blokkene, itemene og plassene fortsatt har det planen forventer. Ellers rapporterer det en konflikt og endrer ingenting.

@@ -401,6 +401,28 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
 
+### スポナーの設定 {#spawner-settings}
+
+`calcite.spawners` でスナップショットを編集できます。`SpawnerSettings.read` は通常のスポナーを読み取ります。`decode(bytes)` には ID が `minecraft:mob_spawner` の完全な保存タグを渡します。遅延が `-1` なら再抽選します。プレイヤーの検出範囲が `0` なら起動せず、負の値なら距離を確認しません。
+
+`TrialSettings.read` は `normal` と `ominous` を個別に保持します。`TrialConfig.Named` はレジストリのキーを、`TrialConfig.Inline` はスポーン条件と重み付き報酬を保持します。`targets(additional_players)` は 2 人目以降の人数を反映してから小数点以下を切り捨てます。この例ではインラインの不吉な設定だけに変更を用意します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+`patch()` は全設定を検証し、変更されたフィールドだけを返します。変更がなければ空の複合タグを返します。重み付きリストの追加フィールドは保持されます。同じコールバック内で `block_entity_nbt_merge` を呼ぶと変更をキューに入れられます。`world_write` と `console` の両方が必要です。マージはリスト全体を置き換え、キーは削除できません。サーバーがブロックを確認し、保存規則を適用します。
+
 ## 変更の復元 {#restoring-changes}
 
 API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチェスト、そこからこぼれたアイテム、プレイヤーがその中から拾ったものなど、関連する一連の変更を元に戻します。ブロック、アイテム、スロットがプランの想定どおりのときだけ変更します。そうでなければ競合を報告し、何も変更しません。

@@ -401,6 +401,28 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 Beim Spawner beträgt `target_cooldown_length` standardmäßig 36.000 Ticks und `required_player_range` 14 Blöcke (1–128). Beim Tresor gelten für `activation_range` und `deactivation_range` standardmäßig 4 und 4,5 Blöcke. Verwende für `decode(state, bytes)` passende `BlockData` und den vollständigen gespeicherten Tag aus demselben Tick bis 1 MiB. Unterschiedliche Typen ergeben `bad_argument`, ungültige Zeiten oder Reichweiten `bad_layout`.
 
+### Spawner-Einstellungen {#spawner-settings}
+
+Mit `calcite.spawners` bearbeitest du eine Momentaufnahme. `SpawnerSettings.read` liest einen gewöhnlichen Kreaturen-Spawner. `decode(bytes)` erwartet den vollständigen gespeicherten Tag mit der ID `minecraft:mob_spawner`. Eine Verzögerung von `-1` fordert eine neue Ziehung an. Bei einer Spielerreichweite von `0` bleibt der Spawner inaktiv. Negative Werte schalten die Entfernungsprüfung ab.
+
+`TrialSettings.read` hält `normal` und `ominous` getrennt. `TrialConfig.Named` behält den Registrierungsschlüssel bei. `TrialConfig.Inline` enthält Spawn-Regeln und gewichtete Belohnungen. `targets(additional_players)` zählt die zusätzlichen Spieler nach dem ersten hinzu und rundet erst dann ab. Das Beispiel bereitet die Änderung nur für eine direkt angegebene ominöse Konfiguration vor.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+`patch()` prüft alle Einstellungen und gibt nur geänderte Felder zurück. Ohne Änderungen erhältst du einen leeren Verbund-Tag. Zusätzliche Felder in gewichteten Listen bleiben erhalten. Rufe `block_entity_nbt_merge` im selben Callback auf, um die Änderung einzureihen. Dafür sind `world_write` und `console` erforderlich. Das Zusammenführen ersetzt ganze Listen und kann keine Schlüssel löschen. Der Server prüft den Block und wendet seine eigenen Speicherregeln an.
+
 ## Änderungen rückgängig machen {#restoring-changes}
 
 Seit API 1.5 kannst du mit `world_restore(world, plan)` zusammengehörige Änderungen rückgängig machen. So kannst du etwa eine zerstörte Truhe mitsamt den herausgefallenen und den bereits von Spielern aufgesammelten Gegenständen wiederherstellen. Der Server führt den Plan nur aus, wenn Blöcke, Gegenstände und Inventarplätze noch den erwarteten Zustand haben. Andernfalls meldet er einen Konflikt und ändert nichts.

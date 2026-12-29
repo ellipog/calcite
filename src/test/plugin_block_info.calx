@@ -61,6 +61,9 @@ import calcite.blocks.{DOWN, EAST, ShapeBox, UP, breakable, burns, collision, ha
 import calcite.kit.{Greedy, Part, Source, Text, to_bytes}
 import calcite.{STATUS_CONFLICT}
 import calcite.block_instances.{BlockIdentity}
+import calcite.item_nbt.{same_item_tag}
+import calcite.kit.{one_tag}
+import calcite.spawners.{SpawnPotential, SpawnerSettings, TrialConfig, TrialReward, TrialSettings}
 import calcite.trials.{TrialPhase, TrialSpawner, Vault, VaultPhase, ticks_until}
 import std.nbt.{Tag, parse_snbt}
 
@@ -172,6 +175,149 @@ fn answered(ctx: GlobalCtx, line: String) -> String ! AbiError {
 
 @command("ask")
 pub fn ask(ctx: GlobalCtx, line: Greedy) -> Text { return Text.plain(match answered(ctx, line.text) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn expect_patch(bytes: List<u8>, expected: str) ! AbiError {
+    assert(same_item_tag(try one_tag(bytes), parse_snbt(String(expected))!))
+}
+
+fn bad_spawners() ! AbiError {
+    for field in ["Delay:-2", "MinSpawnDelay:801", "SpawnCount:32768", "MaxNearbyEntities:-1", "SpawnRange:1.5d", "RequiredPlayerRange:-32769", "SpawnData:\{entity:\{id:'Bad Id'\}\}", "SpawnData:\{entity:\{\},custom_spawn_rules:\{sky_light_limit:[I;5,4]\}\}", "SpawnData:\{entity:\{\},equipment:\{loot_table:'x',slot_drop_chances:\{nose:0.0f\}\}\}", "SpawnPotentials:[\{data:\{entity:\{\}\},weight:1\},\{data:\{\},weight:1\}]", "SpawnPotentials:[\{data:\{entity:\{\}\},weight:-1\}]"] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:mob_spawner',{field}\}")!)
+        let err(e) = SpawnerSettings.decode(raw) else panic("accepted {field}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for field in ["normal_config:1", "ominous_config:'BAD'", "normal_config:\{spawn_range:129\}", "ominous_config:\{spawn_range:0\}", "normal_config:\{ticks_between_spawn:-1\}", "ominous_config:\{simultaneous_mobs_added_per_player:-0.5f\}", "normal_config:\{spawn_potentials:[\{weight:1\}]\}", "normal_config:\{loot_tables_to_eject:[\{data:'a',weight:2147483647\},\{data:'b',weight:1\}]\}", "ominous_config:\{items_to_drop_when_ominous:'Bad'\}"] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:trial_spawner',{field}\}")!)
+        let err(e) = TrialSettings.decode(raw) else panic("accepted {field}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for n in [f64.NAN, f64.INFINITY, 1.0e39] {
+        var config = LinkedMap<String, Tag>()
+        config.insert("total_mobs", Tag.Double(n))
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("id", Tag.String("minecraft:trial_spawner"))
+        fields.insert("normal_config", Tag.Compound(config))
+        let err(e) = TrialSettings.decode(to_bytes(Tag.Compound(fields))) else panic("accepted an invalid count")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    var trailing = try nbt("\{id:'minecraft:mob_spawner'\}")
+    trailing.push(0u8)
+    for raw in [List<u8>(), trailing, to_bytes(Tag.List([])), try nbt("\{id:1\}")] {
+        let err(e) = SpawnerSettings.decode(raw) else panic("accepted a bad block entity")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    let err(big) = TrialSettings.decode(String("x").repeat(1048577).to_bytes()) else panic("accepted an oversized trial")
+    assert(big.code == STATUS_BUDGET_EXCEEDED)
+}
+
+fn mob_settings() ! AbiError {
+    let saved = try nbt("\{id:'minecraft:mob_spawner',other:11,SpawnData:\{entity:\{id:'minecraft:husk',p:3\}\}\}")
+    var mob = try SpawnerSettings.decode(saved)
+    assert(mob.delay == 20 and mob.min_delay == 200 and mob.max_delay == 800)
+    assert(mob.spawn_count == 4 and mob.max_nearby_entities == 6 and mob.spawn_range == 4 and mob.required_player_range == 16)
+    assert(mob.potentials.len() == 1 and mob.potentials[0].weight == 1)
+    assert(same_item_tag(mob.next_spawn!, mob.potentials[0].data))
+    try expect_patch(try mob.patch(), "\{\}")
+    mob.min_delay = 801
+    let err(crossed) = mob.patch() else panic("accepted crossed delays")
+    assert(crossed.code == STATUS_BAD_ARGUMENT)
+    mob.max_delay = 801
+    mob.spawn_count = 32768
+    let err(wide) = mob.patch() else panic("wrapped a count")
+    assert(wide.code == STATUS_BAD_ARGUMENT)
+    mob.spawn_count = 32767
+    mob.delay = -1
+    mob.required_player_range = -1
+    try expect_patch(try mob.patch(), "\{MinSpawnDelay:801s,MaxSpawnDelay:801s,SpawnCount:32767s,Delay:-1s,RequiredPlayerRange:-1s\}")
+    mob.next_spawn = some(parse_snbt("\{entity:\{id:'minecraft:pig'\}\}")!)
+    let err(drop) = mob.patch() else panic("a merge cannot drop the old entity's extra field")
+    assert(drop.code == STATUS_BAD_ARGUMENT)
+    mob.next_spawn = none
+    let err(clear) = mob.patch() else panic("silently cleared SpawnData")
+    assert(clear.code == STATUS_BAD_ARGUMENT)
+    try expect_patch(try (try SpawnerSettings.decode(saved)).patch(), "\{\}")
+
+    var listed = try SpawnerSettings.decode(try nbt("\{id:'minecraft:mob_spawner',SpawnPotentials:[\{extra:5b,weight:2,data:\{extra:4L,entity:\{id:'minecraft:spider',keep:7\},custom_spawn_rules:\{block_light_limit:[I;0,7]\}\}\}]\}"))
+    listed.potentials[0].weight = 0
+    listed.potentials.push(try SpawnPotential.of("husk", 3))
+    try expect_patch(try listed.patch(), "\{SpawnPotentials:[\{extra:5b,weight:0,data:\{extra:4L,entity:\{id:'minecraft:spider',keep:7\},custom_spawn_rules:\{block_light_limit:[I;0,7]\}\}\},\{weight:3,data:\{entity:\{id:'minecraft:husk'\}\}\}]\}")
+    listed.potentials[0].weight = i32.MAX
+    let err(overflow) = listed.patch() else panic("accepted an overflowing draw")
+    assert(overflow.code == STATUS_BAD_ARGUMENT)
+    listed.potentials[0].weight = 0
+    listed.potentials[1].data = Tag.End
+    let err(tag) = listed.patch() else panic("wrote an invalid spawn")
+    assert(tag.code == STATUS_BAD_ARGUMENT)
+    listed.potentials.clear()
+    try expect_patch(try listed.patch(), "\{SpawnPotentials:[]\}")
+}
+
+fn trial_settings() ! AbiError {
+    var trial = try TrialSettings.decode(try nbt("\{id:'minecraft:trial_spawner',registered_players:[[I;1,2,3,4]],normal_config:\{other:7,total_mobs:4.5f,simultaneous_mobs_added_per_player:0.5f,loot_tables_to_eject:[\{data:'a:x',weight:1,keep:9s\}]\},ominous_config:'a:hard'\}"))
+    let TrialConfig.Named(id) = trial.ominous.copy() else panic("inlined a registry key")
+    assert(id == "a:hard")
+    let TrialConfig.Inline(given) = trial.normal.copy() else panic("lost an inline config")
+    var rules = given.copy()
+    assert(rules.spawn_range == 4 and rules.ticks_between_spawn == 40 and rules.total_added == 2.0f32)
+    assert(rules.ominous_items == "minecraft:spawners/trial_chamber/items_to_drop_when_ominous")
+    assert((try rules.targets(0)) == (4, 2) and (try rules.targets(3)) == (10, 3))
+    let err(negative) = rules.targets(-1) else panic("accepted negative additional players")
+    assert(negative.code == STATUS_BAD_ARGUMENT)
+    rules.rewards[0].weight = 2
+    rules.rewards.push(try TrialReward.of("a:y", 0))
+    rules.ticks_between_spawn = 0
+    rules.spawn_range = 128
+    trial.normal = TrialConfig.Inline(rules.copy())
+    try expect_patch(try trial.patch(), "\{normal_config:\{ticks_between_spawn:0,spawn_range:128,loot_tables_to_eject:[\{data:'a:x',weight:2,keep:9s\},\{data:'a:y',weight:0\}]\}\}")
+    rules.total_added = f32.NAN
+    trial.normal = TrialConfig.Inline(rules)
+    let err(bad) = trial.patch() else panic("accepted a non-finite edited count")
+    assert(bad.code == STATUS_BAD_ARGUMENT)
+
+    var empty = try TrialSettings.decode(try nbt("\{id:'minecraft:trial_spawner',ominous_config:\{loot_tables_to_eject:[]\}\}"))
+    let TrialConfig.Inline(easy) = empty.normal.copy() else panic("no defaults")
+    let TrialConfig.Inline(hard) = empty.ominous.copy() else panic("no ominous rules")
+    assert(easy.rewards.len() == 2 and hard.rewards.is_empty() and (try easy.targets(1)) == (8, 3))
+    try expect_patch(try empty.patch(), "\{\}")
+    var changed = hard.copy()
+    changed.potentials.push(try SpawnPotential.of("skeleton"))
+    changed.ominous_items = "a:equipment"
+    empty.ominous = TrialConfig.Inline(changed)
+    try expect_patch(try empty.patch(), "\{ominous_config:\{spawn_potentials:[\{weight:1,data:\{entity:\{id:'minecraft:skeleton'\}\}\}],items_to_drop_when_ominous:'a:equipment'\}\}")
+    empty.ominous = TrialConfig.Inline(hard.copy())
+    empty.normal = TrialConfig.Named("a:simple")
+    try expect_patch(try empty.patch(), "\{normal_config:'a:simple'\}")
+}
+
+fn spawner_settings(ctx: RegionCtx) -> String ! AbiError {
+    try bad_spawners()
+    try mob_settings()
+    try trial_settings()
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let pos = BlockPos { x: 7, y: -60, z: 2 }
+    var mob = try SpawnerSettings.read(ctx, world, pos)
+    assert(mob.required_player_range == 0 and mob.delay == 20 and mob.spawn_count == 2 and mob.potentials.len() == 2)
+    assert(mob.min_delay == 80 and mob.max_delay == 120 and mob.max_nearby_entities == 4 and mob.spawn_range == 3)
+    assert(mob.potentials[0].weight == 2 and mob.potentials[1].weight == 1)
+    mob.spawn_count = 3
+    let patch = try mob.patch()
+    try expect_patch(patch, "\{SpawnCount:3s\}")
+    let err(grant) = ctx.block_entity_nbt_merge(world, pos, patch) else panic("wrote without world_write")
+    assert(grant.code == STATUS_MISSING_CAPABILITY)
+    let here = BlockPos { x: 8, y: -60, z: 2 }
+    let err(kind) = SpawnerSettings.read(ctx, world, here) else panic("accepted a trial as an ordinary spawner")
+    assert(kind.code == STATUS_BAD_ARGUMENT)
+    var trial = try TrialSettings.read(ctx, world, here)
+    let TrialConfig.Named(key) = trial.normal.copy() else panic("lost the selected trial entry")
+    assert(key == "minecraft:trial_chamber/breeze/normal")
+    let TrialConfig.Inline(ominous) = trial.ominous.copy() else panic("lost the ominous settings")
+    assert(ominous.spawn_range == 7 and ominous.rewards.len() == 2)
+    var edit = ominous.copy()
+    edit.total_mobs = 3.5f32
+    trial.ominous = TrialConfig.Inline(edit)
+    try expect_patch(try trial.patch(), "\{ominous_config:\{total_mobs:3.5f\}\}")
+    return "spawner settings checked."
+}
 
 fn trial_checks(ctx: RegionCtx) ! AbiError {
     let spawner = try BlockData.parse(ctx, "trial_spawner")
@@ -450,6 +596,9 @@ fn transform_checks(ctx: RegionCtx) -> String ! AbiError {
 @command("near")
 pub fn near(ctx: RegionCtx, src: Source, line: Greedy) -> Text {
     _ = src
+    if line.text == "spawners" {
+        return Text.plain(match spawner_settings(ctx) { ok(s) => s, err(e) => "spawner failed {e.code}." })
+    }
     if line.text == "trials" or line.text == "advanced" {
         return Text.plain(match trial_timers(ctx, line.text == "advanced") { ok(s) => s, err(e) => "trial failed {e.code}." })
     }
@@ -1154,16 +1303,25 @@ fn scene(rig: mut Rig) -> List<String> {
 }
 
 fn trial_snapshots(rig: mut Rig) -> String {
+    // Keep the ordinary spawner inactive while the guest inspects it.
+    rig.console(#"setblock 7 -60 2 spawner{Delay:20s,MinSpawnDelay:80s,MaxSpawnDelay:120s,SpawnCount:2s,MaxNearbyEntities:4s,RequiredPlayerRange:0s,SpawnRange:3s,SpawnData:{entity:{id:"minecraft:husk"}},SpawnPotentials:[{data:{entity:{id:"minecraft:husk"}},weight:2},{data:{entity:{id:"minecraft:spider"}},weight:1}]}"#)
     // The outer cooldown and player range apply to both named and inline configurations.
     rig.console(#"setblock 8 -60 2 trial_spawner[trial_spawner_state=cooldown,ominous=true]{normal_config:"minecraft:trial_chamber/breeze/normal",ominous_config:{spawn_range:7},cooldown_ends_at:5000000000L,next_mob_spawns_at:5000000001L,target_cooldown_length:0,required_player_range:128}"#)
     rig.console(#"setblock 6 -60 2 vault[vault_state=unlocking,ominous=true]{config:{activation_range:4.25d,deactivation_range:6.0d},shared_data:{connected_particles_range:8.0d},server_data:{state_updating_resumes_at:5000000002L,rewarded_players:[[I;1,2,3,4]]}}"#)
     rig.tick_n(2)
     assert(answer(mut rig, "execute if data block 6 -60 2 server_data.rewarded_players[0]").contains("passed"), "no vault history to check")
     let before = answer(mut rig, "data get block 6 -60 2 server_data.rewarded_players")
+    let old_mob = answer(mut rig, "data get block 7 -60 2")
+    let old_trial = answer(mut rig, "data get block 8 -60 2")
+    let settings = asked(mut rig, "near spawners")
+    assert(settings.contains("spawner settings checked."), settings.copy())
+    assert(old_mob == answer(mut rig, "data get block 7 -60 2"), "spawner settings changed")
+    assert(old_trial == answer(mut rig, "data get block 8 -60 2"), "trial settings changed")
     let first = asked(mut rig, "near trials")
     assert(first.contains("trial timers checked."), first.copy())
     assert(before == answer(mut rig, "data get block 6 -60 2 server_data.rewarded_players"), "reading changed vault history")
 
+    rig.console("setblock 7 -60 2 air")
     // Start with expired deadlines and let the real tickers advance both machines.
     rig.console("setblock 8 -60 2 air")
     rig.console("setblock 6 -60 2 air")

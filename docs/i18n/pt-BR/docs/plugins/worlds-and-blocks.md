@@ -401,6 +401,28 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 No gerador, os valores padrão de `target_cooldown_length` e `required_player_range` são 36.000 ticks e 14 blocos (1–128). No cofre, `activation_range` e `deactivation_range` têm como padrão 4 e 4,5 blocos. Para `decode(state, bytes)`, use o `BlockData` correspondente e a tag salva completa do mesmo tick, de até 1 MiB. Tipos incompatíveis resultam em `bad_argument`. Tempos ou alcances inválidos resultam em `bad_layout`.
 
+### Configurações do gerador {#spawner-settings}
+
+Use `calcite.spawners` para editar uma cópia. `SpawnerSettings.read` lê um gerador de criaturas. `decode(bytes)` espera a etiqueta salva completa com o ID `minecraft:mob_spawner`. Um atraso de `-1` solicita um novo sorteio. Um alcance de jogador igual a `0` impede a ativação. Um valor negativo dispensa a verificação de distância.
+
+`TrialSettings.read` mantém `normal` e `ominous` separados. `TrialConfig.Named` preserva a chave do registro. `TrialConfig.Inline` contém as regras de geração e as recompensas com seus pesos. `targets(additional_players)` arredonda para baixo depois de contar os jogadores além do primeiro. O exemplo prepara uma alteração apenas para a configuração sombria definida diretamente.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+`patch()` valida todas as configurações e retorna apenas os campos alterados ou uma etiqueta composta vazia se nada mudou. Os campos extras nas listas ponderadas são preservados. Chame `block_entity_nbt_merge` no mesmo callback para enfileirar a alteração. São necessárias as permissões `world_write` e `console`. A mesclagem substitui listas inteiras e não permite excluir chaves. O servidor verifica o bloco e aplica suas próprias regras de gravação.
+
 ## Restaurar mudanças {#restoring-changes}
 
 A API 1.5 adiciona `world_restore(world, plan)`, que desfaz um grupo de mudanças relacionadas, como um baú quebrado, os itens que ele derrubou e o que os jogadores pegaram deles. Ela só muda essas coisas se os blocos, os itens e os slots ainda tiverem o que o plano espera. Caso contrário, informa um conflito e não muda nada.

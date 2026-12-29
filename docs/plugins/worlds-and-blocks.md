@@ -401,6 +401,28 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 The spawner's `target_cooldown_length` defaults to 36,000 ticks and `required_player_range` to 14 blocks (1–128). A vault's `activation_range` and `deactivation_range` default to 4 and 4.5 blocks. For `decode(state, bytes)` use a matching `BlockData` and full saved tag from the same tick, up to 1 MiB. A mismatched type gives `bad_argument`. Invalid timers or ranges give `bad_layout`.
 
+### Spawner settings
+
+Use `calcite.spawners` to edit a snapshot. `SpawnerSettings.read` reads a mob spawner. `decode(bytes)` expects its full saved tag, with ID `minecraft:mob_spawner`. A delay of `-1` requests a fresh draw. A player range of `0` disables activation. A negative range removes the distance check.
+
+`TrialSettings.read` keeps `normal` and `ominous` separate. `TrialConfig.Named` preserves the registry key. `TrialConfig.Inline` holds the spawn rules and weighted rewards. `targets(additional_players)` rounds down after counting players beyond the first. This example prepares a change only for inline ominous settings.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+`patch()` validates all settings and returns only changed fields, or an empty compound if nothing changed. It preserves extra fields in weighted lists. Use `block_entity_nbt_merge` in the same callback to queue a change. Both `world_write` and `console` are required. A merge replaces lists and cannot delete keys. The host checks the block and applies its own save rules.
+
 ## Restoring changes
 
 API 1.5 adds `world_restore(world, plan)`, which undoes a group of related changes, such as a broken chest, the items it spilled and what players picked up of them. It changes them only if the blocks, items and slots still hold what the plan expects. Otherwise it reports a conflict and changes nothing.
