@@ -339,7 +339,7 @@ Returns 0 on success.
 
 ## item_crafting_remainder
 
-Returns the item one ingredient normally leaves in the crafting grid. `not_found` for no remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during load or before the item registries are ready.
+Returns the item one ingredient normally leaves in the crafting grid. One of it is left, with its default components. `not_found` for no remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during load or before the item registries are ready.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

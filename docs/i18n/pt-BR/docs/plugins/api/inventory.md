@@ -339,7 +339,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## item_crafting_remainder
 
-Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade do ingrediente. `not_found` se não sobrar nenhum item ou se ele estiver indisponível. `bad_handle` se a entrada for inválida, o item tiver sido retirado ou a entrada pertencer a outro registro. `wrong_phase` durante o carregamento ou antes de os registros de itens estarem prontos.
+Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade do ingrediente. Fica um, com os componentes padrão. `not_found` se não sobrar nenhum item ou se ele estiver indisponível. `bad_handle` se a entrada for inválida, o item tiver sido retirado ou a entrada pertencer a outro registro. `wrong_phase` durante o carregamento ou antes de os registros de itens estarem prontos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

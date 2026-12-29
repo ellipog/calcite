@@ -339,7 +339,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## item_crafting_remainder
 
-Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind.
+Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

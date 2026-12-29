@@ -339,7 +339,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## item_crafting_remainder
 
-Devuelve el objeto que suele quedar en la cuadrícula de fabricación al gastar una unidad del ingrediente. `not_found` si no queda ningún objeto o si no está disponible. `bad_handle` si la entrada no es válida, se ha retirado el objeto o la entrada es de otro registro. `wrong_phase` durante la carga o antes de que estén listos los registros de objetos.
+Devuelve el objeto que suele quedar en la cuadrícula de fabricación al gastar una unidad del ingrediente. Queda uno, con sus componentes por defecto. `not_found` si no queda ningún objeto o si no está disponible. `bad_handle` si la entrada no es válida, se ha retirado el objeto o la entrada es de otro registro. `wrong_phase` durante la carga o antes de que estén listos los registros de objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

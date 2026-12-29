@@ -4785,9 +4785,10 @@ CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_h
  * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
-/* Returns the item one ingredient normally leaves in the crafting grid. `not_found` for no
- * remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different
- * registry. `wrong_phase` during load or before the item registries are ready. (ID 469)
+/* Returns the item one ingredient normally leaves in the crafting grid. One of it is left, with
+ * its default components. `not_found` for no remainder or an unavailable one. `bad_handle` for an
+ * invalid or retired item or a different registry. `wrong_phase` during load or before the item
+ * registries are ready. (ID 469)
  */
 CALCITE_V1_IMPORT("item_crafting_remainder") int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
 
