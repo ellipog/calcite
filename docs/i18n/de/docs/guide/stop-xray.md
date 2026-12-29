@@ -24,7 +24,7 @@ Die Spieler müssen für nichts davon etwas installieren, und wer ehrlich spielt
    hide-ores=true
    ```
 
-2. Gib `restart` in der Konsole ein. Im Log steht dann `Anti-xray: on`.
+2. Gib `restart` in der Konsole ein. Im Log steht dann `Anti-Xray: an, zusätzliche Blöcke: keine`.
 
 Erze, Truhen und Spawner, die auf allen sechs Seiten von festen Blöcken umgeben sind, sendet der Server jetzt als das Gestein um sie herum. Baut jemand einen Block daneben ab, sendet er den echten Block noch im selben Tick.
 

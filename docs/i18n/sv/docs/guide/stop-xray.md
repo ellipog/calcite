@@ -24,7 +24,7 @@ Ingen av dem kräver att spelarna installerar något, och de som spelar ärligt 
    hide-ores=true
    ```
 
-2. Skriv `restart` i konsolen. Då står det `Anti-xray: on` i loggen.
+2. Skriv `restart` i konsolen. Då står det `Anti-xray: på. Extra block: inga` i loggen.
 
 Malm, kistor och spawners med hela block på alla sex sidor skickas nu som stenen runt dem. När någon bryter ett block bredvid en av dem skickas det dolda blocket som det är i samma tick.
 
