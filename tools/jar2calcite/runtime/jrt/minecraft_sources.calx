@@ -1,0 +1,351 @@
+module jrt.minecraft_sources
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.brigadier.{EXECUTOR, FROM, SENDER, SILENT, WHERE, argument_builder, literal_builder, with}
+import jrt.bukkit.{dispatch_command}
+import jrt.classes.{CRAFT_PLAYER, MINECRAFT_ANCHOR, MINECRAFT_PERMISSION_LEVELS, TERMINAL_CONSOLE_COMMAND_SENDER}
+import jrt.command_sources.{entity_or_throw, player_or_throw, send_failure, send_success}
+import jrt.bukkit_text.{quoted}
+import jrt.enums_bukkit.{constant_at, constant_name}
+import jrt.game.{component, json_of}
+import jrt.lang.{atan2, to_degrees}
+import jrt.locations.{PITCH, YAW, new_location, spot}
+import jrt.minecraft_handles.{OF, craft_of, handle_of}
+import jrt.minecraft_living.{eye_y}
+import jrt.minecraft_registries.{key_in}
+import jrt.minecraft_server.{registries, the_server}
+import jrt.minecraft_text.{adventure_text, as_vanilla}
+import jrt.object.{shared_box}
+import jrt.player_client.{update_commands}
+import jrt.minecraft_argument_values.{nobody}
+import jrt.minecraft_commands.{enabled_features}
+import jrt.minecraft_places.{new_vec}
+import jrt.players.{location, name_component, name_text, send_component, uuid_of}
+import jrt.sets.{fixed_set}
+import jrt.vm.{Vm}
+import jrt.worlds.{all_worlds, environment_of, id_of}
+
+// The rest of Minecraft's `CommandSourceStack`, which is Paper's own object: who a command is for, changed copies of
+// it, and what it's told of. And what `Commands` has for a plugin that puts commands together with it.
+
+// Copies.
+
+//@ net/minecraft/commands/CommandSourceStack.withEntity(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn with_entity(vm: mut Vm, this: Ref, entity: Ref) -> Ref ! Thrown {
+    let who = try craft_of(mut vm, entity)
+    return try with(mut vm, this, EXECUTOR, who)
+}
+
+// The same place with another part of it.
+fn moved(vm: mut Vm, this: Ref, world: Ref, at: (f64, f64, f64), turn: (f32, f32)) -> Ref ! Thrown {
+    let made = new_location(mut vm, world, at, turn.0, turn.1)
+    return try with(mut vm, this, WHERE, made)
+}
+
+// Its world, where it is there, and its yaw and pitch.
+fn place(vm: Vm, this: Ref) -> (Ref, (f64, f64, f64), (f32, f32)) ! Thrown {
+    let at = try vm.get_r(this, WHERE)
+    let (x, y, z) = try spot(vm, at)
+    return (vm.peek_r(at, 0), (x, y, z), (vm.peek_f(at, YAW), vm.peek_f(at, PITCH)))
+}
+
+//@ net/minecraft/commands/CommandSourceStack.withPosition(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn with_position(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let (world, _, turn) = try place(vm, this)
+    let at = (try vm.get_d(to, 0), vm.peek_d(to, 1), vm.peek_d(to, 2))
+    return try moved(mut vm, this, world, at, turn)
+}
+
+/// The pitch and then the yaw, as Minecraft has them in one.
+//@ net/minecraft/commands/CommandSourceStack.withRotation(Lnet/minecraft/world/phys/Vec2;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn with_rotation(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let (world, at, _) = try place(vm, this)
+    let turn = (try vm.get_f(to, 1), vm.peek_f(to, 0))
+    return try moved(mut vm, this, world, at, turn)
+}
+
+/// In another world, where eight steps in the Nether are one.
+//@ net/minecraft/commands/CommandSourceStack.withLevel(Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn with_level(vm: mut Vm, this: Ref, level: Ref) -> Ref ! Thrown {
+    let (had, (x, y, z), turn) = try place(vm, this)
+    let world = try vm.get_r(level, OF)
+    if world == had {
+        return this
+    }
+    let share = (try scale_of(mut vm, had)) / (try scale_of(mut vm, world))
+    return try moved(mut vm, this, world, (x * share, y, z * share), turn)
+}
+
+fn scale_of(vm: mut Vm, world: Ref) -> f64 ! Thrown {
+    let id = try id_of(vm, world)
+    return if environment_of(mut vm, id) == "NETHER" { 8.0 } else { 1.0 }
+}
+
+//@ net/minecraft/commands/CommandSourceStack.withAnchor(Lnet/minecraft/commands/arguments/EntityAnchorArgument$Anchor;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn with_anchor(vm: mut Vm, this: Ref, anchor: Ref) -> Ref ! Thrown {
+    return try with(mut vm, this, FROM, anchor)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.withSuppressedOutput()Lnet/minecraft/commands/CommandSourceStack;
+pub fn without_output(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let sender = try vm.get_r(this, SENDER)
+    let made = try with(mut vm, this, SENDER, sender)
+    vm.put_i(made, SILENT, 1)
+    return made
+}
+
+//@ net/minecraft/commands/CommandSourceStack.isSilent()Z
+pub fn is_silent(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, SILENT)) != 0
+}
+
+/// What somebody may do is asked of them here, so a source with other permissions is the same one.
+//@ net/minecraft/commands/CommandSourceStack.withPermission(Lnet/minecraft/server/permissions/PermissionSet;)Lnet/minecraft/commands/CommandSourceStack;
+//@ net/minecraft/commands/CommandSourceStack.withMaximumPermission(Lnet/minecraft/server/permissions/PermissionSet;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn with_permission(vm: mut Vm, this: Ref, _permissions: Ref) -> Ref ! Thrown {
+    let sender = try vm.get_r(this, SENDER)
+    return try with(mut vm, this, SENDER, sender)
+}
+
+//@ net/minecraft/server/permissions/LevelBasedPermissionSet.ALL:Lnet/minecraft/server/permissions/LevelBasedPermissionSet; = 0
+//@ net/minecraft/server/permissions/LevelBasedPermissionSet.MODERATOR:Lnet/minecraft/server/permissions/LevelBasedPermissionSet; = 1
+//@ net/minecraft/server/permissions/LevelBasedPermissionSet.GAMEMASTER:Lnet/minecraft/server/permissions/LevelBasedPermissionSet; = 2
+//@ net/minecraft/server/permissions/LevelBasedPermissionSet.ADMIN:Lnet/minecraft/server/permissions/LevelBasedPermissionSet; = 3
+//@ net/minecraft/server/permissions/LevelBasedPermissionSet.OWNER:Lnet/minecraft/server/permissions/LevelBasedPermissionSet; = 4
+pub fn permission_level(vm: mut Vm, which: str) -> Ref {
+    let at = usize.parse(which)!
+    return shared_box(mut vm, MINECRAFT_PERMISSION_LEVELS, at, 5, i64.wrap(at))
+}
+
+// Where it goes by.
+
+//@ net/minecraft/commands/arguments/EntityAnchorArgument$Anchor.apply(Lnet/minecraft/commands/CommandSourceStack;)Lnet/minecraft/world/phys/Vec3;
+pub fn anchor_of_source(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try from_where(mut vm, this, source)
+    return new_vec(mut vm, x, y, z)
+}
+
+//@ net/minecraft/commands/arguments/EntityAnchorArgument$Anchor.apply(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/Vec3;
+pub fn anchor_of_entity(vm: mut Vm, this: Ref, entity: Ref) -> Ref ! Thrown {
+    let who = try craft_of(mut vm, entity)
+    let at = try location(mut vm, who)
+    let (x, y, z) = try spot(vm, at)
+    let high = if try is_eyes(vm, this) { try eye_y(mut vm, entity) } else { y }
+    return new_vec(mut vm, x, high, z)
+}
+
+fn is_eyes(vm: Vm, anchor: Ref) -> bool ! Thrown {
+    return anchor != NULL and (try constant_name(vm, anchor)) == "EYES"
+}
+
+fn from_where(vm: mut Vm, anchor: Ref, source: Ref) -> (f64, f64, f64) ! Thrown {
+    let (_, (x, y, z), _) = try place(vm, source)
+    let who = vm.peek_r(source, EXECUTOR)
+    if who == NULL or not try is_eyes(vm, anchor) {
+        return (x, y, z)
+    }
+    let at = try location(mut vm, who)
+    let (_, feet, _) = try spot(vm, at)
+    let handle = try handle_of(mut vm, who)
+    return (x, y + (try eye_y(mut vm, handle)) - feet, z)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getAnchor()Lnet/minecraft/commands/arguments/EntityAnchorArgument$Anchor;
+pub fn get_anchor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, FROM)
+    return if had == NULL { constant_at(mut vm, MINECRAFT_ANCHOR, 0) } else { had }
+}
+
+//@ net/minecraft/commands/CommandSourceStack.facing(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn facing(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let anchor = try vm.get_r(this, FROM)
+    let from = try from_where(mut vm, anchor, this)
+    let (dx, dy, dz) = ((try vm.get_d(to, 0)) - from.0, vm.peek_d(to, 1) - from.1, vm.peek_d(to, 2) - from.2)
+    let flat = (dx * dx + dz * dz).sqrt()
+    let pitch = f32.nearest(-to_degrees(atan2(dy, flat)))
+    let yaw = f32.nearest(to_degrees(atan2(dz, dx))) - 90.0
+    let (world, at, _) = try place(vm, this)
+    return try moved(mut vm, this, world, at, (turned(yaw), turned(pitch)))
+}
+
+fn turned(degrees: f32) -> f32 {
+    var out = degrees % 360.0
+    if out >= 180.0 { out -= 360.0 }
+    if out < -180.0 { out += 360.0 }
+    return out
+}
+
+//@ net/minecraft/commands/CommandSourceStack.facing(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/commands/arguments/EntityAnchorArgument$Anchor;)Lnet/minecraft/commands/CommandSourceStack;
+pub fn facing_entity(vm: mut Vm, this: Ref, entity: Ref, anchor: Ref) -> Ref ! Thrown {
+    let to = try anchor_of_entity(mut vm, anchor, entity)
+    return try facing(mut vm, this, to)
+}
+
+// Who it is.
+
+//@ net/minecraft/commands/CommandSourceStack.getTextName()Ljava/lang/String;
+pub fn source_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try name_in_words(mut vm, this)
+    return vm.new_text(text)
+}
+
+fn name_in_words(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let executor = try vm.get_r(this, EXECUTOR)
+    let sender = vm.peek_r(this, SENDER)
+    if executor == NULL and vm.is_a(sender, TERMINAL_CONSOLE_COMMAND_SENDER) {
+        return String("Server")
+    }
+    return try name_text(mut vm, if executor == NULL { sender } else { executor })
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getDisplayName()Lnet/minecraft/network/chat/Component;
+pub fn source_display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let executor = try vm.get_r(this, EXECUTOR)
+    if executor != NULL {
+        let shown = try name_component(mut vm, executor)
+        return as_vanilla(mut vm, shown)
+    }
+    let name = try name_in_words(mut vm, this)
+    let shown = component(mut vm, some("\{\"text\":{quoted(name)}\}"))
+    return as_vanilla(mut vm, shown)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getEntityOrException()Lnet/minecraft/world/entity/Entity;
+pub fn entity_there(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try entity_or_throw(mut vm, this)
+    return try handle_of(mut vm, who)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getPlayerOrException()Lnet/minecraft/server/level/ServerPlayer;
+pub fn player_there(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try player_or_throw(mut vm, this)
+    return try handle_of(mut vm, who)
+}
+
+/// Null for anybody else.
+//@ net/minecraft/commands/CommandSourceStack.getPlayer()Lnet/minecraft/server/level/ServerPlayer;
+pub fn player_or_null(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try vm.get_r(this, EXECUTOR)
+    return if vm.is_a(who, CRAFT_PLAYER) { try handle_of(mut vm, who) } else { NULL }
+}
+
+//@ net/minecraft/commands/CommandSourceStack.isPlayer()Z
+pub fn is_player(vm: Vm, this: Ref) -> bool ! Thrown {
+    return vm.is_a(try vm.get_r(this, EXECUTOR), CRAFT_PLAYER)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.ERROR_NOT_PLAYER:Lcom/mojang/brigadier/exceptions/SimpleCommandExceptionType; = permissions.requires.player
+//@ net/minecraft/commands/CommandSourceStack.ERROR_NOT_ENTITY:Lcom/mojang/brigadier/exceptions/SimpleCommandExceptionType; = permissions.requires.entity
+pub fn who_is_wrong(vm: mut Vm, key: str) -> Ref ! Thrown {
+    return try nobody(mut vm, key)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.getServer()Lnet/minecraft/server/MinecraftServer;
+pub fn its_server(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return the_server(mut vm)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.enabledFeatures()Lnet/minecraft/world/flag/FeatureFlagSet;
+pub fn its_features(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return enabled_features(mut vm, this)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.holderLookups()Lnet/minecraft/core/HolderLookup$Provider;
+//@ net/minecraft/commands/CommandSourceStack.holderGetters()Lnet/minecraft/core/HolderGetter$Provider;
+pub fn its_registries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return registries(mut vm, this)
+}
+
+//@ net/minecraft/commands/CommandSourceStack.levels()Ljava/util/Set;
+pub fn level_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all: List<Ref> = []
+    for world in all_worlds(mut vm) {
+        let id = try id_of(vm, world)
+        all.push(key_in(mut vm, "minecraft:dimension", id))
+    }
+    return try fixed_set(mut vm, all, true)
+}
+
+// What it's told.
+
+//@ net/minecraft/commands/CommandSourceStack.sendSystemMessage(Lnet/minecraft/network/chat/Component;)V
+pub fn send_message(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    let text = try adventure_text(vm, message)
+    if vm.peek_i(this, SILENT) == 0 {
+        let sender = vm.peek_r(this, SENDER)
+        try send_component(mut vm, sender, text)
+    }
+}
+
+/// The text is only made where somebody gets it.
+//@ net/minecraft/commands/CommandSourceStack.sendSuccess(Ljava/util/function/Supplier;Z)V
+pub fn tell_success(vm: mut Vm, this: Ref, message: Ref, to_admins: bool) ! Thrown {
+    if (try vm.get_i(this, SILENT)) != 0 {
+        return
+    }
+    let made = try (vm.hooks.supply)(mut vm, message)
+    let text = try adventure_text(vm, made)
+    try send_success(mut vm, this, text, to_admins)
+}
+
+/// In red.
+//@ net/minecraft/commands/CommandSourceStack.sendFailure(Lnet/minecraft/network/chat/Component;)V
+pub fn tell_failure(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    let text = try adventure_text(vm, message)
+    if vm.peek_i(this, SILENT) != 0 {
+        return
+    }
+    let json = (try json_of(vm, text)) ?? String("\"\"")
+    let red = component(mut vm, some("\{\"text\":\"\",\"color\":\"red\",\"extra\":[{json}]\}"))
+    try send_failure(mut vm, this, red)
+}
+
+// `Commands`.
+
+//@ net/minecraft/commands/Commands.literal(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;
+pub fn literal(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    return try literal_builder(mut vm, name)
+}
+
+//@ net/minecraft/commands/Commands.argument(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;
+pub fn argument(vm: mut Vm, name: Ref, of_type: Ref) -> Ref ! Thrown {
+    return try argument_builder(mut vm, name, of_type)
+}
+
+//@ net/minecraft/commands/Commands.trimOptionalPrefix(Ljava/lang/String;)Ljava/lang/String;
+pub fn without_slash(vm: mut Vm, line: Ref) -> Ref ! Thrown {
+    let text = try vm.text(line)
+    return vm.new_text(text.trim_prefix("/"))
+}
+
+/// Runs a line for whoever the source is of. The console goes by the source's entity and place, as `/execute` has it.
+//@ net/minecraft/commands/Commands.performPrefixedCommand(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V
+pub fn perform(vm: mut Vm, this: Ref, source: Ref, line: Ref) ! Thrown {
+    try vm.not_null(this)
+    let text = (try vm.text(line)).trim_prefix("/").copy()
+    try run_as(mut vm, source, text)
+}
+
+pub fn run_as(vm: mut Vm, source: Ref, line: String) ! Thrown {
+    let sender = try vm.get_r(source, SENDER)
+    var whole = line.copy()
+    if vm.is_a(sender, TERMINAL_CONSOLE_COMMAND_SENDER) {
+        let (world, (x, y, z), (yaw, pitch)) = try place(vm, source)
+        let who = vm.peek_r(source, EXECUTOR)
+        let id = if who == NULL { String() } else { " as {try uuid_of(vm, who)}" }
+        whole = "execute{id} in {try id_of(vm, world)} positioned {x} {y} {z} rotated {yaw} {pitch} run {line}"
+    }
+    let text = vm.new_text(whole)
+    _ = try dispatch_command(mut vm, sender, text)
+}
+
+//@ net/minecraft/commands/Commands.sendCommands(Lnet/minecraft/server/level/ServerPlayer;)V
+pub fn send_commands(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    try vm.not_null(this)
+    let who = try craft_of(mut vm, player)
+    try update_commands(mut vm, who)
+}
