@@ -61,6 +61,7 @@ Registrera typen vid laddningen, med behörigheten `registries`. Både native- o
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` till `spend`. Anropa bara `inventory_set` om den returnerar `some`. `build` kontrollerar hela stacken utan att röra inventariet. Skriv aldrig tillbaka en ögonblicksbild från ett tidigare återanrop.
 
 `change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
+
+`parry` sätter den vanliga maximala räckvidden till fyra block och halverar skadan från träffar som uppfyller villkoren när spelaren blockerar. Ett föremål utan `attack_range` använder spelarens `entity_interaction_range`. Efter `parry` använder det komponentens värden, med en marginal på 0.3 runt entiteten och en räckvidd på 5 i kreativt läge. `read` tar med ärvda värden och returnerar `none` om komponenten saknas. `set` ersätter bara den komponenten. Alla matchande regler i `damage_reductions` tillämpas i ordning. En tom lista blockerar ingen skada. Använd ett `RegistrySet` med `REGISTRY_DAMAGE_TYPE` för `types` eller `bypassed_by`, `BlockingWear` för slitage på föremålet och `SoundEvent` för ljud.
 
 `put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
 
@@ -145,7 +159,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 till 72000) visar vanillas nedkylning på föremålet, och fungerar bara med `"player_use_item"`. Ett slag går inte att avbryta, så attacken sker även om förmågan tar det.
+- `cooldown_ticks` (0 till 72000) visar vanillas nedkylning på föremålet, och fungerar bara med `"player_use_item"`. Att ta hand om en sving behåller animationen. Använd `Event.cancel` för att dölja den för andra spelare. Attacken hanteras separat.
 - För att förbruka en laddning när nedkylningen börjar anger du `after_use: some(try item.build(ctx))` i `Ability`-regeln du skickar till `claim` vid `player_use_item`. Det föreslår en ändring. Låt platsen vara tills händelsen är klar. Använd `after_use: some([])` för att tömma handen. Utelämna argumentet för att behålla föremålet.
 - Ett klick på ett block kan också skicka en användning. `AbilityGate`, som sparas per spelare, låter en förmåga köras högst en gång per tick.
 - Matcha på föremålets id eller en privat komponent, aldrig på dess namn eller beskrivning, som en spelare kan kopiera.
@@ -158,6 +172,26 @@ Andra moduler hjälper till med resten:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` ger indexet för den första regeln som matchar en händelse, efter föremål, hand, block, värld, behörighet och så vidare. Den kör ingenting. |
 | `calcite.item_instances` | Föremål som det bara finns ett av. Varje föremål får ett serienummer och en revision i privata komponenter och en sparad post, och en kopia med en gammal revision nekas. Anropa den bara från den globala instansen. Modulens filhuvud förklarar hur du levererar ett föremål säkert. |
 | `calcite.item_models` | För ett byggverktyg: skapar föremålsdefinitionerna, modellerna, texturerna och utrustningsfilerna i ett resurspaket (`ModelPack`), som läggs i pluginens mapp innan den paketeras. |
+
+### Kontrollera bilderna före paketering {#check-image-files-before-packing}
+
+`TextureAsset.new` kopplar ett ID till en PNG-fil. `identifier()` ger ID:t, `texture_path()` ger resursnyckeln och `file()` ger sökvägen från tilläggets rot. `TextureAsset.from_file` härleder ID:t för en vanlig sökväg. En andra nyckel anger var klienten redan letar efter bilden. Den ändrar inte sökvägen i klienten.
+
+En uttrycklig sökväg måste ange en PNG-fil under `textures/`, till exempel `smith:textures/entity/ash.png`. Ange `none` för animering av djurs utseenden och utrustning som bärs. Animeringsdata gäller bilder i en texturatlas, till exempel block- och föremålstexturer.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` listar varje bild en gång, med vuxna djur först. `EquipmentLayers.textures()` följer ritordningen. Två kroppsdelar kan använda samma ID med olika filer. `missing_textures` listar varje fil som saknas i den här namnrymden en gång. Sätt `include_external` till `true` för att ta med andra namnrymder. Kontrollen omfattar bara filer som lagts till i det här bygget.
 
 ### Utrustningsset och egenskaper {#equipment-sets-and-stats}
 
@@ -219,6 +253,7 @@ Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`.
 | --- | --- | --- |
 | `item_make(item, count, components)` | Bygger en stack med `count` av `item`, ett föremåls registerpost, med `components`: ett compound med patchar för datakomponenter, som en stacks `components` håller dem, där `!` före ett id tar bort den komponenten, eller tomma bytes för inga. Returnerar stacken som NBT, som `inventory_set` tar den. Stacken kontrolleras som vanilla kontrollerar en som skapats från ett kommandos föremålsargument: varje komponent mot sin codec, och antalet från 1 till föremålets stackstorlek. | `bad_handle` för en post som inte är ett föremål. `bad_argument` för luft, ett antal utanför 1 till stackstorleken, en komponenttyp som inte finns, ett värde som dess codec inte tar, en pluginkomponent som skickas men aldrig sparas, en `custom_data` som sätter `"calcite:item"`, en stack som blir mer än 2 MiB NBT, eller `components` som inte är ett compound. `bad_layout` om `components` inte är NBT. `wrong_phase` innan världen har sina register, som i `on_load`. |
 | `item_component(stack, component)` | En datakomponent för en stack som NBT, givet komponenttypens registerpost: stackens eget värde, eller annars föremålets standard. Tomma bytes där ingen av dem har den, eller för en tom stack. | `bad_handle` för en post som inte är en komponenttyp. `bad_argument` för en stack som inte går att läsa som en. `bad_layout` om `stack` inte är NBT. `wrong_phase` innan världen har sina register. |
+| `item_potion(stack)` | Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Tom byteföljd om komponenten saknas eller stapeln är tom. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhet av ingrediensen förbrukas. Ett blir kvar, med sina standardkomponenter. | `not_found` om inget blir kvar eller om föremålet som blir kvar inte är tillgängligt. `bad_handle` om posten är ogiltig, föremålet har tagits ur bruk eller posten hör till ett annat register. `wrong_phase` under inläsningen eller innan föremålsregistren är klara. |
 
 En vattenhink lämnar en tom hink. För egna föremål kan du sätta `ItemType.crafting_remainder` till exempelvis `some(String("minecraft:bowl"))` före registreringen. Receptet kan ha egna regler för vad som blir kvar, som när en bok kopieras. Komponenten `minecraft:use_remainder` gäller när ett föremål används.
@@ -230,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Håll grundeffekterna åtskilda när du redigerar en brygd eller en pil med effekt. Att lägga dem i listan över egna effekter skulle ge dubbel dos. `effects()` visar båda grupperna i ordning innan varaktigheten justeras.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Virtuella behållare {#virtual-containers}

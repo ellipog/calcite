@@ -296,6 +296,7 @@ Po uchwycie świata podaj trzy współrzędne typu `i32`. Większość wywołań
 | `live_signal`, `live_signal_set` | Odczyt sygnału redstone i ustawianie sygnałów emitowanych przez blok wtyczki. |
 | `live_tick_schedule`, `live_fluid_tick` | Planowanie ticka bloku lub płynu we wskazanym miejscu. Tick bloku można zaplanować najwyżej 72 000 ticków naprzód. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Dostęp do zapisanych danych bytu blokowego i danych przekazywanych klientom. |
+| `live_sign_editor`, `live_sign_editor_set` | Odczytaj, ustaw lub usuń rezerwację edycji wczytanej tabliczki. Rezerwacja nie otwiera okna i istnieje tylko w pamięci. Serwer nadal sprawdza przesłany tekst. Edytor otwiera się, gdy gracz kliknie tabliczkę lub gdy wtyczka wyśle pakiet przez `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Sprawdzanie stopnia załadowania chunka i tego, którzy gracze go widzą. |
 | `live_chunk_pause` | Zatrzymuje chunk albo pozwala mu działać dalej. |
 | `live_drops`, `live_tree` | Sprawdzanie, co wypadłoby z bloku i jakie drzewo wyrosłoby z sadzonki. |
@@ -384,6 +385,25 @@ Podczas wywołania live inne wtyczki otrzymują tylko zdarzenia `"entity_damage"
 
 Wywołania dotyczące kliknięcia trafiają do wtyczki, zanim serwer podejmie jakąkolwiek akcję. Odpowiedź 1 oznacza, że wtyczka obsłużyła kliknięcie. Serwer nie użyje wtedy bloku, nie umieści przedmiotu ani nie zapyta instancji live innych wtyczek. Odpowiadaj tak tylko wtedy, gdy twoja wtyczka rzeczywiście obsługuje dane kliknięcie.
 
+### Statystyki gracza {#player-statistics}
+
+`StatisticKind.Mined` zlicza bloki. `Crafted`, `Used`, `Broken`, `PickedUp` i `Dropped` zliczają przedmioty. `Killed` i `KilledBy` zliczają typy bytów. `from_entry` sprawdza rejestr także wtedy, gdy blok i przedmiot mają tę samą nazwę.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` przyjmuje krótki identyfikator lub identyfikator z przestrzenią nazw. Wbudowane liczniki wybiera się wyłącznie po nazwie, jak w `StatisticKind.Custom.named("jump")`. Serwer sprawdza nazwę przy każdym odczycie lub zwiększeniu licznika. Nieznana nazwa daje `not_found`. Znana statystyka zaczyna się od zera.
+
+`award` domyślnie dodaje jeden. Zero lub liczba ujemna daje `bad_argument`. Serwer ogranicza wartość licznika do `2147483647` i jak zwykle aktualizuje powiązane cele na tablicy wyników.
+
 ## Pojemniki i stosy przedmiotów {#containers-and-stacks}
 
 Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działania serwera, zapisanego jako `u32`, oraz liczby przedmiotów zapisanej jako `i32`. Obie liczby są w porządku little-endian. Dalej następują komponenty przedmiotu w postaci bezimiennego tagu NBT, o ile przedmiot je ma. Pusty ciąg bajtów oznacza pusty stos. Identyfikator przedmiotu to 32 najmniej znaczące bity uchwytu zwracanego przez `id_resolve(REGISTRY_ITEM, ...)`.
@@ -394,7 +414,8 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
 | `live_storage_read`, `live_storage_move` | Dostęp przez podaną stronę do magazynu zasobów innej wtyczki, odczytywanego tak jak `Storage<T>` w Transfer API Fabrica: widoki przedmiotów, płynów lub energii, wkładanie i wyjmowanie do podanej ilości albo samo sprawdzenie, ile zostałoby przeniesione. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
-| `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
+| `live_item`, `live_item_info`, `live_burn_time` | Domyślne komponenty przedmiotu, blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach, oraz czas jego spalania. |
+| `live_fluid_info` | Jaki jest płyn w danym świecie, jako `calcite.fluids.FluidInfo`: klucz tłumaczenia, blok, wiadro, przepływ i fizyka. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
 | `live_craft_preview` | Przekaż stosy live wierszami do `calcite.crafting.preview(ctx, world, width, height, grid)`. Otrzymasz `recipe`, `result`, siatkę `matrix` po jednym wytworzeniu oraz `overflow` na przedmioty, które się nie zmieściły, każdy ze swoim `slot`. Wywołanie nie przenosi przedmiotów i nie wywołuje zdarzeń gracza. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym: wytwarzacz wyrzuca wszystko, co zwraca receptura, i nigdy nie używa receptury oznaczonej `player_only`. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
@@ -417,12 +438,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować.
+Symulacja nie sprawdza ochrony innych wtyczek, więc zanim coś wyjmiesz, zapytaj o `guarded`. Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować. Dla energii robi to `calcite.energy`: `move(ctx, from, to, most)` zwraca `amount`, który dotarł, oraz `unconfirmed`, czyli ilość, której żaden koniec nie potwierdza. Oddaje energię do źródła tylko wtedy, gdy cel na pewno jej nie zapisał.
 
 ## Menu {#menus}
 
@@ -470,7 +492,26 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
 
+Od wersji API 1.97 za pomocą `live_particles` można wysłać wibrację do poruszającej się istoty. W `destination` podaj `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` z jej UUID, a w `arrival_in_ticks` dodatnią liczbę całkowitą. Domyślnie trafia ona do stóp celu. W `destination` można podać `y_offset`, czyli wysokość od stóp, na przykład 1.62 dla oczu stojącego gracza. Cel musi być w tym świecie. Nawet z `far` lub `only` cząstkę widzą tylko gracze śledzący cel oraz sam gracz docelowy.
+
 Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
+
+### Efekty bloków {#block-effects}
+
+`BlockCue` korzysta z `live_level_event`, aby pokazać efekt bez zmieniania świata. Wartość `BlockData` może różnić się od stanu bloku w pozycji `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Cząsteczki niszczonego bloku zobaczą wszyscy gracze w tym samym świecie oddaleni o mniej niż 64 bloki, z wyjątkiem `player`. Pomiń `silent`, aby odtworzyć również dźwięk. Pomiń `some(player)`, aby uwzględnić wszystkich w pobliżu. W ten sam sposób wyślesz `BlockCue.brush_complete(state)` i `BlockCue.bone_meal()`. Oba efekty mają też dźwięk. Cząsteczki mączki kostnej zależą od bloku, który klient ma w `pos`: musi to być woda albo blok, na który działa mączka kostna. Pakiet obsługuje wartości `pos.y` od -2048 do 2047.
 
 ### Znaczniki na mapach {#marks-on-maps}
 

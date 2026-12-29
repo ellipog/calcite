@@ -55,11 +55,11 @@ import server.log.{Entry}
 import world.arrow.{BlockStruck, OwnerView, Target, block_reacts_to, kept_can_break}
 import world.body.{Body, BodyFacts, EntitySound, HOSTILE_SOURCE, PROJECTILE_PORTAL_DELAY, bool_or, int_or}
 import world.uuids.{uuid_of, uuid_tag}
-import world.clip.{BlockHit, clip_including_border}
-import world.collision.{Aabb, CollisionBlocks}
+import world.clip.{BlockHit, border_hit, clip_including_border, nearest_direction}
+import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead}
 import world.damage.{ShotAim}
 import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, skull_data, thrown_data}
-import world.inside.{Acted, Gateways, Movement, Rain}
+import world.inside.{Acted, Gateways, Movement, Rain, inside_check_cached, risen}
 import world.event_source.{EventSource, Landing}
 import world.loot.{LootEntity, nonliving_snapshot}
 import world.movement.{MovementStates}
@@ -194,6 +194,17 @@ pub struct Fireball {
     pub tz: f64 = 0.0
     // What it keeps to save as it was read, `can_break`.
     kept: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
+    // Reusable buffer for lowered wind-charge moves, avoiding per-tick allocation.
+    lowered_moves: List<Movement> = List<Movement>()
+    // Cached target rotation angles keyed by exact velocity bit pattern.
+    rot_valid: bool = false
+    rot_vx_bits: u64 = 0u64
+    rot_vy_bits: u64 = 0u64
+    rot_vz_bits: u64 = 0u64
+    rot_x_to: f32 = 0.0f32
+    rot_y_to: f32 = 0.0f32
+    // Cached single-chunk air box for ray clips.
+    air_env: EnvBox = EnvBox()
 }
 
 impl Fireball {
@@ -325,30 +336,39 @@ impl Fireball {
         var selection: i32? = none
         let (cdx, cdy, cdz) = (f64(px) + 0.5 - self.body.x, f64(py) + 0.5 - self.body.y, f64(pz) + 0.5 - self.body.z)
         if not (cdx * cdx + cdy * cdy + cdz * cdz < 4.0) {
-            var options = List<i32>()
+            var opt0 = 0
+            var opt1 = 0
+            var opt2 = 0
+            var opt_n = 0
             if avoid != 0 {
                 if bx < px and air_at(f, blocks, bx + 1, by, bz) {
-                    options.push(5)
+                    opt0 = 5
+                    opt_n = 1
                 } else if bx > px and air_at(f, blocks, bx - 1, by, bz) {
-                    options.push(4)
+                    opt0 = 4
+                    opt_n = 1
                 }
             }
             if avoid != 1 {
                 if by < py and air_at(f, blocks, bx, by + 1, bz) {
-                    options.push(1)
+                    if opt_n == 0 { opt0 = 1 } else { opt1 = 1 }
+                    opt_n += 1
                 } else if by > py and air_at(f, blocks, bx, by - 1, bz) {
-                    options.push(0)
+                    if opt_n == 0 { opt0 = 0 } else { opt1 = 0 }
+                    opt_n += 1
                 }
             }
             if avoid != 2 {
                 if bz < pz and air_at(f, blocks, bx, by, bz + 1) {
-                    options.push(3)
+                    if opt_n == 0 { opt0 = 3 } else if opt_n == 1 { opt1 = 3 } else { opt2 = 3 }
+                    opt_n += 1
                 } else if bz > pz and air_at(f, blocks, bx, by, bz - 1) {
-                    options.push(2)
+                    if opt_n == 0 { opt0 = 2 } else if opt_n == 1 { opt1 = 2 } else { opt2 = 2 }
+                    opt_n += 1
                 }
             }
             var sel = self.body.random.next_int_below(6)
-            if options.is_empty() {
+            if opt_n == 0 {
                 var attempts = 5
                 while attempts > 0 {
                     let (sx, sy, sz) = step_of(sel)
@@ -359,7 +379,8 @@ impl Fireball {
                     attempts -= 1
                 }
             } else {
-                sel = options[usize.wrap(self.body.random.next_int_below(i32.wrap(options.len())))]
+                let pick = self.body.random.next_int_below(opt_n)
+                sel = if pick == 0 { opt0 } else if pick == 1 { opt1 } else { opt2 }
             }
             let (sx, sy, sz) = step_of(sel)
             tx = self.body.x + f64(sx)
@@ -409,11 +430,74 @@ impl Fireball {
         }
         let from = (self.body.x, self.body.y, self.body.z)
         let to = (self.body.x + self.body.vx, self.body.y + self.body.vy, self.body.z + self.body.vz)
-        self.way = clip_including_border(f, m, blocks, self.body.mover(), from, to, border)
+        self.way = self.clip_ray_cached(f, m, blocks, from, to, border)
+    }
+
+    fn clip_ray_cached<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), border: (f64, f64, f64, f64)) -> BlockHit {
+        if from == to {
+            let (bx, by, bz) = to
+            let face = nearest_direction(0.0, 0.0, 0.0)
+            return BlockHit { x: bx, y: by, z: bz, face: face, bx: i32.saturate(bx.floor()), by: i32.saturate(by.floor()), bz: i32.saturate(bz.floor()), missed: true }
+        }
+        let (ax, ay, az) = from
+        let (bx, by, bz) = to
+        let to_x = bx + (-1.0e-7) * (ax - bx)
+        let to_y = by + (-1.0e-7) * (ay - by)
+        let to_z = bz + (-1.0e-7) * (az - bz)
+        let from_x = ax + (-1.0e-7) * (bx - ax)
+        let from_y = ay + (-1.0e-7) * (by - ay)
+        let from_z = az + (-1.0e-7) * (bz - az)
+        let dx = to_x - from_x
+        let dy = to_y - from_y
+        let dz = to_z - from_z
+        if not (from_x.is_finite() and from_y.is_finite() and from_z.is_finite() and dx.is_finite() and dy.is_finite() and dz.is_finite()) {
+            let face = nearest_direction(ax - bx, ay - by, az - bz)
+            let miss = BlockHit { x: bx, y: by, z: bz, face: face, bx: i32.saturate(bx.floor()), by: i32.saturate(by.floor()), bz: i32.saturate(bz.floor()), missed: true }
+            return border_hit(miss, from, border)
+        }
+        let fx = i32.saturate(from_x.floor())
+        let fy = i32.saturate(from_y.floor())
+        let fz = i32.saturate(from_z.floor())
+        let tx = i32.saturate(to_x.floor())
+        let ty = i32.saturate(to_y.floor())
+        let tz = i32.saturate(to_z.floor())
+        let lx = if dx < 0.0 { tx - 1 } else { fx }
+        let hx = if dx > 0.0 { tx + 1 } else { fx }
+        let ly = if dy < 0.0 { ty - 1 } else { fy }
+        let hy = if dy > 0.0 { ty + 1 } else { fy }
+        let lz = if dz < 0.0 { tz - 1 } else { fz }
+        let hz = if dz > 0.0 { tz + 1 } else { fz }
+        if self.air_env.stamp.edits != 0u64 and lx >= self.air_env.x0 and hx <= self.air_env.x1 and ly >= self.air_env.y0 and hy <= self.air_env.y1 and lz >= self.air_env.z0 and hz <= self.air_env.z1 {
+            let rev = blocks.env_hit(self.air_env.x0, ly, self.air_env.z0, self.air_env.x1, hy, self.air_env.z1, self.air_env.stamp, EnvRead.Blocks)
+            if rev != 0u64 {
+                self.air_env.stamp.edits = rev
+                let face = nearest_direction(ax - bx, ay - by, az - bz)
+                let miss = BlockHit { x: bx, y: by, z: bz, face: face, bx: i32.saturate(bx.floor()), by: i32.saturate(by.floor()), bz: i32.saturate(bz.floor()), missed: true }
+                return border_hit(miss, from, border)
+            }
+        }
+        if blocks.read_air(lx, ly, lz, hx, hy, hz) {
+            if (lx >> 4) == (hx >> 4) and (lz >> 4) == (hz >> 4) {
+                let stamp = blocks.env_save(lx, lz, hx, hz)
+                if stamp.edits != 0u64 {
+                    self.air_env = EnvBox { stamp: stamp, x0: lx, y0: ly, z0: lz, x1: hx, y1: hy, z1: hz }
+                }
+            }
+            let face = nearest_direction(ax - bx, ay - by, az - bz)
+            let miss = BlockHit { x: bx, y: by, z: bz, face: face, bx: i32.saturate(bx.floor()), by: i32.saturate(by.floor()), bz: i32.saturate(bz.floor()), missed: true }
+            return border_hit(miss, from, border)
+        }
+        return clip_including_border(f, m, blocks, self.body.mover(), from, to, border)
     }
 
     fn step_on<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, heard: usize) {
+        if self.body.removed or not self.body.on_ground {
+            return
+        }
         let bullet = self.kind == SHULKER_BULLET
+        if not bullet and self.body.no_physics {
+            return
+        }
         let was_no_physics = self.body.no_physics
         if bullet {
             self.body.no_physics = false
@@ -425,6 +509,70 @@ impl Fireball {
         if bullet {
             self.body.no_physics = was_no_physics
         }
+    }
+
+    // Fast path for `projectile_blocks_act` using `inside_check_cached` on `self.body.last_moves`.
+    // When the swept walk hits only plain/air blocks and debug intersections are off, skips
+    // `Collector`, `final_moves()` copy, and `can_freeze` string lookup entirely.
+    fn act_on_last_moves<B: CollisionBlocks + Rain + Gateways>(mut self, bullet: EventSource?, f: Facts, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        if self.body.removed or (self.body.no_physics and bullet == none) {
+            return
+        }
+        let debug = blocks.intersections_asked()
+        if not debug {
+            let sunk = self.body.sunk
+            let (inside, _) = if sunk == 0.0 {
+                inside_check_cached(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, none, self.body.fall, false, mut self.body.plain_env)
+            } else {
+                self.lowered_moves.clear()
+                for mv in self.body.last_moves {
+                    let (fx, fy, fz) = mv.from
+                    let (tx, ty, tz) = mv.to
+                    self.lowered_moves.push(Movement { from: (fx, fy - sunk, fz), to: (tx, ty - sunk, tz), asked: mv.asked })
+                }
+                inside_check_cached(f, t.inside, blocks, self.lowered_moves, self.body.width, self.body.height, none, self.body.fall, false, mut self.body.plain_env)
+            }
+            if inside.is_empty() {
+                if self.body.owned {
+                    let dy = risen(self.body.last_moves)
+                    for (a, heard) in self.body.land(f, t, blocks, dy, self.owner, mut sounds) {
+                        self.acted.push(a.copy())
+                        self.acted_after.push(heard)
+                    }
+                }
+                let froze = self.data.number(TICKS_FROZEN) > 0
+                if self.body.fire == 0 and not froze {
+                    self.body.ask_rain(blocks)
+                } else {
+                    let was = (self.body.burning(false), froze, self.body.fire)
+                    let rained = self.body.in_rain(blocks)
+                    self.body.after_inside(false, was, froze, rained, mut sounds)
+                }
+                return
+            }
+        }
+        let moves = self.body.last_moves.copy()
+        let freezes = t.can_freeze(self.type_name())
+        projectile_blocks_act(mut self.body, mut self.data, mut self.acted, mut self.acted_after, false, false, bullet, self.owner, freezes, f, t, blocks, moves, mut sounds)
+    }
+
+    fn target_rotation(mut self, vx: f64, vy: f64, vz: f64) -> (f32, f32) {
+        let bx = vx.to_bits()
+        let by = vy.to_bits()
+        let bz = vz.to_bits()
+        if self.rot_valid and self.rot_vx_bits == bx and self.rot_vy_bits == by and self.rot_vz_bits == bz {
+            return (self.rot_x_to, self.rot_y_to)
+        }
+        let across = (vx * vx + vz * vz).sqrt()
+        let y_to = f32.nearest((table_atan2(vz, vx) ?? 0.0) * RAD_TO_DEG) + 90.0f32
+        let x_to = set_pitch(f32.nearest((table_atan2(across, vy) ?? 0.0) * RAD_TO_DEG) - 90.0f32)
+        self.rot_valid = true
+        self.rot_vx_bits = bx
+        self.rot_vy_bits = by
+        self.rot_vz_bits = bz
+        self.rot_x_to = x_to
+        self.rot_y_to = y_to
+        return (x_to, y_to)
     }
 
     /// What blocks do to it as a piston pushes it from `from`, `moveEntityByPiston` (CAL-1108),
@@ -450,11 +598,10 @@ impl Fireball {
         self.body.x = self.body.x + self.body.vx
         self.body.y = self.body.y + self.body.vy
         self.body.z = self.body.z + self.body.vz
-        let moves = self.body.final_moves()
+        self.body.finish_moves()
         self.step_on(f, t, blocks, sounds.len())
         let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
-        let freezes = t.can_freeze(self.type_name())
-        projectile_blocks_act(mut self.body, mut self.data, mut self.acted, mut self.acted_after, false, false, some(by), self.owner, freezes, f, t, blocks, moves, mut sounds)
+        self.act_on_last_moves(some(by), f, t, blocks, mut sounds)
         if let p = self.body.portal_process {
             if p.inside {
                 self.handle_portal(blocks, sounds.len())
@@ -470,10 +617,8 @@ impl Fireball {
     pub fn bullet_end<B: CollisionBlocks>(mut self, target: Homing?, f: Facts, blocks: B) {
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         if vx * vx + vy * vy + vz * vz != 0.0 {
-            let across = (vx * vx + vz * vz).sqrt()
-            let y_to = f32.nearest((table_atan2(vz, vx) ?? 0.0) * RAD_TO_DEG) + 90.0f32
-            let x_to = f32.nearest((table_atan2(across, vy) ?? 0.0) * RAD_TO_DEG) - 90.0f32
-            self.body.x_rot = set_pitch(lerp_by(self.body.x_rot, set_pitch(x_to), 0.5f32))
+            let (x_to, y_to) = self.target_rotation(vx, vy, vz)
+            self.body.x_rot = set_pitch(lerp_by(self.body.x_rot, x_to, 0.5f32))
             self.body.y_rot = lerp_by(self.body.y_rot, y_to, 0.5f32)
         }
         let t = target else return
@@ -624,8 +769,9 @@ impl Fireball {
             return false
         }
         self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
-        if self.body.extras.contains("CustomName") {
-            self.data.set(CUSTOM_NAME, Value.Name(self.body.extras["CustomName"].copy()))
+        let custom_name: Tag? = if let name_tag = self.body.extras.find("CustomName") { some(name_tag.copy()) } else { none }
+        if let cn = custom_name {
+            self.data.set(CUSTOM_NAME, Value.Name(cn))
         } else {
             self.data.set(CUSTOM_NAME, Value.Empty)
         }
@@ -638,11 +784,11 @@ impl Fireball {
         self.left_owner = bool_or(tag, "LeftOwner")
         self.shot = bool_or(tag, "HasBeenShot")
         _ = self.kept.remove("can_break")
-        if tag.contains("can_break") {
-            self.kept.insert(String("can_break"), tag["can_break"].copy())
+        if let cb = tag.find("can_break") {
+            self.kept.insert(String("can_break"), cb.copy())
         }
-        if tag.contains("acceleration_power") {
-            if let power = tag["acceleration_power"].number_double() {
+        if let ap = tag.find("acceleration_power") {
+            if let power = ap.number_double() {
                 self.acceleration = power
             }
         }
@@ -656,8 +802,8 @@ impl Fireball {
             self.ty = double_or(tag, "TYD")
             self.tz = double_or(tag, "TZD")
             self.heading = none
-            if tag.contains("Dir") {
-                if let n = tag["Dir"].number_int() {
+            if let dv = tag.find("Dir") {
+                if let n = dv.number_int() {
                     let v = i8.wrap(n)
                     let d = i32(v) % 6
                     self.heading = some(if d < 0 { -d } else { d })
@@ -668,7 +814,7 @@ impl Fireball {
         if fireball_class(kind) {
             // `Fireball.readAdditionalSaveData`: its stack set, what's saved where it's there,
             // else a fire charge, so no longer its default (CAL-200).
-            self.item = some(if tag.contains("Item") { tag["Item"].copy() } else { self.stack() })
+            self.item = some(if let it = tag.find("Item") { it.copy() } else { self.stack() })
             self.item_dirty = true
         }
         if kind == WITHER_SKULL {
@@ -677,7 +823,7 @@ impl Fireball {
         }
         if kind == LARGE_FIREBALL {
             // `LargeFireball.readAdditionalSaveData`: its explosion's power, `getByteOr`, else 1.
-            self.power = if tag.contains("ExplosionPower") { i32(tag["ExplosionPower"].byte_value() ?? 1i8) } else { 1 }
+            self.power = if let ep = tag.find("ExplosionPower") { i32(ep.byte_value() ?? 1i8) } else { 1 }
         }
         return true
     }
@@ -736,16 +882,29 @@ impl Fireball {
     /// edges.
     pub fn tick_start<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, border: (f64, f64, f64, f64)) {
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
-        let (ux, uy, uz) = unit(vx, vy, vz)
         let wind = wind_kind(self.kind)
-        // A blue wither skull's 0.73, `WitherSkull.getInertia` (CAL-401).
-        let inertia = f64(if wind { 1.0f32 } else if self.body.in_water { 0.8f32 } else if self.dangerous() { 0.73f32 } else { 0.95f32 })
-        self.body.vx = (vx + ux * self.acceleration) * inertia
-        self.body.vy = (vy + uy * self.acceleration) * inertia
-        self.body.vz = (vz + uz * self.acceleration) * inertia
+        if self.acceleration.to_bits() == 0u64 and (vx * vx + vy * vy + vz * vz).is_finite() {
+            if wind {
+                self.body.vx = vx + 0.0
+                self.body.vy = vy + 0.0
+                self.body.vz = vz + 0.0
+            } else {
+                let inertia = f64(if self.body.in_water { 0.8f32 } else if self.dangerous() { 0.73f32 } else { 0.95f32 })
+                self.body.vx = (vx + 0.0) * inertia
+                self.body.vy = (vy + 0.0) * inertia
+                self.body.vz = (vz + 0.0) * inertia
+            }
+        } else {
+            let (ux, uy, uz) = unit(vx, vy, vz)
+            // A blue wither skull's 0.73, `WitherSkull.getInertia` (CAL-401).
+            let inertia = f64(if wind { 1.0f32 } else if self.body.in_water { 0.8f32 } else if self.dangerous() { 0.73f32 } else { 0.95f32 })
+            self.body.vx = (vx + ux * self.acceleration) * inertia
+            self.body.vy = (vy + uy * self.acceleration) * inertia
+            self.body.vz = (vz + uz * self.acceleration) * inertia
+        }
         let from = (self.body.x, self.body.y, self.body.z)
         let to = (self.body.x + self.body.vx, self.body.y + self.body.vy, self.body.z + self.body.vz)
-        self.way = clip_including_border(f, m, blocks, self.body.mover(), from, to, border)
+        self.way = self.clip_ray_cached(f, m, blocks, from, to, border)
     }
 
     /// Its box stretched along its motion and a block bigger, where its level looks for what it
@@ -766,9 +925,7 @@ impl Fireball {
     pub fn go<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, hit: ThrownHit?, sounds: mut List<EntitySound>) {
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         if vx * vx + vy * vy + vz * vz != 0.0 {
-            let across = (vx * vx + vz * vz).sqrt()
-            let y_to = f32.nearest((table_atan2(vz, vx) ?? 0.0) * RAD_TO_DEG) + 90.0f32
-            let x_to = set_pitch(f32.nearest((table_atan2(across, vy) ?? 0.0) * RAD_TO_DEG) - 90.0f32)
+            let (x_to, y_to) = self.target_rotation(vx, vy, vz)
             self.body.x_rot = set_pitch(lerp_toward(self.body.x_rot, x_to))
             self.body.y_rot = lerp_toward(self.body.y_rot, y_to)
         }
@@ -781,10 +938,9 @@ impl Fireball {
             self.body.y = self.way.y
             self.body.z = self.way.z
         }
-        let moves = self.body.final_moves()
+        self.body.finish_moves()
         self.step_on(f, t, blocks, sounds.len())
-        let freezes = t.can_freeze(self.type_name())
-        projectile_blocks_act(mut self.body, mut self.data, mut self.acted, mut self.acted_after, false, false, none, self.owner, freezes, f, t, blocks, moves, mut sounds)
+        self.act_on_last_moves(none, f, t, blocks, mut sounds)
     }
 
     /// The end of its tick: `Projectile.tick`'s, shot, and whether it's out of its owner's box,
@@ -806,7 +962,9 @@ impl Fireball {
             self.left_owner = self.outside_owner(owner)
         }
         self.body.compute_speed()
-        self.handle_portal(blocks, sounds.len())
+        if self.body.portal_cooldown > 0 or self.body.portal_process != none {
+            self.handle_portal(blocks, sounds.len())
+        }
         _ = self.body.update_fluids_pushed(f, t, blocks, fast_lava, true, true, mut sounds)
         // Its splash's `SPLASH`, made by it (CAL-275).
         for (event, at) in self.body.take_posted() {
@@ -900,7 +1058,7 @@ impl Fireball {
             s.block = some((self.way.bx, self.way.by, self.way.bz, self.way.face))
             return some(s)
         }
-        let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), if fireball_class(self.kind) { some(self.stack()) } else { none })
+        let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), none)
         return some(FireballHit { id: self.body.id, owner: self.owner, x: self.body.x, y: self.body.y, z: self.body.z, bounds: self.body.bounding_box(), silent: self.silent(), wet: self.body.in_water, loot: some(snap) })
     }
 
@@ -925,7 +1083,7 @@ impl Fireball {
     // What a wind charge hit, `target` the entity it hit where it hit one, bursting at x, y, z.
     fn struck(self, target: i32?, x: f64, y: f64, z: f64) -> FireballHit {
         let motion = (self.body.vx, self.body.vy, self.body.vz)
-        let name = if self.body.extras.contains("CustomName") { some(self.body.extras["CustomName"].copy()) } else { none }
+        let name: Tag? = if self.body.extras.is_empty() { none } else if let n = self.body.extras.find("CustomName") { some(n.copy()) } else { none }
         var snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), if fireball_class(self.kind) { some(self.stack()) } else { none })
         if self.kind == SHULKER_BULLET or self.kind == WITHER_SKULL {
             snap.on_fire = false
@@ -1012,8 +1170,6 @@ fn air_at<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> bo
 
 // `getDoubleOr(key, 0.0)`.
 fn double_or(tag: JavaHashMap<String, Tag>, key: str) -> f64 {
-    if not tag.contains(key) {
-        return 0.0
-    }
-    return tag[key].number_double() ?? 0.0
+    let v = tag.find(key) else return 0.0
+    return v.number_double() ?? 0.0
 }

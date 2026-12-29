@@ -118,3 +118,22 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | En post i registret över spelhändelser. |
 
 Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Händelsens räckvidd och frekvens.
+
+## synced_entry_name
+
+Slår upp ett namn i ett synkroniserat datapaketregister. Saknas namnrymden eller är den tom används `minecraft`. Ger `wrong_phase` när insticksmodulen läses in eller innan registren har bundits, `bad_argument` om ett ID är felaktigt eller för långt och `not_found` om posten är okänd eller registret ligger utanför den här gruppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | `str` | Det synkroniserade registret, till exempel `minecraft:cat_variant`. |
+| `name` | `str` | Posten som ska slås upp, till exempel `black`. |
+
+Resultat: `str`. Det fullständiga ID:t, till exempel `minecraft:black`.

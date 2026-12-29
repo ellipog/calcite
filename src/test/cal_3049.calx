@@ -11,6 +11,8 @@
 /// - `second`: so does the next full save.
 /// - `waited_for`: a flush, the crash keeper and a clean stop end only once the files are written. So
 ///   does letting go of a closed world, which changes nothing else the journal holds (D2610).
+/// - `flushed_beside`: in a flush the chunks' threads may write once the journal is synced, while the
+///   files are still on their way, and a crash then loses neither. In an autosave they wait for those.
 /// - `fails`: a file that can't be written waits and is written later, and the journal keeps what goes in
 ///   it till then. A newer save of the same file that came meanwhile is the one that's written.
 /// - `level_fails`: so is a `level.dat`, as the newest there is by then, which the next start knows.
@@ -23,6 +25,7 @@ import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
+import server.chunk_jobs.{Ask, ChunkGate}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
 import std.fs.{copy_dir_all, exists, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, write}
@@ -96,13 +99,13 @@ struct Rig {
 
 impl Rig {
     // A world at 1, with a full save done.
-    fn start(dir: String) -> Rig {
+    fn start(dir: String, most: u64 = 0) -> Rig {
         make_dir_all("{dir}/world/players/data")!
         make_dir_all("{dir}/world/data/minecraft")!
         write("{dir}/world/{LEVEL}", gzipped(compound([("Data", level(0))])))!
         let net = Net.new()!
         var saving = Saving.start(PlayerFiles { folder: "{dir}/world/players/data" }, "{dir}/world", net.waker()!)
-        saving.open_journal(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 268435456, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 })
+        saving.open_journal(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 268435456, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: most })
         var rig = Rig { dir: dir.copy(), saving: saving, net: net }
         rig.full(1)
         rig.done()
@@ -403,6 +406,117 @@ fn waited_for(dir: String, by: Wait) {
     thread.join()
 }
 
+// The newest batch a level's chunk thread was told the journal has, of what came in `asks` since.
+fn told(asks: mut Receiver<Ask>) -> u64 {
+    var out: u64 = 0
+    while let ask = asks.next() {
+        if let Ask.Durable(tick) = ask { out = out.max(tick) }
+    }
+    return out
+}
+
+fn flushed_beside(dir: String) {
+    var w = Rig.start(dir)
+    var asks = Receiver<Ask>()
+    w.saving.gate(ChunkGate.of(asks.sender()))
+    w.done()
+    _ = told(mut asks)
+    _ = w.saving.take_journal_durable()
+    w.saving.begin_flush()
+    var go = w.saving.pause_files()
+    w.full(2)
+    w.snapshot(3)
+    var journaled = w.saving.ask_journaled()
+    assert(journaled.wait() == some(true), "cal_3049: {dir}: the journal doesn't have a flush")
+    w.in_world(1, 1)
+    assert(told(mut asks) == w.tick, "cal_3049: {dir}: the chunk threads wait for a flush's files")
+    assert(w.saving.take_journal_durable() == w.tick, "cal_3049: {dir}: the entity threads wait for a flush's files")
+    w.crash(3, 2)
+    go.send(true)
+    let said = w.saving.flush_status()
+    assert(said == (true, true), "cal_3049: {dir}: a flush said {said}")
+    w.done()
+    w.in_world(2, 2)
+    w.crash(3, 2)
+    // One nobody waits for after it.
+    assert(w.prune(2), "cal_3049: {dir}: the prune after a flush left something")
+    w.done()
+    go = w.saving.pause_files()
+    w.full(4)
+    w.synced(player_file(ALEX), 4)
+    assert(told(mut asks) < w.tick, "cal_3049: {dir}: an autosave's files weren't waited for")
+    w.in_world(2, 2)
+    go.send(true)
+    w.done()
+    assert(told(mut asks) == w.tick, "cal_3049: {dir}: the chunk threads weren't told of an autosave")
+    // One the journal can't take: nothing goes ahead of it.
+    w.saving.begin_flush()
+    w.saving.fail_journal_syncs(1)
+    w.full(5)
+    let before = w.tick
+    journaled = w.saving.ask_journaled()
+    let took = journaled.wait() ?? false
+    assert(took or told(mut asks) < before, "cal_3049: {dir}: the chunk threads were told of a batch the journal doesn't have")
+    _ = w.saving.flush_status()
+    w.snapshot(5)
+    w.logs(2)
+    assert(w.said.len() == 2, "cal_3049: {dir}: a batch that couldn't be written logged {w.said}")
+    w.said = []
+    w.crash(5, 5)
+    w.stop()
+}
+
+// A full flush whose journal holds too little for its files to be written beside it: that has it all, and says
+// so, while they're still to be written. A crash then, or at any point after, finds all of it.
+fn flushed_before_its_files(dir: String, unsynced: bool) {
+    var w = Rig.start(dir, most: 268435456)
+    var asks = Receiver<Ask>()
+    w.saving.gate(ChunkGate.of(asks.sender()))
+    w.done()
+    _ = told(mut asks)
+    w.saving.begin_flush()
+    if unsynced { w.saving.fail_journal_syncs(1) }
+    var go = w.saving.pause_files()
+    w.tick += 20
+    w.saving.tick = w.tick
+    w.saving.hold()
+    w.saving.save(player(ALEX, 2))
+    w.saving.save(Save.Level(level(2)))
+    w.saving.save(Save.Data(Identifier { namespace: "minecraft", path: "scoreboard" }, compound([("n", Tag.Int(2))])))
+    w.saving.snapshot(w.tick, [player(ALEX, 2)], batch_seq: w.tick)
+    var journaled = w.saving.ask_journaled()
+    let has_it = journaled.wait()!
+    // No file goes ahead of the journal, and no chunk.
+    w.in_world(1, 1)
+    assert(has_it != unsynced, "cal_3049: {dir}: the journal is said to have a flush: {has_it}")
+    assert((told(mut asks) == w.tick) == has_it, "cal_3049: {dir}: the chunk threads aren't told what the journal has")
+    if has_it { w.crash(2, 2) }
+    let before = w.files()
+    go.send(true)
+    assert(w.saving.flush_status() == (true, true), "cal_3049: {dir}: the flush failed")
+    w.saving.wait()
+    w.take()
+    assert(unsynced or w.said.is_empty(), "cal_3049: {dir}: the saver logged {w.said}")
+    // It's done here, before the journal's next file. A crash finds it all with or without that.
+    w.in_world(2, 2)
+    w.crash(2, 2)
+    assert(w.files() == before, "cal_3049: {dir}: a flush went on in another file before it was done")
+    w.saving.base()
+    w.saving.wait()
+    w.take()
+    assert(unsynced or w.said.is_empty(), "cal_3049: {dir}: the base after a flush logged {w.said}")
+    w.in_world(2, 2)
+    w.crash(2, 2)
+    assert(unsynced or (w.files() == before and w.journaled(player_file(ALEX)) == none), "cal_3049: {dir}: the base after a flush let go of nothing")
+    w.snapshot(3)
+    // That it can't be written, and that it is again, which goes with what's handed over next.
+    if unsynced { w.logs(2) }
+    w.said = []
+    w.synced(player_file(ALEX), 3)
+    w.crash(3, 2)
+    w.stop()
+}
+
 fn fails(dir: String, newer: bool) {
     var w = Rig.start(dir)
     var go = w.saving.pause_files()
@@ -552,6 +666,8 @@ pub fn main() {
     waited_for("{dir}/keeper", Wait.CrashKeeper)
     waited_for("{dir}/forgets", Wait.ForgetWorld)
     waited_for("{dir}/stop", Wait.Stop)
+    flushed_beside("{dir}/flushed-beside")
+    for unsynced in [false, true] { flushed_before_its_files("{dir}/flushed-before-{unsynced}", unsynced) }
     fails("{dir}/fails", false)
     fails("{dir}/fails-newer", true)
     level_fails("{dir}/level-fails", false)

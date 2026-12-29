@@ -10,7 +10,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { INK, PAPER } from '@/lib/dither/math';
 import { CARD, card } from '@/lib/og-card';
 import { bitsToPNG } from '@/lib/png';
-import { findProject, findPublisher } from './api';
+import { findProject, findPublisher, liveDirectory } from './api';
 import { iconBits } from './art';
 import type { Project } from './catalogue';
 import type { Tab } from './config';
@@ -136,7 +136,7 @@ export async function projectCard(locale: string, id: string) {
 
 export async function creatorCard(locale: string, provider: string, account: string) {
 	const a = { provider, account_id: account };
-	const publisher = isAccount(provider, account) ? await findPublisher(a).catch(() => null) : null;
+	const publisher = isAccount(provider, account) ? await findPublisher(a, liveDirectory()).catch(() => null) : null;
 	if (!publisher) return storeCard(locale, 'creators', MISSING);
 	const d = getStoreDict(openGraphLocale(locale));
 	const name = displayName(d, publisher);

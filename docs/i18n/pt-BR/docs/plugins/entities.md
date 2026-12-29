@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` aceita valores de -32768 a 32767. Aos 6000 ticks o item desaparece. `FROZEN_AGE` interrompe o envelhecimento. `pickup_delay` aceita de 0 a 32767 ticks. Algumas criaturas também verificam esse tempo de espera. `NEVER_PICKUP` interrompe a contagem regressiva. Os dois valores especiais impedem a união de pilhas. Defina o campo correspondente como 0 para reiniciar o tempo de vida ou encerrar a espera. Uma instância ao vivo pode alterar os tempos imediatamente com `live_set_age` e `live_set_pickup_delay`.
 
+## Fofocas dos aldeões {#villager-gossip}
+
+Leia os dados de um aldeão ou aldeão zumbi em uma região ou com `whole_world`. Uma instância ao vivo pode usar `VillagerGossip.live(ctx, entity)`. Ambas as chamadas leem o composto NBT completo da entidade uma vez. Guarde o resultado para consultar vários UUIDs.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` aceita um composto salvo que você já leu. Se o campo `Gossips` estiver ausente, o resultado será `none`. Uma lista vazia gera um mapa `by_target` vazio. Registros malformados geram `bad_layout`. Tipos de fofoca que o seu SDK não conhece são ignorados. Acima de 1 MiB, as funções de leitura retornam `budget_exceeded`.
+
+Cada `Reputation` contém os pontos originais. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 e `trading` por 1. A soma tem o tipo `i64`. Os preços também dependem da oferta e de outros efeitos.
+
 ## Chamadas {#calls}
 
 Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para uma que não existe mais e com `bad_handle` para um handle que não é de uma entidade. As chamadas que alteram algo exigem `world_write`, e uma entidade que uma chamada cria pode ser alterada mais adiante nessa mesma chamada.
@@ -92,6 +111,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument` para algo que não é um efeito. `out_of_region`. |
 | `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `out_of_region`. `budget_exceeded` acima de 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. | `denied` para um jogador. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um composto. `out_of_region`. `budget_exceeded` acima de 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Remove um campo ao aplicar a alteração. Por exemplo, `CustomName` tira o nome. Pontos fazem parte do nome. Se o campo não existir, nada muda. A entidade pode gravar um valor padrão na próxima vez. Remover o `Item` de um item no chão faz o item desaparecer. | `denied` para um jogador ou para `id`, `UUID` ou `Pos`. `bad_argument` se o nome estiver vazio ou passar de 65535 bytes. `out_of_region`. |
 
 As alterações também retornam `wrong_phase` onde uma chamada não pode alterar entidades, como em uma verificação de permissão. Em uma chamada `"mob_ai"`, as feitas em uma entidade que já existe só funcionam com o mob que age ([IA de mobs](providers.md#mob-ai)).
 

@@ -43,6 +43,7 @@ import world.callbacks.{BLOCK_FALL_ON, BLOCK_LAND, BLOCK_STEP_ON, BODY_CALLBACKS
 import world.event_source.{EventSource}
 import registry.components.{ItemCodecs}
 import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, step_sound_names}
+import worldgen.nether.{manhattan_box}
 import world.placing.{sound_id_of}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
@@ -736,6 +737,9 @@ pub enum Shown {
     LiquidEntry((i32, i32, i32), bool)
     /// A fishing hook is changing state. Its tick resumes after this notice.
     HookState(i32, i32)
+    /// A fish approached, bit or escaped. The approach and bite counters
+    /// after the change. Neither is positive once the bite expires.
+    HookProgress(i32, i32)
     /// The block an arrow struck, what it does of it, `onProjectileHit`, which its level deals
     /// before the arrow lands (CAL-159).
     Struck(BlockStruck)
@@ -1545,6 +1549,14 @@ pub struct LivingFacts {
     pub berry_blocks: BlockSet
     /// Water and lava, the `LiquidBlock`s.
     pub liquid_blocks: BlockSet
+    pub repellent_offsets: Shared<List<i32>>
+    pub flower_offsets: Shared<List<i32>>
+    pub soul_campfire: u32
+    pub farmland: u32
+    pub snow_layer: u32
+    pub camel_sand_step: BlockSet
+    pub frog_land_near_fluids: u32
+    pub axolotl_find_fluids: u32
     ladder: u32
     pub powder_snow: u32
     scaffolding: u32
@@ -1893,6 +1905,17 @@ impl LivingFacts {
             }
             block_flags.push(bf)
         }
+        var frog_land_near_fluids = 0u32
+        var axolotl_find_fluids = 0u32
+        for fl in 0..32 {
+            let fl_u = u32.wrap(fl)
+            if f.fluid_type_in(fl_u, String("minecraft:frog_tries_to_find_land_near")) {
+                frog_land_near_fluids |= 1u32 << fl_u
+            }
+            if f.fluid_type_in(fl_u, String("minecraft:axolotl_tries_to_find")) {
+                axolotl_find_fluids |= 1u32 << fl_u
+            }
+        }
         return LivingFacts {
             lang: Language.empty(),
             paths: PathStates.new(f),
@@ -1951,6 +1974,14 @@ impl LivingFacts {
             carrots: f.block_named(String("minecraft:carrots")) ?? u32.MAX,
             berry_blocks: berry_blocks,
             liquid_blocks: liquid_blocks,
+            repellent_offsets: Shared(manhattan_box(8, 4, 8, 20)),
+            flower_offsets: Shared(manhattan_box(5, 5, 5, 15)),
+            soul_campfire: f.block_named(String("minecraft:soul_campfire")) ?? u32.MAX,
+            farmland: f.block_named(String("minecraft:farmland")) ?? u32.MAX,
+            snow_layer: f.block_named(String("minecraft:snow")) ?? u32.MAX,
+            camel_sand_step: f.tag_or_empty(String("minecraft:camel_sand_step_sound_blocks")),
+            frog_land_near_fluids: frog_land_near_fluids,
+            axolotl_find_fluids: axolotl_find_fluids,
             ladder: ladder,
             powder_snow: snow,
             scaffolding: f.block_named(String("minecraft:scaffolding")) ?? u32.MAX,
@@ -3042,34 +3073,36 @@ impl Living {
     }
 
     pub fn detect_equipment<W: Wearing>(mut self, items: W, heard: usize) {
-        var any_changed = false
+        let n = self.equipment.len()
+        var first: usize = n
         if self.last_equipment.is_empty() {
-            for slot in 0..self.equipment.len() {
-                if self.equipment[slot] != none {
-                    any_changed = true
+            for slot in 0..n {
+                if self.equipment[slot] != none and not same_stack(none, self.equipment[slot]) {
+                    first = slot
                     break
                 }
             }
-            if not any_changed {
+            if first == n {
                 return
             }
             self.last_equipment = unworn()
         } else {
-            for slot in 0..self.equipment.len() {
+            for slot in 0..n {
                 if self.last_equipment[slot] == none and self.equipment[slot] == none {
                     continue
                 }
                 if not same_stack(self.last_equipment[slot], self.equipment[slot]) {
-                    any_changed = true
+                    first = slot
                     break
                 }
             }
-            if not any_changed {
+            if first == n {
                 return
             }
         }
         var changed = List<usize>()
-        for slot in 0..self.equipment.len() {
+        changed.push(first)
+        for slot in (first + 1)..n {
             if self.last_equipment[slot] == none and self.equipment[slot] == none {
                 continue
             }
@@ -3085,6 +3118,16 @@ impl Living {
                 continue
             }
             sent.push((slot, self.equipment[slot].copy()))
+        }
+        var all_empty = true
+        for slot in 0..n {
+            if self.last_equipment[slot] != none {
+                all_empty = false
+                break
+            }
+        }
+        if all_empty {
+            self.last_equipment.clear()
         }
         if not self.body.removed {
             if swapped {
@@ -4052,9 +4095,9 @@ impl Living {
     /// The end of `LivingEntity.baseTick` after its air, as an armor stand has it, `heard` of its
     /// tick's sounds played: `living_tick_end`; its effects, as an armor stand ticks them, unhurt,
     /// `tick_effects_unhurt`; and `turns_end`.
-    pub fn base_tick_after(mut self, lf: LivingFacts, heard: usize, players: List<Follower>) {
+    pub fn base_tick_after<B: Warding>(mut self, lf: LivingFacts, heard: usize, players: List<Follower>, blocks: B) {
         self.living_tick_end(heard, players)
-        self.tick_effects_unhurt(lf)
+        self.tick_effects_unhurt(lf, blocks)
         self.turns_end()
     }
 
@@ -4440,11 +4483,18 @@ impl Living {
 
     /// `PowderSnowBlock.canEntityWalkOnPowderSnow` (D698): of a kind in
     /// `#powder_snow_walkable_mobs`, as its `snow_walker` says, or in leather boots.
+    @inline
     pub fn walks_on_snow(self) -> bool {
         if self.body.player {
             return self.body.walks_on_snow
         }
-        return self.snow_walker or (2 < self.equipment.len() and is_item(self.equipment[2], "minecraft:leather_boots"))
+        if self.snow_walker {
+            return true
+        }
+        if 2 >= self.equipment.len() or self.equipment[2] == none {
+            return false
+        }
+        return is_item(self.equipment[2], "minecraft:leather_boots")
     }
 
     /// `Entity.freezeForTicks`: adds `ticks` to `DATA_TICKS_FROZEN` (capped at `TICKS_TO_FREEZE`)
@@ -4486,7 +4536,11 @@ impl Living {
     }
 
     /// `hasEffect`: whether it has an effect of the kind `id` (CAL-163).
+    @inline
     pub fn has_effect(self, id: i32) -> bool {
+        if self.effects.is_empty() {
+            return false
+        }
         return self.effect_at(id) != none
     }
 
@@ -4602,15 +4656,17 @@ impl Living {
     /// and the hurts of poison while it has more than 1, of wither and of instant damage, 6 doubled
     /// each level, `MAGIC_HURT` or `WITHER_HURT` and the amount, for its kind to deal, as
     /// `hurtServer`.
-    pub fn effect_act(mut self, lf: LivingFacts, i: usize, inverted: bool) -> (bool, i32, f32) {
+    pub fn effect_act<B: Warding>(mut self, lf: LivingFacts, i: usize, inverted: bool, blocks: B, mob: u64 = 0) -> (bool, i32, f32) {
         let e = self.effects[i].copy()
         if not e.remaining() {
             return (false, NO_HURT, 0.0f32)
         }
         let amp = e.amplifier()
-        let count = if e.now.infinite() { self.body.tick_count } else { e.duration() }
         let at = usize.wrap(e.id)
-        if not lf.effects[at].should_tick(count, amp) {
+        if not e.due(lf.effects[at], self.body.tick_count) {
+            return (true, NO_HURT, 0.0f32)
+        }
+        if blocks.hears_of(HEARS_EFFECT_TICK) and not blocks.allow_effect_tick(mob, self.victim(), e) {
             return (true, NO_HURT, 0.0f32)
         }
         let kind = lf.effects[at].ticks
@@ -4664,10 +4720,10 @@ impl Living {
 
     /// `tickEffects` as an armor stand has it (CAL-163): each effect ticked, its hurts not dealt,
     /// as magic's and wither's neither break nor kill one, `ArmorStand.hurtServer`.
-    pub fn tick_effects_unhurt(mut self, lf: LivingFacts) {
+    pub fn tick_effects_unhurt<B: Warding>(mut self, lf: LivingFacts, blocks: B) {
         var i: usize = 0
         while i < self.effects.len() {
-            let (kept, hurt, amount) = self.effect_act(lf, i, false)
+            let (kept, hurt, amount) = self.effect_act(lf, i, false, blocks)
             if hurt == NO_HURT and amount > 0.0f32 { self.heal(lf, amount) }
             if self.effect_end(lf, i, kept) {
                 i += 1
@@ -4892,8 +4948,7 @@ impl Living {
                 return Stepped.Nothing
             }
         }
-        let (x, y, z) = self.body.on_pos(f, t, blocks, 0.2f32)
-        let state = blocks.collision_state(x, y, z) ?? 0
+        let ((x, y, z), state) = self.body.on_pos_state(f, t, blocks, 0.2f32)
         self.body.ask_block(f, BLOCK_STEP_ON, (x, y, z), state)
         let block = usize(f.block(state))
         let kind = if block < lf.step_kinds.value.len() { lf.step_kinds.value[block] } else { STEP_NONE }
@@ -4938,8 +4993,7 @@ impl Living {
         if not self.body.affected_by_blocks() or not self.body.on_ground {
             return Stepped.Nothing
         }
-        let (x, y, z) = self.body.on_pos(f, t, blocks, 0.2f32)
-        let state = blocks.collision_state(x, y, z) ?? 0
+        let ((x, y, z), state) = self.body.on_pos_state(f, t, blocks, 0.2f32)
         self.body.ask_block(f, BLOCK_STEP_ON, (x, y, z), state)
         let block = f.block(state)
         // A cat crouching steps carefully too, `Cat.isSteppingCarefully` (CAL-201).
@@ -4978,6 +5032,19 @@ impl Living {
 
     /// Takes any `Shown.BrittleIce` recorded by `step_on_block`, for a player's tick.
     pub fn take_brittle_ice(mut self) -> (i32, i32, i32)? {
+        if self.shown.is_empty() {
+            return none
+        }
+        var has_ice = false
+        for k in 0..self.shown.len() {
+            if let Shown.BrittleIce(_) = self.shown[k] {
+                has_ice = true
+                break
+            }
+        }
+        if not has_ice {
+            return none
+        }
         var found: (i32, i32, i32)? = none
         var kept = List<Shown>()
         var kept_after = List<usize>()
@@ -5009,7 +5076,9 @@ impl Living {
         // At zero either branch leaves zero. Still clear any old speed penalty below.
         let can = frozen != 0 and self.can_freeze(lf)
         let thawed = if not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)) { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
-        self.data.set(TICKS_FROZEN, Value.Number(thawed))
+        if thawed != frozen {
+            self.data.set(TICKS_FROZEN, Value.Number(thawed))
+        }
         if thawed > 0 {
             let snow = powder_snow_id()
             let part = f32.nearest(f64(thawed.min(TICKS_TO_FREEZE))) / f32.nearest(f64(TICKS_TO_FREEZE))
@@ -5089,6 +5158,27 @@ impl Living {
     /// waited out, `fireIgnite`: 1 or 2 more ticks of it.
     pub fn ignite_draws(self) -> bool {
         return self.body.player and not self.fire_immune and self.body.fire >= 0
+    }
+
+    /// Fast path of `waypoint_at_end` when `attributes.has_updated()` is false.
+    pub fn waypoint_at_end_unchanged(mut self, lf: LivingFacts, heard: usize) {
+        let moved_at = self.moved_heard.take()
+        let tx_on = if self.attributes.version() == self.cached_attrs_ver {
+            self.cached_waypoint_tx_on
+        } else {
+            self.attributes.value(lf.waypoint_transmit) > 0.0
+        }
+        if not tx_on {
+            return
+        }
+        let went = self.body.x != self.body.xo or self.body.y != self.body.yo or self.body.z != self.body.zo
+        var (at, place) = (heard, self.shown.len())
+        if let (moved_sounds, moved_shown) = moved_at {
+            at = moved_sounds
+            place = moved_shown.min(self.shown.len())
+        }
+        self.shown.insert(place, Shown.Waypoint((went, false)))
+        self.shown_after.insert(place, at)
     }
 
     /// Its waypoint as its tick ends, of the attributes its tick's end refreshed, `updated`,
@@ -5251,7 +5341,8 @@ impl Living {
         let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
         let below = m.jump_factor(f.block(blocks.collision_state(px, py, pz) ?? 0))
         let factor = if f64(here) == 1.0 { below } else { here }
-        return f32.nearest(self.attributes.value(lf.jump_strength)) * multiplier * factor + jump_boost_power(self.effect_amplifier(JUMP_BOOST))
+        let boost = if self.effects.is_empty() { 0.0f32 } else { jump_boost_power(self.effect_amplifier(JUMP_BOOST)) }
+        return f32.nearest(self.cached_jump_strength_val(lf)) * multiplier * factor + boost
     }
 
     /// `jumpFromGround`: up as fast as it jumps, `getJumpPower`, its jump strength by the jump
@@ -5546,9 +5637,10 @@ impl Living {
                 }
             }
         }
+        let attrs_cached = self.cached_attrs_ver == self.attributes.version()
         let friction = if self.body.on_ground {
             let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
-            let fmod = if self.cached_attrs_ver == self.attributes.version() { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
+            let fmod = if attrs_cached { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
             modified_friction(m.friction_of(f, counted_ground(f, blocks, px, py, pz)), fmod)
         } else {
             1.0f32
@@ -5567,7 +5659,7 @@ impl Living {
         if (self.body.horizontal_collision or self.jumping) and (self.on_climbable(lf, f, blocks) or (self.body.was_in_powder_snow and self.walks_on_snow())) {
             my = 0.2
         }
-        let levitation = self.effect_amplifier(LEVITATION)
+        let levitation = if self.effects.is_empty() { -1 } else { self.effect_amplifier(LEVITATION) }
         if levitation >= 0 {
             my = my + (0.05 * f64(levitation + 1) - my) * 0.2
         } else {
@@ -5989,7 +6081,9 @@ impl Living {
                 // below it (CAL-275).
                 var landed_on = went.effect_state
                 if let (bx, by, bz) = self.body.support {
-                    landed_on = blocks.collision_state(bx, by, bz) ?? 0
+                    if (bx, by, bz) != went.effect {
+                        landed_on = blocks.collision_state(bx, by, bz) ?? 0
+                    }
                 }
                 self.post_now(blocks, String("minecraft:hit_ground"), some(landed_on), sounds.len())
             }
@@ -6157,6 +6251,16 @@ impl Living {
     pub fn take_game_events(mut self) -> List<(String, (f64, f64, f64), u32?, EventSource, bool)> {
         var out = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
         if self.shown.is_empty() {
+            return out
+        }
+        var has_event = false
+        for k in 0..self.shown.len() {
+            if let Shown.GameEvent(_) = self.shown[k] {
+                has_event = true
+                break
+            }
+        }
+        if not has_event {
             return out
         }
         var kept = List<Shown>()
@@ -6382,12 +6486,13 @@ impl Living {
     // past its next step on what isn't air, the step sound of the block it's on, and of the one it
     // stands on where that's another and it's on the ground or climbing; else, in water, a swim.
     fn emit<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, went: Moved, sounds: mut List<EntitySound>) {
-        let length = (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt()
         let across = (went.mx * went.mx + went.mz * went.mz).sqrt()
+        let length = if went.my == 0.0 { across } else { (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt() }
         let gone = f32.nearest(length * f64(0.6f32))
         let gone_across = f32.nearest(across * f64(0.6f32))
         let (sx, sy, sz) = self.body.on_pos(f, t, blocks, 1.0e-5f32)
-        let standing = blocks.collision_state(sx, sy, sz) ?? 0
+        let same = (sx, sy, sz) == went.effect
+        let standing = if same { went.effect_state } else { blocks.collision_state(sx, sy, sz) ?? 0 }
         let climbing = lf.climbable_state(f, standing)
         self.move_dist = self.move_dist + (if climbing { gone } else { gone_across })
         self.fly_dist = self.fly_dist + gone
@@ -6407,7 +6512,6 @@ impl Living {
             }
             return
         }
-        let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
         var stepped = self.step_on(lf, f, blocks, went.effect, went.effect_state, heard, same, went.my, mut sounds)
         if not same {
@@ -6515,7 +6619,7 @@ impl Living {
                     let (px, py, pz) = pos
                     var sounding = loud_as
                     if let above = blocks.collision_state(px, py + 1, pz) {
-                        if f.block_named(String("minecraft:snow")) == some(f.block(above)) {
+                        if lf.snow_layer == f.block(above) {
                             sounding = above
                         }
                     }
@@ -6547,7 +6651,7 @@ impl Living {
                 if self.strider_steps and self.body.in_lava() {
                     sound = String("entity.strider.step_lava")
                 } else if let sandy = self.sand_step {
-                    if f.in_tag(state, "minecraft:camel_sand_step_sound_blocks") {
+                    if f.in_set(state, lf.camel_sand_step) {
                         sound = sandy.copy()
                     }
                 }
@@ -7726,7 +7830,7 @@ impl ArmorStand {
     /// it rides there or didn't (CAL-1230): the end of its `baseTick`, `base_tick_after`, then the
     /// rest of its tick.
     pub fn tick_on<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        self.living.base_tick_after(lf, sounds.len(), players)
+        self.living.base_tick_after(lf, sounds.len(), players, blocks)
         self.living.arrows_tick()
         self.tick_ai_step(lf, f, m, t, blocks, items, fast_lava, mut sounds)
     }
@@ -7760,11 +7864,15 @@ impl ArmorStand {
         // `refreshDirtyAttributes`' `SCALE` (CAL-359): its size made again where it is,
         // `ArmorStand.refreshDimensions` setting it back where it was after any move for room
         // (CAL-1136).
-        let updated = self.living.attributes.take_updated()
-        if not updated.is_empty() and updated.contains(attribute_id(String("scale")) ?? 0) {
-            self.refresh_size()
+        if self.living.attributes.has_updated() {
+            let updated = self.living.attributes.take_updated()
+            if updated.contains(30u32) {
+                self.refresh_size()
+            }
+            self.living.waypoint_at_end(lf, updated, sounds.len())
+        } else {
+            self.living.waypoint_at_end_unchanged(lf, sounds.len())
         }
-        self.living.waypoint_at_end(lf, updated, sounds.len())
         self.living.tick_end()
     }
 
@@ -8422,12 +8530,15 @@ pub const COMBAT_KNOCKBACK: u32 = 3
 pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
 
 /// What a level's plugins are asked about in the middle of a living entity's turn, as bits
-/// (CAL-2822). A listener for hurts or heals keeps all mobs on the server thread.
+/// (CAL-2822). Hurts and heals keep all mobs on the server thread. Effect ticks keep only
+/// the types a listener can hear.
 pub const HEARS_DAMAGE: u32 = 1
 pub const HEARS_HEAL: u32 = 2
 /// Body armor may break before damage reductions or the wolf hurt sound are chosen.
 pub const HEARS_BODY_WEAR: u32 = 4
 pub const HEARS_LAND: u32 = 8
+/// A plugin can skip the action of a due effect before it hurts, heals or changes the entity.
+pub const HEARS_EFFECT_TICK: u32 = 16
 
 /// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
 pub const HURT_PUSH: f64 = 0.4000000059604645
@@ -8605,6 +8716,19 @@ pub fn reduced_damage(r: Reductions) -> (f32, f32) {
 /// UUID, place and motion, its turn, its health, and its shared flags.
 pub type Victim = LivingView
 
+/// The action that restores health. Carry it through the combat call so the server
+/// only has to build the event fields when a plugin listens.
+pub enum HealOrigin {
+    Regeneration
+    Passive
+    WitherSpawn
+    InstantEffect
+    Peaceful
+    Food
+    Interaction
+    WitherSkull
+}
+
 /// What calls plugins' `combat` ops for a level's hurts and pushes on the server's thread, as
 /// `Warding`'s `combat_damage`, `combat_cooldown` and `combat_knockback` ask (CAL-2186, CAL-2187):
 /// none where the op's plugins can't answer, for vanilla's own.
@@ -8613,8 +8737,9 @@ pub interface CombatCalls {
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
-    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32?
     fn land(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32), distance: f64) -> f64?
+    fn effect_tick(self, here: u64, mob: u64, victim: Victim, effect: ActiveEffect) -> bool
     fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)?
 }
 
@@ -8762,10 +8887,14 @@ pub interface Warding {
     fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
         return some((amount, push))
     }
-    /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
-    /// `mob`, `reason` why: none where one cancels it (CAL-2822).
-    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+    /// What remains of this mob's recovery after `entity_heal`, or none if a handler
+    /// cancels it (CAL-2822).
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         return some(amount)
+    }
+    /// Whether the due action of an active effect may run. The timer advances either way.
+    fn allow_effect_tick(self, mob: u64, victim: Victim, effect: ActiveEffect) -> bool {
+        return true
     }
 }
 
@@ -9081,26 +9210,31 @@ pub fn any_worn_enchanted<W: Wearing>(worn: List<Tag?>, items: W) -> bool {
 }
 
 /// Whether two equipment slot lists hold identical stacks in every slot (CAL-1437).
+@inline
 pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
     let al = a.len()
     let bl = b.len()
-    let common = al.min(bl)
-    for slot in 0..common {
-        let has_a = a[slot] != none
-        let has_b = b[slot] != none
-        if has_a != has_b or (has_a and not same_stack(a[slot], b[slot])) {
+    let common = if al < bl { al } else { bl }
+    var idx = 0usize
+    while idx < common {
+        if a[idx] == none and b[idx] == none {
+            idx += 1
+            continue
+        }
+        if not same_stack(a[idx], b[idx]) {
             return false
         }
+        idx += 1
     }
     // Slots beyond either list count as empty. In particular, the first snapshot
     // of an unequipped mob has no slots yet, while its equipment has eight.
     for slot in common..al {
-        if a[slot] != none {
+        if a[slot] != none and not same_stack(a[slot], none) {
             return false
         }
     }
     for slot in common..bl {
-        if b[slot] != none {
+        if b[slot] != none and not same_stack(none, b[slot]) {
             return false
         }
     }

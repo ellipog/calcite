@@ -188,6 +188,9 @@ enum Ask {
     // What the disk refused tried again, with whether the journal has it all after. Not counted among
     // the saves handed over.
     CatchUp(Sender<bool>)
+    // As a full flush needs before chunks are forced to the disk: whether the journal has all that was
+    // handed over before, whose files may still be on their way.
+    Journaled(Sender<bool>)
     // After flushing what came before, forwards `FlushUpTo(limit, to)` to each chunk gate if the
     // journal synced without failure (or replies `false` if failed), for frozen-tick autosave
     // probes where `world.game_time` cannot advance to `at + 1` (CAL-1761, CAL-1945). Not counted
@@ -710,6 +713,10 @@ struct Saver {
     marks_left: bool = false
     // Whether a provider's record was lost since the last flush of everything began.
     flush_live_failed: bool = false
+    // Whether a full flush runs, whose chunks go to the disk beside its files once the journal has both.
+    full_flush: bool = false
+    // Who asked whether the journal has all that was handed over, till it's told.
+    asked_journaled: Sender<bool>? = none
     // The number of the last full save it was handed the base of, which a journal opened again
     // marks its records as taken after (CAL-1976).
     bases: u64 = 0
@@ -1437,6 +1444,7 @@ impl Saver {
                     entity_seq = 0
                     first_entity_seq = 0
                     self.flush_live_failed = false
+                    self.full_flush = true
                 },
                 Ask.FlushStatus(to) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
@@ -1447,6 +1455,7 @@ impl Saver {
                     first_tick = 0
                     entity_seq = 0
                     first_entity_seq = 0
+                    self.full_flush = false
                     // What a provider refused is in the journal, but not in its store, which is what
                     // someone copies after a flush. Nor is what couldn't be saved at all, which nothing
                     // hands over again till it changes.
@@ -1503,6 +1512,20 @@ impl Saver {
                     first_entity_seq = 0
                     var reply = to
                     reply.send(not self.behind())
+                },
+                Ask.Journaled(to) => {
+                    self.asked_journaled = some(to)
+                    let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    entries = []
+                    held = Deque<(Ask, bool, usize?)>()
+                    tick = 0
+                    first_tick = 0
+                    entity_seq = 0
+                    first_entity_seq = 0
+                    if let asked = self.asked_journaled.take() {
+                        var reply = asked
+                        reply.send(flushed_ok and not self.owed.journal)
+                    }
                 },
                 Ask.FlushGates(limit, senders) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
@@ -1801,7 +1824,7 @@ impl Saver {
                             // Twice, so that `level.dat_old` is this one too.
                             saves.push_last((0usize, Save.Level(level.copy()), none, false))
                             saves.push_last((1usize, Save.Level(level), none, false))
-                            self.write_files(saves, true, mut logged, mut refused)
+                            self.write_files(saves, true, mut logged, mut refused, none)
                             for i in 0..logged.len() { lines.extend(logged[i].take() ?? List<Entry>()) }
                         }
                     }
@@ -1973,7 +1996,8 @@ impl Saver {
     // crash-safely, by itself, and what's saved twice to one file stays in the order it was
     // handed over; what each logged goes back in that order (CAL-909). Once the files are written
     // and every writer thread has joined, the levels' chunk IO threads are told how far the
-    // journal is on disk, so chunk syncs never race with writer threads.
+    // journal is on disk, so chunk syncs never race with writer threads. In a full flush, which
+    // someone waits for, they're told as soon as the journal is.
     //
     // What the disk refused before goes with it once it's time to try again, or with `now` (CAL-2891).
     // Till then this batch waits with it. What's returned is whether the journal has it all.
@@ -2093,6 +2117,16 @@ impl Saver {
             if let aside = mut self.aside { aside.level = some(bytes) }
         }
         let reached = Reached { tick: newest_tick, first_tick: if first_tick > 0 { first_tick } else { tick }, entity_seq: newest_seq, first_entity_seq: if first_entity_seq > 0 { first_entity_seq } else { entity_seq }, ok: not owes }
+        // In a full flush the chunks' and entities' threads needn't wait for the files too: a crash before
+        // those are written has them from the journal, which keeps what's in it of both till they are.
+        if self.full_flush and reached.ok { self.tell_reached(reached) }
+        // Whoever asked whether it has them needn't either, `ask_journaled`.
+        if self.full_flush and self.journal != none and reached.ok and not self.owed.journal {
+            if let to = self.asked_journaled.take() {
+                var reply = to
+                reply.send(true)
+            }
+        }
         if let number = gen {
             // Only where nothing waits that the disk refused before: that's written first.
             if reached.ok and self.has_all() and not saves.is_empty() and self.begin_base(number) {
@@ -2114,7 +2148,10 @@ impl Saver {
             logged.push(none)
             refused.push(none)
         }
-        if not saves.is_empty() { self.write_files(saves, self.journal != none and not self.owed.journal, mut logged, mut refused) }
+        if not saves.is_empty() {
+            let pause = if self.full_flush { self.pause.take() } else { none }
+            self.write_files(saves, self.journal != none and not self.owed.journal, mut logged, mut refused, pause)
+        }
         self.take_files(names, mut logged, mut refused)
         for i in 0..retried.len() {
             if refused[journaled.len() + i] == none {
@@ -2167,15 +2204,19 @@ impl Saver {
             return
         }
         if r.ok {
-            if r.entity_seq > 0 {
-                self.journal_durable.send(r.entity_seq)
-                self.tell_entity_gates(r.entity_seq)
-            }
-            if r.tick > 0 { self.tell_gates(r.tick) }
+            self.tell_reached(r)
         } else {
             self.fail_gates(r.first_tick)
             self.fail_entity_gates(r.first_entity_seq)
         }
+    }
+
+    fn tell_reached(mut self, r: Reached) {
+        if r.entity_seq > 0 {
+            self.journal_durable.send(r.entity_seq)
+            self.tell_entity_gates(r.entity_seq)
+        }
+        if r.tick > 0 { self.tell_gates(r.tick) }
     }
 
     // What came of the files `names` has, by their places: one that couldn't be written waits, and what
@@ -2225,14 +2266,14 @@ impl Saver {
     }
 
     // `write_all`. Past the journal, each file has to have a time after the mark's, whatever the clock says.
-    fn write_files(self, saves: own Deque<(usize, Save, List<u8>?, bool)>, journaled: bool, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>) {
+    fn write_files(self, saves: own Deque<(usize, Save, List<u8>?, bool)>, journaled: bool, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>, pause: own Receiver<bool>?) {
         var paths = List<(usize, String)>()
         if self.past_from != none {
             for (at, save, _, _) in saves {
                 if let path = path_of(self.players, self.world, save) { paths.push((at, path)) }
             }
         }
-        write_all(self.players, self.world, self.locale, saves, journaled, mut logged, mut refused)
+        write_all(self.players, self.world, self.locale, saves, journaled, mut logged, mut refused, pause)
         let (_, made) = self.past_from else return
         for (at, path) in paths { if refused[at] == none { keep_past(path.copy(), made) } }
     }
@@ -2248,7 +2289,7 @@ impl Saver {
             refused.push(none)
         }
         if saves.is_empty() { return }
-        self.write_files(saves, false, mut logged, mut refused)
+        self.write_files(saves, false, mut logged, mut refused, none)
         for i in 0..keys.len() {
             if refused[i] == none { self.owed.let_go(keys[i]) }
             lines.extend(logged[i].take() ?? List<Entry>())
@@ -3034,6 +3075,11 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
             held = false
             return true
         },
+        Ask.Journaled(to) => {
+            group.push_last(Ask.Journaled(to))
+            held = false
+            return true
+        },
         Ask.CatchUp(to) => {
             group.push_last(Ask.CatchUp(to))
             held = false
@@ -3202,9 +3248,9 @@ fn progress_key(path: String) -> String { return "progress {path.replace("\\", "
 // a file that couldn't be written. Saves to one file are written in the order given, on one lane; the
 // lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the disk
 // by itself. `level.dat` comes after the world gen settings, on their lane (CAL-3289).
-fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, journaled: bool, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>) {
+fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, journaled: bool, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>, pause: own Receiver<bool>?) {
     var left = saves
-    if left.len() == 1 {
+    if left.len() == 1 and pause == none {
         if let (at, save, pre, anew) = left.pop_first() {
             let (lines, kept) = write_one(players, world, loc, save, pre, anew)
             logged[at] = some(lines)
@@ -3212,7 +3258,7 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
         }
         return
     }
-    var files = start_writers(players, world, loc, left, journaled, logged.len(), none, none)
+    var files = start_writers(players, world, loc, left, journaled, logged.len(), none, pause)
     files.wait()
     logged = files.logged
     refused = files.refused
@@ -3797,6 +3843,18 @@ impl Saving {
         return reply.wait() ?? false
     }
 
+    /// In a full flush, from `begin_flush` to `flush_status`: asks whether the journal has all that was handed
+    /// over before, the files among which may still be on their way. The answer comes as soon as the journal is
+    /// synced, so ask it before `base`: the saver may write the files and start another journal before it goes on
+    /// to what was asked after that. For the same reason `hold` what's handed over last before it: this lets go
+    /// of that, with this in the same go.
+    pub fn ask_journaled(mut self) -> Receiver<bool> {
+        self.holding = false
+        let reply = Receiver<bool>()
+        self.to.send(Ask.Journaled(reply.sender()))
+        return reply
+    }
+
     /// A clean stop handed over its saves: once they're written, the journal's removed, or, with
     /// `keep`, left for the next start, as a store lacks something of it.
     pub fn clean(mut self, keep: bool = false) { self.clean_with(keep, none) }
@@ -3975,8 +4033,8 @@ impl Saving {
         return reply.wait()!
     }
 
-    /// Has the next full save's files wait, where they're written beside the journal, till something's
-    /// sent or the sender's gone (for tests).
+    /// Has the next full save's files wait, where they're written beside the journal or in a full flush, till
+    /// something's sent or the sender's gone (for tests).
     pub fn pause_files(mut self) -> Sender<bool> {
         let pause = Receiver<bool>()
         let go = pause.sender()
