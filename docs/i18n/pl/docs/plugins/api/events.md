@@ -1713,7 +1713,7 @@ Kostka siarki przyjęła blok z ręki gracza. Anulowanie pozostawia oba stosy na
 
 ## sulfur_launch
 
-Gejzer silnej siarki nadał bytowi prędkość skierowaną w górę. Zdarzenie zgłasza każdy nadany impuls, także w przypadku graczy. Filtr wybiera wyrzucony byt.
+Gejzer silnej siarki nadał bytowi prędkość skierowaną w górę. Zdarzenie zgłasza każdy nadany impuls, także w przypadku graczy. Filtr wybiera wyrzucony byt. Wywołanie jest pomijane, jeśli wtyczkom nie został już czas w tym ticku.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

@@ -1713,7 +1713,7 @@ Ein Schwefelwürfel hat einen Block aus der Hand eines Spielers angenommen. Bei 
 
 ## sulfur_launch
 
-Ein Geysir aus potentem Schwefel hat einer Entität Auftrieb gegeben. Jeder angewandte Impuls wird gemeldet, auch bei Spielern. Ein Filter wählt die hochgeschleuderte Entität aus.
+Ein Geysir aus potentem Schwefel hat einer Entität Auftrieb gegeben. Jeder angewandte Impuls wird gemeldet, auch bei Spielern. Ein Filter wählt die hochgeschleuderte Entität aus. Der Aufruf entfällt, wenn Plugins in diesem Tick keine Zeit mehr haben.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

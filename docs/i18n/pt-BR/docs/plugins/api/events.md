@@ -1713,7 +1713,7 @@ Um cubo de enxofre aceitou um bloco da mão de um jogador. Cancele para manter a
 
 ## sulfur_launch
 
-Um gêiser de enxofre potente impulsionou uma entidade para cima. Cada impulso aplicado é informado, inclusive em jogadores. O filtro seleciona a entidade lançada.
+Um gêiser de enxofre potente impulsionou uma entidade para cima. Cada impulso aplicado é informado, inclusive em jogadores. O filtro seleciona a entidade lançada. A chamada é pulada se os plugins não tiverem mais tempo nesse tick.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

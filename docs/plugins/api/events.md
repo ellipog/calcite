@@ -1713,7 +1713,7 @@ A sulfur cube has accepted a block from a player's hand. Cancel to leave both st
 
 ## sulfur_launch
 
-A potent sulfur geyser added upward motion to an entity. Reports each applied impulse, including those on players. A filter selects the launched entity.
+A potent sulfur geyser added upward motion to an entity. Reports each applied impulse, including those on players. A filter selects the launched entity. The call is skipped if plugins have no time left in that tick.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

@@ -1713,7 +1713,7 @@ En svovelkube har godtatt en blokk fra hånden til en spiller. Avbryt for å la 
 
 ## sulfur_launch
 
-En geysir fra kraftig svovel har gitt en entitet fart oppover. Hver påført impuls blir rapportert, også for spillere. Filteret velger entiteten som ble skutt opp.
+En geysir fra kraftig svovel har gitt en entitet fart oppover. Hver påført impuls blir rapportert, også for spillere. Filteret velger entiteten som ble skutt opp. Kallet hoppes over hvis plugins ikke har mer tid igjen i den ticken.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

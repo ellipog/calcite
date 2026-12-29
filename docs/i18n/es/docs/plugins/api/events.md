@@ -1713,7 +1713,7 @@ Un cubo de azufre ha aceptado un bloque de la mano de un jugador. Al cancelar, a
 
 ## sulfur_launch
 
-Un géiser de azufre potente ha impulsado a una entidad hacia arriba. Se informa de cada impulso aplicado, incluidos los de los jugadores. El filtro selecciona la entidad impulsada.
+Un géiser de azufre potente ha impulsado a una entidad hacia arriba. Se informa de cada impulso aplicado, incluidos los de los jugadores. El filtro selecciona la entidad impulsada. La llamada se omite si a los plugins no les queda tiempo en ese tick.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

@@ -1713,7 +1713,7 @@ En svavelkub har tagit emot ett block från en spelares hand. Avbryt för att l�
 
 ## sulfur_launch
 
-En gejser från kraftfullt svavel har gett en entitet fart uppåt. Varje tillämpad impuls rapporteras, även för spelare. Filtret väljer entiteten som sköts upp.
+En gejser från kraftfullt svavel har gett en entitet fart uppåt. Varje tillämpad impuls rapporteras, även för spelare. Filtret väljer entiteten som sköts upp. Anropet hoppas över om plugins inte har någon tid kvar i den ticken.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
