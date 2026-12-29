@@ -69,6 +69,50 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` admite valores de -32768 a 32767. A los 6000 ticks el objeto desaparece. `FROZEN_AGE` detiene el envejecimiento. `pickup_delay` admite de 0 a 32767 ticks. Algunos mobs también comprueban esta espera. `NEVER_PICKUP` impide que la espera termine. Cualquiera de los dos valores especiales impide combinar las pilas. Pon el campo correspondiente a 0 para reiniciar la vida del objeto o terminar la espera. Una instancia en vivo puede cambiar los tiempos al instante con `live_set_age` y `live_set_pickup_delay`.
 
+## Nubes de efecto de área {#area-effect-clouds}
+
+Usa `CloudState.read` con una `minecraft:area_effect_cloud` existente en una región o con `whole_world`. La llamada lee todo el NBT de la entidad. Aquí solo se puede consultar el UUID del propietario. Las duraciones guardadas aún no tienen aplicado el factor de escala. `custom_color` solo indica un color fijado explícitamente.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` cuenta los ticks posteriores a la espera. `-1` desactiva la caducidad por tiempo. Al cambiarla se conserva la edad. El radio debe ser finito y estar entre 0 y 32. La espera y el intervalo entre aplicaciones no pueden ser negativos. Usa solo pociones y efectos integrados. Una nube que se encoge y tiene un radio inferior a `0.5` desaparece en su siguiente tick activo.
+
+`put_custom` omite los tipos existentes de forma predeterminada. `replace: true` sustituye la primera coincidencia. `remove_custom` elimina todas las coincidencias. `CloudEdit.apply` encola una sola combinación con `world_write`. Los campos omitidos se conservan. `custom_effects` sustituye la lista completa, así que reúne los cambios antes de aplicarlos. Una lista vacía la borra. Comprueba el resultado en una llamada posterior.
+
+En `CloudEdit`, `none` conserva el valor actual de `base` o `custom_color`. No se puede borrar ninguno de los dos de esta forma. Si dos plugins modifican la misma lista inicial de efectos, ambas llamadas pueden tener éxito y la segunda lista sustituye a la primera.
+
+## Rumores de los aldeanos {#villager-gossip}
+
+Lee los datos de un aldeano o un aldeano zombi en una región o con `whole_world`. Una instancia en vivo puede usar `VillagerGossip.live(ctx, entity)`. Ambas llamadas leen una vez el compuesto NBT completo de la entidad. Guarda el resultado para consultar varios UUID.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` acepta un compuesto guardado que ya hayas leído. Si falta el campo `Gossips`, devuelve `none`. Una lista vacía da un mapa `by_target` vacío. Los registros mal formados dan `bad_layout`. Se omiten los tipos de rumor que tu SDK no conoce. Si se supera 1 MiB, las funciones de lectura devuelven `budget_exceeded`.
+
+Cada `Reputation` guarda los puntos originales. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 y `trading` por 1. Devuelve la puntuación como `i64`. Los precios también dependen de la oferta y de otros efectos.
+
 ## Llamadas {#calls}
 
 Todas las llamadas que reciben una entidad también pueden fallar con `stale_handle` para una que ya no existe y con `bad_handle` para un handle que no es de una entidad. Las llamadas que cambian algo requieren `world_write`, y una entidad que genera una llamada se puede cambiar más adelante en esa misma llamada.
@@ -193,6 +237,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 El mob cumple una orden una vez, la próxima vez que piensa. Sus propias metas o su Brain siguen ejecutándose y pueden cambiar después su ruta o su objetivo, así que repite la orden para que la mantenga. Cuenta la última orden de cada tipo. Si un [proveedor `"mob_ai"`](providers.md#mob-ai) reemplaza o envuelve el tipo, lo que ordena su `act` va antes que una orden del mismo tipo dada aquí.
 
 Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`, o si su chunk no procesa entidades. Espera mientras `/tick freeze` está activo. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. Un mob de otra región devuelve `out_of_region`. Los objetivos que toma un mob y lo que puede golpear `mob_attack` son los mismos que en la [IA de mobs](providers.md#mob-ai).
+
+## Equipo de criaturas {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` obtiene una instantánea del equipo guardado de una criatura y las probabilidades base de que lo suelte. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Los datos de la entidad no pueden superar 1 MiB. Esta tirada no se aplica a jugadores, soportes para armaduras ni maniquíes. `occupied()` enumera las ranuras ocupadas en el orden del juego, primero las manos, luego la armadura de los pies a la cabeza, la protección corporal y la montura. `item(ctx, slot)` devuelve una copia independiente del objeto o `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Una probabilidad base de `0` omite la tirada normal de equipo. Hasta `1` inclusive, la muerte debe atribuirse a un jugador y el objeto puede sufrir daños. Por encima de `1` no hace falta que mate un jugador y se conserva el daño original. Los encantamientos, la maldición de desaparición y las reglas de botín de la criatura también influyen en el resultado. Esta probabilidad también decide si una criatura suelta su objeto anterior al recoger uno mejor. Con `0` el objeto anterior se destruye.
+
+Usa valores finitos y no negativos. `set_drop_chance(slot)` restablece el valor predeterminado de `0.085`. Prevalece la última edición de cada ranura. `apply(ctx)` pone en cola una sola operación de combinación con `world_write` que incluye solo las probabilidades editadas. Vuelve a leerlas en una llamada posterior para ver el resultado. Una instancia en vivo usa `MobEquipment.live(ctx, mob)` y `apply_live(ctx)` para aplicar el cambio de inmediato.
+
+Ambas llamadas vuelven a leer los datos de la criatura. Si ha cambiado el objeto, la cantidad o los componentes de alguna ranura editada, se rechaza toda la edición con `STATUS_CONFLICT`. En una región el equipo aún puede cambiar entre esta comprobación y la ejecución de la operación en cola.
 
 ## Soportes para armaduras {#armor-stands}
 
