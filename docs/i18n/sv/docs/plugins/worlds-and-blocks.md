@@ -497,6 +497,10 @@ Varje värld har sin egen ändringslogg med egna nummer, och den sparas inte på
 
 `copy_area` kopierar en box på upp till 268 435 456 block, nära eller långt bort, med blockentiteternas data och, om du ber om det, biomen och entiteterna. Läs raderna med `read_edit` när den är klar och klistra in varje sida med `paste`, flyttad så långt du vill, eller gå via `rows_in` för att vrida eller filtrera dem först. Medan en redigering eller kopiering pågår i en värld faller inte tavlor och ramar där ned om väggen saknas, så de kan klistras in före den. En plugins kopior, redigeringar och ångerrader tar högst 64 MiB i en värld, och en som inte hittar mer plats stannar där med `EDIT_STOPPED`. Med `stream: true` stannar kopieringen före en rad som tillsammans med sidhuvudet på 64 byte skulle överskrida 1 MiB. Att fråga boxarna tar långt under en mikrosekund hur många de än är, bevakning lägger lite till varje blockändring, och inget loggas i en värld som ingen plugin bevakar.
 
+Behåll en rad från `rows_in` med `edit.row(row)` eller hoppa över den. Hoppa över `ROW_ADD_ENTITY` för att utelämna en kopierad entitet. På en rad med minst fem block behåller `edit.row(try row.block_span(3, 2))` det fjärde och femte blocket, räknat österut före rotationen. Ersätt det fjärde med `edit.row(try row.block_span(3, 1, some(stone)))`. Ett enskilt block har förskjutningen 0. Resultatet behåller `expect` och tar bara bort blockentitetens data om tillståndet ändras.
+
+`tree_rows(bytes, origin)` i `calcite.world_tools` läser ett befintligt resultat från `live_tree` i ordning, inklusive luft. Ange plantans position som `origin` för världskoordinater eller utelämna den för relativa positioner. Ett anrop till `live_tree` flyttar fram världens slumptalsgenerator. Att läsa raderna påverkar den inte.
+
 För att återställa ett område som det genererades öppnar du en tillfällig värld med `world_like`, som sätter `like` i inställningarna ovan, och använder `copy_area` på den med samma box. Klistra in raderna i den riktiga världen utan att flytta dem och ta bort den tillfälliga världen med `world_delete`. Det kräver behörigheten `dynamic_worlds`.
 
 ```calx
