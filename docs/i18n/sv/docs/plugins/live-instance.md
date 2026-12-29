@@ -200,11 +200,11 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Laddning.** `part_load` körs i den vanliga heapen, innan någon värld är öppen. Registrera block, föremål, kommandon och kanaler här. Inget som den håller i minnet når instansen.
 2. **Start.** När världarna är öppna skapas instansen och får `start`. Sedan kommer `chunk_load` för varje laddad chunk med blockentiteter från pluginen, `entity_load` för varje entitet av dess typer och `player_join` för varje spelare.
 3. **Drift.** Tickar, återanrop och resten.
-4. **Stopp.** `save` och sedan `stop` kommer före den sista sparningen. Minnet frigörs med servern.
+4. **Stopp.** Pluginets öppna menyer stängs, med `menu_close` för var och en, så det som markören håller där kan gå tillbaka till sin spelare. Efter det kommer `save` och sedan `stop`, före den sista sparningen. Minnet frigörs med servern.
 
 En förvärmd `/restart` lämnar över världen till en ny process. Den gamla instansen får `save` före det, inte `stop`, och den nya processen startar en egen. Om omstarten misslyckas fortsätter den gamla instansen med allt den har i minnet. Spelarna stannar i spelet, och de som har pluginens mod behåller sina kanaler och id:n. Alla konfigureras om, med en kort laddningsskärm, om det som pluginer registrerar har ändrats, eller det som `pack_registry_send` skickade.
 
-`/plugin reload` byter ut instansen. Den gamla får `entity_save` för sina entiteter, `save` och `stop`, som när servern stannar. Sedan körs `on_unload` i den vanliga heapen, utan instansen. Den nya får anropet med typen `CALL_KIND_RELOAD` i det globala scopet om delen skickar det vidare, sedan `start`, och `chunk_load`, `entity_load` och `player_join` för allt som finns, som efter en omstart. Dess menyer stängs. Om den nya versionen nekas efter att den gamla har stoppats finns den gamlas minne kvar, och den får `start` och resten igen. Rensa därför allt vid `start`. En plugin som registrerar block kan bara laddas om där [reglerna för omladdning](reloading.md#when-its-refused) tillåter det.
+`/plugin reload` byter ut instansen. Den gamla får `menu_close` för sina öppna menyer, `entity_save` för sina entiteter, `save` och `stop`, som när servern stannar. Sedan körs `on_unload` i den vanliga heapen, utan instansen. Den nya får anropet med typen `CALL_KIND_RELOAD` i det globala scopet om delen skickar det vidare, sedan `start`, och `chunk_load`, `entity_load` och `player_join` för allt som finns, som efter en omstart.  Om den nya versionen nekas efter att den gamla har stoppats finns den gamlas minne kvar, och den får `start` och resten igen. Rensa därför allt vid `start`. En plugin som registrerar block kan bara laddas om där [reglerna för omladdning](reloading.md#when-its-refused) tillåter det.
 
 ### Tickar {#ticks}
 
@@ -241,7 +241,7 @@ En `data_write` räknas bara om anropet som den är i inte misslyckas. Servern a
 
 ### Krascher {#faults}
 
-Ett anrop som får panik eller gör slut på sin budget stoppas, och instansens minne frigörs. Det som det hade ändrat i världen med `live_*`-funktioner är kvar. Det som det hade bett det vanliga API:et om kastas. Dess öppna menyer stängs. Nästa anrop skapar en ny instans och startar den som ovan, oftast inom samma tick.
+Ett anrop som får panik eller gör slut på sin budget stoppas, och instansens minne frigörs. Det som det hade ändrat i världen med `live_*`-funktioner är kvar. Det som det hade bett det vanliga API:et om kastas. Dess öppna menyer stängs. Nästa anrop skapar en ny instans och startar den som ovan, oftast inom samma tick, eller i nästa tick efter ett anrop som gjorde slut på sin budget. Händelser och uppgifter körs också i instansen, så en av dem som misslyckas avslutar den på samma sätt, och det den höll är borta utan en `save`.
 
 Ett anrop som returnerar en negativ status är också en krasch, men minnet frigörs inte: samma instans får `start`, `chunk_load` och resten igen. Rensa därför allt vid `start`, annars finns varje blockentitet där två gånger. Bäst är att aldrig returnera en negativ status. Logga felet och returnera 0, som exemplet gör.
 

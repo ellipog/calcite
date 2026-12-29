@@ -200,11 +200,11 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Carregamento.** `part_load` roda no heap comum, antes de qualquer mundo abrir. Registre aqui blocos, itens, comandos e canais. Nada do que ele guarda na memória chega à instância.
 2. **Início.** Quando os mundos estão abertos, a instância é criada e recebe `start`. Depois vêm `chunk_load` para cada chunk carregado com entidades de bloco do plugin, `entity_load` para cada entidade dos tipos dele e `player_join` para cada jogador.
 3. **Funcionamento.** Ticks, callbacks e o resto.
-4. **Parada.** `save` e depois `stop` vêm antes do último salvamento. A memória é liberada com o servidor.
+4. **Parada.** Os menus abertos do plugin são fechados, com `menu_close` para cada um, para que o que o cursor segura ali possa voltar ao jogador. Depois vêm `save` e então `stop`, antes do último salvamento. A memória é liberada com o servidor.
 
 Um `/restart` pré-aquecido entrega o mundo a um novo processo. A instância antiga recebe `save` antes disso, não `stop`, e o novo processo inicia a sua própria. Se a reinicialização falhar, a instância antiga continua com tudo o que tem na memória. Os jogadores continuam no jogo, e os que têm o mod do plugin mantêm os canais e IDs deles. Todos são configurados de novo, com uma breve tela de carregamento, se o que os plugins registram tiver mudado ou o que `pack_registry_send` enviou.
 
-`/plugin reload` substitui a instância. A antiga recebe `entity_save` para as suas entidades, `save` e `stop`, como quando o servidor para. Depois `on_unload` roda no heap comum, sem a instância. A nova recebe a chamada do tipo `CALL_KIND_RELOAD` no escopo global se a parte a passar adiante, depois `start`, e `chunk_load`, `entity_load` e `player_join` para tudo o que há, como depois de um reinício. Os menus dela são fechados. Se a nova versão é recusada depois que a antiga parou, a memória da antiga ainda está lá, e ela recebe `start` e o resto de novo. Então limpe tudo em `start`. Um plugin que registra blocos só pode ser recarregado onde as [regras de recarga](reloading.md#when-its-refused) deixam.
+`/plugin reload` substitui a instância. A antiga recebe `menu_close` para os seus menus abertos, `entity_save` para as suas entidades, `save` e `stop`, como quando o servidor para. Depois `on_unload` roda no heap comum, sem a instância. A nova recebe a chamada do tipo `CALL_KIND_RELOAD` no escopo global se a parte a passar adiante, depois `start`, e `chunk_load`, `entity_load` e `player_join` para tudo o que há, como depois de um reinício.  Se a nova versão é recusada depois que a antiga parou, a memória da antiga ainda está lá, e ela recebe `start` e o resto de novo. Então limpe tudo em `start`. Um plugin que registra blocos só pode ser recarregado onde as [regras de recarga](reloading.md#when-its-refused) deixam.
 
 ### Ticks {#ticks}
 
@@ -241,7 +241,7 @@ Um `data_write` só vale se a chamada em que ele está não falha. O servidor ca
 
 ### Falhas {#faults}
 
-Uma chamada que entra em pânico ou estoura o orçamento é parada, e a memória da instância é liberada. O que ela tinha mudado no mundo com funções `live_*` fica. O que ela tinha pedido à API comum é descartado. Os menus abertos dela são fechados. A chamada seguinte cria uma nova instância e a inicia como acima, normalmente dentro do mesmo tick.
+Uma chamada que entra em pânico ou estoura o orçamento é parada, e a memória da instância é liberada. O que ela tinha mudado no mundo com funções `live_*` fica. O que ela tinha pedido à API comum é descartado. Os menus abertos dela são fechados. A chamada seguinte cria uma nova instância e a inicia como acima, normalmente dentro do mesmo tick, ou no tick seguinte após uma chamada que estourou o orçamento. Eventos e tarefas também rodam na instância, então um deles que falhar a encerra da mesma forma, e o que ela tinha se perde sem um `save`.
 
 Uma chamada que retorna um status negativo também é uma falha, mas a memória não é liberada: a mesma instância recebe `start`, `chunk_load` e o resto de novo. Então limpe tudo em `start`, ou cada entidade de bloco estará lá duas vezes. Melhor ainda, nunca retorne um status negativo. Registre o erro no log e retorne 0, como o exemplo faz.
 

@@ -200,11 +200,11 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Carga.** `part_load` se ejecuta en el heap normal, antes de que se abra ningún mundo. Registra aquí los bloques, objetos, comandos y canales. Nada de lo que guarda en memoria llega a la instancia.
 2. **Inicio.** Cuando los mundos están abiertos se crea la instancia y recibe `start`. Después llegan `chunk_load` por cada chunk cargado con entidades de bloque del plugin, `entity_load` por cada entidad de sus tipos y `player_join` por cada jugador.
 3. **Funcionamiento.** Ticks, callbacks y lo demás.
-4. **Parada.** `save` y después `stop` llegan antes del último guardado. La memoria se libera con el servidor.
+4. **Parada.** Los menús abiertos del plugin se cierran, con `menu_close` para cada uno, así que lo que el cursor tiene ahí puede volver a su jugador. Después llegan `save` y luego `stop`, antes del último guardado. La memoria se libera con el servidor.
 
 Un `/restart` precalentado entrega el mundo a un proceso nuevo. La instancia antigua recibe `save` antes de eso, pero no `stop`, y el proceso nuevo inicia la suya. Si el reinicio falla, la instancia antigua sigue con todo lo que tiene en memoria. Los jugadores siguen en la partida, y los que tienen el mod del plugin conservan sus canales e IDs. Todos se configuran de nuevo, con una breve pantalla de carga, si ha cambiado lo que registran los plugins o lo que envió `pack_registry_send`.
 
-`/plugin reload` sustituye la instancia. La antigua recibe `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio. Sus menús se cierran. Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
+`/plugin reload` sustituye la instancia. La antigua recibe `menu_close` por sus menús abiertos, `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio.  Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
 
 ### Ticks {#ticks}
 
@@ -241,7 +241,7 @@ Un `data_write` solo cuenta si la llamada en la que está no falla. El servidor 
 
 ### Fallos {#faults}
 
-Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick.
+Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick, o en el siguiente tick tras una llamada que agotó su presupuesto. Los eventos y las tareas también se ejecutan en la instancia, así que uno de ellos que falle la termina del mismo modo, y lo que tenía se pierde sin un `save`.
 
 Una llamada que devuelve un estado negativo también es un fallo, pero la memoria no se libera: la misma instancia vuelve a recibir `start`, `chunk_load` y lo demás. Así que vacíalo todo en `start`, o cada entidad de bloque estará dos veces. Mejor aún, no devuelvas nunca un estado negativo. Registra el error y devuelve 0, como hace el ejemplo.
 
