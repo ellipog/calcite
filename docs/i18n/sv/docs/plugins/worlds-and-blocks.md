@@ -401,6 +401,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 För spawnern är standardvärdet för `target_cooldown_length` 36 000 tick och för `required_player_range` 14 block (1–128). För valvet är `activation_range` och `deactivation_range` som standard 4 och 4,5 block. Använd `decode(state, bytes)` med motsvarande `BlockData` och hela den sparade taggen från samma tick, upp till 1 MiB. Om typerna inte stämmer överens får du `bad_argument`. Ogiltiga tider eller räckvidder ger `bad_layout`.
 
+### Inställningar för spawners {#spawner-settings}
+
+Använd `calcite.spawners` för att redigera en ögonblicksbild. `SpawnerSettings.read` läser en vanlig spawner. `decode(bytes)` förväntar sig hela den sparade taggen med ID `minecraft:mob_spawner`. En fördröjning på `-1` begär en ny dragning. Med spelarräckvidden `0` aktiveras inte spawnern. Ett negativt värde stänger av avståndskontrollen.
+
+`TrialSettings.read` håller isär `normal` och `ominous`. `TrialConfig.Named` behåller registernyckeln. `TrialConfig.Inline` innehåller regler för spawning och viktade belöningar. `targets(additional_players)` avrundar nedåt efter att spelarna utöver den första har räknats med. Exemplet förbereder en ändring endast när den illavarslande varianten är angiven direkt.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Vid läsning kontrolleras fälttyperna så att du kan rätta ovanliga sparade värden. `patch()` kontrollerar och returnerar bara de fält som skiljer sig från den ursprungliga avläsningen. Utan ändringar får du en tom sammansatt tagg. En ändrad lista ersätter hela listan och behåller extra fält i de poster du tar med dig.
+
+Använd `block_entity_nbt_merge` i samma återanrop på blocket du läste för att köa ändringen. Både `world_write` och `console` krävs. Servern kontrollerar blocket och tillämpar sina egna sparregler. Läs blocket på nytt efter varje sammanfogning innan du redigerar det igen.
+
+På båda typerna av spawners behålls den mobb som redan valts när du ändrar `potentials`. En sammanfogning kan inte radera nycklar. Om du skulle förlora regler, utrustning eller andra data genom att ersätta `next_spawn` på en vanlig spawner ger `patch()` felet `bad_argument`. Ersätt `potentials` och ange `delay = -1` för en ny dragning vid aktivering. `SpawnPotential.of` kontrollerar hur ID:t är skrivet utan att slå upp mobben. För en trial spawner kan du bara läsa nedkylningstiden och spelarräckvidden.
+
 ## Återställa ändringar {#restoring-changes}
 
 API 1.5 lägger till `world_restore(world, plan)`, som ångrar en grupp relaterade ändringar, som en bruten kista, föremålen den spillde och vad spelare plockade upp av dem. Den ändrar dem bara om blocken, föremålen och platserna fortfarande håller det planen förväntar sig. Annars rapporterar den en konflikt och ändrar ingenting.
