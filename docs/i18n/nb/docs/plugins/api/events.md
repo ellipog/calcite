@@ -215,6 +215,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `drop_leads` | `bool` | ja | Om bånd som løsnes med dette klikket, faller som gjenstander. Standardverdien er `true`. Bruk `false` for å hindre at båndene faller uten å avbryte klikket. Fra 1.110. |
 
 ## block_break
 

@@ -215,6 +215,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `drop_leads` | `bool` | yes | Whether this click drops the leads it releases. Defaults to `true`. Set it to `false` to keep the leads from dropping without cancelling the click. Since 1.110. |
 
 ## block_break
 

@@ -215,6 +215,7 @@ Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leere
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `drop_leads` | `bool` | ja | Ob die bei diesem Klick gelösten Leinen als Gegenstände herunterfallen. Standardwert ist `true`. Mit `false` verhinderst du das Fallenlassen, ohne den Klick abzubrechen. Seit 1.110. |
 
 ## block_break
 
