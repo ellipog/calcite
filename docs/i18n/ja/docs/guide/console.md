@@ -49,7 +49,7 @@ CPU は 80% 以上で黄・95% 以上で赤、RAM は使用できる量の 80% �
 - **`test`**：バニラにある 2 種類のテスト、ファンクションテストとブロックベースのテストを実行します。それ以外の種類のテストは、Calcite がまだ実行できないテストとして失敗します。
 - **`version`**：最後に Calcite のビルドの行が加わります。リリース（または開発ビルドであること）、コミット、プラットフォームを示します。
 
-Calcite 独自のコマンドはバニラのコマンドの後に並びます。`gmc` などの短縮形、`flyspeed`、`dimension`、`language`、`tps`、`mspt`、`health` には権限レベル 2、`profile` にはレベル 3、`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`plugin` にはレベル 4 が必要です。
+Calcite 独自のコマンドはバニラのコマンドの後に並びます。`gmc` などの短縮形、`flyspeed`、`dimension`、`language`、`tps`、`mspt`、`health` には権限レベル 2、`profile` にはレベル 3、`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`agents`、`plugin` にはレベル 4 が必要です。
 
 | コマンド | 内容 |
 | --- | --- |
@@ -65,6 +65,7 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `update channel [release\|nightly]` | サーバーがナイトリーと安定版のどちらに従っているかを表示する、または切り替えます |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 新しい Minecraft バージョンに移るか、利用できる新しいバージョンを一覧表示します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | サーバーをクラッシュさせてワールドから隔離されているものを一覧表示するか、そのうち 1 つの隔離を解除します（[隔離](../hosting.md#the-crash-report-and-the-quarantine)） |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | サーバーを使える AI エージェントを一覧表示するか、キーを発行または取り消します（[AI エージェント](configuration.md#ai-agents)） |
 | `plugin ...` | プラグインの検索、インストール、更新、削除、リロードを行います（[プラグインのインストール](installing-plugins.md)） |
 | `flyspeed [<speed>]` | テスト用にプレイヤーの飛行速度をバニラの倍率で指定します（最大 1,000）。飛行中は移動速度上限も合わせて引き上げられるため、高速飛行時に引き戻されません |
 | `dimension <dimension> [<player>]` | テスト用にプレイヤーを別のディメンションへ移動します |

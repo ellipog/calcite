@@ -1,0 +1,137 @@
+/// A network of real servers, one of which can't hand its players over to a new process as it restarts:
+/// `restart` has it stop and start again as one of the network's, under the supervisor it has, on the same
+/// world, and the network's `stop` then ends every process there is. SIGUSR2 to the network restarts them
+/// all the same way, and one that's stopped while it waits for its turn stays stopped. Skipped on Windows, where there's no network.
+module test.network_restart
+
+import calcite.{main as server_main}
+import std.env.{os, variable}
+import std.fs.{make_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+import std.thread.{sleep}
+import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla, leave_waiting_world}
+
+const TWO: str = #"
+    entry = "lobby"
+    ip = "127.0.0.1"
+    online-mode = false
+
+    [servers.lobby]
+
+    [servers.survival]
+    "#
+
+const UP: str = "Every server is up"
+const STOPS_FIRST: str = "so it stops and then starts again"
+
+fn spawn(exe: String, base: String) -> Child {
+    return Command.new(exe).args(["--port", "0"]).dir(base.copy()).env("CALCITE_CI_ROLE", "server").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+}
+
+// How many times `text` was said.
+fn times(console: Console, text: str) -> usize {
+    return console.lines.filter(|line| line.contains(text)).len()
+}
+
+// Reads on till `text` was said `n` times.
+fn hear_times(console: mut Console, text: str, n: usize) {
+    while times(console, text) < n {
+        let from = console.lines.len()
+        console.hear(from, text)
+    }
+}
+
+// Whether a process of the group `group` is there.
+fn any_left(group: u32) -> bool {
+    return match Command.new(String("kill")).args(["-0", "--", "-{group}"]).stderr(Stdio.Null).status() {
+        ok(s) => s.success(),
+        err(_) => false,
+    }
+}
+
+// What `servers` answers is what the network knows, and `list` what the server itself says.
+fn both_answer(console: mut Console) {
+    for id in ["lobby", "survival"] {
+        let from = console.lines.len()
+        console.enter("use {id}")
+        console.enter(String("list"))
+        console.hear(from, "There are 0 of a max of")
+        if not console.lines[console.lines.len() - 1].starts_with("[{id}]") { console.give_up("{id} didn't answer") }
+    }
+    let from = console.lines.len()
+    console.enter(String("use network"))
+    console.enter(String("servers"))
+    console.hear(from, "lobby (up), survival (up)")
+}
+
+fn check_restarts() {
+    let base = temp_dir()!
+    for id in ["lobby", "survival"] {
+        let folder = "{base}/servers/{id}"
+        make_dir_all(folder.copy())!
+        give_vanilla(folder.copy())
+        give_settings(folder, "")
+    }
+    write_text(join(base.copy(), "network.toml"), String(TWO))!
+    write_text(join(base.copy(), "eula.txt"), "eula=true\n")!
+    let exe = give_program(base.copy(), variable("CALCITE_TEST_SERVER") ?? current_exe())
+    // The server's own world is there before the plugin's.
+    var console = Console { server: spawn(exe, base) }
+    console.hear(0, UP)
+    console.stop()
+    leave_waiting_world("{base}/servers/survival")
+
+    console = Console { server: spawn(exe, base) }
+    console.hear(0, UP)
+    console.enter(String("restart survival"))
+    console.hear(0, STOPS_FIRST)
+    hear_times(mut console, "survival is up", 2)
+    if not console.heard(0, "survival has restarted, in ") { console.give_up(String("the network never said it had restarted")) }
+    both_answer(mut console)
+
+    // The signal, to the network's process alone.
+    let sig = if os() == "macos" { 31 } else { 12 }
+    _ = Command.new(String("kill")).args(["-{sig}", "{console.server.id()}"]).status()!
+    hear_times(mut console, "survival has restarted, in ", 2)
+    hear_times(mut console, "survival is up", 3)
+    both_answer(mut console)
+    if times(console, "lobby has restarted, in ") != 1 or times(console, STOPS_FIRST) != 2 { console.give_up(String("the signal didn't restart them both, survival by a stop")) }
+    for text in ["crashed", "has ended with status", "has stopped, as", "survival has stopped", "lobby has stopped", "session.lock"] {
+        if console.heard(0, text) { console.give_up("it said {text}") }
+    }
+
+    // Survival's turn comes once the lobby has restarted, and by then it was told to stop.
+    let from = console.lines.len()
+    console.enter(String("restart\nstop survival"))
+    console.hear(from, "lobby has restarted, in ")
+    console.hear(from, "survival has stopped")
+    unsafe { sleep(500000000) }
+    console.enter(String("servers"))
+    console.hear(from, "lobby (up), survival (stopped)")
+    if console.heard(from, "survival is up") { console.give_up(String("a server that was stopped was started again")) }
+    console.enter(String("restart survival"))
+    console.hear(from, "survival is up")
+    both_answer(mut console)
+
+    let group = console.server.id()
+    console.stop()
+    for _ in 0..200 {
+        if not any_left(group) { break }
+        unsafe { sleep(50000000) }
+    }
+    if any_left(group) { console.give_up(String("a process of the network's is still there")) }
+    clear_folder(base)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if os() != "windows" { check_restarts() }
+    println("ok")
+}

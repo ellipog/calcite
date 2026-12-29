@@ -563,6 +563,20 @@ Behold `restart: unless-stopped` eller `Restart=on-failure`. Supervisoren håndt
 
 Som Java hever Calcite grensen for åpne filer så langt systemet tillater. Er den fortsatt under 4096, står det en advarsel i loggen når serveren starter. Øk den med `LimitNOFILE=` i systemd-enheten eller med `docker run --ulimit nofile=`.
 
+## Flere servere bak én port {#several-servers-behind-one-port}
+
+Med en `network.toml` ved siden av kjører prosessen du starter, flere servere bak én port ([Slik virker et nettverk av servere](../../../network-design.md), på engelsk). Den holder porten og starter en supervisor for hver server, så det denne siden sier, gjelder hver av dem for seg. Dette er annerledes:
+
+- **SIGUSR2** til prosessen du startet, gjør det samme som `restart` i konsollen dens: Alle servere som kjører, starter på nytt etter tur. Signalet starter også servere som avsluttet av seg selv, for eksempel en som krasjet for ofte. En du har stoppet, forblir stoppet, og en som sover, sover videre. SIGUSR1 gjør ingenting.
+- **SIGTERM, SIGINT og SIGHUP** stopper alle serverne. Prosessen avslutter når de har stoppet.
+- **En server som krasjer for ofte,** avslutter, og de andre fortsetter. `start SERVER`, `restart` eller SIGUSR2 starter den igjen. Er det `entry`-serveren, får de som kobler til i mellomtiden, beskjed om at serveren er stengt.
+- **En server som må [stoppe først](#restarts-that-stop-first)** for å starte på nytt, startes igjen av supervisoren sin. Spillerne på den går til `entry`-serveren. Er det `entry`-serveren selv, får de beskjed om å koble til igjen, og de som kobler til i mellomtiden, venter til den er oppe.
+- **`update`** installerer det nye bygget for alle serverne, siden de deler ett program, og starter serveren du skrev det til, på nytt. Skriv det til én server, og skriv deretter `restart` i nettverkets konsoll, så de andre også bruker det. Prosessen du startet, som holder porten, blir på det gamle bygget til du stopper nettverket og starter det igjen.
+- **`upgrade`** bytter også programmet for alle serverne, men kontrollerer pluginene og sikkerhetskopierer verdenen bare til serveren du skrev det til. Ta sikkerhetskopi av de andre først. Stopp deretter nettverket og start det igjen, så alle går over til den nye Minecraft-versjonen.
+- **`auto-update=apply`** avvises i et nettverk, siden én server ville bytte programmet til de andre.
+- **Loggen.** Det nettverket selv melder, for eksempel et krasj eller en omstart, står i `logs/latest.log` ved siden av `network.toml`. Hver server har sin egen logg i mappen sin.
+- **Avslutningsstatusen** er 0 etter en stopp. Avsluttet serverne av seg selv, er den statusen til den siste som gjorde det, og kunne ingen startes, er den 1.
+
 ## La en lagringsplugin ha verdenen {#keeping-the-world-in-a-storage-plugin}
 
 Chunker, entiteter og interessepunkter ligger i regionfilene fra vanilla, med mindre en lagringsplugin har dem. Legg pluginen i `plugins/` og gi den `providers` og `dynamic_worlds` i `plugins/capabilities.toml`. Start så en ny verden med den, eller flytt den du har.
@@ -596,7 +610,7 @@ Før du slår det på:
 
 - **Verdenen står stille.** Ingenting vokser eller beveger seg, akkurat som når serveren står på pause.
 - **Plugins stopper også.** De lastes ut når serveren går i dvale, og lastes inn igjen når den våkner. I mellomtiden gjør de ingenting, og serveren ser ikke etter oppdateringer. Hvis en plugin endrer det serverlisten viser, vises det siste svaret den ga mens ingen var pålogget.
-- **RCON, query og administrasjonsserveren må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen.
+- **RCON, query, administrasjonsserveren og `agent-tools` må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen.
 - **Ingen plugin kan ha [nettsider](plugins/web-pages.md)**, for ingenting ville svart for dem. Så lenge en plugin har det, holder serveren seg våken og sier fra i loggen. `plugin-web=false` slår dem av.
 - **Supervisoren må holde tilkoblingene**: Linux eller macOS, med `crash-guard` og `crash-keep-players` på og `record-inputs` av. Ellers holder serveren seg våken og sier fra i loggen.
 - En kommando som skrives mens serveren lagrer for å gå i dvale, går tapt. Det gjør ikke `stop`.

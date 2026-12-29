@@ -49,7 +49,7 @@ Her skiller Calcite seg fra vanilla:
 - **`test`** kjører funksjonstester og blokkbaserte tester, de to typene vanilla har. En test av en annen type består ikke, og merkes som en test Calcite ikke kjører ennå.
 - **`version`** avslutter med en linje om Calcite: hvilken utgivelse det er eller at det er en utviklerversjon, commiten og plattformen.
 
-Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `flyspeed`, `dimension`, `language`, `tps`, `mspt` og `health` krever tillatelsesnivå 2, `profile` nivå 3, og `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` og `plugin` nivå 4:
+Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `flyspeed`, `dimension`, `language`, `tps`, `mspt` og `health` krever tillatelsesnivå 2, `profile` nivå 3, og `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` og `plugin` nivå 4:
 
 | Kommando | Hva den gjør |
 | --- | --- |
@@ -65,6 +65,7 @@ Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `
 | `update channel [release\|nightly]` | Sier om serveren følger nightlyer eller stabile utgivelser, eller bytter |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går over til en nyere Minecraft-versjon, eller lister opp de nyere versjonene ([Oppdateringer og oppgraderinger](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lister opp det som krasjet serveren og holdes utenfor verdenen, eller slipper én ting inn igjen ([Karantene](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Lister opp KI-agentene som kan bruke serveren, gir en av dem en nøkkel eller tar den tilbake ([KI-agenter](configuration.md#ai-agents)) |
 | `plugin ...` | Finner, installerer, oppdaterer, fjerner og laster inn plugins på nytt ([Installere plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
 | `dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |

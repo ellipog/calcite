@@ -287,6 +287,9 @@ The world came out the same on each, after each of the 340 ticks, with 35,469 bo
 
 ## Other benchmarks
 
+To compare how far chunks tick while both players see the same terrain, follow
+[Two stationary clients at view distance 32](simulation-distance.md).
+
 These print their results, or write them where they're told. None is recorded in `results/`. Each one's header, or `--help`, has its options.
 
 | Benchmark | What it times |
@@ -310,10 +313,14 @@ These print their results, or write them where they're told. None is recorded in
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
 | [`villager_gossip_bench.calx`](../src/rig/villager_gossip_bench.calx) | Server ticks in a 200-villager trading hall where each villager holds 0, 1, or 20 gossip entries |
 | [`spawn_terrain_bench.calx`](../src/rig/spawn_terrain_bench.calx) | Server ticks with parallel natural spawning active and two hoppers transferring an item inside a chunk holding 0, 256, or 1,024 full chests |
+| [`data_get_bench.calx`](../src/rig/data_get_bench.calx) | `/data get` inside datapack functions across 200 villagers (`Pos[0]` scaled, `Pos`, whole entity) and 200-entry command storage |
 | [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
+| [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
 | [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players |
 | [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
+| [`packet_cache_bench.calx`](../src/rig/packet_cache_bench.calx) | Cached chunk packet hits when 20 players teleport into chunks holding 256 and 1,024 signs |
+| [`clone_bench.calx`](../src/rig/clone_bench.calx) | `/clone` of 4,096 and 16,384 block volumes with 0 and 100 wandering mobs loaded |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
 | [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |

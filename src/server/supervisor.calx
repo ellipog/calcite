@@ -60,6 +60,17 @@
 /// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041, CAL-1042): it
 /// holds the server's port and every client's connection, passes each on to the server, and keeps
 /// them through a crash.
+///
+/// **In a network** (`server.network_host`) that process has the gate, for every server, and starts
+/// a supervisor for each, `--networked`, which has none. It connects to that gate's local socket, as its
+/// server does (`--gate-socket NAME`), and says the key in its environment, `NETWORK_KEY`, which tells the
+/// network whose it is and is good once. No socket crosses between the two processes, so this channel
+/// needs nothing Windows doesn't have (D2759). On it the supervisor says, a line each, `up` as its server
+/// first ticks, `died` as it crashes, and the server's own `gate …` and `pages …`, with `pid PID` as
+/// another process takes over; and is told `tell LINE`, a line for the server, and `stop`. The channel
+/// closing means the network's gone: the server stops.
+/// A server that crashes over and over isn't waited for on its port, which it doesn't have: its
+/// supervisor ends, and the network says so. Nor does one sleep, or restart into another program.
 module server.supervisor
 
 import chat.component.{Component}
@@ -80,12 +91,13 @@ import server.handoff.{Control, SwitchResult, cold_upgrade_program, gate_listen_
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
-import server.proxy.{Proxy, Said}
+import server.proxy.{Proxy, Said, supervisor_hello}
 import server.restart.{CONSOLE_CHANNEL, GATE_PAGES, GATE_PARTS, GATE_SENDS, HANG_DIAG_CHANNEL, SUPERVISOR_COLD_UPGRADE, SUPERVISOR_SLEEP}
-import server.sleep.{Slept, slept_of}
+import server.sleep.{Slept, asleep_line, slept_of}
 import server.status.{ServerStatus}
+import std.bytes.{from_hex}
 import std.c.{CLibrary}
-import std.env.{os}
+import std.env.{os, variable}
 import std.fs.{absolute, is_file, list, make_dir_all, metadata, read_text, write}
 import std.io.{is_terminal}
 import std.net.{Conn, Event, Net, close_socket}
@@ -95,6 +107,22 @@ import std.text.utf8.{decode_lossy}
 import std.thread
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
+
+/// What a network starts a supervisor with, and the variable that has its key, in hex.
+pub const NETWORKED: str = "--networked"
+pub const NETWORK_KEY: str = "CALCITE_NETWORK_KEY"
+
+// The command line `all` without `--networked`, which is the supervisor's alone, and where it's there the
+// name of the network's local socket, which the server's told too.
+fn network_of(all: List<String>) -> (List<String>, String?) {
+    let at = all.position(|a| a == NETWORKED) else return (all.copy(), none)
+    var rest = all.copy()
+    _ = rest.remove(at)
+    for i in 1..rest.len() {
+        if rest[i - 1] == "--gate-socket" { return (rest.copy(), some(rest[i].copy())) }
+    }
+    return (rest, some(String()))
+}
 
 /// The thread name the supervisor's lines are logged under.
 const THREAD: str = "Server Supervisor"
@@ -332,7 +360,8 @@ pub fn supervises(calcite: List<String>) -> bool {
             return false
         }
     }
-    return settings().crash_guard
+    // A network's server is always supervised: it's how the network hears of it.
+    return calcite.contains(NETWORKED) or settings().crash_guard
 }
 
 // calcite.properties as it is now, every setting at its default where there's none or it can't
@@ -394,7 +423,21 @@ pub fn supervise(program: String, all: List<String>, woken: own Woken?, limits: 
     if let l = libc {
         l.subreaper()
     }
-    var s = Supervisor { program: program.copy(), arguments: all.copy(), net: net, out: out, config: config.copy(), libc: libc, limits: limits }
+    let (arguments, network) = network_of(all)
+    var s = Supervisor { program: program.copy(), arguments: arguments, net: net, out: out, config: config.copy(), libc: libc, limits: limits }
+    if let socket = network {
+        match net.connect_local(socket) {
+            ok(c) => {
+                net.write(c, supervisor_hello(from_hex(variable(String(NETWORK_KEY)) ?? String()) ?? []))
+                s.parent = some(c)
+            },
+            err(e) => {
+                s.say(Level.Error, log_supervisor_channel_failed(loc, "{e}"))
+                exit(1)
+            },
+        }
+        s.run()
+    }
     if let w = woken {
         s.wake(w)
         s.run()
@@ -500,6 +543,10 @@ struct Supervisor {
     after_crash: bool = false
     // The gate, where it holds the players' connections, and the address it listens on.
     proxy: Proxy? = none
+    // The channel to the network this is a server of, which has the gate then, and what came on it
+    // short of a line.
+    parent: Conn? = none
+    parent_buf: List<u8> = List<u8>()
     host: String = String()
     // Whether the gate holds the players of the server that's going, and when it last looked
     // whether the server is writing its core dump.
@@ -565,6 +612,7 @@ impl Supervisor {
                 if let p = mut self.proxy {
                     p.server_cold()
                 }
+                self.tell_parent(String("again"))
                 self.program = program
                 after = none
                 self.after_crash = false
@@ -576,6 +624,13 @@ impl Supervisor {
                 if clean {
                     // Told to stop as it was going to sleep: it has.
                     if self.stop_asked or self.stop_typed {
+                        self.gate_drain()
+                        exit(0)
+                    }
+                    // A network starts it again itself, so nothing of it has to stay.
+                    if self.parent != none {
+                        self.out.flush()
+                        self.tell_parent(asleep_line(slept))
                         self.gate_drain()
                         exit(0)
                     }
@@ -642,6 +697,12 @@ impl Supervisor {
             let minutes = self.config.crash_loop_minutes
             self.say(Level.Error, log_supervisor_crashed_count(loc, how, place, n, limit, minutes))
             if n >= limit {
+                if self.parent != none {
+                    // Its port is the network's, and so is saying that it's gone.
+                    self.say(Level.Error, crash_loop(loc, n, minutes))
+                    self.gate_drain()
+                    exit(1)
+                }
                 self.gate_park()
                 self.park()
                 self.gate_unpark()
@@ -726,7 +787,9 @@ impl Supervisor {
             },
             err(_) => {},
         }
-        var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}", String(SUPERVISOR_COLD_UPGRADE)]).pass(theirs)
+        var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
+        command = command.arg(SUPERVISOR_COLD_UPGRADE)
+        if self.parent != none { command = command.env_remove(String(NETWORK_KEY)) }
         if their_console >= 0 {
             command = command.arg("{CONSOLE_CHANNEL}{their_console}").pass(their_console)
         }
@@ -1008,7 +1071,10 @@ impl Supervisor {
             }
         } else if what == "pages" and words.len() == 3 {
             self.gate_pages(u32.parse(words[1]) ?? 0, words[2].copy())
+        } else if what == "gate" and words.len() >= 3 {
+            self.gate_heard(line[5..])
         } else if what == "stopping" {
+            if not self.stopping { self.tell_parent(String("stopping")) }
             self.stopping = true
         } else if what == "exit" and words.len() >= 2 {
             self.exit_code = some(u8.parse(words[1]) ?? 1)
@@ -1018,6 +1084,7 @@ impl Supervisor {
             self.cold_upgrade = cold_upgrade_program(words[1].copy())
         } else if what == "sleeping" {
             self.dozing = some(unsafe { Instant.now() })
+            self.tell_parent(String("sleeping"))
         } else if what == "asleep" and words.len() == 2 and self.dozing != none {
             self.asleep = slept_of(words[1].copy())
         } else if what == "crashed" and words.len() >= 2 {
@@ -1564,8 +1631,63 @@ impl Supervisor {
         return (props.listen_ip(), port)
     }
 
-    // The gate's event, where there's a gate (CAL-1041).
+    // Says `line` to the network this is a server of, where it's one's.
+    fn tell_parent(self, line: String) {
+        let c = self.parent else return
+        self.net.write(c, "{line}\n".to_bytes())
+        self.net.flush()
+    }
+
+    // The network's event, and whether it was: its lines for the server, or that it's gone.
+    fn parent_event(mut self, e: Event) -> bool {
+        let c = self.parent else return false
+        let closed = e == Event.Closed(c)
+        if not closed and e != Event.Received(c) {
+            return false
+        }
+        _ = self.net.read(c, mut self.parent_buf)
+        loop {
+            var end: usize? = none
+            for i in 0..self.parent_buf.len() {
+                if self.parent_buf[i] == 10 {
+                    end = some(i)
+                    break
+                }
+            }
+            let at = end else break
+            let line = decode_lossy(self.parent_buf, 0, at)
+            self.parent_buf = self.parent_buf[at + 1..]
+            if line == "stop" {
+                self.stop_server()
+            } else if line.starts_with("tell ") and self.ticked {
+                // One for a server that has gone since isn't the next one's.
+                if let to = self.control {
+                    self.net.write(to, "{line[5..]}\n".to_bytes())
+                }
+            }
+        }
+        if closed {
+            self.net.close(c, 0)
+            self.parent = none
+            self.stop_server()
+        }
+        self.net.flush()
+        return true
+    }
+
+    // Has the server stop, as SIGTERM would.
+    fn stop_server(mut self) {
+        self.stop_asked = true
+        if let c = self.control {
+            self.net.write(c, signal_line(Signal.Terminate))
+        }
+    }
+
+    // The gate's event, where there's a gate (CAL-1041), or the network's that has it.
     fn gate_event(mut self, e: Event) -> bool {
+        if self.parent_event(e) {
+            return false
+        }
         var g = self.proxy.take() else return false
         let handled = g.handle(e)
         self.proxy = some(g)
@@ -1582,13 +1704,23 @@ impl Supervisor {
 
     // The server `pid` says what web pages there are, for the gate to serve (CAL-2732).
     fn gate_pages(mut self, pid: u32, line: String) {
+        self.tell_parent("pages {pid} {line}")
         var g = self.proxy.take() else return
         g.tell_pages(pid, line)
         self.proxy = some(g)
     }
 
+    // The server answers for a player who'd come to it from another.
+    fn gate_heard(mut self, line: String) {
+        self.tell_parent("gate {line}")
+        var g = self.proxy.take() else return
+        g.heard(line)
+        self.proxy = some(g)
+    }
+
     // The server is `pid` from now on: another's pages are gone.
     fn gate_pages_of(mut self, pid: u32) {
+        self.tell_parent("pid {pid}")
         var g = self.proxy.take() else return
         g.pages_of(pid)
         self.proxy = some(g)
@@ -1624,6 +1756,7 @@ impl Supervisor {
     // A server ticked for the first time: the gate offers it the clients waiting, and the ones it
     // held through a crash, which it kept alive till then (CAL-1042).
     fn gate_up(mut self) {
+        self.tell_parent(String("up"))
         var g = self.proxy.take() else return
         g.server_up()
         self.proxy = some(g)
@@ -1633,6 +1766,10 @@ impl Supervisor {
     // The server crashed: the gate holds its players, telling them what calcite.properties says
     // now (CAL-1042).
     fn gate_died(mut self) {
+        if self.parent != none {
+            self.gate_held = true
+            self.tell_parent(String("died"))
+        }
         var g = self.proxy.take() else return
         self.gate_held = true
         let now = settings()
@@ -1668,7 +1805,7 @@ impl Supervisor {
     // after the dump, which can take longer than a client waits (CAL-1042). Looked at every 200 ms
     // only when clients are connected and beats have gone quiet (or a SIGQUIT was sent).
     fn gate_on_dump(mut self) {
-        if self.proxy == none or self.gate_held or self.stopping or self.stop_asked or self.stop_typed {
+        if (self.proxy == none and self.parent == none) or self.gate_held or self.stopping or self.stop_asked or self.stop_typed {
             return
         }
         if self.players <= 0 and not self.gate_has_connections() {
@@ -1699,8 +1836,8 @@ impl Supervisor {
     fn gate_tick(mut self) {
         var g = self.proxy.take() else return
         g.tick()
-        let lines = g.lines.copy()
-        g.lines.clear()
+        let lines = g.members[0].lines.copy()
+        g.members[0].lines.clear()
         let said = g.said.copy()
         g.said.clear()
         self.proxy = some(g)
@@ -1720,7 +1857,7 @@ impl Supervisor {
 
     // What the gate has queued for its clients goes, as the supervisor ends.
     fn gate_drain(self) {
-        if self.proxy == none {
+        if self.proxy == none and self.parent == none {
             return
         }
         _ = self.net.drain(2000)

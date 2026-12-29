@@ -105,7 +105,9 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` eller `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, dess sprite i klientens `map_decorations`-atlas (standard dess eget id); `show_on_item_frame`, om den ritas på en karta i en ram (standard false); `track_count`, om den räknas mot de 256 dekorationer som en karta kan ha innan den inte tar emot fler fanor (standard false). Märken av den sätts på kartor med [`live_map_mark`](live-instance.md#marks-on-maps). En klient utan den får dem inte skickade. |
 
-Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Varje annat register, som biomer, förtrollningar och skadetyper, behåller definitionen som den angavs, vilket är postens datapaketinnehåll; värden kontrollerar det inte.
+Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
+
+Ett block vars definition har `container` är också bara nåbart av en annan plugins live-instans när definitionen har `container_shared: 1b`; utan den ger anropen `not_found` och blockets instans tillfrågas inte, medan trattar, utmatare och tillverkare fortfarande når det.
 
 ### Block som vrids {#blocks-that-turn}
 
@@ -124,6 +126,58 @@ Var och en är en heltalsarray med ett tal för vart och ett av blockets tillst�
 ```
 
 En lista av en annan längd, eller med ett tal som inte är ett av blockets tillstånd, nekas med `bad_argument`: av `registry_register` där definitionen har `properties`, och annars av `block_states_register`. Ett block som aldrig får tillstånd vrids inte.
+
+## Förtrollningar {#enchantments}
+
+Med `registries` kan du registrera en `Enchantment` vid inläsning eller skicka datapaketets fält som NBT till `registry_register(REGISTRY_ENCHANTMENT, ...)`. Servern kör de vanilla-effekter i `effects` som den stöder. Använd en händelsehanterare i pluginen för att ge en egen statuseffekt. Här använder pluginen även `events` och `world_write` för att ge en erfarenhetspoäng per nivå vid varje attackförsök, även när målet inte tar skada.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Prova `/enchant @s runes:edge 2` med ett svärd i handen. `level_on` läser aktiva nivåer, `stored_in` läser lagrade nivåer och `book` skapar en förtrollad bok. `Levels.of` väljer komponenten för en `ItemEdit`. Med `Levels.set` tar 0 bort förtrollningen och 1 till 255 anger nivån utan kontroll av vanliga gränser och konflikter. Använd `Levels.put` innan du bygger stapeln.
+
+Vanilla-klienter får posten vid konfigurationen. Lägg till dess ID i `#minecraft:in_enchanting_table` i ett datapaket för att erbjuda förtrollningen vid bordet. Behåll samma ID efter omstart. Ett dubblerat ID i ett paket stoppar inläsningen, och en omladdning kan inte ta bort en förtrollning.
+
+En förtrollning kan hänvisa till föremål, block, entitetstyper, ljud och statuseffekter som en plugin registrerar senare. I kopian som skickas till en vanilla-klient utelämnar servern de effekter som klienten inte kan läsa. Om en referens fortfarande saknar mål när paketen har lästs in varnar Calcite och hoppar över den berörda delen. Från API 1.56 kan du kontrollera `last_error` efter `bad_argument` för en ogiltig definition. Äldre pluginer, även de för 1.0, kan fortfarande skicka noll byte eller valfri sammansatt NBT-tagg. Calcite behåller läsbara fält, använder standardvärden för resten och varnar en gång per berörd definition.
+
+Om pluginen eller paketet saknas vid start behåller ett känt föremål giltiga egna nivåer i `calcite:inactive_enchantments` i stapelns rot, separat från `custom_data`. När definitionen är tillbaka återställer den vanliga kodeken nivåerna när det sparade föremålet läses eller när en plugin lämnar tillbaka en stapel från sitt förråd. En uttrycklig borttagning av komponenten har företräde. Annars gäller den aktuella nivån framför en sparad nivå med samma ID.
+
+Från API 1.56 kan `ItemEdit` och `inventory_set` bevara fältet vid kopiering av en stapel. En ny stapel saknar fältet. För äldre API-versioner döljer Calcite fältet vid läsning av inventariet och i händelsernas föremålsfält. Calcite kan behålla nivåerna om pluginen läser stapeln och skriver en motsvarande ändring till samma plats i samma anrop. Vid kopiering till en annan plats kan nivåerna gå förlorade. Säkerhetskopiera innan du tar bort föremålstyper eller byter till en äldre server.
 
 ## Återanrop {#callbacks}
 
@@ -253,9 +307,13 @@ Sätt `display` på en block- eller entitetsdefinition till ett id för en före
 
 Ett föremåls `base` är ett vanilla-föremål som inte är luft, och varje klient får en stack av föremålet skickad som en stack av dess bas: föremålets egna komponenter över basens, med `custom_data` som håller `"calcite:item"` satt till föremålets id. Så stacken har föremålets namn, stackstorlek och andra komponenter, och ser ut som sin bas. Ett föremål utan eget `item_name` namnges av sin översättningsnyckel, `item.<namespace>.<path>`, som ett resurspaket kan ange, och annars av sin sökväg med versal begynnelsebokstav: `lamps:lamp` blir `Lamp`. Recept, receptboken och komponenter som listar föremål, som `repairable`, anger basen där de skulle ange föremålet. Föremålstaggar utelämnar föremålet, och dess statistik skickas inte.
 
-**Redigera ett registrerat föremål.** Med `reconfigure` kan samma plugin deklarera föremålet på nytt i `on_load` med andra värden för `swings` och `breaks_blocks`. Den kan även lägga till, ändra eller ta bort följande standardkomponenter från `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) och ändra varaktigheten för `use_cooldown`. Nedkylningsgruppen är fast. Övriga fält måste vara identiska, inklusive basen, stackgränsen, återanropen och pluginens data.
+**Kompatibla ändringar.** Med `reconfigure` kan samma plugin deklarera föremålet på nytt i `on_load` med andra värden för `swings` och `breaks_blocks`. Den kan även lägga till, ändra eller ta bort följande standardkomponenter från `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) och ändra varaktigheten för `use_cooldown`. Nedkylningsgruppen är fast. Övriga fält måste vara identiska, inklusive basen, stackgränsen, återanropen och pluginens data.
 
 Befintliga stackar använder de nya standardvärdena, förutom de komponenter som stacken själv har ändrat eller tagit bort. Om du till exempel ändrar `item_model` uppdateras trollstaven som en spelare redan håller i handen, medan en stav med egen modell förblir oförändrad. Vid ogiltiga standardvärden eller ett misslyckat byte i arbetstrådarna gäller den gamla definitionen fortfarande.
+
+**Ersätta ett föremål.** Med `reconfigure` kan du sätta `ItemType.reloadable` till `true` eller ange `reloadable:1b` i den nya definitionen. Använd samma plugin och samma namn. Båda definitionerna måste bygga på ett vanilla-föremål. Du kan ändra basen, stackgränsen, komponenterna och återanropsfunktionerna utan att ändra det numeriska id:t. Sätt `max_stack` till 1 för föremål med hållbarhet. Om gränsen sänks behålls större stackar tills de delas. Deklarera föremålen före recepten som använder dem.
+
+**Inaktivera ett föremål.** Utelämna ett omladdningsbart föremål vid omladdningen eller ange enbart `{retired:1b}`. Namnet och id:t förblir reserverade. Gamla stackar visas som barriärer. Föremålet saknar återanropsfunktioner och går inte längre att slå upp i registret. Anropa `calcite.item_types.retire_item(ctx, name)` varje gång servern startar så länge föremålet finns i sparade världar. Återställ stackarna genom att deklarera det ursprungliga namnet igen med `reloadable:1b`.
 
 Servern nekar ett föremål utan `base` om inte pluginen har behörigheten `modded_clients`, eftersom bara en klient med en mod som lägger till föremålet kan visa det.
 

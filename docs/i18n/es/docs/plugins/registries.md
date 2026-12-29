@@ -105,7 +105,9 @@ Estas llamadas solo funcionan en la instancia global mientras se carga el plugin
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` o `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, su sprite en el atlas `map_decorations` del cliente (por defecto su propio ID); `show_on_item_frame`, si se dibuja en un mapa puesto en un marco (por defecto false); `track_count`, si cuenta para las 256 decoraciones a partir de las cuales un mapa no acepta más estandartes (por defecto false). Sus marcas se ponen en los mapas con [`live_map_mark`](live-instance.md#marks-on-maps). A un cliente que no lo tiene no se le envían. |
 
-Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Todos los demás registros, como los biomas, los encantamientos y los tipos de daño, guardan la definición tal como se da, que es el contenido de la entrada en el paquete de datos; el host no la comprueba.
+Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Los biomas y tipos de daño conservan la definición tal como se da. El host comprueba los [encantamientos](#enchantments) con el mismo códec que un paquete de datos.
+
+Un bloque cuya definición tiene `container` solo es accesible para la instancia live de otro plugin cuando la definición tiene también `container_shared: 1b`; sin ella esas llamadas dan `not_found` y la instancia del bloque no se consulta, mientras las tolvas, los soltadores y los fabricadores siguen llegando a él.
 
 ### Bloques que giran {#blocks-that-turn}
 
@@ -124,6 +126,58 @@ Cada una es un array de enteros con un número por cada estado del bloque, en el
 ```
 
 Una lista de otra longitud, o con un número que no es uno de los estados del bloque, se rechaza con `bad_argument`: en `registry_register` si la definición tiene las `properties`, y si no en `block_states_register`. Un bloque al que nunca se le dan estados no gira.
+
+## Encantamientos {#enchantments}
+
+Con `registries`, registra un `Enchantment` al cargar el plugin o pasa sus campos de paquete de datos en NBT a `registry_register(REGISTRY_ENCHANTMENT, ...)`. El servidor ejecuta los `effects` de vanilla que admite. Para aplicar un efecto de estado personalizado, usa un controlador del plugin. Aquí el plugin también usa `events` y `world_write` para dar un punto de experiencia por nivel en cada intento de ataque, aunque el objetivo no sufra daño.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Prueba `/enchant @s runes:edge 2` con una espada en la mano. `level_on` lee los niveles activos, `stored_in` los almacenados y `book` crea un libro encantado. `Levels.of` elige el componente de un `ItemEdit`. Con `Levels.set`, 0 elimina el encantamiento y de 1 a 255 fija el nivel sin comprobar los límites normales ni los conflictos. Usa `Levels.put` antes de crear la pila.
+
+Los clientes de vanilla reciben la entrada al configurarse. Añade su ID a `#minecraft:in_enchanting_table` en un paquete de datos para que aparezca en la mesa. Conserva el ID entre reinicios. Un ID duplicado en un paquete impide la carga y una recarga no puede eliminar un encantamiento.
+
+Un encantamiento puede hacer referencia a objetos, bloques, tipos de entidad, sonidos y efectos de estado que los plugins registren más tarde. El servidor omite en la copia para el cliente de vanilla los efectos que este no puede leer. Si al cargar los paquetes aún falta una referencia, Calcite avisa y omite la parte afectada. A partir de la API 1.56, consulta `last_error` tras `bad_argument` si la definición no es válida. Los plugins anteriores, incluidos los de la versión 1.0, pueden seguir enviando cero bytes o cualquier compuesto. Calcite conserva los campos legibles, usa valores predeterminados para el resto y avisa una vez por cada definición afectada.
+
+Si al arrancar falta el plugin o paquete, un objeto conocido conserva los niveles personalizados válidos en `calcite:inactive_enchantments`, en la raíz de la pila, aparte de `custom_data`. Cuando vuelve a estar disponible la definición, el códec habitual restaura los niveles al leer el objeto guardado o recuperar una pila del almacén de un plugin. La eliminación explícita del componente tiene prioridad. En los demás casos, el nivel actual prevalece sobre el guardado con el mismo ID.
+
+A partir de la API 1.56, `ItemEdit` e `inventory_set` pueden conservar el campo al copiar una pila. Una pila nueva lo omite. Para versiones anteriores de la API, Calcite oculta el campo en las lecturas de inventario y en los campos de objeto de los eventos. Puede conservar los niveles si el plugin lee una pila y en la misma llamada escribe una modificación compatible en la misma casilla. Al copiarla a otra casilla se pueden perder. Haz una copia de seguridad antes de quitar tipos de objeto o volver a un servidor más antiguo.
 
 ## Callbacks {#callbacks}
 
@@ -253,9 +307,13 @@ Define `display` en un bloque o entidad con un ID de modelo de objeto como `lamp
 
 La `base` de un objeto es un objeto de vanilla que no es aire, y a cada cliente se le envía un stack del objeto como un stack de su base: los componentes propios del objeto sobre los de la base, con `custom_data` que tiene `"calcite:item"` con el ID del objeto. Así el stack tiene el nombre, el tamaño de stack y los demás componentes del objeto, y se ve como su base. Un objeto sin `item_name` propio se llama por su clave de traducción, `item.<namespace>.<path>`, que un paquete de recursos puede dar, y si no por su ruta con mayúscula inicial en cada palabra: `lamps:lamp` es `Lamp`. Las recetas, el libro de recetas y los componentes que enumeran objetos, como `repairable`, dan la base donde darían el objeto. Las etiquetas de objetos dejan fuera el objeto, y sus estadísticas no se envían.
 
-**Editar un objeto registrado.** Con `reconfigure`, el mismo plugin puede volver a declarar el objeto en `on_load` con otros valores para `swings` y `breaks_blocks`. También puede añadir, cambiar o quitar estos componentes predeterminados de `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) y cambiar la duración de `use_cooldown`. El grupo de enfriamiento se mantiene. Todos los demás campos deben coincidir, incluidos la base, el límite de la pila, los callbacks y los datos del plugin.
+**Cambios compatibles.** Con `reconfigure`, el mismo plugin puede volver a declarar el objeto en `on_load` con otros valores para `swings` y `breaks_blocks`. También puede añadir, cambiar o quitar estos componentes predeterminados de `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) y cambiar la duración de `use_cooldown`. El grupo de enfriamiento se mantiene. Todos los demás campos deben coincidir, incluidos la base, el límite de la pila, los callbacks y los datos del plugin.
 
 Las pilas existentes usan los nuevos valores predeterminados salvo para los componentes que la propia pila haya sustituido o eliminado. Por ejemplo, cambiar `item_model` actualiza la varita que un jugador ya tiene en la mano y deja intacta una varita con su propio modelo. Si los valores no son válidos o falla el cambio en los hilos de trabajo, se conserva la definición anterior.
+
+**Sustituir un objeto.** Con `reconfigure`, asigna `true` a `ItemType.reloadable` o declara `reloadable:1b` en la definición nueva. Usa el mismo plugin y el mismo nombre. Ambas definiciones necesitan una base de vanilla. Puedes cambiar la base, el límite de la pila, los componentes y los callbacks sin cambiar el ID numérico. En objetos con durabilidad, fija `max_stack` en 1. Al reducir el límite, las pilas mayores se conservan hasta que se dividan. Declara los objetos antes que sus recetas.
+
+**Retirar un objeto.** Omite el objeto recargable al recargar el plugin o declara solo `{retired:1b}`. El nombre y el ID quedan reservados. Las pilas existentes se muestran como barreras y el objeto deja de tener callbacks y de aparecer en las consultas al registro. Mientras queden objetos en las partidas guardadas, llama a `calcite.item_types.retire_item(ctx, name)` en cada arranque. Para restaurar las pilas, vuelve a declarar el nombre original con `reloadable:1b`.
 
 El servidor rechaza un objeto sin `base` salvo que el plugin tenga la capacidad `modded_clients`, ya que solo un cliente con un mod que añada el objeto puede mostrarlo.
 

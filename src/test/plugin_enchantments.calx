@@ -1,0 +1,954 @@
+/// An enchantment a plugin registers is one of the server's own: it's enchanted with, fights,
+/// combines and is sent to clients as a pack's is, from the start and after a reload, and one the
+/// server couldn't read is refused with the reason. On native and wasm guests, replayed on 1 and
+/// 4 workers.
+module test.plugin_enchantments
+
+import json.tree.{Json}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
+import pack.resources.{Pack, Resources}
+import pack.vanilla.{core, vanilla_jar}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_ITEM_WEAR, LOG_LEVEL_ERROR, REGISTRY_ENCHANTMENT, STATUS_OK}
+import plugin.legacy_items.{keep_levels, older_event, older_stack}
+import plugin.host.{ENCHANTMENT_STACKS_MINOR}
+import plugin.item_stacks.{checked_stack}
+import plugin.live_stack.{put_stack, read_live_stack}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
+import plugin.bundle.{native_ext}
+import plugin.notices.{why}
+import plugin.registries.{PluginRegistries}
+import plugin.wasm.{WasmConfig}
+import protocol.common.{ServerboundClientInformation}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.play.{ServerboundAttack}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import registry.components.{ItemCodecs}
+import registry.load.{load_with_plugins}
+import registry.pending_enchantments.{INACTIVE, MissingEnchantments}
+import world.crafting.{with_original}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams, WirePart, for_wire}
+import resources.identifier.{Identifier}
+import server.configuration.{Configuration}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, click_slot, information, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.enchanting.{enchanting_of}
+import world.entity_errors.{entity_field_errors, player_field_errors}
+import worldgen.block_entities.{loaded_saved_with}
+import world.inventory.{Inventory}
+import world.menu.{same_components}
+import world.pos.{BlockPos}
+
+const ID: str = "runes"
+
+// Edge hits harder, Leap lengthens the bearer's jump from its boots, and Own goes on Runes' own
+// blade alone. `@LATE@` is what its second version adds.
+const RUNES: str = ##"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_ERROR, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Cost, Enchantment, Levels, book, level_on, stored_in}
+import calcite.items.{edit_item}
+import calcite.kit.{Event, Part, one_tag, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "runes", api: "@API@")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+fn bytes(snbt: String) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(snbt.copy()) else panic("bad snbt {snbt}")
+    return to_bytes(tag)
+}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_ITEM, "blade", try bytes("\{base:'minecraft:iron_sword'\}"))
+        let ok(effects) = parse_snbt("\{'minecraft:damage':[\{effect:\{type:'minecraft:add',value:\{type:'minecraft:linear',base:5.0f,per_level_above_first:5.0f\}\}\}]\}") else panic("edge")
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            min_cost: Cost { base: 1, per_level: 10 },
+            max_cost: Cost { base: 20, per_level: 10 },
+            effects: some(effects),
+        }
+        if let err(e) = edge.register(ctx) {
+            try ctx.log(LOG_LEVEL_ERROR, try ctx.last_error())
+            fail e
+        }
+        _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "leap", try bytes("\{description:\{translate:'runes.leap',fallback:'Leap'\},supported_items:'#minecraft:foot_armor',weight:1,max_level:2,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:9,per_level_above_first:1\},anvil_cost:1,slots:['feet'],effects:\{'minecraft:attributes':[\{id:'runes:leap',attribute:'minecraft:jump_strength',amount:\{type:'minecraft:linear',base:0.25f,per_level_above_first:0.25f\},operation:'add_value'\}]\}\}"))
+        _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "own", try bytes("\{description:'Own',supported_items:['runes:blade'],exclusive_set:['runes:edge','minecraft:sharpness'],weight:1,max_level:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:9,per_level_above_first:1\},anvil_cost:1,slots:['any']\}"))
+        @LATE@
+    }
+}
+
+// A second effect the plugin supplies itself. Practice awards one XP point per level
+// when the player attacks with Edge. Carrying a book doesn't count.
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level == 0 { return }
+
+    let pages = try book(ctx, "runes:edge", level)
+    assert((try stored_in(ctx, pages, "runes:edge")) == level)
+    assert((try level_on(ctx, pages, "runes:edge")) == 0)
+    var item = try edit_item(ctx, pages)
+    var levels = try Levels.of(ctx, item)
+    if let ok = levels.set("runes:edge", 256) { panic("accepted 256") }
+    if let ok = levels.set("runes:edge", -1) { panic("accepted -1") }
+    try levels.set("runes:edge", 0)
+    assert(levels.is_empty())
+    try levels.raise("runes:edge", level)
+    try levels.raise("runes:edge", 1)
+    try levels.put(mut item)
+    assert((try stored_in(ctx, try item.build(ctx), "runes:edge")) == level)
+
+    // Copy a stack with an absent provider both as bytes and through an SDK edit.
+    let Tag.Compound(raw) = try one_tag(held) else panic("no held stack")
+    var copied = raw.copy()
+    var entry = LinkedMap<String, Tag>()
+    entry.insert("away:ink", Tag.Int(2))
+    var waiting = LinkedMap<String, Tag>()
+    waiting.insert("minecraft:enchantments", Tag.Compound(entry))
+    copied.insert("calcite:inactive_enchantments", Tag.Compound(waiting))
+    let pending_bytes = to_bytes(Tag.Compound(copied))
+    let inventory = try ctx.player_inventory(player)
+    try ctx.inventory_set(inventory, 7, pending_bytes)
+    var edited = try edit_item(ctx, try ctx.inventory_get(inventory, 7))
+    try edited.set("repair_cost", Tag.Int(7))
+    try ctx.inventory_set(inventory, 8, try edited.build(ctx))
+    for i in [7u32, 8u32] {
+        let Tag.Compound(root) = try one_tag(try ctx.inventory_get(inventory, i)) else panic("missing copy")
+        assert(root.contains("calcite:inactive_enchantments"))
+    }
+    try ctx.player_give_experience(player, level)
+}
+"##
+
+// A 1.0 plugin could supply no definition, any compound or just some of the fields.
+const KEPT: str = ##"
+import calcite.{AbiError, GlobalCtx, REGISTRY_ENCHANTMENT, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.items.{edit_item}
+import calcite.kit.{Event, Part, one_tag, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "kept", api: "1.0")
+pub struct Kept {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "bare", [])
+        _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "empty", to_bytes(parse_snbt("\{\}")!))
+        _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "partial", to_bytes(parse_snbt("\{description:'Partial',max_level:4,weight:0,other:'kept'\}")!))
+    }
+}
+
+@on("player_attack_entity", priority: Priority.Late)
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let bag = try ctx.player_inventory(player)
+    let bytes = try ctx.inventory_get(bag, 7)
+    if bytes.is_empty() { return }
+    let Tag.Compound(fields) = try one_tag(bytes) else panic("not a stack")
+    // The 1.0 SDK rejects any other key before it can make the edit.
+    for (key, _) in fields { assert(key == "id" or key == "count" or key == "components", key) }
+    var edit = try edit_item(ctx, bytes)
+    try edit.set("repair_cost", Tag.Int(9))
+    try ctx.inventory_set(bag, 7, try edit.build(ctx))
+}
+"##
+
+// Asks for what the server must refuse, and logs why it was.
+const WRONG: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ENCHANTMENT, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "wrong", api: "@API@")
+pub struct Wrong {
+    start: Start
+}
+
+pub struct Start {}
+
+const COMMON: str = "supported_items:'#minecraft:swords',weight:5,min_cost:\{base:1,per_level_above_first:10\},max_cost:\{base:20,per_level_above_first:10\},anvil_cost:2"
+
+fn bytes(snbt: String) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(snbt.copy()) else panic("bad snbt {snbt}")
+    return to_bytes(tag)
+}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let good = "description:'Bad',{COMMON},max_level:3,slots:['mainhand']"
+        let refused: List<(String, str)> = [
+            ("[]", "registry_register: bad_argument: wrong:bad's definition: not a compound"),
+            ("\{\}", "it has no description, supported_items, weight, max_level, min_cost, max_cost, anvil_cost, slots"),
+            ("\{description:'Bad',{COMMON}\}", "it has no max_level, slots"),
+            ("\{description:'Bad',{COMMON},max_level:300,slots:['mainhand']\}", "its max_level: Value must be within range [1;255]: 300"),
+            ("\{description:'Bad',{COMMON},max_level:0,slots:['mainhand']\}", "its max_level: "),
+            ("\{description:'Bad',{COMMON},max_level:3,slots:['mouth']\}", "its slots: "),
+            ("\{description:\{nothing:1\},{COMMON},max_level:3,slots:['mainhand']\}", "its description: "),
+            ("\{description:'Bad',supported_items:'minecraft:nothing',weight:5,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:1,per_level_above_first:1\},anvil_cost:2,max_level:3,slots:['mainhand']\}", "its supported_items: Failed to get element minecraft:nothing from registry minecraft:item"),
+            ("\{description:'Bad',supported_items:[],weight:0,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:1,per_level_above_first:1\},anvil_cost:2,max_level:3,slots:[]\}", "its weight: Value must be within range [1;1024]: 0"),
+            ("\{description:'Bad',supported_items:[],weight:1,min_cost:\{base:1\},max_cost:\{base:1,per_level_above_first:1\},anvil_cost:2,max_level:3,slots:[]\}", "its min_cost: "),
+            ("\{description:'Bad',supported_items:[],weight:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:5,anvil_cost:2,max_level:3,slots:[]\}", "its max_cost: "),
+            ("\{description:'Bad',supported_items:[],weight:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:1,per_level_above_first:1\},anvil_cost:-2,max_level:3,slots:[]\}", "its anvil_cost: "),
+            ("\{{good},primary_items:7\}", "its primary_items: "),
+            ("\{{good},exclusive_set:'nothing here'\}", "its exclusive_set: "),
+            ("\{{good},effects:3\}", "its effects must be a compound"),
+            ("\{{good},effects:\{'minecraft:nothing':[]\}\}", "its effect minecraft:nothing: "),
+            ("\{{good},effects:\{'minecraft:damage':[\{effect:\{type:'minecraft:add',value:1.0\}\},\{effect:\{type:'minecraft:add'\}\}]\}\}", "its effect minecraft:damage, number 2: "),
+            ("\{{good},effects:\{'minecraft:damage':[\{effect:\{type:'minecraft:add',value:1.0\},requirements:\{type:'minecraft:nothing'\}\}]\}\}", "its effect minecraft:damage, number 1: "),
+            ("\{{good},effects:\{'minecraft:damage':7\}\}", "its effect minecraft:damage: "),
+        ]
+        for (definition, why) in refused {
+            let err(e) = ctx.registry_register(REGISTRY_ENCHANTMENT, "bad", try bytes(definition)) else {
+                try ctx.log(LOG_LEVEL_INFO, "took {definition}")
+                fail AbiError { code: -2 }
+            }
+            let said = try ctx.last_error()
+            if e.code != STATUS_BAD_ARGUMENT or not said.contains(why) {
+                try ctx.log(LOG_LEVEL_INFO, "{e.code} {said}, not {why}")
+                fail AbiError { code: -3 }
+            }
+            try ctx.log(LOG_LEVEL_INFO, said)
+        }
+    }
+}
+"#
+
+const RUNE_COSTS: str = #"supported_items:'#minecraft:swords',weight:5,min_cost:\{base:1,per_level_above_first:10\},max_cost:\{base:20,per_level_above_first:10\},anvil_cost:2"#
+
+// A version whose load fails with the refusal.
+const BROKEN: str = "if let err(e) = ctx.registry_register(REGISTRY_ENCHANTMENT, \"broken\", try bytes(\"\\\{description:'Broken',@RUNE_COSTS@,max_level:3,slots:['mouth']\\\}\")) \{\n            try ctx.log(LOG_LEVEL_ERROR, try ctx.last_error())\n            fail e\n        \}"
+
+const LATE: str = "_ = try ctx.registry_register(REGISTRY_ENCHANTMENT, \"late\", try bytes(\"\\\{description:'Late',@RUNE_COSTS@,max_level:3,slots:['mainhand'],effects:\\\{'minecraft:damage':[\\\{effect:\\\{type:'minecraft:add',value:30.0f\\\}\\\}]\\\}\\\}\"))"
+
+fn settings_in(dir: String, replays: bool) -> Settings {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), "wrong", "kept"], replays: replays }
+    if exists("{dir}/plugins/{ID}.wasm") { settings.wasm = some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 5000
+    return settings
+}
+
+// Loaded before the packs, as the server loads its plugins.
+fn host_in(dir: String, replays: bool) -> PluginHost {
+    var host = PluginHost.before_packs(settings_in(dir, replays))
+    var said = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}, after {said}"),
+            Notice.Log(_, _, text) => said.push(text.copy()),
+            _ => {},
+        }
+    }
+    assert(said.len() == 19, "{said.len()} refusals: {said}")
+    return host
+}
+
+fn says(rig: mut Rig, trace: mut List<String>, command: String, want: str) {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+    trace.push(got)
+}
+
+/// Vanilla's data and `host`, loaded before the packs, as a server that starts with its plugins
+/// has them: their entries in the registries the packs are read into and in what clients are sent.
+fn loaded_for(host: own PluginHost) -> (Vanilla, PluginHost) {
+    let boot = VanillaBoot.load()
+    var bound = host
+    var resources = boot.world().resources
+    var logs = List<Entry>()
+    let registries = Shared(load_with_plugins(mut resources, none, mut logs, some(bound.bindings.custom.copy())) ?? panic("the registries didn't load: {logs}"))
+    let r = enchantments(registries.value)
+    for key in ["bare", "empty", "partial"] {
+        let name = "kept:{key}"
+        let Tag.Compound(entry) = r.server_tag(usize.wrap(r.id_named(name)!))! else panic(name)
+        assert(entry["weight"] == Tag.Int(1) and entry["anvil_cost"] == Tag.Int(0), "{entry}")
+        assert(entry["supported_items"] == Tag.List([]) and entry["slots"] == Tag.List([]), "{entry}")
+        assert(entry["max_level"] == Tag.Int(if key == "partial" { 4 } else { 1 }), "{entry}")
+        assert(entry["description"] == Tag.Str(if key == "partial" { String("Partial") } else { name.copy() }), "{entry}")
+        assert(logs.filter(|line| line.message.contains("plugin enchantment {name}:")).len() == 1, "{logs}")
+    }
+    let kept = r.server_tag(usize.wrap(r.id_named("runes:own")!))!
+    let wire = for_wire(kept.copy(), WirePart.Enchantment, registries.value)
+    assert(kept.to_snbt().contains("runes:blade"), kept.to_snbt())
+    assert(not wire.to_snbt().contains("runes:blade") and wire.to_snbt().contains("minecraft:iron_sword"), wire.to_snbt())
+    bound.bind_registries(registries.copy())
+    let custom = some(bound.bindings.custom.copy())
+    var v = boot.world_with(registries.copy(), custom.copy())
+    v.configuration = Configuration.with_plugins("calcite", [], feature_ids(VANILLA_FEATURES), registries.value, [some(core())], custom)!
+    return (v, bound)
+}
+
+fn started(dir: String, link: own Link, net: Net, wipe: bool = true) -> Rig {
+    let (vanilla, ready) = loaded_for(host_in(dir.copy(), false))
+    var server = open_server_on(vanilla, link, join(dir.copy(), "world"), wipe)
+    server.install_plugins(ready)
+    let players = PlayerFiles { folder: "{dir}/world/players/data" }
+    make_dir_all(players.folder.copy())!
+    if not wipe { server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(players.copy())) }
+    server.open_saving(players, join(dir.copy(), "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule spawn_monsters false")
+    let at = rig.begin_configuration("Steve")
+    rig.clients[at].configuration_entries = some([])
+    rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    rig.until_finished(at)
+    for name in ["runes:edge", "runes:leap", "runes:own", "kept:bare", "kept:empty", "kept:partial"] {
+        assert(rig.clients[at].configuration_entries!.contains(String(name)), "the client isn't sent {name}")
+    }
+    rig.finish_join(at)
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(0)
+    rig.tick_n(2)
+    return rig
+}
+
+// Hits a golem with what Steve holds, once it's drawn back, which must leave it with `left`.
+fn hits(rig: mut Rig, trace: mut List<String>, left: str) {
+    let before = rig.clients[0].seen.len()
+    rig.console("summon minecraft:iron_golem 0.5 -60 2.5 \{NoAI:1b,Tags:[target]\}")
+    rig.tick_n(30)
+    assert(rig.clients[0].seen.len() > before, "the golem isn't seen")
+    let target = rig.clients[0].seen[before]
+    rig.send(0, packet(ServerboundAttack { entity_id: target }, State.Play))
+    rig.tick()
+    says(mut rig, mut trace, "data get entity @e[tag=target,limit=1] Health", left)
+    rig.console("tp @e[tag=target] 0 -200 0")
+    rig.console("kill @e[tag=target]")
+    rig.console("kill @e[type=item]")
+    rig.tick_n(2)
+}
+
+// Opens the block at `z`, puts what's in Steve's first `count` hotbar slots in it and takes what
+// it makes.
+fn makes(rig: mut Rig, z: i32, count: i32, sequence: i32) {
+    rig.send(0, use_on(BlockPos { x: 1, y: -60, z: z }, sequence))
+    rig.tick()
+    let menu = rig.clients[0].container
+    assert(menu > 0, "nothing opened at {z}")
+    for i in 0..count + 1 {
+        let shown = rig.clients[0].state_id
+        rig.send(0, click_slot(menu, shown, if i < count { i16.wrap(30 + i) } else { 2i16 }, 0i8, 1))
+        rig.tick()
+    }
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    // By command, on what it fits.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword")
+    hits(mut rig, mut trace, "93.0f")
+    says(mut rig, mut trace, "experience query Steve points", " 0 ")
+    says(mut rig, mut trace, "enchant Steve runes:edge 2", "Edge II")
+    says(mut rig, mut trace, "enchant Steve runes:edge 1", "")
+    says(mut rig, mut trace, "enchant Steve runes:leap 1", "cannot support")
+    says(mut rig, mut trace, "enchant Steve runes:own 1", "cannot support")
+    says(mut rig, mut trace, "enchant Steve runes:edge 4", "higher than the maximum level of 3")
+    says(mut rig, mut trace, "enchant Steve runes:nothing 1", "Can't find element 'runes:nothing'")
+    says(mut rig, mut trace, "execute if items entity Steve weapon.mainhand diamond_sword[enchantments~[\{enchantments:'runes:edge',levels:2\}]]", "passed")
+    hits(mut rig, mut trace, "83.0f")
+    says(mut rig, mut trace, "experience query Steve points", " 2 ")
+    // The old plugin edits the copy made on the previous hit. It cannot
+    // see its inactive level and must not discard it when it sets the cost.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword")
+    hits(mut rig, mut trace, "93.0f")
+    let copied = answer(mut rig, "data get entity Steve Inventory[\{Slot:7b\}]")
+    assert(copied.contains("away:ink") and copied.contains("repair_cost") and copied.contains("9"), copied)
+    // On the plugin's own item, which nothing else fits, and not with what it excludes.
+    rig.console("item replace entity Steve weapon.mainhand with runes:blade")
+    says(mut rig, mut trace, "enchant Steve runes:own", "Own")
+    says(mut rig, mut trace, "enchant Steve minecraft:sharpness", "cannot support")
+    // In the slot it's for, and not in another.
+    let modifier = "attribute Steve minecraft:jump_strength modifier value get runes:leap/feet"
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_boots[enchantments=\{'runes:leap':2\}]")
+    rig.tick_n(2)
+    says(mut rig, mut trace, modifier, "has no modifier")
+    rig.console("item replace entity Steve armor.feet with minecraft:diamond_boots[enchantments=\{'runes:leap':2\}]")
+    rig.tick_n(2)
+    says(mut rig, mut trace, modifier, "is 0.5")
+    rig.console("item replace entity Steve armor.feet with minecraft:air")
+    rig.tick_n(2)
+    says(mut rig, mut trace, modifier, "has no modifier")
+    // By loot, combined on an anvil and taken off on a grindstone.
+    rig.console("clear Steve")
+    says(mut rig, mut trace, "loot give Steve loot \{pools:[\{rolls:1,entries:[\{type:'minecraft:item',name:'minecraft:book',modifier:\{type:'minecraft:enchant_randomly',options:'runes:edge'\}\}]\}]\}", "Enchanted Book")
+    says(mut rig, mut trace, "execute if items entity Steve container.* enchanted_book[stored_enchantments~[\{enchantments:'runes:edge'\}]]", "passed")
+    rig.console("clear Steve")
+    rig.console("xp set Steve 30 levels")
+    rig.console("setblock 1 -60 0 minecraft:anvil")
+    rig.console("setblock 1 -60 1 minecraft:grindstone[face=floor]")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond_sword[enchantments=\{'runes:edge':2\}]")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:enchanted_book[stored_enchantments=\{'runes:edge':2,'minecraft:unbreaking':1\}]")
+    rig.tick()
+    makes(mut rig, 0, 2, 1)
+    says(mut rig, mut trace, "execute if items entity Steve container.* diamond_sword[enchantments=\{'runes:edge':3,'minecraft:unbreaking':1\}]", "passed")
+    rig.console("clear Steve minecraft:enchanted_book")
+    rig.console("item replace entity Steve hotbar.0 from entity Steve hotbar.8")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond_sword[enchantments=\{'runes:edge':3\}]")
+    rig.tick()
+    makes(mut rig, 1, 1, 2)
+    says(mut rig, mut trace, "execute if items entity Steve container.* diamond_sword[enchantments=\{\}]", "passed")
+    return trace
+}
+
+fn record(dir: String) {
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.record(net), net)
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "said"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let (vanilla, host) = loaded_for(host_in(dir.copy(), true))
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    if let d = mut server.driver.value { d.host.shutdown() }
+}
+
+// Puts the plugin built in `plugins/{version}` in place of the one that runs.
+fn put(dir: String, version: str) {
+    let plugins = join(dir, "plugins")
+    let ext = if exists("{plugins}/{ID}.wasm") { "wasm" } else { native_ext() }
+    var n = 0
+    while exists("{plugins}/{ID}.{ext}.{n}") { n += 1 }
+    rename("{plugins}/{ID}.{ext}", "{plugins}/{ID}.{ext}.{n}")!
+    let path = if version == "" { "{plugins}/{ID}.{ext}.0" } else { "{plugins}/{version}/{ID}.{ext}" }
+    write("{plugins}/{ID}.{ext}", read(path)!)!
+}
+
+fn reload(rig: mut Rig, telling: str = "") -> Notice {
+    for _ in 0..20 {
+        let n = reload_once(mut rig, telling)
+        if let Notice.NotReloaded(_, _, Problem.ReloadBusy) = n { continue }
+        return n
+    }
+    panic("the workers never let go")
+}
+
+fn reload_once(rig: mut Rig, telling: str) -> Notice {
+    let reply = answer(mut rig, "plugin reload {ID}")
+    assert(reply.contains("ready to reload"), reply)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    let notices = d.host.take_notices()
+    assert(telling == "" or notices.any(|n| if let Notice.Log(_, LOG_LEVEL_ERROR, text) = n { text.contains(telling) } else { false }), "nobody says {telling}: {notices}")
+    for n in notices {
+        match n {
+            Notice.Reloaded(_, _, _, _, _) => return n.copy(),
+            Notice.NotReloaded(_, _, _) => return n.copy(),
+            _ => {},
+        }
+    }
+    panic("no word of the reload")
+}
+
+fn reloads(rig: mut Rig) {
+    let told = reload(mut rig)
+    let Notice.Reloaded(_, _, _, _, _) = told else panic("{told}")
+}
+
+// What a recording can't hold: a world in regions, kept for `restart_world`, a reload that changes
+// nothing, and one that adds an enchantment, refused unless the server lets it.
+fn unrecorded(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.live(net), net)
+    rig.server.enable_live_actors()
+    let trace = scene(mut rig)
+    assert(trace.join("\n") == read_text(join(dir.copy(), "said"))!!, "in regions: {trace}")
+
+    var seen = List<String>()
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword[enchantments=\{'runes:edge':3\},custom_data=\{'runes:owner':'Steve'\}]")
+    reloads(mut rig)
+    hits(mut rig, mut seen, "78.0f")
+    put(dir.copy(), "next")
+    let kept = Notice.NotReloaded(String(ID), String("1.0.0"), Problem.ReloadRegistries)
+    let unlet = reload(mut rig)
+    assert(unlet == kept, "{unlet}")
+    says(mut rig, mut seen, "enchant Steve runes:late", "Can't find element 'runes:late'")
+    rig.server.allow_registry_reload(true)
+    put(dir.copy(), "broken")
+    let broken = reload(mut rig, "runes:broken's definition: its slots: ")
+    assert(broken == kept, "{broken}")
+    says(mut rig, mut seen, "enchant Steve runes:edge 1", "")
+    put(dir.copy(), "next")
+    reloads(mut rig)
+    rig.clients[0].configuration_entries = some([])
+    rig.begin_reconfigure(0)
+    rig.until_finished(0)
+    assert(rig.clients[0].configuration_entries!.contains(String("runes:late")), "the client isn't sent the new one")
+    rig.finish_join(0)
+    hits(mut rig, mut seen, "78.0f")
+    says(mut rig, mut seen, "enchant Steve runes:late", "Late")
+    // Even a reload allowed to append must keep every old name, including the latest one.
+    put(dir.copy(), "")
+    let removed = reload(mut rig)
+    assert(removed == kept, "{removed}")
+    hits(mut rig, mut seen, "48.0f")
+    put(dir.copy(), "next")
+    says(mut rig, mut seen, "save-all flush", "Saved the game")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// The world `unrecorded` left, whose sword still cuts, started with the version that adds one.
+fn restart_world(dir: String) {
+    let net = Net.new()!
+    var rig = started(dir, Link.live(net), net, false)
+    var seen = List<String>()
+    says(mut rig, mut seen, "execute if items entity Steve weapon.mainhand diamond_sword[custom_data~\{'runes:owner':'Steve'\}]", "passed")
+    says(mut rig, mut seen, "data get entity Steve SelectedItem", "\"runes:late\": 1")
+    hits(mut rig, mut seen, "48.0f")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// A load that fails says what the server refused.
+fn refused(dir: String) {
+    put(dir.copy(), "broken")
+    var host = PluginHost.before_packs(settings_in(dir, false))
+    var told = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(_, LOG_LEVEL_ERROR, text) => told.push(text.copy()),
+            Notice.Refused(_, Problem.OnLoad(status)) => told.push("{status}"),
+            Notice.Refused(_, Problem.Newer(_, issue)) => {
+                if let Problem.OnLoad(status) = issue.value { told.push("{status}") }
+            },
+            _ => {},
+        }
+    }
+    assert(told.len() == 2 and told[0].starts_with("registry_register: bad_argument: runes:broken's definition: its slots: ") and told[1] == "-1", "{told}")
+    host.shutdown()
+}
+
+fn defined(items: str, extra: str) -> List<u8> {
+    var out = List<u8>()
+    parse("\{description:'Edge',supported_items:'{items}',weight:5,max_level:3,min_cost:\{base:1,per_level_above_first:10\},max_cost:\{base:90,per_level_above_first:10\},anvil_cost:2,slots:['mainhand']{extra}\}")!.write_any(mut out)!
+    return out
+}
+
+fn enchantments(r: Registries) -> Registry {
+    return r.synced[r.find("enchantment")!].copy()
+}
+
+fn same(a: Registry, b: Registry, what: str) {
+    assert(a.entries == b.entries and a.packs == b.packs and a.contents == b.contents and a.added == b.added, "{what}: {a.entries.len()} and {b.entries.len()} entries, {a.added} and {b.added} of them plugins'")
+    for i in 0..a.entries.len() { assert(a.server_tag(i) == b.server_tag(i), "{what}: {a.entries[i].to_string()}") }
+}
+
+// A genuine save and read, including the binary NBT representation. The plugin
+// can be gone for several restarts. Its levels return when the owner does.
+fn round_trip(items: Inventory, reader: ItemCodecs) -> Inventory {
+    var saved = JavaHashMap<String, Tag>()
+    items.write(mut saved, 0)
+    var bytes = List<u8>()
+    Tag.Compound(saved).write_any(mut bytes)!
+    var at = 0usize
+    var budget = Accounter.unlimited()
+    let Tag.Compound(data) = read_any(bytes, mut at, mut budget)! else panic("inventory")
+    assert(at == bytes.len())
+    return Inventory.read(data, reader)
+}
+
+fn stack_bytes(streams: Streams, stack: Tag, reader: ItemCodecs) -> List<u8> {
+    var w = Writer.new()
+    streams.write_stack(some(stack.copy()), Json.Null, reader.item_registries().value, mut w)
+    assert(w.problem() == none, "writing saved item")
+    return w.into_bytes()
+}
+
+// Older handlers read these stacks from NBT fields, too. A key in other
+// contents of a record, such as block entity data, is none of our business.
+fn older_records(blade: Tag) {
+    let item = blade.to_snbt()
+    let fixtures: List<(u32, String)> = [
+        (EVENT_PLAYER_CRAFTED, "\{grid:\{'0':{item}\}\}"),
+        (EVENT_PLAYER_EQUIPMENT_CHANGED, "\{before:\{mainhand:{item}\},after:\{offhand:{item}\}\}"),
+        (EVENT_PLAYER_ITEM_WEAR, "\{changes:[\{slot:36,item:{item}\}]\}"),
+        (EVENT_ITEM_PICKUP_COMMITTED, "\{record:\{stack:{item},slots:[\{before:{item},after:{item}\}]\}\}"),
+        (EVENT_BLOCK_BREAK_COMMITTED, "\{record:\{spills:[\{stack:{item}\}]\}\}"),
+    ]
+    for (event, snbt) in fixtures {
+        var bytes = List<u8>()
+        parse(snbt.copy())!.write_any(mut bytes)!
+        let visible = older_event(event, bytes, none) else panic("no projection for {event}")
+        assert(older_event(event, visible, none) == none)
+        var pos = 0usize
+        var budget = Accounter.unlimited()
+        let shown = read_any(visible, mut pos, mut budget)!.to_snbt()
+        assert(not shown.contains(INACTIVE) and shown.contains("minecraft:diamond_sword"), shown)
+    }
+    var other = List<u8>()
+    parse("\{record:\{before_entity:{item}\}\}")!.write_any(mut other)!
+    assert(older_event(EVENT_BLOCK_BREAK_COMMITTED, other, none) == none)
+}
+
+fn saved_items(with_plugin: ItemCodecs, without: ItemCodecs) {
+    var missing = MissingEnchantments {}
+    let Tag.Compound(data) = parse(String(#"
+    {Inventory:[
+        {Slot:0b,id:"minecraft:diamond_sword",components:{"minecraft:enchantments":{"runes:edge":2,"minecraft:unbreaking":3},"minecraft:custom_data":{"runes:owner":"Steve"}}},
+        {Slot:1b,id:"minecraft:enchanted_book",components:{"minecraft:stored_enchantments":{"runes:edge":3,"minecraft:mending":1}}},
+        {Slot:2b,id:"minecraft:shulker_box",components:{"minecraft:container":[{slot:5,item:{id:"minecraft:book",components:{"minecraft:enchantments":{"runes:edge":1}}}}]}},
+        {Slot:3b,id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:stick",components:{"minecraft:enchantments":{"runes:edge":2}}}]}},
+        {Slot:4b,id:"minecraft:stick",components:{"minecraft:enchantments":{"runes:edge":1}}},
+        {Slot:5b,id:"minecraft:stick"}
+    ],equipment:{feet:{id:"minecraft:iron_boots",components:{"minecraft:enchantments":{"runes:edge":2}}}}}
+    "#))! else panic("saved inventory")
+    let loaded = Inventory.read(data, with_plugin)
+    let normal = round_trip(loaded, with_plugin)
+    let paused = round_trip(loaded, without)
+    let names = player_field_errors(without, data).missing_levels
+    assert(names.len() == 6, "equipment, books and nested items: {names}")
+    assert(missing.firsts(names) == [String("runes:edge")])
+    assert(missing.firsts(player_field_errors(without, data).missing_levels).is_empty(), "one warning across reads")
+    assert(player_field_errors(with_plugin, data).missing_levels.is_empty())
+
+    let Tag.Compound(ignored) = parse(String(#"
+    {Inventory:[
+        {Slot:36b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:invalid":1}}},
+        {Slot:0b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:replaced":1}}},
+        {Slot:0b,id:"minecraft:stick"}
+    ],EnderItems:[
+        {Slot:27b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:invalid":1}}},
+        {Slot:26b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:kept":1}}}
+    ]}
+    "#))! else panic("saved slots")
+    assert(player_field_errors(without, ignored).missing_levels == [String("lost:kept")])
+
+    let absent = parse(String(#"{id:"minecraft:book",components:{"minecraft:enchantments":{"gone:other":1}}}"#))!
+    assert(without.copied_stack(absent) == none)
+    var drop = JavaHashMap<String, Tag>()
+    drop.insert(String("Item"), absent.copy())
+    let item = entity_field_errors(without, String("minecraft:item"), drop)
+    assert(missing.firsts(item.missing_levels) == [String("gone:other")])
+    let Tag.Compound(chest) = parse(String(#"
+    {Items:[
+        {Slot:0b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:replaced":1}}},
+        {Slot:50b,id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:invalid":1}}},
+        {Slot:0b,id:"minecraft:stick",components:{"minecraft:enchantments":{"runes:edge":1}}}
+    ]}
+    "#))! else panic("saved chest")
+    var problems = List<String>()
+    var from_chest = List<String>()
+    let unpacked_chest = loaded_saved_with(String("minecraft:chest"), chest, some(Shared(without.copy())), none, |_: String| true, mut problems, mut from_chest)!
+    assert(problems.is_empty() and unpacked_chest["Items"].to_snbt().contains(INACTIVE))
+    assert(from_chest == [String("runes:edge")] and missing.firsts(from_chest).is_empty())
+
+    let Tag.Compound(vault) = parse(String(#"
+    {server_data:{items_to_eject:[
+        {id:"minecraft:stick",components:{"minecraft:enchantments":{"lost:aborted":1}}},
+        {id:"minecraft:never_existed"}
+    ]}}
+    "#))! else panic("saved vault")
+    var from_vault = List<String>()
+    _ = loaded_saved_with(String("minecraft:vault"), vault, some(Shared(without.copy())), none, |_: String| true, mut problems, mut from_vault)!
+    assert(from_vault.is_empty(), "a discarded batch should not warn")
+
+    let still = round_trip(paused, without)
+    var saved_again = JavaHashMap<String, Tag>()
+    still.write(mut saved_again, 0)
+    assert(player_field_errors(without, saved_again).missing_levels.is_empty(), "already inactive levels stay quiet")
+    let again = round_trip(still, with_plugin)
+    let streams = Streams.new()
+    for i in 0usize..5usize {
+        let original = loaded.items[i].copy()!
+        let saved = paused.items[i].copy()!
+        assert(original.to_snbt().contains("runes:edge"), original.to_snbt())
+        assert(saved.to_snbt().contains(INACTIVE), saved.to_snbt())
+        // The strict validation of an edited event result must also preserve
+        // the inactive levels on this item and on its nested stacks.
+        var carried = List<u8>()
+        put_stack(without, some(saved.copy()), mut carried)
+        assert(same_components(read_live_stack(without, carried)!, some(saved.copy())))
+        var visible = saved.copy()
+        assert(older_stack(mut visible) and not visible.to_snbt().contains(INACTIVE))
+        var event = JavaHashMap<String, Tag>()
+        event.insert(String("item"), saved.copy())
+        var frame = List<u8>()
+        Tag.Compound(event).write_any(mut frame)!
+        let shown = older_event(EVENT_ITEM_DROP, frame, none)!
+        assert(older_event(EVENT_ITEM_DROP, shown, none) == none)
+        var start = 0usize
+        var size = Accounter.unlimited()
+        let Tag.Compound(decoded) = read_any(shown, mut start, mut size)! else panic("event")
+        assert(decoded["item"].java_equals(visible))
+        keep_levels(saved, mut visible)
+        assert(visible.java_equals(saved))
+        assert(same_components(with_plugin.copied_stack(saved), some(original.copy())))
+        let edited = checked_stack(saved, without)!
+        assert(same_components(some(edited.copy()), some(saved.copy())))
+        assert(same_components(some(with_plugin.saved_stack(edited)!), some(original.copy())))
+        assert(same_components(loaded.items[i], normal.items[i]))
+        assert(same_components(paused.items[i], still.items[i]))
+        assert(same_components(loaded.items[i], again.items[i]), "{original} => {again.items[i]}")
+        assert(not again.items[i]!.to_snbt().contains(INACTIVE))
+    }
+    assert(same_components(loaded.equipment[2], again.equipment[2]))
+    assert(still.equipment[2]!.to_snbt().contains(INACTIVE))
+    let blade = still.items[0].copy()!
+    older_records(blade)
+    let pages = still.items[1].copy()!
+    var warnings = List<String>()
+    let netherite = parse(String(#"{id:"minecraft:netherite_sword"}"#))!
+    let made = with_original(netherite, 1, some(blade.copy()), without, mut warnings)!
+    let restored = with_plugin.saved_stack(made)!
+    assert(restored.to_snbt().contains("runes:edge") and restored.to_snbt().contains("netherite_sword"))
+    for replace in [#"{"minecraft:enchantments":{}}"#, #"{"!minecraft:enchantments":{}}"#] {
+        let template = parse("\{id:'minecraft:netherite_sword',components:{replace}\}")!
+        let stripped = with_original(template, 1, some(blade.copy()), without, mut warnings)!
+        assert(not stripped.to_snbt().contains(INACTIVE), stripped.to_snbt())
+    }
+    assert(warnings.is_empty(), "{warnings}")
+    assert(blade.to_snbt().contains("runes:owner") and blade.to_snbt().contains("Steve"))
+    assert(without.named_enchantments(blade).len() == 1 and blade.to_snbt().contains("minecraft:unbreaking"))
+    let stored = without.component(pages, "minecraft:stored_enchantments")!.to_snbt()
+    assert(stored.contains("minecraft:mending") and not stored.contains("runes:edge"), stored)
+    assert(not same_components(paused.items[4], paused.items[5]))
+    assert(not same_components(paused.items[5], paused.items[4]))
+    assert(stack_bytes(streams, paused.items[4]!, without) == stack_bytes(streams, paused.items[5]!, without))
+    // Strict writes reject unknown active IDs. A vault may return an older saved copy.
+    assert(without.stack(loaded.items[0]!, false) == none)
+    assert(same_components(some(blade.copy()), without.copied_stack(blade)))
+    let returned = with_plugin.copied_stack(blade)!
+    assert(same_components(some(returned.copy()), some(with_plugin.saved_stack(blade)!)))
+    assert(not returned.to_snbt().contains("calcite:inactive_enchantments"))
+    assert(same_components(some(returned.copy()), some(checked_stack(blade, with_plugin)!)))
+    assert(without.copied_stack(loaded.items[0]!) == none)
+    let strict = with_plugin.stack(blade, false)!
+    assert(not strict.to_snbt().contains("runes:edge"))
+    let mixed = parse(String(#"
+    {id:"minecraft:stick",components:{"minecraft:enchantments":{"minecraft:missing":1,"calcite:bad":1,"runes:zero":0,"runes:large":256,"runes:wrong":"x","runes:edge":255}}}
+    "#))!
+    let held = without.stack(mixed, true)!
+    let forged = parse(String(#"{id:"minecraft:stick","calcite:inactive_enchantments":{"minecraft:enchantments":{"runes:edge":500}}}"#))!
+    assert(without.copied_stack(forged) == none and with_plugin.copied_stack(forged) == none)
+    let err(_) = checked_stack(forged, without) else panic("a plugin proposed invalid inactive levels")
+    assert(held.to_snbt().contains("runes:edge"))
+    for bad in ["minecraft:missing", "calcite:bad", "runes:zero", "runes:large", "runes:wrong"] {
+        assert(not held.to_snbt().contains(bad), held.to_snbt())
+    }
+    let conflict = parse(String(#"
+    {id:"minecraft:stick",components:{"minecraft:enchantments":{"runes:edge":3},"minecraft:custom_data":{"calcite:inactive_enchantments":"mine"}},"calcite:inactive_enchantments":{"minecraft:enchantments":{"runes:edge":1}}}
+    "#))!
+    let live = with_plugin.stack(conflict, true)!
+    assert(with_plugin.copied_stack(conflict)!.java_equals(live))
+    var unrelated = netherite.copy()
+    keep_levels(blade, mut unrelated)
+    assert(unrelated.java_equals(netherite))
+    var nested = live.copy()
+    assert(not older_stack(mut nested) and nested.java_equals(live))
+    assert(with_plugin.named_enchantments(live)[0].1 == 3 and live.to_snbt().contains("mine"), live.to_snbt())
+}
+
+// The registries as the server starts, as a world made from packs alone has them and as a reload
+// adds to them are the same, the packs' own entries as they'd be without a plugin; and a pack can
+// name a plugin's enchantment, but not take its name.
+fn registry_cases() {
+    let boot = VanillaBoot.load()
+    let vanilla = enchantments(boot.registries.value)
+    var plugins = PluginRegistries.of(boot.registries.value, 0)
+    plugins.freeze()
+    let before = plugins.copy()
+    same(vanilla, enchantments(plugins.with_synced(boot.registries.copy())!.value), "no plugin's")
+    plugins = PluginRegistries.of(boot.registries.value, 0)
+    let scores = ",effects:\{'minecraft:damage':[\{effect:\{type:'minecraft:add',value:1\},requirements:\{type:'minecraft:entity_scores',entity:'this',scores:\{b:\{min:1\},a:2\}\}\}]\}"
+    for (name, extra) in [("edge", ",callbacks:\{later:1b\}"), ("tally", scores)] {
+        let (status, _) = plugins.register(1, "runes", REGISTRY_ENCHANTMENT, name, defined("#minecraft:swords", extra))
+        assert(status == STATUS_OK, plugins.last_error)
+    }
+    let custom = some(Shared(plugins.copy()))
+    let root = temp_dir()!
+    pack_at(root, [
+        ("data/minecraft/tags/enchantment/in_enchanting_table.json", "\{\"values\":[\"runes:edge\"]\}"),
+        ("data/minecraft/enchantment/pact.json", "\{\"description\":\"Pact\",\"supported_items\":\"minecraft:stick\",\"weight\":1,\"max_level\":1,\"min_cost\":\{\"base\":1,\"per_level_above_first\":0\},\"max_cost\":\{\"base\":5,\"per_level_above_first\":0\},\"anvil_cost\":1,\"slots\":[\"mainhand\"],\"exclusive_set\":\"runes:tally\"\}"),
+    ])
+    for packed in [false, true] {
+        let (loaded, logs) = load(if packed { some(root.copy()) } else { none }, custom.copy())
+        let cold = loaded else panic("not loaded: {logs}")
+        let r = enchantments(cold)
+        let base = vanilla.entries.len() + if packed { 1 } else { 0 }
+        assert(r.entries.len() == base + 2 and r.added == 2 and r.contents.len() == base + 2, "{r.entries.len()} entries, {r.contents.len()} contents")
+        var numbered = plugins.copy()
+        numbered.bind_packs(cold)
+        assert(numbered.base(REGISTRY_ENCHANTMENT) == u32.wrap(base))
+        if not packed {
+            assert(r.entries[..base].copy() == vanilla.entries and r.contents[..base].copy() == vanilla.contents and r.tags.len() == vanilla.tags.len())
+            saved_items(ItemCodecs.new(Shared(cold.copy())), ItemCodecs.new(boot.registries.copy()))
+            same(r, enchantments(plugins.with_synced(boot.registries.copy())!.value), "from packs alone")
+            var next = before.copy()
+            next.bind_packs(boot.registries.value)
+            let added = plugins.append_synced(boot.registries.copy())!
+            same(r, enchantments(added.value), "added by a reload")
+            same(r, enchantments(plugins.append_synced(added)!.value), "added again")
+            same(r, enchantments(plugins.with_synced(Shared(cold.copy()))!.value), "installed again")
+        }
+        let table = enchanting_of(cold)
+        assert(table.defs.any(|d| d.name == "runes:edge") and table.requirements.any(|t| t.to_snbt().contains("scores")))
+        assert(r.tag_has("in_enchanting_table", i32.wrap(base)) == packed, "in the table: {packed}")
+        let stack = parse("\{id:'minecraft:stick',count:1,components:\{'minecraft:enchantments':\{'runes:edge':2\}\}\}")!
+        assert(ItemCodecs.new(Shared(cold.copy())).named_enchantments(stack).len() == 1)
+        // Clients are sent the codec's own form, and the server keeps the scores as a list.
+        let Tag.Compound(kept) = r.server_tag(base + 1)! else panic("no contents")
+        assert(kept["effects"].to_snbt().contains("scores:[\{key:\"a\""), kept["effects"].to_snbt())
+        assert(r.full.len() == base + 2 and r.full[base].is_empty() and not kept.contains("callbacks"))
+    }
+    for (path, text, want) in [
+        ("data/runes/enchantment/edge.json", "\{\"description\":\"Edge\",\"supported_items\":\"minecraft:stick\",\"weight\":1,\"max_level\":1,\"min_cost\":\{\"base\":1,\"per_level_above_first\":0\},\"max_cost\":\{\"base\":5,\"per_level_above_first\":0\},\"anvil_cost\":1,\"slots\":[\"mainhand\"]\}", "duplicate minecraft:enchantment entry runes:edge in selected packs and plugin registry"),
+        ("data/minecraft/tags/enchantment/in_enchanting_table.json", "\{\"values\":[\"runes:nothing\"]\}", "Unbound values in registry ResourceKey[minecraft:root / minecraft:enchantment]: [runes:nothing]"),
+    ] {
+        let dir = temp_dir()!
+        pack_at(dir, [(path, text)])
+        let (loaded, logs) = load(some(dir.copy()), custom.copy())
+        assert(loaded == none and logs.contains(want), "{path}: {logs}")
+        remove_dir_all(dir)!
+    }
+    remove_dir_all(root)!
+    // A missing dependency omits just that part. A surviving reference in the same
+    // list still works and an unresolved effect never runs without its condition.
+    for (items, extra, want) in [
+        ("#minecraft:nothing", "", "its supported_items: Missing tag: 'minecraft:nothing' in 'minecraft:item'"),
+        ("runes:nothing", "", "its supported_items: Failed to get element runes:nothing from registry minecraft:item"),
+        ("#minecraft:swords", ",exclusive_set:'#runes:nothing'", "its exclusive_set: Missing tag: 'runes:nothing' in 'minecraft:enchantment'"),
+        ("#minecraft:swords", ",exclusive_set:['runes:edge','runes:nothing']", "its exclusive_set: Failed to get element runes:nothing from registry minecraft:enchantment"),
+        ("#minecraft:swords", ",effects:\{'minecraft:post_attack':[\{enchanted:'attacker',affected:'victim',effect:\{type:'minecraft:damage_entity',min_damage:1,max_damage:1,damage_type:'runes:nothing'\}\},\{enchanted:'attacker',affected:'victim',effect:\{type:'minecraft:ignite',duration:2\}\}]\}", "its effect minecraft:post_attack, number 1: Failed to get element runes:nothing from registry minecraft:damage_type"),
+    ] {
+        var odd = plugins.copy()
+        var left = 1usize << 30
+        let (status, _) = odd.register_budgeted(1, "runes", REGISTRY_ENCHANTMENT, "odd", defined(items, extra), mut left, some(Shared(Registries { synced: [], builtin: boot.registries.value.builtin.copy() })))
+        assert(status == STATUS_OK, odd.last_error)
+        let (loaded, logs) = load(none, some(Shared(odd)))
+        assert(loaded != none and logs.contains(want), "{items}{extra}: {logs}")
+        let r = enchantments(loaded!)
+        let entry = r.server_tag(usize.wrap(r.id_named("runes:odd")!))!
+        let text = entry.to_snbt()
+        assert(not text.contains("nothing") and text.contains("max_level:3"), text)
+        if extra.contains("runes:edge") { assert(text.contains("runes:edge"), text) }
+        if extra.contains("ignite") { assert(text.contains("minecraft:ignite") and not text.contains("minecraft:damage_entity"), text) }
+        if items != "#minecraft:swords" { assert(text.contains("supported_items:[]"), text) }
+    }
+}
+
+fn pack_at(root: String, files: List<(str, str)>) {
+    for (name, text) in files {
+        let path = "{root}/{name}"
+        make_dir_all(path[..path.find_last("/")!])!
+        write_text(path.copy(), String(text))!
+    }
+}
+
+fn load(pack: String?, custom: Shared<PluginRegistries>?) -> (Registries?, String) {
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    var packs: List<Pack> = [Pack.builtin(String("vanilla"), some(core()), 0, jar)]
+    if let root = pack { packs.push(Pack.folder(String("file/runes"), [root.copy()], none, [])) }
+    var logs = List<Entry>()
+    var resources = Resources.new([jar.copy()], packs, mut logs)
+    let loaded = load_with_plugins(mut resources, none, mut logs, custom)
+    return (loaded, logs.map(|e| e.message.copy()).join("\n"))
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ENCHANTMENTS_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTMENTS_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTMENTS_LIVE") {
+        unrecorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTMENTS_AGAIN") {
+        restart_world(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ENCHANTMENTS_REFUSED") {
+        refused(dir)
+        return
+    }
+    let publish = "CALCITE_BUILD_ENCHANTMENT_FIXTURES"
+    let prebuilt = variable("CALCITE_ENCHANTMENT_FIXTURES")
+    if variable(publish) == none { registry_cases() }
+    let api: str = "1.56"
+    assert(String(api) == "1.{ENCHANTMENT_STACKS_MINOR}")
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, "wrong", "kept"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "wrong", String(WRONG).replace("@API@", api), "\"registries\"", runtime == "wasm", api), "building wrong needs calx")
+            assert(build_plugin(dir.copy(), "kept", String(KEPT), "\"registries\", \"events\", \"world_write\"", runtime == "wasm"), "building kept needs calx")
+            for (version, late) in [("", ""), ("next", LATE), ("broken", BROKEN)] {
+                let home = if version == "" { dir.copy() } else { join(dir.copy(), String(version)) }
+                assert(build_plugin(home.copy(), ID, String(RUNES).replace("@API@", api).replace("@LATE@", late).replace("@RUNE_COSTS@", RUNE_COSTS), "\"registries\", \"events\", \"world_write\"", runtime == "wasm", api), "building runes needs calx")
+                if version != "" { copy_dir_all(join(home, "plugins"), "{dir}/plugins/{version}")! }
+            }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_enchantments", "CALCITE_ENCHANTMENTS_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_enchantments", "CALCITE_ENCHANTMENTS_REPLAY", dir.copy(), workers, true)
+        }
+        run_child_on("plugin_enchantments", "CALCITE_ENCHANTMENTS_LIVE", dir.copy(), 4, true)
+        run_child("plugin_enchantments", "CALCITE_ENCHANTMENTS_AGAIN", dir.copy(), true)
+        run_child("plugin_enchantments", "CALCITE_ENCHANTMENTS_REFUSED", dir.copy(), true)
+        remove_dir_all(dir)!
+        println("{runtime} enchantments, 1 and 4 worker replay, in regions and again")
+    }
+    println("ok")
+}

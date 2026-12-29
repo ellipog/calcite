@@ -200,17 +200,23 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Carga.** `part_load` se ejecuta en el heap normal, antes de que se abra ningún mundo. Registra aquí los bloques, objetos, comandos y canales. Nada de lo que guarda en memoria llega a la instancia.
 2. **Inicio.** Cuando los mundos están abiertos se crea la instancia y recibe `start`. Después llegan `chunk_load` por cada chunk cargado con entidades de bloque del plugin, `entity_load` por cada entidad de sus tipos y `player_join` por cada jugador.
 3. **Funcionamiento.** Ticks, callbacks y lo demás.
-4. **Parada.** `save` y después `stop` llegan antes del último guardado. La memoria se libera con el servidor.
+4. **Parada.** Los menús abiertos del plugin se cierran, con `menu_close` para cada uno, así que lo que el cursor tiene ahí puede volver a su jugador. Después llegan `save` y luego `stop`, antes del último guardado. La memoria se libera con el servidor.
 
 Un `/restart` precalentado entrega el mundo a un proceso nuevo. La instancia antigua recibe `save` antes de eso, pero no `stop`, y el proceso nuevo inicia la suya. Si el reinicio falla, la instancia antigua sigue con todo lo que tiene en memoria. Los jugadores siguen en la partida, y los que tienen el mod del plugin conservan sus canales e IDs. Todos se configuran de nuevo, con una breve pantalla de carga, si ha cambiado lo que registran los plugins o lo que envió `pack_registry_send`.
 
-`/plugin reload` sustituye la instancia. La antigua recibe `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio. Sus menús se cierran. Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
+`/plugin reload` sustituye la instancia. La antigua recibe `menu_close` por sus menús abiertos, `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio.  Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
 
 ### Ticks {#ticks}
 
 `level_tick` llega por cada mundo, uno tras otro, justo después del tick de sus entidades de bloque. No llega mientras los ticks están congelados con `/tick freeze`, ni en un mundo que lleva 300 ticks sin nadie dentro y sin nada que fuerce chunks. `tick_end` llega una vez en cada tick, congelado o no. Las máquinas van en `level_tick`. El envío de lo que cambió y la recogida de resultados de lecturas de archivos van en `tick_end`.
 
 No todos los chunks cargados hacen ticks. `live_chunk_state` da bits: 1 cargado por completo, 2 sus bloques hacen ticks, 4 sus entidades hacen ticks. Pregunta por el 2 antes de que una entidad de bloque haga su trabajo, como hace vanilla.
+
+`live_chunk_pause` detiene un chunk, por ejemplo una arena en espera o una parcela en la que no hay nadie. Los jugadores siguen viéndolo, pueden recorrerlo y modificarlo, y bajarse de lo que está detenido debajo de ellos. Sus entidades, entidades de bloque, ticks programados y ticks aleatorios se paran. No aparecen mobs, ni de forma natural ni como patrullas, phantoms, gatos, asedios o comerciantes ambulantes. Los mobs que ya están en él no desaparecen, pero siguen contando para los límites de mobs. Se aplica desde el siguiente tick del mundo y, mientras dura, `live_chunk_state` incluye el bit 8, sea cual sea el plugin que lo pausó. Ese bit puede estar activo en un chunk que no está cargado, así que para saber si lo está mira el bit 1, no si el resultado es 0. Para que nada en él llegue a hacer ticks, pausa el chunk antes de que se cargue.
+
+Nada de lo que hay en un chunk en pausa, salvo los jugadores, recibe empujones, ni de lo que choca con ello ni de explosiones. Un mob conserva su tiempo de invulnerabilidad tras un golpe, así que después de uno, los siguientes de la misma fuerza no hacen nada hasta que el chunk continúa. Un objeto que se suelta allí no se puede recoger hasta entonces. Los clientes siguen moviendo por su cuenta los objetos que caen y las flechas, así que los jugadores pueden verlos seguir volando. Un plugin puede tener en pausa hasta 65.536 chunks de cada mundo, cargados o no. Con uno más, `live_chunk_pause` da `budget_exceeded`.
+
+Cuando un chunk continúa, a sus ticks programados y a sus tolvas les queda el mismo tiempo que antes, así que la redstone conserva su orden y sus intervalos. Lo que se guarda como hora del juego sigue corriendo entretanto, como los enfriamientos de los generadores de desafío y las bóvedas. Las protecciones de otros plugins no impiden una pausa. Las pausas se mantienen cuando una llamada falla y la instancia empieza de nuevo, y también tras una recarga, así que reanuda en `stop` lo que la versión nueva quizá no quiera en pausa. No se guardan, así que ponlas otra vez en `start`.
 
 ### Chunks {#chunks}
 
@@ -235,7 +241,7 @@ Un `data_write` solo cuenta si la llamada en la que está no falla. El servidor 
 
 ### Fallos {#faults}
 
-Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick.
+Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick, o en el siguiente tick tras una llamada que agotó su presupuesto. Los eventos y las tareas también se ejecutan en la instancia, así que uno de ellos que falle la termina del mismo modo, y lo que tenía se pierde sin un `save`.
 
 Una llamada que devuelve un estado negativo también es un fallo, pero la memoria no se libera: la misma instancia vuelve a recibir `start`, `chunk_load` y lo demás. Así que vacíalo todo en `start`, o cada entidad de bloque estará dos veces. Mejor aún, no devuelvas nunca un estado negativo. Registra el error y devuelve 0, como hace el ejemplo.
 
@@ -291,6 +297,7 @@ Las posiciones son tres `i32` después del handle del mundo. Los mundos vienen c
 | `live_tick_schedule`, `live_fluid_tick` | Programan un tick del bloque o del fluido de un lugar, el de un bloque con 72.000 ticks de antelación como mucho. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Los datos guardados de una entidad de bloque, y lo que reciben de ella los clientes. |
 | `live_chunk_state`, `live_chunk_watchers` | Hasta qué punto está cargado un chunk, y quién lo ve. |
+| `live_chunk_pause` | Detiene un chunk, o hace que continúe. |
 | `live_drops`, `live_tree` | Lo que soltaría un bloque, y en qué crecería un brote. |
 | `live_block_projectile` | Hace que un bloque de vanilla reaccione a un proyectil. |
 | `live_block_placed` | Hace lo que hace un bloque una vez colocado, como la otra mitad de una cama. Llámala después de `live_block_set`. |
@@ -383,7 +390,9 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
 
-Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno.
+Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno. La instancia live de otro plugin también llega a él solo si la definición tiene además `container_shared: 1b`; sin esa clave sus llamadas dan `not_found` y su instancia no se consulta, mientras las tolvas siguen funcionando.
+
+Las instancias de otros plugins también acceden al bloque con las funciones `live_container`. Sus llamadas llegan como las de una tolva, con 6 como lado cuando no preguntan por ninguno. Mientras responde, la instancia no puede mirar en los contenedores de un tercer plugin: eso da `not_found`, igual que un contenedor del propio plugin. Los propietarios deben comprobar primero y escribir al final: quien llama no puede tomar `not_found` de `live_container_set` como prueba de que la pila no se ha guardado, porque un propietario puede guardarla y fallar después. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.64; un servidor anterior da `not_found` ahí, así que quien llame y admita servidores anteriores debe comprobar primero que `ctx.abi_version()` sea al menos `0x10040` (1.64). Un `not_found` también puede significar que se agotó el tiempo permitido en este tick para los contenedores de otros plugins, así que inténtalo de nuevo en un tick posterior.
 
 ## Menús {#menus}
 
@@ -511,7 +520,7 @@ Para esto `part_call` tiene que pasar `CALL_KIND_ASYNC`, y un plugin que tambié
 
 | Límite | |
 | --- | --- |
-| Tiempo | 60 segundos por llamada, aparte del presupuesto de tick del plugin. Eso solo detiene una llamada que se cuelga. Un tick tiene 50 ms para todo, así que intenta que sean pocos. Vale para todas las llamadas que tienen la memoria de la instancia, también eventos y tareas, pero no para sus servicios ni sus manejadores de eventos de otros plugins, que tienen el [presupuesto de tick](capabilities-and-budgets.md#budgets) para cada llamada. `hold_tick` no cambia nada de esto, y las llamadas live no cuentan para los plugins que lo tienen. |
+| Tiempo | 5 segundos por llamada, o una quinta parte de `crash-hang-seconds` o `max-tick-time` si es menos, aparte del presupuesto de tick del plugin. El `start` tiene el doble. Si el `tick-budget-ms` en `plugins/capabilities.toml` es mayor, se aplica ese. Eso solo detiene una llamada que se cuelga. Un tick tiene 50 ms para todo, así que intenta que sean pocos. Vale para todas las llamadas que tienen la memoria de la instancia, también eventos y tareas, pero no para sus servicios ni sus manejadores de eventos de otros plugins, que tienen el [presupuesto de tick](capabilities-and-budgets.md#budgets) para cada llamada. `hold_tick` no cambia nada de esto, y las llamadas live no cuentan para los plugins que lo tienen. |
 | Memoria | `plugin-heap-mb`, 256 MiB por defecto, o el `heap-mb` propio del plugin en `plugins/capabilities.toml`, hasta 1024. Contiene todo lo que guarda la instancia, mientras esté en marcha. |
 | Registro | 128 líneas o 64 KiB en una llamada. |
 | `live_blocks_read` | 4.096 bloques. |

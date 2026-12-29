@@ -200,17 +200,23 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Carregamento.** `part_load` roda no heap comum, antes de qualquer mundo abrir. Registre aqui blocos, itens, comandos e canais. Nada do que ele guarda na memória chega à instância.
 2. **Início.** Quando os mundos estão abertos, a instância é criada e recebe `start`. Depois vêm `chunk_load` para cada chunk carregado com entidades de bloco do plugin, `entity_load` para cada entidade dos tipos dele e `player_join` para cada jogador.
 3. **Funcionamento.** Ticks, callbacks e o resto.
-4. **Parada.** `save` e depois `stop` vêm antes do último salvamento. A memória é liberada com o servidor.
+4. **Parada.** Os menus abertos do plugin são fechados, com `menu_close` para cada um, para que o que o cursor segura ali possa voltar ao jogador. Depois vêm `save` e então `stop`, antes do último salvamento. A memória é liberada com o servidor.
 
 Um `/restart` pré-aquecido entrega o mundo a um novo processo. A instância antiga recebe `save` antes disso, não `stop`, e o novo processo inicia a sua própria. Se a reinicialização falhar, a instância antiga continua com tudo o que tem na memória. Os jogadores continuam no jogo, e os que têm o mod do plugin mantêm os canais e IDs deles. Todos são configurados de novo, com uma breve tela de carregamento, se o que os plugins registram tiver mudado ou o que `pack_registry_send` enviou.
 
-`/plugin reload` substitui a instância. A antiga recebe `entity_save` para as suas entidades, `save` e `stop`, como quando o servidor para. Depois `on_unload` roda no heap comum, sem a instância. A nova recebe a chamada do tipo `CALL_KIND_RELOAD` no escopo global se a parte a passar adiante, depois `start`, e `chunk_load`, `entity_load` e `player_join` para tudo o que há, como depois de um reinício. Os menus dela são fechados. Se a nova versão é recusada depois que a antiga parou, a memória da antiga ainda está lá, e ela recebe `start` e o resto de novo. Então limpe tudo em `start`. Um plugin que registra blocos só pode ser recarregado onde as [regras de recarga](reloading.md#when-its-refused) deixam.
+`/plugin reload` substitui a instância. A antiga recebe `menu_close` para os seus menus abertos, `entity_save` para as suas entidades, `save` e `stop`, como quando o servidor para. Depois `on_unload` roda no heap comum, sem a instância. A nova recebe a chamada do tipo `CALL_KIND_RELOAD` no escopo global se a parte a passar adiante, depois `start`, e `chunk_load`, `entity_load` e `player_join` para tudo o que há, como depois de um reinício.  Se a nova versão é recusada depois que a antiga parou, a memória da antiga ainda está lá, e ela recebe `start` e o resto de novo. Então limpe tudo em `start`. Um plugin que registra blocos só pode ser recarregado onde as [regras de recarga](reloading.md#when-its-refused) deixam.
 
 ### Ticks {#ticks}
 
 `level_tick` vem para cada mundo por vez, logo depois do tick das entidades de bloco dele. Ele não vem enquanto os ticks estão congelados com `/tick freeze`, nem em um mundo que está há 300 ticks sem ninguém e sem nada que force chunks. `tick_end` vem uma vez a cada tick, congelado ou não. As máquinas ficam em `level_tick`. Enviar o que mudou e buscar resultados de leituras de arquivos ficam em `tick_end`.
 
 Nem todo chunk carregado tem ticks. `live_chunk_state` dá bits: 1 totalmente carregado, 2 os blocos dele têm ticks, 4 as entidades dele têm ticks. Pergunte pelo 2 antes que uma entidade de bloco faça o seu trabalho, como o vanilla faz.
+
+`live_chunk_pause` faz um chunk ficar parado, como uma arena em espera ou um terreno em que não há ninguém. Os jogadores ainda o veem, andam nele, o alteram e descem do que está parado embaixo deles. Suas entidades, entidades de bloco, ticks agendados e ticks aleatórios param. Nenhum mob surge nele, nem naturalmente nem como patrulhas, phantoms, gatos, cercos ou vendedores ambulantes. Os mobs que já estão nele não desaparecem, mas ainda contam para os limites de mobs. Vale a partir do próximo tick do mundo e, enquanto dura, `live_chunk_state` inclui o bit 8, seja qual for o plugin que o pausou. Esse bit pode estar ativo em um chunk que não está carregado, então, para saber se está, veja o bit 1, e não se o resultado é 0. Para que nada nele chegue a ter ticks, pause o chunk antes de ele carregar.
+
+Nada em um chunk pausado, exceto jogadores, é empurrado, nem por colisões nem por explosões. Um mob mantém seu tempo de invulnerabilidade após um golpe, então, depois de um, os seguintes da mesma força não fazem nada até o chunk continuar. Um item solto ali não pode ser pego até lá. Os clientes continuam movendo por conta própria os itens que caem e as flechas, então os jogadores podem vê-los seguir voando. Um plugin pode manter pausados até 65.536 chunks de cada mundo, carregados ou não. Com mais um, `live_chunk_pause` dá `budget_exceeded`.
+
+Quando um chunk continua, seus ticks agendados e funis têm o mesmo tempo restante de antes, então a redstone mantém a ordem e os intervalos. O que é guardado como hora do jogo segue correndo nesse meio-tempo, como os tempos de espera de geradores de desafio e cofres. As proteções de outros plugins não impedem uma pausa. As pausas continuam quando uma chamada falha e a instância começa de novo, e também após uma recarga, então retome em `stop` o que a nova versão talvez não queira pausado. Elas não são salvas, então defina-as outra vez em `start`.
 
 ### Chunks {#chunks}
 
@@ -235,7 +241,7 @@ Um `data_write` só vale se a chamada em que ele está não falha. O servidor ca
 
 ### Falhas {#faults}
 
-Uma chamada que entra em pânico ou estoura o orçamento é parada, e a memória da instância é liberada. O que ela tinha mudado no mundo com funções `live_*` fica. O que ela tinha pedido à API comum é descartado. Os menus abertos dela são fechados. A chamada seguinte cria uma nova instância e a inicia como acima, normalmente dentro do mesmo tick.
+Uma chamada que entra em pânico ou estoura o orçamento é parada, e a memória da instância é liberada. O que ela tinha mudado no mundo com funções `live_*` fica. O que ela tinha pedido à API comum é descartado. Os menus abertos dela são fechados. A chamada seguinte cria uma nova instância e a inicia como acima, normalmente dentro do mesmo tick, ou no tick seguinte após uma chamada que estourou o orçamento. Eventos e tarefas também rodam na instância, então um deles que falhar a encerra da mesma forma, e o que ela tinha se perde sem um `save`.
 
 Uma chamada que retorna um status negativo também é uma falha, mas a memória não é liberada: a mesma instância recebe `start`, `chunk_load` e o resto de novo. Então limpe tudo em `start`, ou cada entidade de bloco estará lá duas vezes. Melhor ainda, nunca retorne um status negativo. Registre o erro no log e retorne 0, como o exemplo faz.
 
@@ -291,6 +297,7 @@ As posições são três `i32` depois do handle do mundo. Os mundos vêm com a m
 | `live_tick_schedule`, `live_fluid_tick` | Agendam um tick do bloco ou do fluido de um lugar, o de um bloco com no máximo 72.000 ticks de antecedência. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Os dados salvos de uma entidade de bloco, e o que os clientes recebem dela. |
 | `live_chunk_state`, `live_chunk_watchers` | Até que ponto um chunk está carregado, e quem o vê. |
+| `live_chunk_pause` | Faz um chunk ficar parado, ou continuar. |
 | `live_drops`, `live_tree` | O que um bloco soltaria, e no que uma muda cresceria. |
 | `live_block_projectile` | Faz um bloco do vanilla reagir a um projétil. |
 | `live_block_placed` | Faz o que um bloco faz depois de colocado, como a outra metade de uma cama. Chame-a depois de `live_block_set`. |
@@ -383,7 +390,9 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 | `live_craft` | O que uma grade de fabricação produz. |
 | `live_act`, `live_dispense` | Usam uma pilha como um jogador usaria, sem um jogador, ou como um ejetor usaria. |
 
-Para que funis, liberadores e fabricadores acessem um bloco do próprio plugin, a definição dele tem `container: 1b` e a instância responde a três chamadas: `container_read` com o byte 1 e os slots que o lado alcança, `container_may` com se uma pilha pode entrar ou sair, e `container_set` recebe a nova pilha do slot. Responda também a `container_fits`, com o byte 1 e cada slot em que uma pilha pode entrar e que tem espaço para ela: é uma chamada para todos os slots no lugar de um `container_may` para cada um, e a única que um funil sobre um contêiner cheio faz.
+Para que funis, liberadores e fabricadores acessem um bloco do próprio plugin, a definição dele tem `container: 1b` e a instância responde a três chamadas: `container_read` com o byte 1 e os slots que o lado alcança, `container_may` com se uma pilha pode entrar ou sair, e `container_set` recebe a nova pilha do slot. Responda também a `container_fits`, com o byte 1 e cada slot em que uma pilha pode entrar e que tem espaço para ela: é uma chamada para todos os slots no lugar de um `container_may` para cada um, e a única que um funil sobre um contêiner cheio faz. A instância live de outro plugin também só o alcança se a definição tiver `container_shared: 1b`; sem essa chave, as chamadas dela dão `not_found` e a instância não é consultada, enquanto os funis continuam funcionando.
+
+As instâncias de outros plugins também acessam o bloco com as funções `live_container`. As chamadas delas chegam como as de um funil, com 6 como lado quando não perguntam por nenhum. Enquanto responde, a instância não pode olhar os contêineres de um terceiro plugin: isso dá `not_found`, assim como um contêiner do próprio plugin. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar `not_found` de `live_container_set` como prova de que a pilha não foi guardada, porque um proprietário pode guardá-la e falhar depois. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; um servidor mais antigo dá `not_found` ali, então quem chama e oferece suporte a servidores mais antigos deve verificar antes se `ctx.abi_version()` é pelo menos `0x10040` (1.64). Um `not_found` também pode significar que o tempo permitido neste tick para contêineres de outros plugins acabou, então tente de novo em um tick posterior.
 
 ## Menus {#menus}
 
@@ -511,7 +520,7 @@ Para isso, `part_call` precisa passar `CALL_KIND_ASYNC` adiante, e um plugin que
 
 | Limite | |
 | --- | --- |
-| Tempo | 60 segundos para cada chamada, à parte do orçamento de tick do plugin. Isso só para uma chamada que trava. Um tick tem 50 ms para tudo, então mire em poucos. Isso vale para todas as chamadas que têm a memória da instância, eventos e tarefas também, mas não para os serviços dele nem para os handlers de eventos de outros plugins, que têm o [orçamento de tick](capabilities-and-budgets.md#budgets) para cada chamada. `hold_tick` não muda nada nisso, e as chamadas live não contam para os plugins que o têm. |
+| Tempo | 5 segundos para cada chamada, ou um quinto de `crash-hang-seconds` ou `max-tick-time` se for menor, à parte do orçamento de tick do plugin. O `start` tem o dobro. Se o `tick-budget-ms` em `plugins/capabilities.toml` for maior, vale ele. Isso só para uma chamada que trava. Um tick tem 50 ms para tudo, então mire em poucos. Isso vale para todas as chamadas que têm a memória da instância, eventos e tarefas também, mas não para os serviços dele nem para os handlers de eventos de outros plugins, que têm o [orçamento de tick](capabilities-and-budgets.md#budgets) para cada chamada. `hold_tick` não muda nada nisso, e as chamadas live não contam para os plugins que o têm. |
 | Memória | `plugin-heap-mb`, 256 MiB por padrão, ou o `heap-mb` do próprio plugin em `plugins/capabilities.toml`, até 1024. Ela contém tudo o que a instância guarda, enquanto ela roda. |
 | Log | 128 linhas ou 64 KiB em uma chamada. |
 | `live_blocks_read` | 4.096 blocos. |

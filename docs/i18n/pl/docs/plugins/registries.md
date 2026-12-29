@@ -105,7 +105,9 @@ Funkcja `id_resolve` wyszukuje po nazwie zarówno wpisy dodane przez wtyczki, ja
 | `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` wskazuje grafikę w atlasie `map_decorations` klienta (domyślnie identyfikator samego wpisu). `show_on_item_frame` określa, czy znacznik jest widoczny na mapie w ramce (domyślnie nie). `track_count` określa, czy znacznik wlicza się do limitu 256 dekoracji, po przekroczeniu którego nie można już dodawać sztandarów do mapy (domyślnie nie). Aby umieścić taki znacznik na mapie, użyj [`live_map_mark`](live-instance.md#marks-on-maps). Klient, który nie zna tego typu, nie otrzymuje takich znaczników. |
 
-Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. W pozostałych rejestrach, na przykład biomów, zaklęć i typów obrażeń, definicja ma taką samą zawartość jak wpis w paczce danych. Host zachowuje ją bez zmian i nie sprawdza jej poprawności.
+Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. Biomy i typy obrażeń zachowują podaną definicję. Host sprawdza [zaklęcia](#enchantments) tym samym kodekiem co w paczkach danych.
+
+Blok, którego definicja ma `container`, jest też osiągalny dla instancji live innej wtyczki tylko wtedy, gdy definicja ma `container_shared: 1b`; bez tego te wywołania zwracają `not_found`, a instancja bloku nie jest pytana, choć leje, podajniki i wytwarzacze nadal do niego docierają.
 
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 
@@ -124,6 +126,58 @@ Każdy z tych kluczy zawiera tablicę liczb całkowitych, po jednej dla każdego
 ```
 
 Lista o niewłaściwej długości lub zawierająca numer, który nie odpowiada żadnemu stanowi bloku, powoduje błąd `bad_argument`. Jeśli definicja zawiera `properties`, błąd zwraca `registry_register`, a w przeciwnym razie `block_states_register`. Blok bez zdefiniowanych stanów się nie obraca.
+
+## Zaklęcia {#enchantments}
+
+Z uprawnieniem `registries` zarejestruj `Enchantment` podczas ładowania lub przekaż pola paczki danych jako NBT do `registry_register(REGISTRY_ENCHANTMENT, ...)`. Serwer wykonuje obsługiwane efekty z podstawowej gry podane w `effects`. Do nakładania własnego efektu statusu użyj procedury obsługi zdarzenia we wtyczce. W tym przykładzie wtyczka używa też `events` i `world_write`, aby przy każdej próbie ataku przyznać jeden punkt doświadczenia za poziom, nawet jeśli cel nie odniesie obrażeń.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Trzymając miecz, wypróbuj `/enchant @s runes:edge 2`. Funkcja `level_on` odczytuje poziomy aktywne, `stored_in` zapisane, a `book` tworzy zaklętą książkę. `Levels.of` wybiera komponent dla `ItemEdit`. W `Levels.set` wartość 0 usuwa zaklęcie, a wartości od 1 do 255 ustawiają poziom bez sprawdzania zwykłych ograniczeń i konfliktów. Wywołaj `Levels.put` przed utworzeniem stosu.
+
+Klient bez modyfikacji dostaje wpis podczas konfiguracji. Dodaj ID do `#minecraft:in_enchanting_table` w paczce danych, aby udostępnić zaklęcie na stole do zaklinania. Zachowaj to samo ID po ponownym uruchomieniu. Powtórzone ID w paczce zatrzymuje ładowanie, a przeładowanie nie może usunąć zaklęcia.
+
+Zaklęcie może wskazywać na przedmioty, bloki, typy bytów, dźwięki i efekty statusu, które wtyczka zarejestruje później. W kopii wysyłanej do klienta bez modyfikacji serwer pomija efekty, których klient nie potrafi odczytać. Jeśli po załadowaniu paczek nadal brakuje wskazanego wpisu, Calcite zgłasza ostrzeżenie i pomija odpowiednią część. Od API 1.56 przy nieprawidłowej definicji sprawdź `last_error` po błędzie `bad_argument`. Starsze wtyczki, w tym te dla wersji 1.0, nadal mogą przekazać zero bajtów lub dowolny złożony tag NBT. Calcite zachowuje pola, które da się odczytać, dla pozostałych stosuje wartości domyślne i raz ostrzega o każdej takiej definicji.
+
+Jeśli przy starcie brakuje wtyczki lub paczki, znany przedmiot zachowuje poprawne poziomy niestandardowych zaklęć w polu `calcite:inactive_enchantments` w głównym tagu stosu, oddzielnie od `custom_data`. Gdy definicja powróci, zwykły kodek przywraca poziomy przy odczycie zapisanego przedmiotu lub zwróceniu stosu ze schowka wtyczki. Jawne usunięcie komponentu ma pierwszeństwo. W pozostałych przypadkach aktualny poziom ma pierwszeństwo przed zapisanym poziomem o tym samym ID.
+
+Od API 1.56 `ItemEdit` i `inventory_set` mogą zachować pole przy kopiowaniu stosu. W nowym stosie go nie ma. W starszych wersjach API Calcite ukrywa je przy odczycie ekwipunku i w polach zdarzeń zawierających przedmioty. Może zachować poziomy, gdy wtyczka odczyta stos i w tym samym wywołaniu zapisze jego zmodyfikowaną wersję w tym samym slocie. Przy kopiowaniu do innego slotu poziomy mogą zniknąć. Przed usunięciem typów przedmiotów lub powrotem do starszej wersji serwera zrób kopię zapasową.
 
 ## Funkcje zwrotne {#callbacks}
 
@@ -253,9 +307,13 @@ W definicji bloku lub bytu ustaw `display` na identyfikator modelu przedmiotu, n
 
 Pole `base` wskazuje przedmiot bazowy z podstawowej gry, inny niż powietrze. Każdy klient otrzymuje stos przedmiotu wtyczki jako stos przedmiotu bazowego. Własne komponenty przedmiotu nakładają się na komponenty bazy, a w `custom_data` klucz `"calcite:item"` zawiera identyfikator przedmiotu wtyczki. Stos wygląda więc jak stos przedmiotu bazowego, ale zachowuje nazwę, maksymalny rozmiar i pozostałe komponenty przedmiotu wtyczki. Jeśli przedmiot nie ma własnego `item_name`, jego nazwę określa klucz tłumaczenia `item.<namespace>.<path>`. Tłumaczenie może pochodzić z paczki zasobów. Jeśli go brakuje, nazwą jest ścieżka z każdym wyrazem pisanym wielką literą, więc `lamps:lamp` otrzyma nazwę `Lamp`. W recepturach, książce receptur i komponentach wymieniających przedmioty, takich jak `repairable`, w miejsce przedmiotu wtyczki pojawia się jego baza. Tagi przedmiotów pomijają przedmiot wtyczki, a serwer nie wysyła jego statystyk.
 
-**Edycja zarejestrowanego przedmiotu.** Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot w `on_load` z innymi wartościami `swings` i `breaks_blocks`. Może też dodać, zmienić lub usunąć następujące domyślne komponenty z przestrzeni `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) i zmienić czas trwania `use_cooldown`. Grupa odnowienia pozostaje bez zmian. Wszystkie inne pola muszą być identyczne, w tym baza, limit stosu, funkcje zwrotne i dane wtyczki.
+**Zgodne zmiany.** Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot w `on_load` z innymi wartościami `swings` i `breaks_blocks`. Może też dodać, zmienić lub usunąć następujące domyślne komponenty z przestrzeni `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) i zmienić czas trwania `use_cooldown`. Grupa odnowienia pozostaje bez zmian. Wszystkie inne pola muszą być identyczne, w tym baza, limit stosu, funkcje zwrotne i dane wtyczki.
 
 Istniejące stosy korzystają z nowych wartości domyślnych z wyjątkiem komponentów, które dany stos nadpisuje lub usuwa. Na przykład zmiana `item_model` aktualizuje różdżkę trzymaną przez gracza, lecz nie wpływa na różdżkę z własnym modelem. Jeśli wartości są nieprawidłowe lub wątki robocze nie przełączą się na nowe dane, obowiązuje poprzednia definicja.
+
+**Zastępowanie przedmiotu.** Przy ustawieniu `reconfigure` nadaj polu `ItemType.reloadable` wartość `true` lub podaj `reloadable:1b` w nowej definicji. Użyj tej samej wtyczki i nazwy. Obie definicje muszą opierać się na przedmiocie z vanilla. Możesz zmienić przedmiot bazowy, limit stosu, komponenty i funkcje zwrotne bez zmiany identyfikatora liczbowego. Dla przedmiotów o ograniczonej trwałości ustaw `max_stack` na 1. Po obniżeniu limitu większe stosy pozostają w całości do chwili podziału. Zadeklaruj przedmioty przed ich recepturami.
+
+**Wycofywanie przedmiotu.** Przy ponownym wczytaniu wtyczki pomiń przedmiot oznaczony jako pozwalający na ponowne wczytanie lub zadeklaruj samo `{retired:1b}`. Nazwa i identyfikator pozostaną zarezerwowane. Istniejące stosy będą widoczne jako bariery. Przedmiot straci funkcje zwrotne i nie będzie można go wyszukać w rejestrze. Dopóki przedmiot występuje w zapisanych światach, wywołuj `calcite.item_types.retire_item(ctx, name)` przy każdym uruchomieniu serwera. Aby przywrócić stosy, ponownie zadeklaruj pierwotną nazwę z `reloadable:1b`.
 
 Serwer odrzuca przedmiot bez `base`, chyba że wtyczka ma uprawnienie `modded_clients`. Taki przedmiot może wyświetlić tylko klient z modem, który go dodaje.
 

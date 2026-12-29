@@ -249,7 +249,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_chunk_state
 
-Der Ladestatus eines Chunks als Bitmaske. Bitwert 1 bedeutet vollständig geladen, 2 steht für aktive Block-Ticks und 4 für aktive Entitäts-Ticks.
+Der Ladestatus eines Chunks als Bitmaske. Bitwert 1 bedeutet vollständig geladen, 2 steht für aktive Block-Ticks und 4 für aktive Entitäts-Ticks. Bitwert 8 bedeutet, dass irgendein Plugin ihn mit `live_chunk_pause` pausiert hat (seit 1.63). Er kann auch bei einem nicht geladenen Chunk gesetzt sein. Prüfe deshalb Bitwert 1, um zu erfahren, ob der Chunk geladen ist, und nicht, ob das Ergebnis 0 ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_container
 
-Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`.
+Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` und `container_shared` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `abi_version()` mindestens `0x10040` (1.64) ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Ergebnis: `bytes`. Für jeden belegten Slot zuerst die Slotnummer und die Länge
 
 ## live_container_set
 
-Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`.
+Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`. Konnte das Plugin, dem der Container gehört, den Stapel nicht annehmen, lautet das Ergebnis `not_found`; es kann ihn aber schon abgelegt haben, bevor es scheiterte.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,24 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Z. |
 
 Ergebnis: `u32`. Bei 0 schränkt kein Schutz das Plugin in dieser Welt ein. Bis zum nächsten Aufruf sind daher keine weiteren Positionsprüfungen nötig. 1 bedeutet, dass nur andere Positionen geschützt sind, 2, dass diese Position geschützt ist.
+
+## live_chunk_pause
+
+Pausiert einen Chunk ab dem Beginn des nächsten Ticks der Welt oder setzt ihn fort. Ein pausierter Chunk bleibt geladen, und Spieler können ihn weiterhin sehen, betreten und verändern. Seine Entitäten, Blockentitäten, geplanten Ticks und zufälligen Ticks stehen aber still wie außerhalb der Simulationsdistanz. Außer Spielern wird darin nichts weggeschoben, weder durch Zusammenstöße noch durch Explosionen. Was auf etwas reitet oder in etwas fährt, läuft mit seinem Träger weiter oder steht mit ihm still. Spieler laufen immer weiter und können absteigen. Im Chunk erscheinen keine Mobs, weder auf natürliche Weise noch als Patrouillen, Phantome, Katzen, Belagerungen oder fahrende Händler. Seine eigenen Mobs despawnen nicht, zählen aber weiterhin zu den Mob-Obergrenzen. Nach dem Fortsetzen haben geplante Ticks und die Abklingzeiten der Trichter noch so viel Zeit wie vorher, auch wenn der Chunk zwischendurch gespeichert oder entladen wurde. Ein währenddessen geplanter Tick wartet seine volle Verzögerung ab. Das funktioniert auch für noch nicht geladene Chunks. Ein Plugin kann je Welt höchstens 65,536 Chunks pausieren, geladen oder nicht, und erhält beim nächsten `budget_exceeded`. Ein Chunk läuft weiter, sobald ihn kein Plugin mehr pausiert. Schutzbereiche aus `world_guards_set` verhindern keine Pause. Pausen werden nicht gespeichert. Sie bleiben bestehen, wenn ein Aufruf des Plugins fehlschlägt oder es neu geladen wird. Setze deshalb bei `stop` fort, was die neue Version vielleicht nicht mehr pausieren will. Sie enden, wenn das Plugin deaktiviert oder entfernt wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 449 | 1.63 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+| `on` | `bool` | `true` pausiert ihn, `false` setzt ihn fort. |
+
+Gibt bei Erfolg 0 zurück.

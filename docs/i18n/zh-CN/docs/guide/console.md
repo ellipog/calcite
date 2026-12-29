@@ -49,7 +49,7 @@ Calcite 与原版存在差异的命令：
 - **`test`**：支持运行函数测试和基于方块的测试，即原版的两种测试。其他类型的测试会按 Calcite 尚不支持的测试类型返回失败。
 - **`version`**：最后多一行 Calcite 的构建信息：发布版本或标明为开发构建、提交和平台。
 
-Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine` 和 `plugin` 需要 4 级：
+Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`agents` 和 `plugin` 需要 4 级：
 
 | 命令 | 说明 |
 | --- | --- |
@@ -65,6 +65,7 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `update channel [release\|nightly]` | 显示服务端跟随每夜构建还是稳定版，或进行切换 |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 升级到更新的 Minecraft 版本，或列出有哪些更新的版本（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | 列出导致过服务端崩溃、被隔离在世界之外的对象，或释放其中一项（见[崩溃报告与隔离机制](../hosting.md#the-crash-report-and-the-quarantine)） |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | 列出可以使用服务端的 AI 智能体，为智能体生成密钥，或撤销密钥（见 [AI 智能体](configuration.md#ai-agents)） |
 | `plugin ...` | 查找、安装、更新、删除和重载插件（见[安装插件](installing-plugins.md)） |
 | `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |

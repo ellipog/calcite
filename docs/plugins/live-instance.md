@@ -212,6 +212,12 @@ A pre-warmed `/restart` hands the world to a new process. The old instance gets 
 
 Not every chunk that's loaded ticks. `live_chunk_state` gives bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick. Ask for 2 before a block entity does its work, as vanilla does.
 
+`live_chunk_pause` has a chunk stand still, for an arena that waits or a claim nobody's in. Players still see it, walk in it and change it, and get off what stands still under them. Its entities, block entities, scheduled ticks and random ticks stop. No mobs spawn in it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't despawn, but still count towards the mob caps. It applies from the world's next tick, and while it lasts, `live_chunk_state` includes bit 8, whichever plugin paused it. That bit can be set on a chunk that isn't loaded, so to know whether one is, test bit 1 and not whether the result is 0. To keep anything in a chunk from ticking, pause it before it loads.
+
+Nothing in a paused chunk but players is pushed, by what bumps into it or by an explosion. A mob keeps its damage cooldown, so after one hit, others of the same strength do nothing until the chunk goes on. An item dropped there can't be picked up until then. Clients keep moving falling items and arrows by themselves, so players may see them fly on. A plugin can have at most 65,536 chunks of a world paused, loaded or not. `live_chunk_pause` returns `budget_exceeded` for one more.
+
+Once a chunk goes on, its scheduled ticks and hoppers have as long left as they had, so redstone keeps its order and spacing. What's kept as a game time runs on meanwhile, such as the cooldowns of trial spawners and vaults. Other plugins' guards don't stop a pause. Pauses stay when a call fails and the instance starts anew, and through a reload, so resume at `stop` what the new version may not want paused. They aren't saved, so set them again at `start`.
+
 ### Chunks
 
 `chunk_load` and `chunk_unload` come only for chunks that hold block entities of the plugin's. At `chunk_load`, read each with `live_block_entity_read`. Set again what isn't saved: the signals of `live_signal_set` and the boxes of `live_block_boxes`. At `chunk_unload`, write what changed and forget the block entities. During the call the block entities can still be read and written, but the chunk's blocks already give `not_found`.
@@ -291,6 +297,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place, a block's at most 72,000 ticks ahead. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
 | `live_chunk_state`, `live_chunk_watchers` | How far a chunk is loaded, and who sees it. |
+| `live_chunk_pause` | Has a chunk stand still, or go on. |
 | `live_drops`, `live_tree` | What a block would drop, and what a sapling would grow into. |
 | `live_block_projectile` | Has a vanilla block react to a projectile. |
 | `live_block_placed` | Does what a block does once it's been placed, such as a bed's other half. Call it after `live_block_set`. |
@@ -383,7 +390,9 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_craft` | What a crafting grid makes. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
 
-For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack may go into that has room for it: that's one call for all slots in place of a `container_may` for each, and all a hopper over a full container makes.
+For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack may go into that has room for it: that's one call for all slots in place of a `container_may` for each, and all a hopper over a full container makes. Another plugin's live instance reaches it too only if the definition also has `container_shared: 1b`; without that key its calls give `not_found` and its instance isn't asked, while hoppers still work.
+
+The live instances of other plugins reach the block through the `live_container` functions as well, and their calls come as a hopper's do, with 6 as the side where they ask through none. An answer can't look into the containers of a third plugin: that gives `not_found`, as does a container of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' containers was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_container_set` as proof that the stack wasn't stored, because an owner may store it and then fail. Reaching another plugin's containers is from plugin API 1.64. An older server gives `not_found` there, so a caller that supports one should check first that `ctx.abi_version()` is at least `0x10040`, which is 1.64.
 
 ## Menus
 

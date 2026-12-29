@@ -5,7 +5,7 @@ description: As capacidades que um plugin pede, o tempo e a memória que cada ch
 
 # Capacidades e orçamentos
 
-Um plugin pede capacidades no `plugin.toml` dele. Por padrão (`require-trusted-plugins=false`), os plugins recebem as capacidades que declaram, a menos que estejam em `deny` em `plugins/capabilities.toml`; com `require-trusted-plugins=true`, capacidades elevadas exigem concessões explícitas. Cada chamada ao plugin roda com um orçamento de tempo e dentro de um limite de memória. Uma chamada que entra em pânico ou estoura o orçamento é uma falha, e um plugin que falha com frequência demais é desativado até o servidor reiniciar.
+Um plugin pede capacidades no `plugin.toml` dele. Cada chamada ao plugin roda com um orçamento de tempo e dentro de um limite de memória. Uma chamada que entra em pânico ou estoura o orçamento é uma falha, e um plugin que falha com frequência demais é desativado até o servidor reiniciar.
 
 ## Capacidades {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Por padrão (`require-trusted-plugins=false`), qualquer capacidade conhecida listada em `plugin.toml` é concedida, a menos que esteja em `deny` em `plugins/capabilities.toml`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
+Por padrão (`require-trusted-plugins=false`), o Calcite concede as capacidades conhecidas de `plugin.toml`, exceto [`ore_settings`](data-and-config.md#server-ore-settings) e as listadas em `deny` de `plugins/capabilities.toml`. O proprietário precisa conceder `ore_settings` explicitamente até para plugins confiáveis. Para essa capacidade, `deny` prevalece sobre `grant`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 33 capacidades são concedidas só por pedir e as outras 24 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 35 capacidades são concedidas só por pedir e as outras 26 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
+No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
+
+Se uma falha desativar um plugin, as regras de `reserved_loot` continuam valendo. Se o plugin estiver ausente, falhar ao carregar ou não tiver permissão, os contêineres ficam desprotegidos.
 
 ## Orçamentos {#budgets}
 
@@ -44,7 +46,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | A chamada de um hook de rede bruto para um pacote que o servidor envia | O orçamento de tick, dividido entre as chamadas do plugin para pacotes que o servidor envia no tick, separado das outras chamadas dele ([pacotes brutos](raw-packets.md#budget)) |
 | A chamada de outro plugin a um dos [serviços](services.md#time) dele, ou o handler dele de um [evento de outro plugin](events.md#a-plugins-own-events) | O orçamento de tick para cada chamada, à parte das chamadas próprias dele no tick, e nunca mais do que resta a quem chama menos 1 ms |
 | Uma [camada](providers.md#wraps) de `"mob_ai"` para a qual a camada anterior passa uma chamada | O que resta do orçamento de tick do plugin, como nas outras chamadas dele no tick, e nunca mais do que resta a quem chama menos 1 ms. O tempo dela não é cobrado de quem chama. |
-| Toda chamada de um plugin com uma [instância live](live-instance.md#limits), exceto as das duas linhas acima, as de geração de mundo, os quadros de pacotes brutos, `on_load` e `on_unload` | 60 s para cada chamada, à parte do orçamento de tick |
+| Toda chamada de um plugin com uma [instância live](live-instance.md#limits), exceto as das duas linhas acima, as de geração de mundo, os quadros de pacotes brutos, `on_load` e `on_unload` | 5 s para cada chamada, ou um quinto de `crash-hang-seconds` ou `max-tick-time` se for menor, à parte do orçamento de tick. O dobro para o `start` da instância. |
 | `on_load`, `on_unload`, `on_reload` e os handlers de `"server_started"` e `"server_stopping"` | 5 s |
 
 Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha. Mensagens e tarefas que rodam uma vez não se perdem: elas [esperam o tick seguinte](tasks-and-messages.md#messages).
@@ -98,7 +100,7 @@ Uma chamada falha quando:
 - fica sem combustível ou estoura o orçamento,
 - o `on_call` dela retorna um status negativo, exceto o de um serviço ou o de um handler de um evento de outro plugin, cujo status volta para quem chamou.
 
-Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla.
+Todas, menos um status negativo, gravam `crash-reports/plugin-<time>-<id>.txt`, no formato dos crash reports do vanilla.
 
 Uma falha custa ao plugin só aquela chamada, e a próxima roda normalmente. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, um plugin WebAssembly recebe uma instância nova para a próxima:
 
@@ -113,7 +115,7 @@ Uma [instância live](live-instance.md#faults) que é interrompida perde a memó
 
 Quando um tradutor de protocolo falha em um quadro, a linha no log e o relatório também dizem no que ele trabalhava: o pacote, o jogador e o tamanho do corpo do pacote, por exemplo `in play/minecraft:container_set_content to Steve, 214312 bytes`. Um pacote de um cliente mais antigo é indicado pelo número que tem no protocolo desse cliente.
 
-Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina. Enquanto o plugin que decide as permissões está desativado, só operadores de nível 4 têm as permissões dos plugins, a menos que `plugin-permission-fallback=true` esteja definido.
+Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina. Se o provedor de permissões for desativado, só os operadores de nível 4 mantêm as permissões disponíveis dos plugins até que o servidor seja reiniciado ou outro plugin assuma a função. Com `plugin-permission-fallback=true`, vale o padrão de cada permissão. Os jogadores podem receber permissões que antes lhes eram negadas. A mesma regra vale se `permissions` em `plugins/overrides.toml` indicar um ID de plugin válido e nenhum plugin assumir o controle das permissões. Se isso ocorrer na inicialização, o Calcite registra um aviso no log. Reinicie o servidor depois de corrigir o identificador. O Calcite verifica essa configuração ao iniciar e quando o plugin recarregado assume, mantém ou deixa essa função.
 
 Use `plugin-fault-limit=0` para nunca desativar um plugin por causa das falhas dele, por exemplo um tradutor do qual dependem todos os jogadores em uma versão mais antiga. Para um único plugin, defina `fault-limit` (de 0 a 1000) em `[plugins.<id>]` no arquivo `plugins/capabilities.toml`. Para esse plugin, ele substitui o limite do servidor.
 

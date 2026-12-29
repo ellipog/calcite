@@ -105,7 +105,9 @@ Das Compound `properties` enthält unter `properties` die Wertelisten aller Eige
 | `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` benennt die Grafik im Atlas `map_decorations` des Clients (standardmäßig die eigene ID). `show_on_item_frame` bestimmt die Sichtbarkeit auf Karten in Rahmen (standardmäßig aus). `track_count` bestimmt, ob die Markierung zum Limit von 256 Dekorationen zählt, ab dem die Karte keine weiteren Banner annimmt (standardmäßig aus). Mit [`live_map_mark`](live-instance.md#marks-on-maps) setzt du solche Markierungen auf Karten. Clients, die den Typ nicht kennen, erhalten sie nicht. |
 
-Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Alle übrigen Registries, etwa für Biome, Verzauberungen und Schadensarten, übernehmen die Definition unverändert als Datenpaketinhalt des Eintrags. Der Host prüft sie nicht.
+Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
+
+Ein Block, dessen Definition `container` hat, ist für die Live-Instanz eines anderen Plugins nur erreichbar, wenn die Definition auch `container_shared: 1b` hat; ohne diesen Schlüssel ergeben jene Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt, während Trichter, Spender und Werker ihn weiterhin erreichen.
 
 ### Blöcke drehen und spiegeln {#blocks-that-turn}
 
@@ -124,6 +126,58 @@ Jeder Schlüssel enthält ein Ganzzahl-Array mit einer Nummer pro Blockzustand i
 ```
 
 Eine falsche Listenlänge oder ungültige Zustandsnummer führt zu `bad_argument`. Enthält die Definition bereits `properties`, meldet `registry_register` den Fehler, andernfalls `block_states_register`. Ein Block ohne definierte Zustände dreht sich nicht.
+
+## Verzauberungen {#enchantments}
+
+Mit `registries` registrierst du beim Laden ein `Enchantment` oder übergibst die Felder des Datenpakets als NBT an `registry_register(REGISTRY_ENCHANTMENT, ...)`. Aus `effects` übernimmt der Server die Vanilla-Effekte, die er unterstützt. Wende eigene Statuseffekte in einem Plugin-Handler an. Hier vergibt das Plugin mit `events` und `world_write` außerdem bei jedem Angriffsversuch einen Erfahrungspunkt je Stufe, auch wenn das Ziel keinen Schaden nimmt.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Probiere mit einem Schwert in der Hand `/enchant @s runes:edge 2` aus. `level_on` liest aktive Stufen, `stored_in` gespeicherte Stufen und `book` erstellt ein verzaubertes Buch. `Levels.of` wählt die Komponente für ein `ItemEdit`. Bei `Levels.set` entfernt 0 die Verzauberung. Werte von 1 bis 255 setzen die Stufe ohne Prüfung der üblichen Grenzen und Konflikte. Rufe vor dem Erstellen des Stapels `Levels.put` auf.
+
+Vanilla-Clients erhalten den Eintrag bei der Konfiguration. Ergänze die ID in einem Datenpaket im Tag `#minecraft:in_enchanting_table`, damit die Verzauberung am Zaubertisch angeboten wird. Verwende nach einem Neustart dieselbe ID. Eine doppelte ID in einem Paket verhindert das Laden. Beim Neuladen darf keine Verzauberung entfallen.
+
+Eine Verzauberung kann Gegenstände, Blöcke, Entitätstypen, Geräusche und Statuseffekte von Plugins benennen, die erst später registriert werden. In der Kopie für Vanilla-Clients lässt der Server Effekte weg, die der Client nicht lesen kann. Fehlt ein Verweisziel nach dem Laden der Pakete weiterhin, warnt Calcite und überspringt den betroffenen Teil. Prüfe ab API 1.56 bei einer ungültigen Definition nach `bad_argument` den Text von `last_error`. Ältere Plugins bis zurück zu 1.0 dürfen weiter null Bytes oder ein beliebiges Compound übergeben. Calcite übernimmt die lesbaren Felder, setzt für den Rest Standardwerte ein und warnt einmal pro betroffener Definition.
+
+Fehlt beim Start das Plugin oder Paket, behält ein bekannter Gegenstand gültige eigene Stufen im Feld `calcite:inactive_enchantments` an der Wurzel des Stapels, getrennt von `custom_data`. Sobald die Definition wieder vorliegt, stellt der normale Codec diese Stufen beim Lesen des gespeicherten Gegenstands oder bei der Rückgabe aus einem Plugin-Speicher wieder her. Das ausdrückliche Entfernen der Komponente hat Vorrang. Sonst gilt bei derselben ID die aktuelle Stufe vor der gespeicherten.
+
+Ab API 1.56 können `ItemEdit` und `inventory_set` das Feld beim Kopieren des Stapels übernehmen. Ein neuer Stapel enthält es nicht. Bei älteren API-Versionen verbirgt Calcite das Feld beim Lesen des Inventars und in Gegenstandsfeldern von Ereignissen. Liest das Plugin einen Stapel und schreibt im selben Aufruf eine passende Änderung in denselben Platz zurück, kann Calcite die Stufen erhalten. Beim Kopieren in einen anderen Platz können sie verloren gehen. Erstelle vor dem Entfernen von Gegenstandstypen oder dem Wechsel auf einen älteren Server eine Sicherung.
 
 ## Callbacks {#callbacks}
 
@@ -253,9 +307,13 @@ Setze `display` in der Block- oder Entitätsdefinition auf die ID eines Gegensta
 
 Als `base` dient ein beliebiger Vanilla-Gegenstand außer Luft. Jeder Client erhält einen Stapel des Basisgegenstands. Dabei überschreiben die Komponenten des eigenen Gegenstands die entsprechenden Komponenten der Basis. In `custom_data` steht unter `"calcite:item"` die ID des eigenen Gegenstands. So behält der Stapel Namen, Stapelgröße und weitere Komponenten des eigenen Gegenstands, sieht aber wie die Basis aus. Ohne eigenes `item_name` erhält der Gegenstand seinen Namen über den Übersetzungsschlüssel `item.<namespace>.<path>` aus einem Ressourcenpaket. Fehlt die Übersetzung, wird der Pfad mit großem Anfangsbuchstaben verwendet. Aus `lamps:lamp` wird `Lamp`. Rezepte, das Rezeptbuch und Komponenten mit Gegenstandslisten wie `repairable` nennen stattdessen den Basisgegenstand. In Gegenstands-Tags fehlt der eigene Gegenstand. Seine Statistiken werden nicht übertragen.
 
-**Einen registrierten Gegenstand bearbeiten.** Mit `reconfigure` kann dasselbe Plugin den Gegenstand in `on_load` erneut deklarieren und dabei `swings` und `breaks_blocks` ändern. Es kann auch die folgenden Standardkomponenten aus `minecraft` hinzufügen, ändern oder entfernen (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) und die Dauer von `use_cooldown` ändern. Die Abklingzeitgruppe bleibt gleich. Alle anderen Felder müssen übereinstimmen, einschließlich Basis, Stapelgrenze, Callbacks und Plugin-Daten.
+**Kompatible Änderungen.** Mit `reconfigure` kann dasselbe Plugin den Gegenstand in `on_load` erneut deklarieren und dabei `swings` und `breaks_blocks` ändern. Es kann auch die folgenden Standardkomponenten aus `minecraft` hinzufügen, ändern oder entfernen (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) und die Dauer von `use_cooldown` ändern. Die Abklingzeitgruppe bleibt gleich. Alle anderen Felder müssen übereinstimmen, einschließlich Basis, Stapelgrenze, Callbacks und Plugin-Daten.
 
 Bestehende Stapel verwenden die neuen Standardwerte, außer wenn der Stapel selbst eine Komponente überschreibt oder entfernt. Eine Änderung an `item_model` aktualisiert beispielsweise den Zauberstab in der Hand eines Spielers. Ein Stab mit eigenem Modell bleibt unverändert. Bei ungültigen Standardwerten oder einem fehlgeschlagenen Wechsel der Arbeitsthreads bleibt die alte Definition erhalten.
+
+**Einen Gegenstand ersetzen.** Setze bei `reconfigure` in der neuen Definition `ItemType.reloadable` auf `true` oder gib `reloadable:1b` an. Verwende dasselbe Plugin und denselben Namen. Beide Definitionen müssen auf einem Vanilla-Gegenstand basieren. Du kannst die Basis, Stapelgröße, Komponenten und Callbacks ändern, ohne dass sich die numerische ID ändert. Setze `max_stack` bei Gegenständen mit Haltbarkeit auf 1. Senkst du die Grenze, bleiben größere Stapel bis zum Aufteilen erhalten. Deklariere Gegenstände vor ihren Rezepten.
+
+**Einen Gegenstand stilllegen.** Lass den neu ladbaren Gegenstand beim Neuladen weg oder gib nur `{retired:1b}` an. Name und ID bleiben reserviert. Alte Stapel werden als Barrieren angezeigt. Der Gegenstand hat keine Callbacks mehr und wird bei Abfragen der Registry nicht mehr gefunden. Rufe bei jedem Serverstart `calcite.item_types.retire_item(ctx, name)` auf, solange der Gegenstand noch in Spielständen vorkommt. Um die Stapel wiederherzustellen, deklariere den ursprünglichen Namen erneut mit `reloadable:1b`.
 
 Ohne `base` lehnt der Server den Gegenstand ab, sofern das Plugin nicht die Berechtigung `modded_clients` besitzt. Nur ein Client mit einer Mod, die den Gegenstand hinzufügt, kann ihn darstellen.
 

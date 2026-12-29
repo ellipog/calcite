@@ -75,7 +75,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
+import directory.routes.{FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -136,9 +136,6 @@ const ADMIN_LIST_MAX: usize = 100
 const SENDS_MAX: usize = 8
 // Connections open at once, to the service and to the media host.
 const CONNECTIONS_MAX: usize = 512
-// The longest search for listed plugins, in bytes, and the most it finds.
-const FIND_BYTES_MAX: usize = 200
-const FOUND_MAX: usize = 50
 
 // How many bodies over `LONG_BODY_MAX` bytes one account may have here at once, coming in or
 // not answered yet. Together they may be as long as the longest one.
@@ -1660,6 +1657,8 @@ enum Then {
     Handed(Owner, Owner)
     // The releases of this plugin ID.
     Listing(String)
+    // The listings a public search finds.
+    Search
     // This publisher's page.
     Publisher(Owner)
     // A blob or its size.
@@ -2077,7 +2076,9 @@ impl Loop {
             self.server.respond(at.req, reply)
             return
         }
-        self.server.respond(at.req, res)
+        let r = route(at.req.method.copy(), at.req.path.copy(), self.callback.copy())
+        let shown = if r.any_site() { res.with_header(String("Access-Control-Allow-Origin"), String("*")) } else { res }
+        self.server.respond(at.req, shown)
     }
 
     fn unavailable(mut self, at: own Parked) {
@@ -2100,7 +2101,7 @@ impl Loop {
         match r {
             Route.Unknown | Route.WrongMethod(_) => self.take(at.req, now),
             // Routes for everyone, whose bodies are short.
-            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
+            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.Search | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
             Route.CiUpload => self.ci_upload(at, false, now),
             Route.Mcp => {
                 match self.key_holder(at.req, loc, now) {
@@ -2383,6 +2384,15 @@ impl Loop {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Listing(t, id.copy(), now))
                 self.park(t, at, Then.Listing(id))
+            },
+            Route.Search => {
+                let (text, limit) = search_of(at.req.query.copy()) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.FindListed(t, text, limit, now))
+                self.park(t, at, Then.Search)
             },
             Route.CountView(id) => {
                 if not same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
@@ -4040,6 +4050,18 @@ impl Loop {
             StoreAnswer.Shelved(_, FeaturedSet.Refused(p)) => self.send(at, featured_refusal(p, loc)),
             StoreAnswer.Found(_, found, more) => {
                 var list: List<Json> = []
+                if let Then.Search = then {
+                    let media_url = self.media_url()
+                    for (l, _) in found {
+                        list.push(listed_json(l, media_url.copy(), false))
+                    }
+                    var body = LinkedMap<String, Json>()
+                    body.insert(String("as_of"), if self.index_issued > 0 { Json.Int(self.index_issued) } else { Json.Null })
+                    body.insert(String("listings"), Json.Array(list))
+                    body.insert(String("more"), Json.Bool(more))
+                    self.send(at, answer(200, Json.Object(body)))
+                    return
+                }
                 for (l, creator) in found {
                     let verified = self.verified(Account { provider: l.owner.provider.copy(), account: l.owner.account.copy() })
                     list.push(found_json(l, creator, verified))
@@ -4334,6 +4356,7 @@ fn public_wait(r: Route) -> bool {
         Route.Blob(_) => true,
         Route.Listings => true,
         Route.Listing(_) => true,
+        Route.Search => true,
         Route.CountView(_) => true,
         Route.CountSave(_) => true,
         Route.Publisher(_, _) => true,

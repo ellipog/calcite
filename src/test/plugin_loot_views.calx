@@ -1,0 +1,528 @@
+/// An unopened table stays on the block. Every guard sees the request,
+/// but only the owner can ask for loot or confirm a staged withdrawal.
+module test.plugin_loot_views
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, click_slot, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_with_data, replayed_with_data, run_child}
+import world.pos.{BlockPos}
+
+const OWNER: str = #"
+import calcite.{AbiError, BlockPos, EVENT_FLAG_WRITABLE, Inventory, LOG_LEVEL_INFO, LOOT_ACTION_NONE, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, Player, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_REJECTED}
+import calcite.attrs.{on, plugin, task}
+import calcite.kit.{Event, TaskOn, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "treasure", api: "1.62")
+pub struct Treasure {
+    request: Request
+    present: Present
+    approve: Approve
+    changed: Changed
+}
+
+@on("container_open")
+pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
+    let writable = (try ctx.event_flags()) & EVENT_FLAG_WRITABLE != 0
+    let deciding = e.fields.contains("reserved_by") and e.fields.contains("pos") and not e.fields.contains("loot_result")
+    if writable != deciding { fail AbiError { code: -1 } }
+    // The owner learns about its own reserved menu from virtual_menu only.
+    let pos = e.get<BlockPos>("pos") else {
+        if e.fields.contains("reserved_by") { fail AbiError { code: -1 } }
+        return
+    }
+    let Tag.String(owner) = e.fields.find("reserved_by") else return
+    if owner != "treasure" { fail AbiError { code: -1 } }
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let inventory = Inventory { raw: raw }
+    if (try ctx.inventory_size(inventory)) != 27 { fail AbiError { code: -1 } }
+    var stacks = 0
+    for i in 0u32..27u32 {
+        if not (try ctx.inventory_get(inventory, i)).is_empty() { stacks += 1 }
+    }
+    let result = e.get<u32>("loot_result") else {
+        if stacks != 0 { fail AbiError { code: -1 } }
+        var edit = e.copy()
+        let err(bad) = edit.set(ctx, "loot_action", 3i32) else fail AbiError { code: -1 }
+        if bad.code != STATUS_BAD_ARGUMENT { fail bad }
+        try edit.set(ctx, "loot_action", if pos.z < 0 { LOOT_ACTION_RESUME } else { LOOT_ACTION_ROLL })
+        if pos.z == -2 { try edit.set(ctx, "loot_action", LOOT_ACTION_NONE) }
+        try ctx.log(LOG_LEVEL_INFO, "asked")
+        return
+    }
+    var edit = e.copy()
+    let err(denied) = edit.set(ctx, "loot_action", LOOT_ACTION_NONE) else fail AbiError { code: -1 }
+    if denied.code != STATUS_DENIED { fail denied }
+    if (result == LOOT_ACTION_RESUME) != (stacks == 0) { fail AbiError { code: -1 } }
+    // Only the owner sees the result. It opted into an actor-only player list.
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let players = try ctx.server_players()
+    if players.len() != 1 or players[0].player != p.raw { fail AbiError { code: -1 } }
+    if (try ctx.connection_info(try ctx.player_connection(p))).is_empty() { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "result {result}")
+    if result == LOOT_ACTION_ROLL {
+        _ = try Present.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(Tag.Long(i64.wrap(p.raw))))
+    }
+}
+
+@task
+pub fn present(ctx: RegionCtx, payload: List<u8>) ! AbiError {
+    let Tag.Long(raw) = try from_bytes(payload) else fail AbiError { code: -1 }
+    let kind = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3")
+    let top = try ctx.inventory_open_virtual(Player { raw: u64.wrap(raw) }, kind, to_bytes(Tag.String(String("Treasure"))))
+    _ = try ctx.inventory_track_virtual(top, 7)
+    for i in 0u32..19u32 {
+        try ctx.inventory_set(top, i, to_bytes(parse_snbt("\{id:'minecraft:diamond',count:1\}")!))
+    }
+    try ctx.inventory_set_virtual_interactive(top, 0, 524287)
+}
+
+@on("inventory_click")
+pub fn approve(ctx: RegionCtx, e: Event) ! AbiError {
+    let writable = (try ctx.event_flags()) & EVENT_FLAG_WRITABLE != 0
+    if writable != e.fields.contains("reserved_view") { fail AbiError { code: -1 } }
+    if not writable { return }
+    let slot = e.get<i32>("slot") else fail AbiError { code: -1 }
+    if slot == 2 { return }
+    let prepare = e.get<bool>("loot_prepare") ?? false
+    if prepare { try ctx.log(LOG_LEVEL_INFO, "prepare") }
+    var edit = e.copy()
+    let err(bad) = edit.set(ctx, "loot_approve", 2i8) else fail AbiError { code: -1 }
+    if bad.code != STATUS_BAD_ARGUMENT { fail bad }
+    try edit.set(ctx, "loot_approve", true)
+    if slot == 16 or (slot == 17 and prepare) { try edit.set(ctx, "loot_approve", false) }
+}
+
+@on("virtual_menu")
+pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
+    let phase = e.get<u32>("phase")
+    if phase == some(VIRTUAL_MENU_PHASE_OPENED) { try ctx.log(LOG_LEVEL_INFO, "opened") }
+    if phase == some(VIRTUAL_MENU_PHASE_REJECTED) { try ctx.log(LOG_LEVEL_INFO, "rejected") }
+    if phase == some(VIRTUAL_MENU_PHASE_CLICK) { try ctx.log(LOG_LEVEL_INFO, "moved") }
+}
+"#
+
+const GUARD: str = #"
+import calcite.{AbiError, BlockPos, EVENT_FLAG_WRITABLE, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "watch", api: "1.62")
+pub struct Watch {
+    open: CheckOpen
+    click: CheckClick
+    drop: CheckDrop
+}
+
+@on("container_open", priority: Priority.Late)
+pub fn check_open(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try ctx.event_flags()) & EVENT_FLAG_WRITABLE != 0 { fail AbiError { code: -1 } }
+    if not e.fields.contains("reserved_by") { return }
+    if e.get<i32>("loot_result") != none { fail AbiError { code: -1 } }
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let pos = e.get<BlockPos>("pos") else {
+        try ctx.log(LOG_LEVEL_INFO, "menu guard")
+        if (try ctx.player_name(p)) == "Veto" { try Event.cancel(ctx, true) }
+        return
+    }
+    // This guard did not opt in. The initial open still has both players.
+    if (try ctx.player_name(p)) == "Robin" and (try ctx.server_players()).len() < 2 { fail AbiError { code: -1 } }
+    var edit = e.copy()
+    let err(denied) = edit.set(ctx, "loot_action", 1i32) else fail AbiError { code: -1 }
+    if denied.code != STATUS_DENIED { fail denied }
+    if pos.z == 2 { fail AbiError { code: -1 } }
+    if pos.z == 1 { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "guard")
+}
+
+@on("inventory_click", priority: Priority.Late)
+pub fn check_click(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try ctx.event_flags()) & EVENT_FLAG_WRITABLE != 0 { fail AbiError { code: -1 } }
+    if e.fields.contains("loot_prepare") { fail AbiError { code: -1 } }
+    if e.fields.contains("reserved_by") {
+        var edit = e.copy()
+        let err(denied) = edit.set(ctx, "loot_approve", true) else fail AbiError { code: -1 }
+        if denied.code != STATUS_DENIED { fail denied }
+    }
+    if e.get<i32>("slot") == some(18) { fail AbiError { code: -1 } }
+    if e.get<i32>("slot") == some(1) { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "click")
+}
+
+@on("item_drop")
+pub fn check_drop(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "drop")
+}
+"#
+
+fn expect(rig: mut Rig, want: List<String>) {
+    let seen = logged(mut rig)
+    assert(seen == want, "expected {want}, got {seen}")
+}
+
+// The same lines in any order, as those of players who had to wait for a later tick mix.
+fn expect_mixed(seen: List<String>, want: List<String>) {
+    var (a, b) = (seen.copy(), want.copy())
+    a.sort()
+    b.sort()
+    assert(a == b, "expected {want} in any order, got {seen}")
+}
+
+fn logged(rig: mut Rig) -> List<String> {
+    var seen = List<String>()
+    let driver = mut rig.server.driver.value else panic("no plugins")
+    for n in driver.host.take_notices() {
+        match n {
+            Notice.Log(_, _, line) => seen.push(line.copy()),
+            Notice.Faulted(f) => {
+                assert(f.plugin == "watch" and not f.disabled, "{f.handler}: {f.message}")
+                seen.push("failed {f.handler}")
+            },
+            _ => {},
+        }
+    }
+    return seen
+}
+
+// Two ordinary players click the same chest in the same tick. Each sends
+// more clicks than a player can process in one turn. A duplicate halfway
+// through must not move a second item or discard the remaining input.
+fn simultaneous(rig: mut Rig) {
+    let a = rig.join("Alex")
+    let b = rig.join("Robin")
+    for name in ["Alex", "Robin"] {
+        rig.console("gamemode survival {name}")
+        rig.console("tp {name} 0.5 -60 0.5")
+    }
+    for at in [a, b] { rig.accept_pending(at) }
+    rig.tick_n(3)
+    let net = rig.net
+    for at in [a, b] {
+        rig.clients[at].send(net, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    }
+    rig.settle()
+    rig.tick_n(5)
+    expect_mixed(logged(mut rig), ["asked", "guard", "result 2", "asked", "guard", "result 2", "menu guard", "opened", "menu guard", "opened"])
+    let old = rig.clients[b].state_id
+    for at in [a, b] {
+        let id = rig.clients[at].container
+        let state = rig.clients[at].state_id
+        assert(id > 0)
+        let end = if at == a { 16 } else { 15 }
+        for slot in 4..end {
+            rig.clients[at].send(net, click_slot(id, state, i16.wrap(slot), 0i8, 1))
+            if slot == 9 { rig.clients[at].send(net, click_slot(id, state, 9, 0i8, 1)) }
+        }
+    }
+    rig.settle()
+    var calls = List<String>()
+    for _ in 0..23 {
+        for label in ["click", "prepare", "moved"] { calls.push(String(label)) }
+    }
+    // Ten ticks are plenty, but how many clicks one has time for is up to the machine.
+    rig.tick_n(10)
+    var seen = logged(mut rig)
+    for _ in 0..100 {
+        if seen.len() >= calls.len() { break }
+        rig.tick()
+        seen.extend(logged(mut rig))
+    }
+    rig.tick_n(2)
+    seen.extend(logged(mut rig))
+    assert(seen == calls, "expected {calls}, got {seen}")
+    // The remaining slot is still Robin's, but a later tick needs a fresh state.
+    let id = rig.clients[b].container
+    rig.send(b, click_slot(id, old, 15, 0i8, 1))
+    rig.tick_n(2)
+    expect(mut rig, [])
+    for (name, count) in [("Alex", 12), ("Robin", 11)] {
+        let got = answer(mut rig, "clear {name} diamond 0")
+        assert(got.contains("Found {count} "), got)
+    }
+}
+
+// Like plugin_late_tick, spend the 5 ms left to plugins before packets run.
+const SLOW: str = #"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.time.{Instant}
+
+@plugin(id: "slow", api: "1.0")
+pub struct Slow {
+    on_tick: OnTick
+}
+
+@on("tick_start")
+pub fn on_tick(_ctx: GlobalCtx, _e: Event) ! AbiError {
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < 6000000 {}
+}
+"#
+
+fn late(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now, some((unsafe { Instant.now() }, 0u64)))
+    rig.settle()
+}
+
+fn move_to(rig: mut Rig, at: usize, y: f64) {
+    rig.send(at, packet(ServerboundMovePlayerPos { x: 0.5, y: y, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+// The table has already rolled when the tick runs out of time. The
+// owner's one-shots must still open both menus. Once they are open, a
+// deferred click must not charge a player for a landing held behind it.
+fn late_views(dir: String) {
+    var (rig, _) = recorded_with_data(dir.copy(), ["treasure", "watch"], join(dir.copy(), "late"))
+    {
+        let d = rig.server.driver.value else panic("no plugins")
+        let slow = d.host.find("slow") else panic("missing late-tick fixture")
+        assert(d.host.plugins[slow].enabled, "late-tick fixture disabled")
+    }
+    let a = rig.join("Ada")
+    let b = rig.join("Ben")
+    let veto = rig.join("Veto")
+    for name in ["Ada", "Ben", "Veto"] {
+        rig.console("gamemode survival {name}")
+        rig.console("tp {name} 0.5 -60 0.5")
+    }
+    for at in [a, b, veto] { rig.accept_pending(at) }
+    rig.tick_n(3)
+    rig.console(#"setblock 2 -60 0 chest{LootTable:'minecraft:chests/simple_dungeon',LootTableSeed:17L}"#)
+    for at in [a, b, veto] {
+        rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    }
+    rig.tick()
+    // Room for all three opens in one tick is a matter of real time. On a slow
+    // or busy machine some wait, and then they only have to get there.
+    let rolls: List<String> = ["asked", "guard", "result 2", "asked", "guard", "result 2", "asked", "guard", "result 2"]
+    let menus: List<String> = ["menu guard", "opened", "menu guard", "opened", "menu guard", "rejected"]
+    var seen = logged(mut rig)
+    let rolled = seen == rolls
+    late(mut rig)
+    if rolled { assert(rig.clients[a].container == 0 and rig.clients[b].container == 0, "the tasks should wait for room at first") }
+    for _ in 0..(if rolled { 4 } else { 12 }) { late(mut rig) }
+    for at in [a, b] { assert(rig.clients[at].container > 0, "a late tick starved the menu task") }
+
+    assert(rig.clients[veto].container == 0)
+    if rolled {
+        expect(mut rig, menus)
+    } else {
+        println("the opens took more than one tick")
+        seen.extend(logged(mut rig))
+        var want = rolls.copy()
+        want.extend(menus)
+        expect_mixed(seen, want)
+    }
+
+    // Leave Ada in the air, with the landing submitted after the click.
+    for _ in 0..2 {
+        move_to(mut rig, a, -58.75)
+        rig.tick()
+    }
+    let airborne = answer(mut rig, "data get entity Ada Pos[1]")
+    assert(airborne.contains("-58.75"), airborne)
+    for at in [a, b] {
+        let id = rig.clients[at].container
+        let state = rig.clients[at].state_id
+        rig.send(at, click_slot(id, state, 0, 0i8, 1))
+    }
+    move_to(mut rig, a, -60.0)
+    late(mut rig)
+    expect(mut rig, [])
+    assert(answer(mut rig, "data get entity Ada Pos[1]") == airborne, "movement overtook the waiting click")
+    // The second runs a tick later where the first took the time there was.
+    var approvals = 0
+    for _ in 0..4 {
+        late(mut rig)
+        let driver = mut rig.server.driver.value else panic("no plugins")
+        for n in driver.host.take_notices() {
+            match n {
+                Notice.Log(_, _, line) => if line == "prepare" { approvals += 1 },
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+        if approvals >= 2 { break }
+    }
+    assert(approvals == 2, "both overdue clicks should run by the next tick with room")
+    assert(not rig.clients[a].closed, "kicked with a landing in the queue")
+    let y = answer(mut rig, "data get entity Ada Pos[1]")
+    assert(y.contains("-60.0"), y)
+    for name in ["Ada", "Ben"] {
+        let got = answer(mut rig, "clear {name} diamond 0")
+        assert(got.contains("Found 1 "), got)
+    }
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+fn check_views(dir: String) {
+    let wasm = read_text(join(dir.copy(), "runtime"))!! == "wasm"
+    var (rig, _) = recorded_with_data(dir.copy(), ["treasure", "watch"], join(dir, "world"), wasm)
+    let at = rig.join("Steve")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.tick_n(3)
+    // A previously open physical window cannot populate a new reservation.
+    rig.console("item replace entity Steve hotbar.0 with minecraft:emerald")
+    rig.console("setblock -2 -60 0 chest")
+    rig.send(at, use_on(BlockPos { x: -2, y: -60, z: 0 }, 1))
+    rig.tick_n(3)
+    let old = rig.clients[at].container
+    assert(old > 0)
+    rig.console(#"data merge block -2 -60 0 {LootTable:"minecraft:chests/simple_dungeon"}"#)
+    let old_state = rig.clients[at].state_id
+    rig.send(at, click_slot(old, old_state, 54, 0i8, 1))
+    rig.tick_n(3)
+    let carried = answer(mut rig, "data get entity Steve Inventory")
+    assert(carried.contains("emerald"), carried)
+    let saved = answer(mut rig, "data get block -2 -60 0")
+    assert(saved.contains("simple_dungeon") and not saved.contains("emerald"), saved)
+    expect(mut rig, [])
+    // A failing guard, an explicit veto and a withdrawn request all leave
+    // the chest sealed. Only the last two requests should return a result.
+    for (z, sequence) in [(2, 2), (1, 3), (-2, 4), (-1, 5), (0, 6)] {
+        rig.console("setblock 2 -60 {z} chest\{LootTable:'minecraft:chests/simple_dungeon',LootTableSeed:17L\}")
+        rig.send(at, use_on(BlockPos { x: 2, y: -60, z: z }, sequence))
+        rig.tick_n(4)
+        let table = answer(mut rig, "data get block 2 -60 {z} LootTable")
+        assert(table.contains("simple_dungeon"), table)
+        var want: List<String> = ["asked", if z == 2 { String("failed container_open") } else { String("guard") }]
+        if z == -1 or z == 0 { want.push(if z < 0 { String("result 1") } else { String("result 2") }) }
+        if z == 0 {
+            want.push(String("menu guard"))
+            want.push(String("opened"))
+        }
+        expect(mut rig, want)
+    }
+    let id = rig.clients[at].container
+    assert(id > 0)
+    // A late veto, a failed guard, no approval, revoked approval in either
+    // pass and a refused throw. Only the last click moves a diamond.
+    for (slot, action) in [(1, 1), (18, 1), (2, 1), (16, 1), (17, 1), (0, 4), (0, 1)] {
+        let state = rig.clients[at].state_id
+        rig.send(at, click_slot(id, state, i16.wrap(slot), 0i8, action))
+        rig.tick_n(3)
+        let bag = answer(mut rig, "data get entity Steve Inventory")
+        if slot != 0 {
+            match slot {
+                17 => expect(mut rig, ["click", "prepare"]),
+                18 => expect(mut rig, ["failed inventory_click"]),
+                _ => expect(mut rig, ["click"]),
+            }
+            assert(not bag.contains("diamond"), bag)
+        } else if action == 4 {
+            expect(mut rig, ["click", "drop"])
+            assert(not bag.contains("diamond"), bag)
+        } else {
+            expect(mut rig, ["click", "prepare", "moved"])
+            assert(bag.contains("diamond"), bag)
+        }
+    }
+    simultaneous(mut rig)
+
+    // A guard can veto just the menu, after the block request succeeded.
+    let guest = rig.join("Veto")
+    rig.console("gamemode survival Veto")
+    rig.console("tp Veto 0.5 -60 0.5")
+    rig.accept_pending(guest)
+    rig.tick_n(3)
+    let pos = BlockPos { x: 2, y: -60, z: 0 }
+    rig.send(guest, use_on(pos, 1))
+    rig.tick_n(4)
+    expect(mut rig, ["asked", "guard", "result 2", "menu guard", "rejected"])
+    assert(rig.clients[guest].container == 0)
+
+    // A different plugin already disabled before this event has no vote.
+    // A disabled owner, however, cannot authorize any more withdrawals.
+    for (who, slot) in [("watch", 1), ("treasure", 3)] {
+        if let d = mut rig.server.driver.value {
+            let i = d.host.find(String(who))!
+            d.host.plugins[i].enabled = false
+            d.host.rebuild_hooks()
+        }
+        let state = rig.clients[at].state_id
+        rig.send(at, click_slot(id, state, i16.wrap(slot), 0i8, 1))
+        rig.tick_n(3)
+        let bag = answer(mut rig, "data get entity Steve Inventory")
+        if who == "watch" {
+            expect(mut rig, ["prepare", "moved"])
+            // Without any other listener the owner sees the same phases.
+            rig.send(guest, use_on(pos, 2))
+            rig.tick_n(4)
+            expect(mut rig, ["asked", "result 2", "opened"])
+            assert(rig.clients[guest].container > 0)
+        } else {
+            expect(mut rig, [])
+        }
+        assert(bag.contains("count: 2"), bag)
+    }
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let record = "CALCITE_LOOT_VIEWS_LATE"
+    let replay = "CALCITE_LOOT_VIEWS_REPLAY"
+    if let dir = variable(record) {
+        late_views(dir)
+        return
+    }
+    if let dir = variable(replay) {
+        var server = replayed_with_data(dir.copy(), ["treasure", "watch"], join(dir, "replay"))
+        let report = server.replay_all()
+        assert(report.same(), "replayed: {report.to_string()}")
+        return
+    }
+    let key = "CALCITE_LOOT_VIEWS_DIR"
+    if let dir = variable(key) {
+        check_views(dir)
+        println("ok")
+        return
+    }
+    let prebuilt = variable("CALCITE_LOOT_VIEWS_FIXTURES")
+    let publish = "CALCITE_BUILD_LOOT_VIEWS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["treasure", "watch"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let caps = "\"events\", \"virtual\", \"world_write\", \"reserved_loot\""
+            assert(build_plugin(dir.copy(), "treasure", String(OWNER), caps, runtime == "wasm", "1.62"))
+            assert(build_plugin(dir.copy(), "watch", String(GUARD), "\"events\"", runtime == "wasm", "1.62"))
+            if runtime == "native" {
+                assert(build_plugin(dir.copy(), "slow", String(SLOW), "\"events\"", own_unsafe: true))
+            }
+            let file = join(plugins.copy(), "treasure.toml")
+            let manifest = read_text(file.copy())!!
+            write_text(file, "{manifest}reserved_loot = [\"minecraft:chest=minecraft:chests/\"]\nreserved_loot_view = [9, 7]\ninventory_events_actor_only = true\n")!
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+        } else {
+            write_text(join(dir.copy(), "runtime"), String(runtime))!
+            if runtime == "native" {
+                run_child("plugin_loot_views", record, dir.copy(), keep: true)
+                run_child("plugin_loot_views", replay, dir.copy(), keep: true)
+            }
+            run_child("plugin_loot_views", key, dir)
+            println("{runtime} loot views")
+        }
+    }
+    println("ok")
+}

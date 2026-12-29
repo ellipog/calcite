@@ -1,0 +1,513 @@
+/// Read, redirect and cancel Mending repairs. Check the experience left,
+/// inventory conflicts and invalid edits. Run the guide's tinker plugin
+/// alongside the fixture, replay both runtimes and reload in a split world.
+module test.plugin_mending
+
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import protocol.play.{ServerboundAttack, ServerboundPlayerAction, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_event_guide.{guide}
+import test.support.plugin_fixture.{answer_either, build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const MENDER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event, compound, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "mender", api: "1.60")
+pub struct Mender {
+    mending: Mending
+    after: After
+    harvest: Harvest
+    collect: Collect
+    net: NetLoss
+}
+
+@on("block_break")
+pub fn harvest(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    try ctx.event_set_field("xp", to_bytes(Tag.Int(7)))
+}
+
+@on("player_mined")
+pub fn collect(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(e.get<i32>("xp") == some(7))
+    try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1)))
+}
+
+@on("player_item_wear")
+pub fn net_loss(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.List(changes) = e.fields.find("changes") else fail AbiError { code: -1 }
+    for change in changes {
+        let ok(row) = compound(change) else fail AbiError { code: -1 }
+        let Tag.Int(slot) = row["slot"] else fail AbiError { code: -1 }
+        let Tag.Int(left) = row["left"] else fail AbiError { code: -1 }
+        try ctx.log(LOG_LEVEL_INFO, "slot {slot} has {left} left")
+    }
+}
+
+fn tried(ctx: RegionCtx, name: str, value: List<u8>) -> String {
+    return match ctx.event_set_field(name, value) { ok => String("ok"), err(e) => String(e.name()) }
+}
+
+fn odd(ctx: RegionCtx) -> String {
+    return [
+        tried(ctx, "target", to_bytes(Tag.Int(-1))), tried(ctx, "target", to_bytes(Tag.Int(41))), tried(ctx, "target", to_bytes(Tag.String("40"))), tried(ctx, "target", []),
+        tried(ctx, "amount", to_bytes(Tag.Int(-1))), tried(ctx, "left", to_bytes(Tag.Int(-1))), tried(ctx, "left", to_bytes(Tag.Int(21))),
+        tried(ctx, "points", to_bytes(Tag.Int(1))), tried(ctx, "slot", to_bytes(Tag.String("head"))), tried(ctx, "more", to_bytes(Tag.Int(1))),
+        tried(ctx, "left", to_bytes(Tag.Int(20))), tried(ctx, "left", []), tried(ctx, "amount", to_bytes(Tag.Int(2147483647))),
+    ].join(" ")
+}
+
+@on("item_mend")
+pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    assert((mend.orb == none) == (item.item_id() == "minecraft:diamond_pickaxe"))
+    assert(mend.original_slot == mend.inventory_slot())
+    try ctx.log(LOG_LEVEL_INFO, "{mend.slot} {mend.inventory_slot()} {item.item_id().replace("minecraft:", "")} {mend.amount()} of {mend.worth} for {mend.experience}, {mend.left()} left")
+    let mode = if let Tag.String(m) = (try item.data_tag(ctx, "mode")) ?? Tag.End { m.copy() } else { String() }
+    let (amount, all) = (mend.amount(), mend.experience)
+    match mode {
+        "no" => try Mend.refuse(ctx),
+        "none" => try mend.set_amount(ctx, 0),
+        "half" => try mend.set_amount(ctx, amount / 2),
+        "twice" => {
+            let left = mend.left()
+            try mend.set_amount(ctx, amount * 2)
+            try mend.set_left(ctx, left)
+        },
+        "free" => try mend.set_left(ctx, all),
+        "point" => {
+            try mend.set_amount(ctx, 1)
+            try mend.set_left(ctx, all - 1)
+        },
+        "send" => try mend.send_to(ctx, 40),
+        "carried" => try mend.send_to(ctx, 20),
+        "previous" => {
+            try mend.send_to(ctx, 0)
+            assert(mend.amount() == amount and mend.inventory_slot() == 0)
+            try mend.set_amount(ctx, 1)
+        },
+        "little" => {
+            try mend.send_to(ctx, 40)
+            try mend.set_amount(ctx, 3)
+            try mend.set_left(ctx, 0)
+        },
+        "odd" => try ctx.log(LOG_LEVEL_INFO, odd(ctx)),
+        "move" => {
+            let bag = try ctx.player_inventory(mend.player)
+            let err(conflict) = ctx.inventory_set(bag, 20, mend.stack) else fail AbiError { code: -1 }
+            assert(conflict.code == STATUS_CONFLICT)
+            let err(cleared) = ctx.inventory_set(bag, 0, []) else fail AbiError { code: -1 }
+            assert(cleared.code == STATUS_CONFLICT)
+        },
+        _ => {},
+    }
+}
+
+@on("player_action")
+pub fn after(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(action) = e.fields.find("action") else return
+    if action != "mending" { return }
+    let at = if let Tag.String(slot) = e.fields.find("slot") { slot.copy() } else { String("carried") }
+    try ctx.log(LOG_LEVEL_INFO, "mended {at} by {e.get<i32>("amount") ?? -1}")
+}
+"#
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn holds(rig: mut Rig, condition: String) -> bool {
+    return answer_either(mut rig, "execute if {condition}").contains("passed")
+}
+
+fn total(rig: mut Rig, who: str) -> i32 {
+    let got = answer_either(mut rig, "data get entity {who} XpTotal")
+    let at = got.find("data: ") else panic("{got}")
+    return i32.parse(got[at + 6..].trim())!
+}
+
+// `item` damaged by `damage`, with Mending unless `more` says otherwise, and the plugin's `mode`.
+fn moded(item: str, mode: str, damage: i32, more: str = "minecraft:enchantments=\{\"minecraft:mending\":1\}") -> String {
+    return "minecraft:{item}[minecraft:custom_data=\{\"mender:mode\":\"{mode}\"\},minecraft:damage={damage},{more}]"
+}
+
+const PLAIN: str = "minecraft:enchantments=\{\}"
+
+// What's held in `slot` is `item` and damaged by `damage`.
+fn worn_by(rig: mut Rig, slot: str, item: str, damage: i32) {
+    assert(holds(mut rig, "items entity Steve {slot} minecraft:{item}[minecraft:damage={damage}]"), "{slot} is {answer_either(mut rig, "data get entity Steve Inventory")}")
+}
+
+struct Case {
+    items: List<(str, String)>
+    experience: i32 = 20
+    told: List<String>
+    // What's there after: its slot, kind and damage.
+    after: List<(str, str, i32)>
+    gained: i32
+}
+
+fn runs(rig: mut Rig, trace: mut List<String>, case: Case) {
+    rig.console("clear Steve")
+    for (slot, item) in case.items { rig.console("item replace entity Steve {slot} with {item}") }
+    rig.tick()
+    let before = total(mut rig, "Steve")
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:{case.experience}s\}")
+    rig.tick_n(6)
+    let got = heard(mut rig)
+    assert(got.join("; ") == case.told.join("; "), "expected {case.told}, got {got}")
+    trace.extend(got)
+    for (slot, item, damage) in case.after { worn_by(mut rig, slot, item, damage) }
+    let gained = total(mut rig, "Steve") - before
+    assert(gained == case.gained, "gained {gained}, not {case.gained}, after {got}")
+}
+
+fn alone(mode: str) -> List<(str, String)> { return [("weapon.mainhand", moded("diamond_sword", mode, 100))] }
+
+fn first(more: List<str>) -> List<String> {
+    var told: List<String> = ["mainhand 0 diamond_sword 40 of 40 for 20, 0 left"]
+    for line in more { told.push(String(line)) }
+    return told
+}
+
+fn changed(rig: mut Rig, trace: mut List<String>) {
+    // As the game has it: all of it used, some left, and nothing that's damaged.
+    runs(mut rig, mut trace, Case { items: alone(""), told: first(["mended mainhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: alone(""), experience: 60, told: ["mainhand 0 diamond_sword 100 of 120 for 60, 10 left", "mended mainhand by 100"], after: [("weapon.mainhand", "diamond_sword", 0)], gained: 10 })
+    runs(mut rig, mut trace, Case { items: [("weapon.mainhand", moded("diamond_sword", "", 0))], told: [], after: [], gained: 20 })
+    runs(mut rig, mut trace, Case { items: [("armor.head", moded("iron_helmet", "", 9))], told: ["head 39 iron_helmet 9 of 40 for 20, 16 left", "mended head by 9"], after: [("armor.head", "iron_helmet", 0)], gained: 16 })
+    // Left alone, by both ways.
+    runs(mut rig, mut trace, Case { items: alone("no"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
+    runs(mut rig, mut trace, Case { items: alone("none"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
+    // Less, with what's left asked about again until there's a point that repairs less than it costs.
+    runs(mut rig, mut trace, Case {
+        items: alone("half"),
+        told: first([
+            "mainhand 0 diamond_sword 20 of 20 for 10, 0 left", "mainhand 0 diamond_sword 10 of 10 for 5, 0 left", "mainhand 0 diamond_sword 6 of 6 for 3, 0 left",
+            "mainhand 0 diamond_sword 4 of 4 for 2, 0 left", "mainhand 0 diamond_sword 2 of 2 for 1, 0 left",
+            "mended mainhand by 20", "mended mainhand by 10", "mended mainhand by 5", "mended mainhand by 3", "mended mainhand by 2", "mended mainhand by 1",
+        ]),
+        after: [("weapon.mainhand", "diamond_sword", 59)], gained: 1,
+    })
+    // More, for nothing, and no more than it lacks for whatever's asked.
+    runs(mut rig, mut trace, Case { items: alone("twice"), told: first(["mended mainhand by 80"]), after: [("weapon.mainhand", "diamond_sword", 20)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: alone("free"), told: first(["mended mainhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 20 })
+    let refused = "bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument denied denied not_found ok ok ok"
+    runs(mut rig, mut trace, Case { items: alone("odd"), told: first([refused, "mended mainhand by 100"]), after: [("weapon.mainhand", "diamond_sword", 0)], gained: 0 })
+    // Valid NBT, but 17 strings of 61,800 bytes each exceed the event limit.
+    // No partial callback, no loss of XP and no free repair.
+    let piece = "\u{6c34}".repeat(20600)
+    let entry = "\"{piece}\","
+    let pad = "[{entry.repeat(16)}\"{piece}\"]"
+    let large = "minecraft:diamond_sword[minecraft:custom_data=\{pad:{pad}\},minecraft:damage=100,minecraft:enchantments=\{\"minecraft:mending\":1\}]"
+    runs(mut rig, mut trace, Case { items: [("weapon.mainhand", large)], told: [], after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
+}
+
+fn sent(rig: mut Rig, trace: mut List<String>) {
+    // To what they hold in the other hand, which has no Mending, worked out for it.
+    let shield = ("weapon.offhand", moded("shield", "", 300, PLAIN))
+    var both = alone("send")
+    both.push(shield.copy())
+    runs(mut rig, mut trace, Case { items: both, told: first(["mended offhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 260)], gained: 0 })
+    var low = alone("send")
+    low.push(("weapon.offhand", moded("shield", "", 10, PLAIN)))
+    // What's left goes on, and the shield isn't damaged any more, so the rest is theirs.
+    runs(mut rig, mut trace, Case { items: low, told: first(["mainhand 0 diamond_sword 30 of 30 for 15, 0 left", "mended offhand by 10"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 0)], gained: 15 })
+    var little = alone("little")
+    little.push(shield)
+    runs(mut rig, mut trace, Case { items: little, told: first(["mended offhand by 3"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 297)], gained: 0 })
+    // To something they only carry.
+    var carried = alone("carried")
+    carried.push(("container.20", moded("bow", "", 200, PLAIN)))
+    runs(mut rig, mut trace, Case { items: carried, told: first(["mended carried by 40"]), after: [("weapon.mainhand", "diamond_sword", 100), ("container.20", "bow", 160)], gained: 0 })
+    // To nothing, and to what isn't damaged or can't be.
+    runs(mut rig, mut trace, Case { items: alone("send"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
+    for item in ["minecraft:shield", "minecraft:stone[minecraft:custom_data=\{a:1\}]"] {
+        var whole = alone("send")
+        whole.push(("weapon.offhand", String(item)))
+        runs(mut rig, mut trace, Case { items: whole, told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
+    }
+    // A deferred write could restore the original damage or duplicate the item.
+    runs(mut rig, mut trace, Case { items: alone("move"), told: first(["mended mainhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 0 })
+    assert(not holds(mut rig, String("items entity Steve container.20 *")), "the sword was duplicated")
+}
+
+fn many(rig: mut Rig, trace: mut List<String>) {
+    // Two items, in the order the game draws them.
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.mainhand with {moded("diamond_sword", "", 10)}")
+    rig.console("item replace entity Steve armor.chest with {moded("iron_chestplate", "", 200)}")
+    rig.tick()
+    let before = total(mut rig, "Steve")
+    var told = 0
+    for _ in 0..4 {
+        rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:20s\}")
+        rig.tick_n(6)
+        let got = heard(mut rig)
+        for line in got { if not line.starts_with("mended") { told += 1 } }
+        trace.extend(got)
+    }
+    // 80 points repair 160, of which 10 are the sword's.
+    assert(told == 5 or told == 4, "asked {told} times")
+    if told == 5 {
+        worn_by(mut rig, "weapon.mainhand", "diamond_sword", 0)
+        worn_by(mut rig, "armor.chest", "iron_chestplate", 50)
+    }
+    assert(total(mut rig, "Steve") == before, "some was left")
+    // A point at a time: 64 of them, and the player has the rest.
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.mainhand with {moded("diamond_sword", "point", 500)}")
+    rig.tick()
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:100s\}")
+    rig.tick_n(6)
+    let got = heard(mut rig)
+    assert(got.len() == 128 and got[63] == "mainhand 0 diamond_sword 74 of 74 for 37, 0 left", "{got.len()}: {got}")
+    trace.extend(got)
+    worn_by(mut rig, "weapon.mainhand", "diamond_sword", 436)
+    let after = total(mut rig, "Steve")
+    assert(after - before == 36, "{after - before} is left of 100")
+    // The last point of damage costs nothing, so all of it goes on to the other item, in either order.
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.mainhand with {moded("diamond_sword", "", 1)}")
+    rig.console("item replace entity Steve armor.head with {moded("iron_helmet", "", 1)}")
+    rig.tick()
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:3s\}")
+    rig.tick_n(6)
+    var both = heard(mut rig)
+    trace.extend(both.copy())
+    both.sort_by(|a, b| a.cmp(b))
+    assert(both.join("; ") == "head 39 iron_helmet 1 of 6 for 3, 3 left; mainhand 0 diamond_sword 1 of 6 for 3, 3 left; mended head by 1; mended mainhand by 1", "{both}")
+    worn_by(mut rig, "weapon.mainhand", "diamond_sword", 0)
+    worn_by(mut rig, "armor.head", "iron_helmet", 0)
+    assert(total(mut rig, "Steve") - after == 3, "some of it is gone")
+}
+
+// Immediate mining XP has no orb. A repair on the same tick can more than
+// make up for the point of wear and must then leave no net loss to report.
+fn mining(rig: mut Rig, trace: mut List<String>) {
+    rig.console("clear Steve")
+    rig.console("gamerule block_drops true")
+    rig.console("setblock 0 -60 2 minecraft:diamond_ore")
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:damage=5,minecraft:enchantments={"minecraft:mending":1,"minecraft:efficiency":255}]"#)
+    rig.tick()
+    let before = total(mut rig, "Steve")
+    let pos = BlockPos { x: 0, y: -60, z: 2 }
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: 1 }, State.Play))
+    rig.tick_n(3)
+    assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the ore is still there")
+    let got = heard(mut rig)
+    assert(got.join("; ") == "mainhand 0 diamond_pickaxe 6 of 14 for 7, 4 left; mended mainhand by 6", "{got}")
+    trace.extend(got)
+    worn_by(mut rig, "weapon.mainhand", "diamond_pickaxe", 0)
+    assert(total(mut rig, "Steve") - before == 4, "wrong mining XP")
+    assert(not holds(mut rig, String("entity @e[type=experience_orb]")), "the same XP also dropped")
+    rig.console("gamerule block_drops false")
+}
+
+// Wear the axe, switch tools and earn XP before the wear report goes out.
+// The axe is only carried by the time the plugin sends the repair to it.
+fn switched(rig: mut Rig, trace: mut List<String>) {
+    rig.console("clear Steve")
+    rig.console("gamerule block_drops true")
+    rig.console("setblock 0 -60 2 minecraft:diamond_ore")
+    rig.console("summon minecraft:cow 2.5 -60 0.5 \{NoAI:1b,Silent:1b\}")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:iron_axe[minecraft:damage=5]")
+    rig.console(#"item replace entity Steve hotbar.1 with minecraft:diamond_pickaxe[minecraft:custom_data={"mender:mode":"previous"},minecraft:damage=5,minecraft:enchantments={"minecraft:mending":1}]"#)
+    // The new tool's attribute modifiers apply on the following tick.
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick_n(24)
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1, "{ids}")
+    let before = total(mut rig, "Steve")
+    let pos = BlockPos { x: 0, y: -60, z: 2 }
+    rig.send(0, packet(ServerboundAttack { entity_id: ids[0] }, State.Play))
+    rig.send(0, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: 2 }, State.Play))
+    rig.tick_n(3)
+    assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the second ore did not break")
+    let got = heard(mut rig)
+    assert(got.contains(String("mended carried by 1")) and got.contains(String("slot 36 has 244 left")) and got.contains(String("slot 37 has 1555 left")), "{got}")
+    trace.extend(got)
+    worn_by(mut rig, "hotbar.0", "iron_axe", 6)
+    worn_by(mut rig, "hotbar.1", "diamond_pickaxe", 6)
+    let gained = total(mut rig, "Steve") - before
+    assert(gained >= 3 and gained <= 7 and got.contains("mainhand 1 diamond_pickaxe 6 of {gained * 2} for {gained}, {gained - 3} left"), "one point of repair should round down to zero XP: {gained}, {got}")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1")
+    rig.console("gamerule block_drops false")
+    rig.send(0, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick()
+}
+
+fn prepared(rig: mut Rig) {
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "advance_time false", "advance_weather false", "natural_health_regeneration false", "mob_drops false", "block_drops false"] { rig.console("gamerule {rule}") }
+    rig.console("time set 18000")
+    rig.console("gamemode survival Steve")
+    rig.console("fill -8 -61 -8 15 -61 15 minecraft:stone")
+    rig.console("fill -8 -60 -8 15 -50 15 minecraft:air")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(0)
+    rig.console("kill @e[type=!minecraft:player]")
+    rig.tick_n(10)
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    prepared(mut rig)
+    trace.extend(heard(mut rig))
+    changed(mut rig, mut trace)
+    sent(mut rig, mut trace)
+    many(mut rig, mut trace)
+    mining(mut rig, mut trace)
+    switched(mut rig, mut trace)
+    // The guide halves the cost each time for a marked sword.
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:custom_data=\{\"tinker:discount\":1\},minecraft:damage=100,minecraft:enchantments=\{\"minecraft:mending\":1\}]")
+    rig.tick()
+    let before = total(mut rig, "Steve")
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:20s\}")
+    rig.tick_n(6)
+    trace.extend(heard(mut rig))
+    worn_by(mut rig, "weapon.mainhand", "diamond_sword", 24)
+    assert(total(mut rig, "Steve") == before, "some was left")
+    return trace
+}
+
+fn trusted() -> List<String> { return [String("mender"), String("tinker")] }
+
+fn wasm_built(dir: String) -> bool { return exists("{dir}/plugins/mender.wasm") }
+
+fn record(dir: String) {
+    let (started, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), wasm_built(dir))
+    var rig = started
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), wasm_built(dir))
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "told"))!!, "{workers} workers told {got}")
+    d.host.shutdown()
+}
+
+// Two players far apart, each with an orb in their own region in the same tick.
+fn split(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), trusted(), wasm: wasm_built(dir)))
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world-split"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    prepared(mut rig)
+    assert(answer_either(mut rig, String("plugin reload mender")).contains("ready to reload"), "the reload did not start")
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick_n(20)
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("tp Alex 1032.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(10)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    _ = heard(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with {moded("diamond_sword", "carried", 100)}")
+    rig.console("item replace entity Steve container.20 with {moded("bow", "", 200, PLAIN)}")
+    rig.console("item replace entity Alex armor.head with {moded("iron_helmet", "no", 9)}")
+    rig.tick()
+    let before = total(mut rig, "Alex")
+    rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:20s\}")
+    rig.console("summon minecraft:experience_orb 1032.5 -60 0.5 \{Value:20s\}")
+    rig.tick_n(6)
+    var got = heard(mut rig)
+    got.sort_by(|a, b| a.cmp(b))
+    assert(got.join("; ") == "head 39 iron_helmet 9 of 40 for 20, 16 left; mainhand 0 diamond_sword 40 of 40 for 20, 0 left; mended carried by 40", "{got}")
+    worn_by(mut rig, "container.20", "bow", 160)
+    assert(total(mut rig, "Alex") == before + 20, "Alex didn't have the experience")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    for (key, case) in [("RECORD", 0), ("REPLAY", 1), ("SPLIT", 2)] {
+        let dir = variable("CALCITE_MENDING_{key}") else continue
+        match case {
+            0 => record(dir),
+            1 => replay(dir),
+            _ => split(dir),
+        }
+        println("ok")
+        return
+    }
+    let prebuilt = variable("CALCITE_MENDING_FIXTURES")
+    let publish = "CALCITE_BUILD_MENDING_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["mender", "tinker"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for (id, code) in [("mender", String(MENDER)), ("tinker", guide("tinker"))] {
+                let caps = if id == "mender" { "\"events\", \"registries\", \"world_write\", \"mine_as_player\"" } else { "\"events\", \"registries\"" }
+                assert(build_plugin(dir.copy(), id, code.copy(), caps, runtime == "wasm", "1.60"), "building {id} needs calx")
+            }
+        }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.mender]\ngrant = [\"mine_as_player\"]\n")!
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_mending", "CALCITE_MENDING_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_mending", "CALCITE_MENDING_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mending", "CALCITE_MENDING_SPLIT", dir.copy(), workers, true)
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+        println("{runtime} repairs by experience, 1 and 4 worker replay, split world")
+    }
+    println("ok")
+}

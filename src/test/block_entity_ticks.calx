@@ -967,6 +967,45 @@ fn spawner_holds() {
     println("ok spawner_holds")
 }
 
+// The ticker checks the live radius before yielding to BaseSpawner.serverTick.
+// Reloading the saved tag gives it the truncated radius from then on.
+fn spawner_player_range() {
+    let f = facts()
+    var level = flat_level(f)
+    set(mut level, 4, -60, 4, named(f, "spawner"), "the spawner wasn't placed")
+    for (range, distance, active, reloaded) in [
+        (32767, 32767.0, false, false),
+        (32768, 32767.0, true, true),
+        (32768, 32768.0, false, true),
+        (65536, 3.0, true, false),
+        (65537, 1.0, true, false),
+        (-32768, 32768.0, true, true),
+        (-32769, 32768.0, true, false),
+        (-65536, 3.0, true, false),
+    ] {
+        level.place.players = [(4.5 + distance, -59.5, 4.5)]
+        var data = JavaHashMap<String, Tag>()
+        data.insert("RequiredPlayerRange", Tag.Int(range))
+        for expected in [active, reloaded] {
+            var problems = List<String>()
+            match level.load_block_entity_input(4, -60, 4, data, none, true, mut problems) {
+                ok(_) => {},
+                err(e) => panic("spawner load failed: {e}"),
+            }
+            let Tag.Compound(saved) = level.block_entity_tag(4, -60, 4) ?? Tag.End else panic("missing spawner")
+            assert(saved["RequiredPlayerRange"] == Tag.Short(i16.wrap(range)))
+            data = saved
+            level.game_time += 1
+            level.begin_block_entities(true)
+            if expected {
+                assert(level.resume_block_entities() == some((4, -60, 4)), "missed spawner at range {range} and distance {distance}")
+            }
+            assert(level.resume_block_entities() == none, "unexpected spawner at range {range} and distance {distance}")
+        }
+    }
+    println("ok spawner_player_range")
+}
+
 // `/data` on a test instance block, `load_block_entity_input` (CAL-1309): its `setChanged` sends it
 // from air, `sendBlockUpdated(pos, AIR, state, 3)`, so the mobs whose paths go by it look for new
 // ones, then it's sent as it is; a chest given data is sent only as it is.
@@ -2884,7 +2923,7 @@ fn partial_hopper_wakes(f: Facts, eager: bool, feed: bool, quiet_ticks: i32 = 4)
 
 // An empty Items list is not proof of an empty input when loot is still
 // pending. A destination with 27 nonempty stacks need not be full either.
-fn partial_hopper_fallbacks(f: Facts, eager: bool) -> u64 {
+fn partial_hopper_fallbacks(f: Facts, eager: bool) -> Tag {
     var level = blocked_pull_source(f, "barrel", eager)
     set(mut level, 4, -61, 4, named(f, "barrel"), "waiting output")
     level.set_block_entity_value(4, -61, 4, "Items", partial_stacks(27, 64, 64))
@@ -2896,11 +2935,77 @@ fn partial_hopper_fallbacks(f: Facts, eager: bool) -> u64 {
     run(mut level, 3)
     level.set_block_entity_value(4, -61, 4, "Items", partial_stacks(27, 1, 1, "minecraft:coal"))
     let before = level.mob_terrain_revision()
-    run(mut level, 3)
-    let written = level.mob_terrain_revision() - before
-    assert(written >= 15u64)
+    run(mut level, 1)
+    let settled = level.mob_terrain_revision()
+    run(mut level, 2)
+    let after = level.mob_terrain_revision()
+    if eager {
+        assert(after - before >= 15u64)
+    } else {
+        assert(after == settled)
+    }
     assert(field(level, 4, -60, 4, "TransferCooldown") == 0)
-    return written
+    assert(level.block_entity_list_len(4, -60, 4, "Items") == 5)
+    level.set_block_entity_value(4, -61, 4, "Items", partial_stacks(27, 63, 64))
+    run(mut level, 1)
+    assert(field(level, 4, -60, 4, "TransferCooldown") == 8)
+    assert(level.block_entity_list_len(4, -60, 4, "Items") == 4)
+    let Tag.Compound(output) = level.block_entity_tag(4, -61, 4) ?? Tag.End else panic("missing output")
+    assert(output["Items"].java_equals(partial_stacks(27, 64, 64)))
+    return output["Items"].copy()
+}
+
+fn blocked_pull_components() {
+    let f = facts()
+    var level = blocked_pull_source(f, "barrel", false)
+    let diamond = parse(String(#"[{Slot:0b,id:'minecraft:diamond',count:1,components:{'minecraft:custom_name':'gem'}}]"#))!
+    let filler = parse(String(#"{Slot:0b,id:'minecraft:stone',count:1,components:{'minecraft:custom_name':'keep'}}"#))!
+    var slots = List<Tag>()
+    slots.push(filler)
+    for i in 1..5 { slots.push(hopper_slot(i, "minecraft:stone", 1)) }
+    level.set_block_entity_value(4, -60, 4, "Items", Tag.List(slots.copy()))
+    level.set_block_entity_value(4, -59, 4, "Items", diamond.copy())
+    run(mut level, 6)
+    level.save_eagerly(1000, false)
+    let before = level.mob_terrain_revision()
+    run(mut level, 1)
+    assert(level.mob_terrain_revision() == before + 1u64)
+    assert(level.is_unsaved(ChunkPos { x: 0, z: 0 }))
+    let Tag.Compound(top) = level.block_entity_tag(4, -59, 4) ?? Tag.End else panic("missing named stack")
+    assert(top["Items"].java_equals(diamond))
+    level.set_block_entity_value(4, -59, 4, "Items", partial_stacks(1, 1, 1))
+    run(mut level, 1)
+    assert(field(level, 4, -60, 4, "TransferCooldown") == 8)
+    assert(level.block_entity_list_len(4, -59, 4, "Items") == 0)
+    let Tag.Compound(receiver) = level.block_entity_tag(4, -60, 4) ?? Tag.End else panic("missing filter")
+    slots[1] = hopper_slot(1, "minecraft:stone", 2)
+    assert(receiver["Items"].java_equals(Tag.List(slots)))
+}
+
+fn blocked_pull_empty_inputs() {
+    let f = facts()
+    for source in ["chest", "furnace", "stone"] {
+        var level = vibrating_level(f)
+        level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+        set(mut level, 4, -60, 4, named(f, "hopper"), "blocked hopper")
+        level.set_block_entity_value(4, -60, 4, "Items", partial_stacks(5, 1, 1))
+        set(mut level, 4, -61, 4, named(f, "barrel"), "waiting output")
+        level.set_block_entity_value(4, -61, 4, "Items", partial_stacks(27, 1, 1, "minecraft:coal"))
+        set(mut level, 4, -59, 4, named(f, source), "empty source")
+        if source != "stone" { level.set_block_entity_value(4, -59, 4, "Items", Tag.List([])) }
+        run(mut level, 6)
+        let before = level.mob_terrain_revision()
+        run(mut level, 1)
+        assert(level.mob_terrain_revision() == before)
+        if source == "stone" { set(mut level, 4, -59, 4, named(f, "barrel"), "new input") }
+        let slot = if source == "furnace" { 2 } else { 0 }
+        level.set_block_entity_value(4, -59, 4, "Items", Tag.List([hopper_slot(slot, "minecraft:stone", 1)]))
+        run(mut level, 1)
+        assert(field(level, 4, -60, 4, "TransferCooldown") == 8)
+        assert(level.block_entity_list_len(4, -59, 4, "Items") == 0)
+        let Tag.Compound(receiver) = level.block_entity_tag(4, -60, 4) ?? Tag.End else panic("missing filter")
+        assert(receiver["Items"].java_equals(partial_stacks(5, 2, 1)))
+    }
 }
 
 // All six neighbors are blocked by a full dropper. Clearing it lets the
@@ -4173,6 +4278,24 @@ fn hopper_turn_after_replay() {
     println("ok hopper_turn_after_replay")
 }
 
+// Before the save-order flag, a data command stopped a parked timer
+// outside the border. Without the read the virtual clock kept running.
+fn recorded_border_read(f: Facts) {
+    for read in [false, true] {
+        var level = flat_level(f, true)
+        set(mut level, 5, -60, 4, named(f, "hopper"), "cooling hopper")
+        level.set_block_entity_value(5, -60, 4, "TransferCooldown", Tag.Int(8))
+        run(mut level, 2)
+        level.before_ticker_border_change()
+        level.place.border_max_x = 5.0
+        assert(field(level, 5, -60, 4, "TransferCooldown") == 6)
+        if read { assert(level.found_block_entity(5, -60, 4) != none) }
+        run(mut level, 2)
+        let expected = if read { 6 } else { 4 }
+        assert(field(level, 5, -60, 4, "TransferCooldown") == expected)
+    }
+}
+
 // The final countdown tick may still be cancelled if the border changes
 // between waking a hopper and reaching it in registration order.
 fn hopper_border_on_last_turn() {
@@ -4444,6 +4567,7 @@ pub fn main() {
     }
     hopper_pause_at_stop()
     simulation_at_stop()
+    recorded_border_read(facts())
     hopper_border_on_last_turn()
     hopper_turn_after_replay()
     for local in [false, true] {
@@ -4486,6 +4610,8 @@ pub fn main() {
     failed_comparator_pull("barrel")
     failed_comparator_pull("barrel", full_output: true)
     blocked_pull_wakes()
+    blocked_pull_components()
+    blocked_pull_empty_inputs()
     for eager in [true, false] {
         // Change the input or output between two hoppers during the
         // first turn after the initial checks, then again after a gap.
@@ -4494,7 +4620,7 @@ pub fn main() {
         partial_hopper_wakes(facts(), eager, true)
         partial_hopper_wakes(facts(), eager, false)
     }
-    assert(partial_hopper_fallbacks(facts(), true) == partial_hopper_fallbacks(facts(), false))
+    assert(partial_hopper_fallbacks(facts(), true).java_equals(partial_hopper_fallbacks(facts(), false)))
     hopper_item_inside()
     pickup_after_cooldown_edit()
     pickup_after_border_pause()
@@ -4516,6 +4642,7 @@ pub fn main() {
     loaded_ticker_reads()
     golem_double_chest()
     spawner_holds()
+    spawner_player_range()
     test_instance_data()
     test_block_power()
     live_full_blocks()

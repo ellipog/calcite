@@ -105,7 +105,9 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
-Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Every other registry, such as biomes, enchantments and damage types, keeps the definition as given, which is the entry's data pack contents; the host doesn't check it.
+Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
+
+A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
 
 ### Blocks that turn
 
@@ -124,6 +126,58 @@ Each is an int array with one number for each of the block's states, in the orde
 ```
 
 A list of another length, or with a number that isn't one of the block's states, is refused with `bad_argument`: by `registry_register` where the definition has the `properties`, and else by `block_states_register`. A block that's never given states doesn't turn.
+
+## Enchantments
+
+With `registries`, register an `Enchantment` at load time or pass its data pack fields as NBT to `registry_register(REGISTRY_ENCHANTMENT, ...)`. The server runs the vanilla `effects` it supports. Use a plugin handler to apply a custom mob effect. In this example, `events` and `world_write` let the plugin award one XP point per level on each attack attempt, even if the target takes no damage.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Try `/enchant @s runes:edge 2` with a sword in hand. `level_on` reads active levels, `stored_in` reads stored levels and `book` makes an enchanted book. `Levels.of` chooses the right component for an `ItemEdit`. With `Levels.set`, zero removes a level and 1 to 255 sets it directly, bypassing ordinary limits and conflicts. Use `Levels.put` before building the stack.
+
+Vanilla clients receive the entry at configuration. Add its ID to `#minecraft:in_enchanting_table` in a data pack to offer it at the table. Keep the ID stable across restarts. A duplicate ID in a pack stops loading, and a reload cannot remove an enchantment.
+
+An enchantment can name plugin items, blocks, entity types, sounds and mob effects declared later. The copy sent to a vanilla client omits effects that client cannot read. If a reference is still missing when the packs load, Calcite warns and skips the affected part. From API 1.56, check `last_error` after `bad_argument` for an invalid definition. Older plugins, including those for 1.0, can still supply no bytes or any compound. Calcite keeps the readable fields, supplies defaults for the rest and warns once per affected definition.
+
+If the plugin or pack is missing at startup, a known item keeps valid custom levels in `calcite:inactive_enchantments` at the root of the stack, separate from `custom_data`. When the definition returns, reading the saved item or returning a stack from a plugin vault restores those levels through the normal codec. Removing the component explicitly takes precedence. Otherwise a current level wins over a saved one with the same ID.
+
+From API 1.56, `ItemEdit` and `inventory_set` can carry this field with a copied stack. A fresh stack omits it. For earlier API versions, Calcite hides the field in inventory reads and item event fields. It can preserve the levels when the plugin reads a stack and writes a matching edit to the same slot in the same call. Copying to another slot can lose them. Back up before removing item types or switching to an older server.
 
 ## Callbacks
 
@@ -253,9 +307,13 @@ Set `display` on a block or entity definition to an item model ID such as `lamps
 
 An item's `base` is a vanilla item other than air, and every client is sent a stack of the item as a stack of its base: the item's own components over the base's, with `custom_data` holding `"calcite:item"` set to the item's ID. So the stack has the item's name, stack size and other components, and looks like its base. An item with no `item_name` of its own is named by its translation key, `item.<namespace>.<path>`, which a resource pack can give, and otherwise by its path in title case: `lamps:lamp` is `Lamp`. Recipes, the recipe book and components that list items, such as `repairable`, give the base where they would give the item. Item tags leave the item out, and its statistics aren't sent.
 
-**Editing a registered item.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
+**Compatible edits.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
 
 Existing stacks use the new defaults unless the stack itself overrides or removes a component. For example, changing `item_model` updates a wand already in a player's hand and leaves a wand with its own model alone. Invalid defaults or a failed worker switch leave the old definition in place.
+
+**Replacing an item.** With `reconfigure`, set `ItemType.reloadable` to `true` or declare `reloadable:1b` on the new definition. Use the same plugin and name. Both definitions need a vanilla base. You can change the base, stack limit, components and callbacks without changing the numeric ID. Set `max_stack` to 1 for damageable items. Lowering the limit leaves larger stacks intact until split. Declare items before their recipes.
+
+**Retiring an item.** Omit a reloadable item on reload or declare only `{retired:1b}`. The name and ID stay reserved. Old stacks appear as barriers and the item has no callbacks or registry lookup. On each fresh start call `calcite.item_types.retire_item(ctx, name)` while saves still contain the item. To restore those stacks, declare the original name again with `reloadable:1b`.
 
 The server refuses an item with no `base` unless the plugin has the `modded_clients` capability, since only a client with a mod that adds the item can show it.
 

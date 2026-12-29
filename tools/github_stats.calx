@@ -1,0 +1,375 @@
+module tools.github_stats
+
+// Counts Calcite's merged pull requests and CI runs for https://calcitemc.com/github (CAL-3689).
+// .github/workflows/github-stats.yml runs it once a day and puts the file on the `media` branch,
+// which the site reads. It asks GitHub for everything each time, so a corrected `AI-Models:` line
+// counts from the next day.
+//
+//     calx run --release tools/github_stats.calx -- numbers.json
+
+import std.cli.{cli}
+import std.fs.{write_text}
+import std.json.{Json, parse}
+import std.process.{Command}
+import std.regex.{Regex}
+import std.time.{Timestamp}
+import tools.repo.{die}
+
+const REPO: str = "ellipog/calcite"
+const DAY_MS: i64 = 86400000
+/// How many whole days the daily numbers cover. Four weeks, so each weekday counts four times.
+const SHOWN_DAYS: i64 = 28
+/// A CI run shorter than this skipped the server tests, so its time says nothing about them.
+const SHORTEST_RUN: i64 = 3
+/// The speed chart starts on the first day with this many merges.
+const BUSY_DAY: i64 = 20
+
+const QUERY: str = "query($after: String) \{ repository(owner: \"ellipog\", name: \"calcite\") \{ pullRequests(states: MERGED, first: 100, after: $after) \{ pageInfo \{ hasNextPage endCursor \} nodes \{ createdAt mergedAt body author \{ __typename login ... on User \{ databaseId \} \} \} \} \} \}"
+
+/// Counts merged pull requests and CI runs into a JSON file for the website.
+@cli(name: "github_stats")
+struct Args {
+    /// The file to write.
+    @positional
+    out: String
+}
+
+pub struct Pull {
+    opened: i64
+    merged: i64
+    /// Empty for a bot or a deleted account.
+    login: String
+    id: i64
+    models: List<String>
+}
+
+pub struct Run {
+    started: i64
+    passed: bool
+    minutes: i64
+}
+
+struct Person {
+    login: String
+    id: i64
+    merged: i64
+}
+
+fn text_at(v: Json, pointer: str) -> String {
+    return (v.pointer(String(pointer)) ?? Json.Null).as_str() ?? String()
+}
+
+fn int_at(v: Json, pointer: str) -> i64 {
+    return i64.saturate((v.pointer(String(pointer)) ?? Json.Null).as_f64() ?? 0.0)
+}
+
+fn time_at(v: Json, pointer: str) -> i64 {
+    return match Timestamp.parse_iso(text_at(v, pointer)) {
+        some(t) => t.unix_ms,
+        none => die("github_stats: GitHub gave no time at {pointer}"),
+    }
+}
+
+fn day_of(ms: i64) -> String {
+    return Timestamp { unix_ms: ms }.date_time(0).format("%F")
+}
+
+/// One spelling for a model's name: `Claude Opus 5.6` and `anthropic/claude-opus-5.6` are both
+/// `claude-opus-5-6`.
+pub fn model_key(name: String) -> String {
+    let parts = name.to_lower_root().split("/")
+    let bare = parts[parts.len() - 1].trim().replace(" ", "-").replace(".", "-").replace("_", "-").replace(":", "-")
+    var key = String()
+    for ch in bare.chars() {
+        if (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '-' {
+            key.push_str("{ch}")
+        }
+    }
+    return key
+}
+
+/// The models on the last `AI-Models:` line, each once. Empty without such a line.
+pub fn models_in(body: String) -> List<String> {
+    var line = match Regex.new(String(#"(?i)^AI-Models:(.*)$"#)) {
+        ok(r) => r,
+        err(e) => die("github_stats: {e}"),
+    }
+    var found: List<String> = []
+    for raw in body.lines() {
+        if let c = line.captures(raw.trim()) {
+            found = []
+            for part in (c.get(1) ?? String()).split(",") {
+                let key = model_key(part.copy())
+                if not key.is_empty() and not found.any(|f| f == key) {
+                    found.push(key)
+                }
+            }
+        }
+    }
+    return found
+}
+
+fn gh(args: List<String>) -> String {
+    let out = match Command.new("gh").args(args).output() {
+        ok(o) => o,
+        err(e) => die("github_stats: starting gh: {e}"),
+    }
+    if not out.status.success() {
+        die("github_stats: gh failed: {out.error_text().trim()}")
+    }
+    return out.text()
+}
+
+fn json(text: String) -> Json {
+    return match parse(text) {
+        ok(v) => v,
+        err(e) => die("github_stats: GitHub's answer isn't JSON: {e}"),
+    }
+}
+
+fn merged_pulls() -> List<Pull> {
+    var pulls: List<Pull> = []
+    var after = String()
+    loop {
+        var args: List<String> = [String("api"), String("graphql"), String("-f"), "query={QUERY}"]
+        if not after.is_empty() {
+            args.push(String("-f"))
+            args.push("after={after}")
+        }
+        let answer = json(gh(args))
+        let nodes = answer.pointer(String("/data/repository/pullRequests/nodes")) ?? die(String("github_stats: GitHub gave no pull requests"))
+        for i in 0usize..nodes.len() {
+            let n = nodes.at(i) ?? Json.Null
+            let person = text_at(n, "/author/__typename") == "User"
+            pulls.push(Pull {
+                opened: time_at(n, "/createdAt"),
+                merged: time_at(n, "/mergedAt"),
+                login: if person { text_at(n, "/author/login") } else { String() },
+                id: int_at(n, "/author/databaseId"),
+                models: models_in(text_at(n, "/body")),
+            })
+        }
+        let more = (answer.pointer(String("/data/repository/pullRequests/pageInfo/hasNextPage")) ?? Json.Null).as_bool() ?? false
+        if not more {
+            return pulls
+        }
+        after = text_at(answer, "/data/repository/pullRequests/pageInfo/endCursor")
+    }
+}
+
+/// The finished `rig` runs on pull requests, a day at a time, as GitHub gives at most 1,000 a search.
+/// Cancelled runs are left out: a newer push replaced them.
+fn ci_runs(today: i64) -> List<Run> {
+    var runs: List<Run> = []
+    for back in 1i64..=SHOWN_DAYS {
+        let day = day_of((today - back) * DAY_MS)
+        let text = gh([
+            String("api"),
+            String("--paginate"),
+            "repos/{REPO}/actions/workflows/rig.yml/runs?event=pull_request&status=completed&created={day}&per_page=100",
+            String("--jq"),
+            String(".workflow_runs[]|select(.conclusion==\"success\" or .conclusion==\"failure\")|\{created_at,run_started_at,updated_at,conclusion\}"),
+        ])
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            let r = json(line.copy())
+            runs.push(Run {
+                started: time_at(r, "/created_at"),
+                passed: text_at(r, "/conclusion") == "success",
+                minutes: (time_at(r, "/updated_at") - time_at(r, "/run_started_at")) / 60000,
+            })
+        }
+    }
+    return runs
+}
+
+fn add(to: mut Map<i64, List<i64>>, day: i64, n: i64) {
+    if not to.contains(day) {
+        to.insert(day, [])
+    }
+    to[day].push(n)
+}
+
+/// The value a share of `list` is under, in tenths: 5 is the median. 0 for an empty list.
+fn tenth(list: List<i64>, tenths: usize) -> i64 {
+    if list.is_empty() {
+        return 0
+    }
+    var sorted = list.copy()
+    sorted.sort()
+    return sorted[sorted.len() * tenths / 10]
+}
+
+/// The file's text. `today` is the current day, counted from 1970 in UTC. The daily numbers stop at
+/// the day before, so the last one isn't half a day.
+pub fn numbers(pulls: List<Pull>, runs: List<Run>, today: i64) -> String {
+    let week = today - 7
+    var per_day = Map<i64, i64>()
+    var waits = Map<i64, List<i64>>()
+    var week_waits: List<i64> = []
+    var people: List<Person> = []
+    var hours: List<i64> = [0; 168]
+    var parts = Map<i64, Map<String, f64>>()
+    var first = today
+    for p in pulls {
+        let day = p.merged / DAY_MS
+        first = if day < first { day } else { first }
+        let wait = (p.merged - p.opened) / 60000
+        let before = per_day.get(day) ?? 0
+        per_day.insert(day, before + 1)
+        add(mut waits, day, wait)
+        if day >= week and day < today {
+            week_waits.push(wait)
+        }
+        if day >= today - SHOWN_DAYS and day < today {
+            // 1 January 1970 was a Thursday, and the week starts on Monday
+            hours[usize.wrap((day + 3) % 7 * 24 + p.merged / 3600000 % 24)] += 1
+        }
+        if not p.login.is_empty() {
+            if let at = people.position(|q| q.login == p.login) {
+                people[at].merged += 1
+            } else {
+                people.push(Person { login: p.login.copy(), id: p.id, merged: 1 })
+            }
+        }
+        // one that names several models counts as an equal part of each
+        if day < today and not p.models.is_empty() {
+            if not parts.contains(day) {
+                parts.insert(day, Map<String, f64>())
+            }
+            for m in p.models {
+                let had = parts[day].get(m) ?? 0.0
+                parts[day].insert(m.copy(), had + 1.0 / f64.nearest(p.models.len()))
+            }
+        }
+    }
+    people.sort_by(|a, b| if a.merged == b.merged { a.login.cmp(b.login) } else { b.merged.cmp(a.merged) })
+
+    var tested = Map<i64, List<i64>>()
+    var lately: List<i64> = []
+    var passed = 0i64
+    var failed = 0i64
+    for r in runs {
+        let day = r.started / DAY_MS
+        let recent = day >= week and day < today
+        if recent {
+            passed += if r.passed { 1 } else { 0 }
+            failed += if r.passed { 0 } else { 1 }
+        }
+        if r.passed and r.minutes >= SHORTEST_RUN {
+            add(mut tested, day, r.minutes)
+            if recent {
+                lately.push(r.minutes)
+            }
+        }
+    }
+
+    var days: List<String> = []
+    var speed: List<String> = []
+    for day in today - SHOWN_DAYS..today {
+        let merged = per_day.get(day) ?? 0
+        if day >= first {
+            days.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"merged\":{merged}\}")
+        }
+        if speed.is_empty() and merged < BUSY_DAY {
+            continue
+        }
+        if let w = waits.find(day) {
+            if let t = tested.find(day) {
+                speed.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"merge\":{tenth(w.copy(), 5)},\"ci\":{tenth(t.copy(), 5)}\}")
+            }
+        }
+    }
+    var models: List<String> = []
+    for day in first..today {
+        if let had = parts.find(day) {
+            var each: List<String> = []
+            for (m, n) in had {
+                each.push("\"{m}\":{n:.3}")
+            }
+            each.sort()
+            models.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"models\":\{{each.join(",")}\}\}")
+        }
+    }
+    var who: List<String> = []
+    for p in people {
+        who.push("\{\"login\":\"{p.login}\",\"id\":{p.id},\"merged\":{p.merged}\}")
+    }
+    var each_hour: List<String> = []
+    for h in hours {
+        each_hour.push("{h}")
+    }
+    let lines = [
+        "\"updated\":\"{day_of(today * DAY_MS)}\"",
+        "\"first\":\"{day_of(first * DAY_MS)}\"",
+        "\"merged\":{pulls.len()}",
+        "\"week\":\{\"merged\":{week_waits.len()},\"minutes\":{tenth(week_waits.copy(), 5)}\}",
+        "\"ci\":\{\"passed\":{passed},\"failed\":{failed},\"minutes\":{tenth(lately.copy(), 5)},\"slow\":{tenth(lately.copy(), 9)}\}",
+        "\"days\":[{days.join(",")}]",
+        "\"speed\":[{speed.join(",")}]",
+        "\"hours\":[{each_hour.join(",")}]",
+        "\"models\":[{models.join(",")}]",
+        "\"people\":[{who.join(",")}]",
+    ]
+    return "\{\n{lines.join(",\n")}\n\}\n"
+}
+
+fn main() {
+    let args = Args.parse()
+    let now = unsafe { Timestamp.now() }
+    let today = now.unix_ms / DAY_MS
+    let pulls = merged_pulls()
+    let runs = ci_runs(today)
+    if pulls.is_empty() or runs.is_empty() {
+        die("github_stats: {pulls.len()} pull requests and {runs.len()} CI runs, so nothing is written")
+    }
+    let text = numbers(pulls, runs, today)
+    _ = json(text.copy())
+    if let err(e) = write_text(args.out.copy(), text) {
+        die("github_stats: writing {args.out}: {e}")
+    }
+    println("{pulls.len()} merged pull requests and {runs.len()} CI runs, written to {args.out}")
+}
+
+@test
+fn reads_the_models_a_pull_request_names() {
+    let body = String("AI-Models: gpt-5.4\n\nText\n\nai-models: Claude Opus 5.6, openai/gpt-6.3-astra, claude-opus-5-6\r\n")
+    assert(models_in(body).join(" ") == "claude-opus-5-6 gpt-6-3-astra", "the last line's models, each once")
+    assert(models_in(String("AI-Models: None")).join(" ") == "none", "none")
+    assert(models_in(String("No line")).is_empty(), "no line")
+    assert(model_key(String("a\"b\\c")) == "abc", "nothing that would break the JSON")
+}
+
+@test
+fn counts_whole_days_and_splits_a_pull_request_between_its_models() {
+    // Monday 28 December 2026, and the day after as today
+    let monday = 20815i64
+    let at = monday * DAY_MS
+    let pulls: List<Pull> = [
+        Pull { opened: at, merged: at + 10 * 60000, login: String("a"), id: 1, models: [String("x"), String("y")] },
+        Pull { opened: at, merged: at + 3600000 + 30 * 60000, login: String("b"), id: 2, models: [String("x")] },
+        Pull { opened: at, merged: at + 3600000 + 50 * 60000, login: String("b"), id: 2, models: [] },
+        Pull { opened: at, merged: at + 20 * 60000, login: String(), id: 0, models: [] },
+        Pull { opened: at, merged: at + DAY_MS + 60000, login: String("a"), id: 1, models: [String("y")] },
+    ]
+    let runs: List<Run> = [
+        Run { started: at, passed: true, minutes: 12 },
+        Run { started: at, passed: true, minutes: 1 },
+        Run { started: at, passed: false, minutes: 40 },
+        Run { started: at + DAY_MS, passed: false, minutes: 40 },
+    ]
+    let v = json(numbers(pulls, runs, monday + 1))
+    assert(text_at(v, "/updated") == "2026-12-29" and text_at(v, "/first") == "2026-12-28", "the days")
+    assert(int_at(v, "/merged") == 5 and int_at(v, "/week/merged") == 4, "today's merge is in the total only")
+    assert(int_at(v, "/week/minutes") == 90, "the median")
+    assert(int_at(v, "/ci/passed") == 2 and int_at(v, "/ci/failed") == 1 and int_at(v, "/ci/minutes") == 12, "the short run counts as passed, not as a time")
+    assert(int_at(v, "/hours/0") == 2 and int_at(v, "/hours/1") == 2, "Monday's first two hours")
+    assert(text_at(v, "/people/0/login") == "a" and int_at(v, "/people/0/merged") == 2 and int_at(v, "/people/1/merged") == 2, "the people, without the bot")
+    let days = v.pointer(String("/models")) ?? Json.Null
+    assert(days.len() == 1, "one whole day of models")
+    let x = (v.pointer(String("/models/0/models/x")) ?? Json.Null).as_f64() ?? 0.0
+    let y = (v.pointer(String("/models/0/models/y")) ?? Json.Null).as_f64() ?? 0.0
+    assert(x == 1.5 and y == 0.5, "x {x}, y {y}")
+}

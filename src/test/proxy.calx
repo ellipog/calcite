@@ -15,14 +15,14 @@ import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinish
 import protocol.frame.{frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
+import protocol.login.{ClientboundLoginDisconnect, ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, ServerboundConfigurationAcknowledged}
 import protocol.state.{State}
 import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
 import server.i18n.{Locale, log_proxy_translated}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Member, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, RESUME_MAGIC, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, supervisor_hello, threshold_body}
 import server.supervisor.{ALLOC_CLOSE_MS, ALLOC_IDLE_MS, TrimAction, TrimDispatcher, TrimSchedule}
 import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
@@ -494,6 +494,14 @@ fn lines() {
     let r = Resume { decoder: [1, 2], encoder: [3], profile: [4, 5, 6], information: [7], protocol: 775, host: "play.example", port: 25566, transferred: true, peer: "10.0.0.2 51234" }
     let back = Resume.from_blob(r.to_blob())!
     check("{back.decoder} {back.encoder} {back.profile} {back.information} {back.protocol} {back.host} {back.port} {back.transferred} {back.peer}", String("[1, 2] [3] [4, 5, 6] [7] 775 play.example 25566 true 10.0.0.2 51234"), "the resume")
+    // One held through a crash reads as it did before servers were linked, format 1, which a server of
+    // an older build takes, and one from another server says it is.
+    var moved = r.copy()
+    moved.moved = true
+    let (held_blob, moved_blob) = (r.to_blob(), moved.to_blob())
+    let at = 1 + RESUME_MAGIC.len()
+    check("{held_blob[at..at + 4]} {moved_blob[at..at + 4]}", String("[0, 0, 0, 1] [0, 0, 0, 2]"), "the resumes' formats")
+    check("{Resume.from_blob(held_blob)!.moved} {Resume.from_blob(moved_blob)!.moved}", String("false true"), "whether each comes from another server")
     var junk = r.to_blob()
     junk[2] = 0
     match Resume.from_blob(junk) {
@@ -505,6 +513,35 @@ fn lines() {
         _ => panic("a client line didn't read"),
     }
     check("{offer_of(String("client x 00 -")) == none}", String("true"), "a bad client line")
+    // What's said of a player who goes from one server to another.
+    let who = Uuid.new(1, 2)
+    match offer_of(String("admit 0a0b 0c ::1 4000")) {
+        some(Offer.Admit { ticket, profile, peer }) => check("{ticket} {profile} {peer}", String("[10, 11] [12] ::1 4000"), "an admit line"),
+        _ => panic("an admit line didn't read"),
+    }
+    match offer_of("release {who.to_string()} survival") {
+        some(Offer.Release { player, to }) => check("{player == who} {to}", String("true survival"), "a release line"),
+        _ => panic("a release line didn't read"),
+    }
+    match offer_of("waking {who.to_string()} survival") {
+        some(Offer.Waking { player, to }) => check("{player == who} {to}", String("true survival"), "a waking line"),
+        _ => panic("a waking line didn't read"),
+    }
+    match offer_of("elsewhere {who.to_string()}") {
+        some(Offer.Elsewhere { player }) => check("{player == who}", String("true"), "an elsewhere line"),
+        _ => panic("an elsewhere line didn't read"),
+    }
+    match offer_of(String("crowd 3 40")) {
+        some(Offer.Crowd(c)) => check("{c.online} {c.places} {c.sample.len()}", String("3 40 0"), "a crowd line"),
+        _ => panic("a crowd line didn't read"),
+    }
+    match offer_of("refused {who.to_string()} full -") {
+        some(Offer.Refused { player, why, reason }) => check("{player == who} {why} {reason}", String("true full -"), "a refused line"),
+        _ => panic("a refused line didn't read"),
+    }
+    for bad in [String("admit zz 0c ::1 4000"), String("admit 0a"), String("release nobody survival"), "release {who.to_string()}", String("waking nobody survival"), String("elsewhere"), String("elsewhere nobody"), String("crowd 3"), "refused {who.to_string()} full"] {
+        check("{offer_of(bad) == none}", String("true"), "the bad line {bad}")
+    }
     // Offers taken out of the holder's lines, its signals and a line not yet whole left.
     var buf = "signal user2\nclient 1 00 - \nresume 2 01 0203\nsignal terminate\nsig".to_bytes()
     let offers = split_offers(mut buf)
@@ -638,13 +675,13 @@ impl Run {
         while unsafe { Instant.now() }.nanos_since(began) / 1000000 < 5000 {
             self.step(1)
             var found: Offer? = none
-            for line in self.gate.lines {
+            for line in self.gate.members[0].lines {
                 if let o = offer_of(line.copy()) {
                     found = some(o)
                 }
             }
             if let o = found {
-                self.gate.lines.clear()
+                self.gate.members[0].lines.clear()
                 return o
             }
         }
@@ -760,7 +797,7 @@ impl Run {
 fn through() {
     let gate_net = Net.new()!
     var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
-    gate.up = true
+    gate.members[0].up = true
     let other = Net.new()!
     let client = other.connect(String("127.0.0.1"), gate.port)!
     var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
@@ -850,6 +887,151 @@ fn through() {
     check("{run.gate.counts()}", String("(1, 0)"), "carried on")
 }
 
+// Two servers behind one gate. Alice is with the first, Bob with the second, and Carol was offered to
+// the second, which hadn't taken her. The second dies:
+// - Bob is asked back to configuration, and Alice is sent nothing and goes on reading her server.
+// - What the dead server still says for Carol has a token that's no longer hers, so she's offered to
+//   the second server's next process alone, and that one takes her.
+// - A connection to the gate that hasn't said whose it is stays, as it may be the first server's.
+fn two_servers() {
+    var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+    gate.members = [Member { id: "lobby", up: true }, Member { id: "survival", up: true }]
+    let other = Net.new()!
+    let first = [packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake)]
+    var clients = List<Conn>()
+    var codecs = List<Codec>()
+    var offers = List<(u32, List<u8>)>()
+    for i in 0..3 {
+        gate.entry = if i == 0 { 0 } else { 1 }
+        let c = other.connect(String("127.0.0.1"), gate.port)!
+        var codec = Codec.new()
+        for p in first { other.write(c, codec.encode(p.copy())!) }
+        clients.push(c)
+        codecs.push(codec)
+        offers.push(offered(mut gate, other, if i == 0 { 0 } else { 1 }))
+    }
+    check("{gate.members[0].lines.len()} {gate.members[1].lines.len()}", "0 0", "each client is offered to its server alone")
+    // Each server puts its client in play, with a word, as one that never heard from its server would be
+    // offered anew rather than held.
+    var servers = List<Conn>()
+    let word = packet_bytes(ClientboundSystemChat { content: Component.literal(String("hello")), overlay: false }, State.Play)
+    var speech = Enveloped.new(true)
+    var encoder = Encoder.new()
+    speech.frames(encoder.encode(word.copy())!)
+    let hello = speech.finish()
+    let chat = ClientboundSystemChat.id(State.Play)
+    for i in 0usize..2 {
+        let s = other.connect_local(gate.local.copy())!
+        var said = gate_hello(offers[i].0, offers[i].1)
+        said.extend(record(PHASE, [phase_byte(State.Play)]))
+        said.extend(hello)
+        other.write(s, said)
+        servers.push(s)
+        // Before the next one connects: Windows has room for it only once the gate, which is on this
+        // thread too, has taken this one in.
+        check("{read_ids(mut gate, other, clients[i], mut codecs[i], 1)}", "[{chat}]", "client {i} hears its server")
+    }
+    let unsaid = other.connect_local(gate.local.copy())!
+    gate.server_died(1)
+    check("{gate.counts()}", "(3, 1)", "Bob alone is held")
+    check("{gate.members[0].up} {gate.members[1].up}", "true false", "the first server is still up")
+    check("{read_ids(mut gate, other, clients[1], mut codecs[1], 1)}", "[{ClientboundStartConfiguration.id(State.Play)}]", "Bob is asked back to configuration")
+    // Alice's server goes on, and what it says is all she's sent.
+    other.write(servers[0], hello)
+    check("{read_ids(mut gate, other, clients[0], mut codecs[0], 1)}", "[{chat}]", "Alice reads her server alone")
+    // The dead server's word for Carol, on the connection that hadn't said whose it is.
+    other.write(unsaid, gate_hello(offers[2].0, offers[2].1))
+    var closed = false
+    let since = unsafe { Instant.now() }
+    while not closed and ms_since_test(since) < 5000 {
+        for ev in turn(mut gate, other) {
+            if ev == Event.Closed(unsaid) { closed = true }
+        }
+    }
+    check("{closed}", "true", "the dead server's token takes no one")
+    gate.server_up(1)
+    let (id, token) = offered(mut gate, other, 1)
+    check("{id == offers[2].0} {token == offers[2].1}", "true false", "Carol is offered again, with a new token")
+    check("{gate.members[0].lines.len()}", "0", "the first server is told nothing of it")
+}
+
+// A network's supervisors come to the gate's local socket, each with its key, which is good once; whoever
+// comes with another is closed.
+fn supervisors_come() {
+    var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+    gate.members = [Member { id: "lobby" }, Member { id: "survival" }]
+    let other = Net.new()!
+    let first = gate.key_for(1)
+    let key = gate.key_for(1)
+    check("{first == key} {gate.awaits_supervisor(0)} {gate.awaits_supervisor(1)}", "false false true", "who has a key")
+    for (said, what) in [(supervisor_hello([]), "no key"), (supervisor_hello(first), "a key from before"), (gate_hello(1, key), "a client's hello"), (supervisor_hello(key), "its key"), (supervisor_hello(key), "its key again")] {
+        let c = other.connect_local(gate.local.copy())!
+        var said_all = said.copy()
+        said_all.extend("up\npid 7".to_bytes())
+        other.write(c, said_all)
+        var came = String()
+        let began = unsafe { Instant.now() }
+        while came.is_empty() {
+            assert(ms_since_test(began) < 5000, "proxy: {what}: nothing came of it")
+            if turn(mut gate, other).contains(Event.Closed(c)) { came = String("closed") }
+            while let (i, conn, rest) = gate.take_supervisor() {
+                came = "{i} {String.from_utf8(rest)!}"
+                gate.net.close(conn)
+            }
+        }
+        check(came, if what == "its key" { "1 up\npid 7" } else { "closed" }, what)
+    }
+    check("{gate.awaits_supervisor(1)}", "false", "whether it's still waited for")
+}
+
+fn ms_since_test(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+// One turn of the gate and of what's on its other side, whose events it gives.
+fn turn(gate: mut Proxy, other: Net) -> List<Event> {
+    other.flush()
+    var events = List<Event>()
+    gate.net.poll(1, mut events)
+    for e in events { _ = gate.handle(e) }
+    gate.tick()
+    gate.net.flush()
+    other.poll(1, mut events)
+    return events
+}
+
+// The next new client the gate offers the server `member`.
+fn offered(gate: mut Proxy, other: Net, member: usize) -> (u32, List<u8>) {
+    let began = unsafe { Instant.now() }
+    while ms_since_test(began) < 5000 {
+        _ = turn(mut gate, other)
+        while not gate.members[member].lines.is_empty() {
+            if let Offer.Client { id: i, token: t, peer: _ } = offer_of(gate.members[member].lines.remove(0)) ?? panic("a line that's no offer") { return (i, t) }
+        }
+    }
+    panic("the gate offered server {member} no client")
+}
+
+// The IDs of the packets `client` is sent, `want` of them, and any that come in the 200 ms after.
+fn read_ids(gate: mut Proxy, other: Net, client: Conn, codec: mut Codec, want: usize) -> List<i32> {
+    var got = List<i32>()
+    let began = unsafe { Instant.now() }
+    var full: Instant? = none
+    while ms_since_test(began) < 5000 {
+        _ = turn(mut gate, other)
+        _ = codec.read_from(other, client)
+        while let ok(some(body)) = codec.next() {
+            var r = Reader.new(body)
+            got.push(r.varint()!)
+        }
+        if got.len() >= want and full == none { full = some(unsafe { Instant.now() }) }
+        if let at = full {
+            if ms_since_test(at) >= 200 { break }
+        }
+    }
+    return got
+}
+
 // Clients a plugin translates for (CAL-2754), whose packets the gate doesn't know, through a crash:
 // - One in play is closed, and sent nothing: not a word, a request or a keep-alive.
 // - One that asked for the status is closed too, but was no player, so the log doesn't say so. What
@@ -874,7 +1056,7 @@ fn another_version() {
         }
         var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
         gate.held_message = some(String("Held"))
-        gate.up = true
+        gate.members[0].up = true
         let other = Net.new()!
         let client = other.connect(String("127.0.0.1"), gate.port)!
         var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
@@ -930,7 +1112,7 @@ fn another_version() {
             }
         }
         if not answered {
-            run.gate.lines.clear()
+            run.gate.members[0].lines.clear()
             run.gate.server_up()
             var second = run.taken()
             run.wait_server(mut second, State.Login, 2, String("all the client sent"))
@@ -969,7 +1151,7 @@ fn asleep() {
     let broken: List<u8> = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
     for case in ["status", "no status", "asked before", "asked twice", "asked twice before", "asked again", "older ping", "broken", "silent", "login", "transfer"] {
         var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
-        gate.up = true
+        gate.members[0].up = true
         let other = Net.new()!
         let left: String? = if case == "no status" { none } else { some(String("\{\"text\":\"asleep\"\}")) }
         let before = case == "asked before" or case == "asked twice before"
@@ -1018,7 +1200,7 @@ fn asleep() {
         for _ in 0..20 {
             run.step(2)
         }
-        check("{run.gate.joining()} {run.closed} {run.gate.lines.len()}", if plays or case == "silent" or case == "status" or case == "asked before" { "{plays} false 0" } else { String("false true 0") }, "{case}: whether it wakes the server, is closed, and what a server's told")
+        check("{run.gate.joining()} {run.closed} {run.gate.members[0].lines.len()}", if plays or case == "silent" or case == "status" or case == "asked before" { "{plays} false 0" } else { String("false true 0") }, "{case}: whether it wakes the server, is closed, and what a server's told")
         check(run.said(), String(), "{case}: what the gate says")
         if plays {
             run.gate.server_up()
@@ -1029,12 +1211,60 @@ fn asleep() {
     }
 }
 
+// The gate of a server that has stopped, in a network that goes on: one who comes to play is told so on
+// the login screen and closed, whether they came before it stopped or after, and one who says nothing is
+// closed in a while. Once it's being started again, who comes waits for it.
+fn stopped() {
+    let hello = packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login)
+    let request = packet_bytes(ServerboundStatusRequest {}, State.Status)
+    for case in ["login", "transfer", "login before", "silent", "status", "handshake alone", "started"] {
+        var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+        gate.stray_ms = 300
+        gate.members[0].up = true
+        let other = Net.new()!
+        if case != "login before" { gate.server_gone(0) }
+        if case == "started" { gate.server_starting(0) }
+        let client = other.connect(String("127.0.0.1"), gate.port)!
+        var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+        let shake = frame(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))!
+        match case {
+            "silent" => {},
+            "status" => other.write(client, opening(ClientIntent.Status, request.copy())),
+            "handshake alone" => other.write(client, shake),
+            "transfer" => other.write(client, opening(ClientIntent.Transfer, hello.copy())),
+            _ => other.write(client, opening(ClientIntent.Login, hello.copy())),
+        }
+        if case == "login before" {
+            _ = run.wait_offer(String("login before: the gate offered no client"))
+            run.gate.server_gone(0)
+        }
+        if case == "started" {
+            // Longer than one who says nothing has.
+            let began = unsafe { Instant.now() }
+            while unsafe { Instant.now() }.nanos_since(began) / 1000000 < 600 { run.step(5) }
+            check("{run.closed} {run.got.len()}", "false 0", "{case}: who comes waits")
+            run.gate.server_up()
+            _ = run.taken()
+            continue
+        }
+        run.wait_closed("{case}: the client is still there")
+        if case == "silent" or case == "status" {
+            check("{run.got.len()}", "0", "{case}: what it's told")
+            continue
+        }
+        check("{run.got.len()}", "1", "{case}: how much it's told")
+        var r = Reader.new(run.got_bodies[0].copy())
+        check("{r.varint()!}", "{ClientboundLoginDisconnect.id(State.Login)}", "{case}: a login disconnect")
+        check("{ClientboundLoginDisconnect.read(mut r)!.reason_json.contains("multiplayer.disconnect.server_shutdown")}", "true", "{case}: why")
+    }
+}
+
 // A client that sends more than the gate keeps for a waiting server is closed, not buffered
 // without bound while no server has taken it.
 fn waiting_cap() {
     let gate_net = Net.new()!
     var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
-    gate.up = true
+    gate.members[0].up = true
     let other = Net.new()!
     let client = other.connect(String("127.0.0.1"), gate.port)!
     var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
@@ -1070,7 +1300,7 @@ fn unread_by_server() {
     for (parts, stays) in [(4, true), (40, false)] {
         let gate_net = Net.new()!
         var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
-        gate.up = true
+        gate.members[0].up = true
         let other = Net.new()!
         let client = other.connect(String("127.0.0.1"), gate.port)!
         // Polled till what it says is sent, then never again, so it reads nothing.
@@ -1087,7 +1317,7 @@ fn unread_by_server() {
             for e in events {
                 _ = gate.handle(e)
             }
-            for line in gate.lines {
+            for line in gate.members[0].lines {
                 let offer = offer_of(line) else continue
                 if let Offer.Client { id, token, .. } = offer {
                     let conn = server.connect_local(gate.local.copy())!
@@ -1098,7 +1328,7 @@ fn unread_by_server() {
                     }
                 }
             }
-            gate.lines.clear()
+            gate.members[0].lines.clear()
             gate.tick()
             if bound and written < parts and other.queued(client) == 0 {
                 let part: List<u8> = [7; 1000000]
@@ -1139,7 +1369,7 @@ fn unread_end() {
     for how in ["closed", "cold", "parked"] {
         let gate_net = Net.new()!
         var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
-        gate.up = true
+        gate.members[0].up = true
         gate.close_ms = 1500
         // Never polled, so it reads nothing.
         let idle = Net.new()!
@@ -1152,7 +1382,7 @@ fn unread_end() {
         for _ in 0..1000 {
             gate_net.poll(5, mut events)
             for e in events { _ = gate.handle(e) }
-            for line in gate.lines {
+            for line in gate.members[0].lines {
                 let offer = offer_of(line) else continue
                 if let Offer.Client { id, token, .. } = offer {
                     client = some(Conn.from_id(id))
@@ -1165,7 +1395,7 @@ fn unread_end() {
                     asked += 1
                 }
             }
-            gate.lines.clear()
+            gate.members[0].lines.clear()
             // Without a wait, as the gate's poll has one. It has 16 KiB a round on Windows, where a
             // wait for the server's side lasts a tick of the clock, 15.6 ms (CAL-3213).
             server.poll(0, mut events)
@@ -1233,7 +1463,7 @@ fn incompressible_text(len: usize, seed: u32) -> String {
 fn bytes_across_shrink_and_handoff() {
     let gate_net = Net.new()!
     var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
-    gate.up = true
+    gate.members[0].up = true
     let other = Net.new()!
     let client = other.connect(String("127.0.0.1"), gate.port)!
     var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
@@ -1639,8 +1869,11 @@ pub fn main() {
     outbound()
     lines()
     through()
+    two_servers()
+    supervisors_come()
     another_version()
     asleep()
+    stopped()
     waiting_cap()
     unread_by_server()
     unread_end()

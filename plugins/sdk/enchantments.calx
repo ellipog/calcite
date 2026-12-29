@@ -1,0 +1,187 @@
+/// Define enchantments with the game's data pack fields and work with the levels on a stack.
+module enchantments
+
+import calcite.{AbiError, GlobalCtx, REGISTRY_ENCHANTMENT, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import items.{ItemEdit, edit_item, new_item}
+import kit.{Ctx, to_bytes}
+import std.nbt.{Tag}
+
+const BOOK: str = "minecraft:enchanted_book"
+
+fn invalid() -> AbiError {
+    return AbiError { code: STATUS_BAD_ARGUMENT }
+}
+
+fn unread() -> AbiError {
+    return AbiError { code: STATUS_BAD_LAYOUT }
+}
+
+/// A cost on the enchanting table's scale: `base` at level 1, and `per_level` more for each level
+/// above it.
+pub struct Cost {
+    pub base: i32
+    pub per_level: i32 = 0
+}
+
+impl Cost {
+    /// The cost at `level`.
+    pub fn at(self, level: i32) -> i32 {
+        return self.base + self.per_level * (level - 1)
+    }
+
+    fn as_tag(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        m.insert("base", Tag.Int(self.base))
+        m.insert("per_level_above_first", Tag.Int(self.per_level))
+        return Tag.Compound(m)
+    }
+}
+
+/// Register a name in the plugin's namespace. Each item or enchantment set takes
+/// either a list of IDs or a single tag with a leading '#'.
+pub struct Enchantment {
+    /// Its ID, in the plugin's namespace.
+    pub id: String
+    /// Its name, shown to every client as it's written. `description` shows a text component
+    /// instead, such as one that's translated.
+    pub title: String = ""
+    pub description: Tag? = none
+    /// The items it can be on, and those the enchanting table offers it for if they're fewer.
+    pub supported: List<String>
+    pub primary: List<String> = []
+    /// The slots it works in: `any`, `mainhand`, `offhand`, `hand`, `head`, `chest`, `legs`,
+    /// `feet`, `armor`, `body` or `saddle`.
+    pub slots: List<String>
+    pub max_level: i32 = 1
+    /// How often it's picked next to the others, from 1 to 1024. Vanilla's are 10, 5, 2 and 1.
+    pub weight: i32 = 5
+    pub min_cost: Cost = Cost { base: 5, per_level: 8 }
+    pub max_cost: Cost = Cost { base: 25, per_level: 8 }
+    /// The levels each of its levels costs at an anvil, or half that from a book.
+    pub anvil_cost: i32 = 2
+    /// What it can't be combined with.
+    pub exclusive: List<String> = []
+    /// Vanilla's effects by their type, in the data pack format.
+    pub effects: Tag? = none
+}
+
+fn set_of(of: List<String>) -> Tag ! AbiError {
+    if of.len() == 1 and of[0].starts_with("#") { return Tag.String(of[0].copy()) }
+    for one in of {
+        if one.starts_with("#") { fail invalid() }
+    }
+    return strings(of)
+}
+
+fn strings(each: List<String>) -> Tag {
+    return Tag.List(each.map(|s| Tag.String(s.copy())))
+}
+
+impl Enchantment {
+    /// Register at load time with the registries capability. For errors from the host
+    /// use ctx.last_error() to see which field failed.
+    pub fn register(self, ctx: GlobalCtx) -> RegistryEntry ! AbiError {
+        var m = LinkedMap<String, Tag>()
+        m.insert("description", if let shown = self.description { shown.copy() } else { Tag.String(self.title.copy()) })
+        m.insert("supported_items", try set_of(self.supported))
+        if not self.primary.is_empty() { m.insert("primary_items", try set_of(self.primary)) }
+        m.insert("slots", strings(self.slots))
+        m.insert("max_level", Tag.Int(self.max_level))
+        m.insert("weight", Tag.Int(self.weight))
+        m.insert("min_cost", self.min_cost.as_tag())
+        m.insert("max_cost", self.max_cost.as_tag())
+        m.insert("anvil_cost", Tag.Int(self.anvil_cost))
+        if not self.exclusive.is_empty() { m.insert("exclusive_set", try set_of(self.exclusive)) }
+        if let effects = self.effects { m.insert("effects", effects.copy()) }
+        return try ctx.registry_register(REGISTRY_ENCHANTMENT, self.id.copy(), to_bytes(Tag.Compound(m)))
+    }
+}
+
+/// The enchantments on an item, or those a book stores, each with its level from 1 to 255.
+pub struct Levels {
+    /// Whether these are stored levels for use at an anvil.
+    pub stored: bool = false
+    rows: LinkedMap<String, i32> = LinkedMap<String, i32>()
+}
+
+fn whole(id: String) -> String {
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+impl Levels {
+    /// Those on an item, or those an enchanted book stores.
+    pub fn of<C: Ctx>(ctx: C, item: ItemEdit) -> Levels ! AbiError {
+        return try Levels.read(ctx, item, item.item_id() == BOOK)
+    }
+
+    /// Those at work on an item or stored in it, whichever it is.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit, stored: bool) -> Levels ! AbiError {
+        var out = Levels { stored: stored }
+        let value = try item.component(ctx, out.component()) else return out
+        let Tag.Compound(m) = value else fail unread()
+        for (id, level) in m {
+            let Tag.Int(n) = level else fail unread()
+            out.rows.insert(id.copy(), n)
+        }
+        return out
+    }
+
+    fn component(self) -> String {
+        return if self.stored { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+    }
+
+    pub fn level(self, id: String) -> i32 { return self.rows.get(whole(id)) ?? 0 }
+    pub fn is_empty(self) -> bool { return self.rows.is_empty() }
+
+    /// Every one with its level.
+    pub fn all(self) -> List<(String, i32)> {
+        var out = List<(String, i32)>()
+        for (id, level) in self.rows { out.push((id.copy(), level)) }
+        return out
+    }
+
+    /// Sets the raw level, bypassing gameplay limits and conflicts. Zero removes it.
+    pub fn set(mut self, id: String, level: i32) ! AbiError {
+        if level < 0 or level > 255 { fail invalid() }
+        if level == 0 { _ = self.rows.remove(whole(id)) } else { self.rows.insert(whole(id), level) }
+    }
+
+    /// Sets one's level unless it's higher already.
+    pub fn raise(mut self, id: String, level: i32) ! AbiError {
+        if level < 0 { fail invalid() }
+        if level > self.level(id) { try self.set(id, level) }
+    }
+
+    /// Puts them on an item or in a book in place of those it has of the kind.
+    pub fn put(self, item: mut ItemEdit) ! AbiError {
+        var m = LinkedMap<String, Tag>()
+        for (id, level) in self.rows { m.insert(id.copy(), Tag.Int(level)) }
+        try item.set(self.component(), Tag.Compound(m))
+    }
+}
+
+/// An enchanted book that stores the enchantment `id`.
+pub fn book<C: Ctx>(ctx: C, id: String, level: i32) -> List<u8> ! AbiError {
+    if level <= 0 { fail invalid() }
+    var item = try new_item(BOOK)
+    var levels = Levels { stored: true }
+    try levels.set(id, level)
+    try levels.put(mut item)
+    return try item.build(ctx)
+}
+
+/// The active level on this stack, zero for an empty slot or a missing enchantment.
+pub fn level_on<C: Ctx>(ctx: C, stack: List<u8>, id: String) -> i32 ! AbiError {
+    if stack.is_empty() { return 0 }
+    let item = try edit_item(ctx, stack)
+    let levels = try Levels.read(ctx, item, false)
+    return levels.level(id)
+}
+
+/// The stored level on this stack, independent of any active enchantments.
+pub fn stored_in<C: Ctx>(ctx: C, stack: List<u8>, id: String) -> i32 ! AbiError {
+    if stack.is_empty() { return 0 }
+    let item = try edit_item(ctx, stack)
+    let levels = try Levels.read(ctx, item, true)
+    return levels.level(id)
+}

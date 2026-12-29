@@ -13,7 +13,7 @@ import java.long_set.{LongOpenHashSet}
 import nbt.tag.{Tag}
 import world.callbacks.{BLOCK_INSIDE}
 import world.event_source.{EventSource}
-import world.collision.{Aabb, CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead}
 import world.currents.{height}
 import world.flowing.{liquid_of}
 import world.pos.{BlockPos}
@@ -153,11 +153,12 @@ impl InsideFacts {
             }
             kinds[usize(b)] = k
         }
+        let fall_reset = f.tag_or_empty(String("minecraft:fall_damage_resetting"))
         var plain = List<bool>()
         for s in 0u32..f.codec.total() {
             let b = usize(f.block(s))
             let none_kind = b >= kinds.len() or kinds[b] == KIND_NONE
-            plain.push(f.is_air(s) or (none_kind and f.fluid(s) == EMPTY_FLUID and not f.calls_back(s, BLOCK_INSIDE)))
+            plain.push(f.is_air(s) or (none_kind and f.fluid(s) == EMPTY_FLUID and not f.calls_back(s, BLOCK_INSIDE) and not f.in_set(s, fall_reset)))
         }
         return InsideFacts { kinds: Shared(kinds), plain: Shared(plain) }
     }
@@ -182,7 +183,8 @@ impl InsideFacts {
 /// them all up are only those where it ends.
 pub fn inside_blocks<B: CollisionBlocks>(f: Facts, blocks: B, moves: List<Movement>, width: f32, high: f32, fall: f64) -> List<Inside> {
     var met = List<(BlockPos, i32)>()
-    return inside_walk(f, none, false, blocks, moves, width, high, none, fall, false, mut met)
+    var pbox: (i32, i32, i32, i32, i32, i32)? = none
+    return inside_walk(f, none, false, blocks, moves, width, high, none, fall, false, mut met, mut pbox)
 }
 
 /// `inside_blocks`, with what the walk met as the debug view `entity_block_intersections` is sent
@@ -197,7 +199,8 @@ pub fn inside_told<B: CollisionBlocks>(f: Facts, blocks: B, moves: List<Movement
 
 pub fn inside_told_for<B: CollisionBlocks>(f: Facts, facts: InsideFacts, blocks: B, moves: List<Movement>, width: f32, high: f32, fall: f64, debug: bool) -> (List<Inside>, Told) {
     var met = List<(BlockPos, i32)>()
-    let inside = inside_walk(f, some(facts.copy()), not debug, blocks, moves, width, high, none, fall, debug, mut met)
+    var pbox: (i32, i32, i32, i32, i32, i32)? = none
+    let inside = inside_walk(f, some(facts.copy()), not debug, blocks, moves, width, high, none, fall, debug, mut met, mut pbox)
     return (inside, Told { met: met })
 }
 
@@ -206,8 +209,79 @@ pub fn inside_told_for<B: CollisionBlocks>(f: Facts, facts: InsideFacts, blocks:
 /// and `collidedWithShapeMovingFrom`'s `makeBoundingBox(from)` (CAL-887).
 pub fn inside_told_by<B: CollisionBlocks>(f: Facts, blocks: B, moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64, debug: bool) -> (List<Inside>, Told) {
     var met = List<(BlockPos, i32)>()
-    let inside = inside_walk(f, none, false, blocks, moves, width, high, shape, fall, debug, mut met)
+    var pbox: (i32, i32, i32, i32, i32, i32)? = none
+    let inside = inside_walk(f, none, false, blocks, moves, width, high, shape, fall, debug, mut met, mut pbox)
     return (inside, Told { met: met })
+}
+
+/// Reuse a plain walk only if all of this walk is in its unchanged bounds.
+pub fn inside_check_cached<B: CollisionBlocks>(f: Facts, facts: InsideFacts, blocks: B, moves: List<Movement>, width: f32, high: f32, own_box: (f64, f64, f64, f64, f64, f64)?, fall: f64, debug: bool, env: mut EnvBox) -> (List<Inside>, Told) {
+    if not debug and not moves.is_empty() and env.stamp.edits != 0u64 {
+        let (x0, y0, z0, x1, y1, z1) = inside_plain_bounds(moves, width, high, own_box)
+        if x0 >= env.x0 and x1 <= env.x1 and y0 >= env.y0 and y1 <= env.y1 and z0 >= env.z0 and z1 <= env.z1 {
+            // recheck the original chunks even when the new walk covers less ground
+            let revision = blocks.env_hit(env.x0, y0, env.z0, env.x1, y1, env.z1, env.stamp, EnvRead.Blocks)
+            if revision != 0u64 {
+                env.stamp.edits = revision
+                return (List<Inside>(), Told())
+            }
+        }
+    }
+    let (inside, said, pbox) = inside_told_by_for(f, facts, blocks, moves, width, high, own_box, fall, debug)
+    if let (px0, py0, pz0, px1, py1, pz1) = pbox {
+        let stamp = blocks.env_save(px0, pz0, px1, pz1)
+        if stamp.edits != 0u64 { env = EnvBox { stamp: stamp, x0: px0, y0: py0, z0: pz0, x1: px1, y1: py1, z1: pz1 } }
+    }
+    return (inside, said)
+}
+
+pub fn inside_told_by_for<B: CollisionBlocks>(f: Facts, facts: InsideFacts, blocks: B, moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64, debug: bool) -> (List<Inside>, Told, (i32, i32, i32, i32, i32, i32)?) {
+    var met = List<(BlockPos, i32)>()
+    var pbox: (i32, i32, i32, i32, i32, i32)? = none
+    let inside = inside_walk(f, some(facts.copy()), not debug, blocks, moves, width, high, shape, fall, debug, mut met, mut pbox)
+    return (inside, Told { met: met }, pbox)
+}
+
+fn inside_plain_bounds(moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?) -> (i32, i32, i32, i32, i32, i32) {
+    var min_px = f64.MAX
+    var min_py = f64.MAX
+    var min_pz = f64.MAX
+    var max_px = -f64.MAX
+    var max_py = -f64.MAX
+    var max_pz = -f64.MAX
+    for mv in moves {
+        let (fx, fy, fz) = mv.from
+        let (tx, ty, tz) = mv.to
+        min_px = min_px.min(fx.min(tx))
+        min_py = min_py.min(fy.min(ty))
+        min_pz = min_pz.min(fz.min(tz))
+        max_px = max_px.max(fx.max(tx))
+        max_py = max_py.max(fy.max(ty))
+        max_pz = max_pz.max(fz.max(tz))
+    }
+    let (sx0, sy0, sz0, sx1, sy1, sz1) = match shape {
+        some(s) => s,
+        none => {
+            let half = f64(width / 2.0f32)
+            (-half, 0.0, -half, half, f64(high), half)
+        }
+    }
+    let lo_x = min_px + sx0
+    let lo_y = min_py + sy0
+    let lo_z = min_pz + sz0
+    let hi_x = max_px + sx1
+    let hi_y = max_py + sy1
+    let hi_z = max_pz + sz1
+    let eps2 = 2.0 * f64(1.0e-5f32)
+    let exact_bounds = lo_x > -16000000.0 and hi_x < 16000000.0 and lo_y > -16000000.0 and hi_y < 16000000.0 and lo_z > -16000000.0 and hi_z < 16000000.0 and sx1 - sx0 >= eps2 and sy1 - sy0 >= eps2 and sz1 - sz0 >= eps2
+    return if exact_bounds {
+        (floor(lo_x), floor(lo_y), floor(lo_z), floor(hi_x), floor(hi_y), floor(hi_z))
+    } else {
+        // the walk sorts each axis after deflation, even for reversed shapes
+        let low = (min_px + sx0.min(sx1), min_py + sy0.min(sy1), min_pz + sz0.min(sz1))
+        let high_end = (max_px + sx0.max(sx1), max_py + sy0.max(sy1), max_pz + sz0.max(sz1))
+        (floor(low.0 - 1.0e-3), floor(low.1 - 1.0e-3), floor(low.2 - 1.0e-3), floor(high_end.0 + 1.0e-3), floor(high_end.1 + 1.0e-3), floor(high_end.2 + 1.0e-3))
+    }
 }
 
 /// What a walk met for the debug view `entity_block_intersections`, told as its blocks act on its
@@ -384,54 +458,21 @@ impl PlainSkip {
     }
 }
 
-fn inside_walk<B: CollisionBlocks>(f: Facts, facts: InsideFacts?, filter_plain: bool, blocks: B, moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64, debug: bool, met: mut List<(BlockPos, i32)>) -> List<Inside> {
+fn inside_walk<B: CollisionBlocks>(f: Facts, facts: InsideFacts?, filter_plain: bool, blocks: B, moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64, debug: bool, met: mut List<(BlockPos, i32)>, plain_box: mut (i32, i32, i32, i32, i32, i32)?) -> List<Inside> {
     var out = List<Inside>()
     if not debug and not moves.is_empty() {
         // Every block a walk goes through is in the box its entity's boxes at each move's ends
         // take up; where they're all air, it meets none, and only its reads are left.
-        var min_px = f64.MAX
-        var min_py = f64.MAX
-        var min_pz = f64.MAX
-        var max_px = -f64.MAX
-        var max_py = -f64.MAX
-        var max_pz = -f64.MAX
-        for mv in moves {
-            let (fx, fy, fz) = mv.from
-            let (tx, ty, tz) = mv.to
-            min_px = min_px.min(fx.min(tx))
-            min_py = min_py.min(fy.min(ty))
-            min_pz = min_pz.min(fz.min(tz))
-            max_px = max_px.max(fx.max(tx))
-            max_py = max_py.max(fy.max(ty))
-            max_pz = max_pz.max(fz.max(tz))
-        }
-        let (sx0, sy0, sz0, sx1, sy1, sz1) = match shape {
-            some(s) => s,
-            none => {
-                let half = f64(width / 2.0f32)
-                (-half, 0.0, -half, half, f64(high), half)
-            }
-        }
-        let lo_x = min_px + sx0
-        let lo_y = min_py + sy0
-        let lo_z = min_pz + sz0
-        let hi_x = max_px + sx1
-        let hi_y = max_py + sy1
-        let hi_z = max_pz + sz1
-        let eps2 = 2.0 * f64(1.0e-5f32)
-        let exact_bounds = lo_x > -16000000.0 and hi_x < 16000000.0 and lo_y > -16000000.0 and hi_y < 16000000.0 and lo_z > -16000000.0 and hi_z < 16000000.0 and sx1 - sx0 >= eps2 and sy1 - sy0 >= eps2 and sz1 - sz0 >= eps2
-        let (x0, y0, z0, x1, y1, z1) = if exact_bounds {
-            (floor(lo_x), floor(lo_y), floor(lo_z), floor(hi_x), floor(hi_y), floor(hi_z))
-        } else {
-            (floor(lo_x - 1.0e-3), floor(lo_y - 1.0e-3), floor(lo_z - 1.0e-3), floor(hi_x + 1.0e-3), floor(hi_y + 1.0e-3), floor(hi_z + 1.0e-3))
-        }
+        let (x0, y0, z0, x1, y1, z1) = inside_plain_bounds(moves, width, high, shape)
         if blocks.read_air(x0, y0, z0, x1, y1, z1) {
+            plain_box = some((x0, y0, z0, x1, y1, z1))
             return out
         }
         // Where it skips the plain blocks it meets before any other, and they're all it meets.
         if filter_plain {
             if let inf = facts {
                 if blocks.read_plain(x0, y0, z0, x1, y1, z1, inf.plain.value) {
+                    plain_box = some((x0, y0, z0, x1, y1, z1))
                     return out
                 }
             }

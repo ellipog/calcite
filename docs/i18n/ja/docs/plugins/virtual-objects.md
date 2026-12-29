@@ -34,7 +34,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 | 種類 | 内容 |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | 本物の代わりに表示される[ブロック](#fake-blocks)。 |
-| `VIRTUAL_KIND_FAKE_ENTITY` | [エンティティ](#fake-entities-and-holograms)。ディスプレイエンティティを含みます。 |
+| `VIRTUAL_KIND_FAKE_ENTITY` | [エンティティ](#fake-entities-and-holograms)。ディスプレイエンティティと[偽のプレイヤー](#fake-players)を含みます。 |
 | `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ[数行のテキスト](#fake-entities-and-holograms)。 |
 | `VIRTUAL_KIND_BOSS_BAR` | [ボスバー](#virtual-hud)。 |
 | `VIRTUAL_KIND_SCOREBOARD` | [サイドバー、チーム](#virtual-hud)、またはタブリストか名前の下に表示される[スコア](#virtual-hud)。 |
@@ -186,7 +186,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 ## 偽のエンティティとホログラム {#fake-entities-and-holograms}
 
-偽のエンティティのオブジェクトは、クライアントに送れる種類のエンティティ 1 体です。プレイヤーとエンダードラゴンは除きます。ホログラムは、見ている人のほうを向くテキストディスプレイで、そのテキストは行から作られます。
+偽のエンティティのオブジェクトは、クライアントに送れる種類のエンティティ 1 体です。エンダードラゴンは除きます。ホログラムは、見ている人のほうを向くテキストディスプレイで、そのテキストは行から作られます。
 
 | フィールド | 型 | 内容 |
 | --- | --- | --- |
@@ -198,12 +198,18 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 | `data` | Int | 偽のエンティティのみ。スポーンパケットのデータ。落下するブロックの状態 ID など。本物の落下するブロックと同じく、各クライアントにはそのクライアントでのその状態の番号で送られます。省略時は 0。 |
 | `invisible` | Byte | 偽のエンティティのみ。透明なら 1、そうでなければ 0。 |
 | `pose` | String | 偽のエンティティのみ。姿勢を小文字の名前で。`"crouching"` や `"sleeping"` など。 |
+| `name` | String | [偽のプレイヤー](#fake-players)のみ。名前で、1～16 文字。偽のプレイヤーには必須。 |
+| `skin` | コンパウンド | [偽のプレイヤー](#fake-players)のみ。`player_skin` が返す形のスキン。空のコンパウンドは既定のスキンで、省略時も同じです。 |
+| `equipment` | コンパウンド | 偽のエンティティのうち、生き物の種類のみ。手に持つものと身に着けるもの。`item_make` が返す形のスタックをスロットごとに渡します。スロットは`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body`、`saddle` です。空のコンパウンドはそのスロットを空にします。API 1.65 が必要です。 |
+| `look_range` | Int | 偽のエンティティのうち、生き物の種類のみ。何ブロック以内のプレイヤーを見るか。0 から 64 までです。どのプレイヤーからも自分を見ているように見え、それより遠いプレイヤーには `rotation` の向きで見えます。渡さなければ 0 で、誰も見ません。API 1.65 が必要です。 |
 | `lines` | リスト | ホログラムのみ。各行は文字列かテキストコンポーネントで、最大 256 行。 |
 | `nbt` | コンパウンド | エンティティのセーブデータにある形の値。下の一覧から。 |
 
 `nbt` では、どの種類でも `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing`、`TicksFrozen` を渡せます。ブロック、アイテム、テキストのディスプレイは、さらにディスプレイのフィールド（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）と、それぞれ自身のもの（`block_state`、`item` と `item_display`、または `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background`、`alignment`）を渡せます。インタラクションは `width`、`height`、`response` を渡せます。値はエンティティ自身の読み込みと同じように読まれるので、読めない値は既定値のままになります。ホログラムのテキストは `nbt` ではなく `lines` から作られます。
 
-更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
+更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。偽のプレイヤーの `name` と `skin`、そして `equipment` と `look_range` も消えます。更新の `equipment` は、渡したスロットだけを変えます。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。`pos` と `rotation` の一方または両方だけを渡す更新は 1 個と、表示しているプレイヤー 1 人ごとにさらに 1 個として数えられるので、エンティティを動かすときは他のフィールドを省いてください。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
+
+更新では `animation` も渡せます。生き物の種類の偽のエンティティが一度だけ行う動作で、`swing_main_hand`、`swing_off_hand`、`hurt` のいずれかです。手の振り方は持っているアイテムのものになり、`hurt` では音は鳴りません。その時点でエンティティが範囲内にあるプレイヤーだけに見え、何も保存されません。単独か、`pos` と `rotation` と一緒に渡します。一緒に渡しても、移動だけの更新と同じ数として数えられます。API 1.65 が必要です。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +229,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-表示されたプレイヤーには、偽のエンティティがそのクライアントの持つチャンクの中にあり、水平距離がその範囲と視界距離の小さいほう以内になったときに送られます。本物のエンティティと同じです。その外に出ると取り除かれ、戻ってくると再び送られます。移動や値の変更はそのまま送られ、種類やワールドが変わると取り除かれてから再び送られます。
+表示されたプレイヤーには、偽のエンティティがそのクライアントの持つチャンクの中にあり、水平距離がその範囲と視界距離の小さいほう以内になったときに送られます。本物のエンティティと同じです。その外に出ると取り除かれ、戻ってくると再び送られます。移動や値の変更はそのまま送られ、種類、ワールド、名前、スキンが変わると取り除かれてから再び送られます。
 
 偽のエンティティを見るのはクライアントだけです。ひとりでに動いたり、落ちたり、音を立てたりはしません。そのネットワーク ID は負の値なので、本物のエンティティの ID を取ったり共有したりすることはありません。プラグインの生のパケットが、あるクライアントで偽のエンティティの ID を持つ本物のエンティティをスポーンさせた場合、そのクライアントでは偽のほうが別の ID に移されます。
 
 `virtual_interact` を購読すると、自分のプラグインがプレイヤーに表示した偽のエンティティへの攻撃や使用を受け取れます。イベントにはプレイヤー、仮想オブジェクトのハンドル、アクションが含まれます。使用の場合は、使った手、エンティティからの相対的なヒット位置、スニークキーを押していたかどうかも含まれます。この3つの値はクライアントから送られます。バニラの処理は行われず、プラグインの再読み込みで取り除かれた偽のエンティティへのクリックは無視されます。
+
+## 偽のプレイヤー {#fake-players}
+
+種類が `player` の偽のエンティティは、店主などに使える偽のプレイヤーです。API 1.65 が必要です。古いサーバーでは `bad_argument` になります。
+
+`calcite.kit.FakeEntity` で指定を組み立てられます。更新では空のものから始め、変えるものだけを渡します。
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+クリックも含めて、ほかの偽のエンティティと同じように動作します。タブリストには表示されず、サーバーはプレイヤーとして数えません。ただし、チャットの入力候補には名前が出ます。
+
+頭の上のテキストは `CustomName` ではなく `name` です。色を付けたり、隠したり、前後に文字を足したりするには、その名前を `members` に入れた[チーム](#virtual-hud)を作成し、同じプレイヤーに表示します。本物のプレイヤーと同じ名前の偽のプレイヤーは同じチームに入るので、一方に付けた接頭辞や色はもう一方にも表示されます。
+
+クライアントは Mojang が署名したスキンしか表示しないので、`signature` も渡してください。ないと既定のスキンが表示されます。
 
 ## リロードと再起動 {#reloads-and-restarts}
 

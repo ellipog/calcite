@@ -200,17 +200,23 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Laddning.** `part_load` körs i den vanliga heapen, innan någon värld är öppen. Registrera block, föremål, kommandon och kanaler här. Inget som den håller i minnet når instansen.
 2. **Start.** När världarna är öppna skapas instansen och får `start`. Sedan kommer `chunk_load` för varje laddad chunk med blockentiteter från pluginen, `entity_load` för varje entitet av dess typer och `player_join` för varje spelare.
 3. **Drift.** Tickar, återanrop och resten.
-4. **Stopp.** `save` och sedan `stop` kommer före den sista sparningen. Minnet frigörs med servern.
+4. **Stopp.** Pluginets öppna menyer stängs, med `menu_close` för var och en, så det som markören håller där kan gå tillbaka till sin spelare. Efter det kommer `save` och sedan `stop`, före den sista sparningen. Minnet frigörs med servern.
 
 En förvärmd `/restart` lämnar över världen till en ny process. Den gamla instansen får `save` före det, inte `stop`, och den nya processen startar en egen. Om omstarten misslyckas fortsätter den gamla instansen med allt den har i minnet. Spelarna stannar i spelet, och de som har pluginens mod behåller sina kanaler och id:n. Alla konfigureras om, med en kort laddningsskärm, om det som pluginer registrerar har ändrats, eller det som `pack_registry_send` skickade.
 
-`/plugin reload` byter ut instansen. Den gamla får `entity_save` för sina entiteter, `save` och `stop`, som när servern stannar. Sedan körs `on_unload` i den vanliga heapen, utan instansen. Den nya får anropet med typen `CALL_KIND_RELOAD` i det globala scopet om delen skickar det vidare, sedan `start`, och `chunk_load`, `entity_load` och `player_join` för allt som finns, som efter en omstart. Dess menyer stängs. Om den nya versionen nekas efter att den gamla har stoppats finns den gamlas minne kvar, och den får `start` och resten igen. Rensa därför allt vid `start`. En plugin som registrerar block kan bara laddas om där [reglerna för omladdning](reloading.md#when-its-refused) tillåter det.
+`/plugin reload` byter ut instansen. Den gamla får `menu_close` för sina öppna menyer, `entity_save` för sina entiteter, `save` och `stop`, som när servern stannar. Sedan körs `on_unload` i den vanliga heapen, utan instansen. Den nya får anropet med typen `CALL_KIND_RELOAD` i det globala scopet om delen skickar det vidare, sedan `start`, och `chunk_load`, `entity_load` och `player_join` för allt som finns, som efter en omstart.  Om den nya versionen nekas efter att den gamla har stoppats finns den gamlas minne kvar, och den får `start` och resten igen. Rensa därför allt vid `start`. En plugin som registrerar block kan bara laddas om där [reglerna för omladdning](reloading.md#when-its-refused) tillåter det.
 
 ### Tickar {#ticks}
 
 `level_tick` kommer för varje värld i tur och ordning, direkt efter att dess blockentiteter har tickat. Det kommer inte medan tickarna är frysta med `/tick freeze`, eller i en värld som har varit utan spelare och utan något som tvingar chunkar i 300 tickar. `tick_end` kommer en gång varje tick, fryst eller inte. Maskiner hör hemma i `level_tick`. Att skicka det som har ändrats och hämta resultat av filläsningar hör hemma i `tick_end`.
 
 Inte varje laddad chunk tickar. `live_chunk_state` ger bitar: 1 helt laddad, 2 dess block tickar, 4 dess entiteter tickar. Fråga efter 2 innan en blockentitet gör sitt arbete, som vanilla gör.
+
+`live_chunk_pause` får en chunk att stå stilla, till exempel en arena som väntar eller ett område där ingen är. Spelare ser den fortfarande, kan gå i den och ändra den och kan kliva av det som står stilla under dem. Dess entiteter, blockentiteter, schemalagda tickar och slumpmässiga tickar stannar. Inga mobbar dyker upp där, varken naturligt eller som patruller, phantoms, katter, belägringar eller vandrande handlare. Mobbarna som finns där despawnar inte, men räknas fortfarande mot mobbtaken. Det gäller från världens nästa tick, och så länge det varar innehåller `live_chunk_state` bit 8, oavsett vilken plugin som pausade den. Den biten kan vara satt för en chunk som inte är laddad, så kontrollera bit 1 för att veta om den är det, inte om svaret är 0. Om inget i en chunk ska få ticka pausar du den innan den laddas.
+
+Inget i en pausad chunk förutom spelare knuffas, varken av det som stöter i det eller av explosioner. En mobb behåller sin skadenedkylning, så efter en träff gör de följande av samma styrka ingenting förrän chunken fortsätter. Ett föremål som släpps där går inte att plocka upp förrän dess. Klienterna fortsätter att flytta fallande föremål och pilar på egen hand, så spelare kan se dem flyga vidare. En plugin kan ha upp till 65 536 chunkar i varje värld pausade, laddade eller inte. För en till ger `live_chunk_pause` `budget_exceeded`.
+
+När en chunk fortsätter har dess schemalagda tickar och trattar lika lång tid kvar som förut, så redstone behåller sin ordning och sina mellanrum. Det som sparas som en speltid går vidare under tiden, till exempel nedkylningen för trial spawners och valv. Andra pluginers skydd hindrar inte en paus. Pauserna finns kvar när ett anrop misslyckas och instansen startar om, och genom en omladdning, så låt det som den nya versionen kanske inte vill ha pausat fortsätta vid `stop`. De sparas inte, så sätt dem igen vid `start`.
 
 ### Chunkar {#chunks}
 
@@ -235,7 +241,7 @@ En `data_write` räknas bara om anropet som den är i inte misslyckas. Servern a
 
 ### Krascher {#faults}
 
-Ett anrop som får panik eller gör slut på sin budget stoppas, och instansens minne frigörs. Det som det hade ändrat i världen med `live_*`-funktioner är kvar. Det som det hade bett det vanliga API:et om kastas. Dess öppna menyer stängs. Nästa anrop skapar en ny instans och startar den som ovan, oftast inom samma tick.
+Ett anrop som får panik eller gör slut på sin budget stoppas, och instansens minne frigörs. Det som det hade ändrat i världen med `live_*`-funktioner är kvar. Det som det hade bett det vanliga API:et om kastas. Dess öppna menyer stängs. Nästa anrop skapar en ny instans och startar den som ovan, oftast inom samma tick, eller i nästa tick efter ett anrop som gjorde slut på sin budget. Händelser och uppgifter körs också i instansen, så en av dem som misslyckas avslutar den på samma sätt, och det den höll är borta utan en `save`.
 
 Ett anrop som returnerar en negativ status är också en krasch, men minnet frigörs inte: samma instans får `start`, `chunk_load` och resten igen. Rensa därför allt vid `start`, annars finns varje blockentitet där två gånger. Bäst är att aldrig returnera en negativ status. Logga felet och returnera 0, som exemplet gör.
 
@@ -291,6 +297,7 @@ Positioner är tre `i32` efter världens handtag. Världar följer med de flesta
 | `live_tick_schedule`, `live_fluid_tick` | Schemalägger en tick för blocket eller vätskan på en plats, ett blocks högst 72 000 tickar framåt. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | En blockentitets sparade data, och det som klienter får av den. |
 | `live_chunk_state`, `live_chunk_watchers` | Hur långt en chunk är laddad, och vem som ser den. |
+| `live_chunk_pause` | Får en chunk att stå stilla, eller fortsätta. |
 | `live_drops`, `live_tree` | Vad ett block skulle släppa, och vad en planta skulle växa till. |
 | `live_block_projectile` | Får ett vanilla-block att reagera på en projektil. |
 | `live_block_placed` | Gör det som ett block gör när det har placerats, som en sängs andra halva. Anropa den efter `live_block_set`. |
@@ -383,7 +390,9 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
 | `live_act`, `live_dispense` | Använder en stack som en spelare skulle, utan en spelare, eller som en dispenser skulle. |
 
-För att trattar, utmatare och tillverkare ska nå pluginens eget block har dess definition `container: 1b` och instansen svarar på tre anrop: `container_read` med byten 1 och platserna som sidan når, `container_may` med om en stack får gå in eller ut, och `container_set` tar emot platsens nya stack. Svara också på `container_fits`, med byten 1 och varje plats som en stack får gå in i och som har rum för den: det är ett anrop för alla platser i stället för ett `container_may` för var och en, och det enda som en tratt över en full behållare gör.
+För att trattar, utmatare och tillverkare ska nå pluginens eget block har dess definition `container: 1b` och instansen svarar på tre anrop: `container_read` med byten 1 och platserna som sidan når, `container_may` med om en stack får gå in eller ut, och `container_set` tar emot platsens nya stack. Svara också på `container_fits`, med byten 1 och varje plats som en stack får gå in i och som har rum för den: det är ett anrop för alla platser i stället för ett `container_may` för var och en, och det enda som en tratt över en full behållare gör. En annan plugins live-instans når den också bara om definitionen har `container_shared: 1b`; utan nyckeln ger dess anrop `not_found` och instansen tillfrågas inte, medan trattar fungerar som förut.
+
+Andra plugins instanser når också blocket med `live_container`-funktionerna. Deras anrop kommer som en tratts, med 6 som sida när de inte frågar genom någon. Medan instansen svarar kan den inte titta i en tredje plugins behållare: det ger `not_found`, och det gör även pluginens egna behållare. Ägare bör kontrollera först och skriva sist: en anropare kan inte ta `not_found` från `live_container_set` som bevis för att stacken inte lagrades, eftersom en ägare kan lagra den och sedan misslyckas. Att nå en annan plugins behållare finns från plugin-API 1.64; en äldre server ger `not_found` där, så en anropare som stöder äldre servrar bör först kontrollera att `ctx.abi_version()` är minst `0x10040` (1.64). Ett `not_found` kan också betyda att tiden som är tillåten under den här ticken för andra plugins behållare tog slut, så försök igen i en senare tick.
 
 ## Menyer {#menus}
 
@@ -511,7 +520,7 @@ impl Notes {
 
 | Gräns | |
 | --- | --- |
-| Tid | 60 sekunder för varje anrop, skilt från pluginens tickbudget. Det stoppar bara ett anrop som hänger sig. En tick har 50 ms för allt, så sikta på några få. Det gäller alla anrop som har instansens minne, även händelser och uppgifter, men inte dess tjänster och dess hanterare av andra pluginers händelser, som har [tickbudgeten](capabilities-and-budgets.md#budgets) för varje anrop. `hold_tick` ändrar inget av det, och liveanrop räknas inte in för plugins som har det. |
+| Tid | 5 sekunder för varje anrop, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` om det är mindre, skilt från pluginens tickbudget. `start` har dubbelt så länge. Om `tick-budget-ms` i `plugins/capabilities.toml` är högre gäller den i stället. Det stoppar bara ett anrop som hänger sig. En tick har 50 ms för allt, så sikta på några få. Det gäller alla anrop som har instansens minne, även händelser och uppgifter, men inte dess tjänster och dess hanterare av andra pluginers händelser, som har [tickbudgeten](capabilities-and-budgets.md#budgets) för varje anrop. `hold_tick` ändrar inget av det, och liveanrop räknas inte in för plugins som har det. |
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, upp till 1024. Det rymmer allt som instansen håller, så länge den kör. |
 | Logg | 128 rader eller 64 KiB i ett anrop. |
 | `live_blocks_read` | 4 096 block. |

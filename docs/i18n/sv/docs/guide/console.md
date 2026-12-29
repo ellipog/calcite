@@ -49,7 +49,7 @@ Där Calcite skiljer sig:
 - **`test`** kör funktionstester och blockbaserade tester, vanillas två sorter. Ett test av någon annan sort misslyckas som ett som Calcite inte kör ännu.
 - **`version`** avslutas med en rad om Calcite: vilken utgåva det är eller att det är en utvecklarversion, dess commit och plattformen.
 
-Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `dimension`, `language`, `tps`, `mspt` och `health` kräver behörighetsnivå 2, `profile` nivå 3, och `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` och `plugin` nivå 4:
+Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `dimension`, `language`, `tps`, `mspt` och `health` kräver behörighetsnivå 2, `profile` nivå 3, och `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` och `plugin` nivå 4:
 
 | Kommando | Vad det gör |
 | --- | --- |
@@ -65,6 +65,7 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `update channel [release\|nightly]` | Säger om servern följer nightlyer eller stabila versioner, eller byter |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går över till en nyare Minecraft-version, eller listar de nyare ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Listar det som kraschade servern och hålls borta från världen, eller släpper tillbaka en sak ([Karantän](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Listar AI-agenterna som kan använda servern, ger en av dem en nyckel eller tar tillbaka den ([AI-agenter](configuration.md#ai-agents)) |
 | `plugin ...` | Hittar, installerar, uppdaterar, tar bort och läser in pluginer på nytt ([Installera pluginer](installing-plugins.md)) |
 | `flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
 | `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |

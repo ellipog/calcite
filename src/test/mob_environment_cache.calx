@@ -1,0 +1,231 @@
+module test.mob_environment_cache
+
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.body.{Body, BodyFacts, EntitySound}
+import world.chunk.{BlockStates, Chunk}
+import world.collision.{EnvBox, EnvRead}
+import world.inside.{Movement, inside_check_cached}
+import world.entity_data.{armor_stand_data}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{Living, LivingFacts, Stepped}
+import world.movement.{MovementStates}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60.
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries (5 and 2).
+fn facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level, its spawn's chunks full and given the facts, with a player at its middle, so
+// its chunks tick.
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            let loaded = if x == 2 and z == 0 {
+                let chunk = Chunk.new(f.table, -64, 24, 0)
+                Loaded.Saved(SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: true })
+            } else {
+                Loaded.Generate
+            }
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], loaded, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32, what: str) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), what)
+}
+
+pub fn main() {
+    let f = facts()
+    let t = BodyFacts.new(f)
+    var level = flat_level(f)
+    var sounds = List<EntitySound>()
+    set(mut level, 7, -60, 7, named(f, "water"), "water")
+    var b = Body.made(1, 123, 7.5, -59.05, 7.5, 0.6f32, 1.8f32, 1.6f32, 0.08)
+    let above = b.update_fluids(f, t, level, false, false, mut sounds)
+    b.y = -59.25
+    let dipped = b.update_fluids(f, t, level, false, false, mut sounds)
+    var fresh = Body.made(2, 123, 7.5, -59.25, 7.5, 0.6f32, 1.8f32, 1.6f32, 0.08)
+    let control = fresh.update_fluids(f, t, level, false, false, mut sounds)
+    check(not above and control and dipped, "missed a dip within one block")
+    var other = flat_level(f)
+    // A cached saved chunk survives edits elsewhere, then gives way to its live copy.
+    let east = ChunkPos { x: 2, z: 0 }.pack()
+    let saved = other.env_save(39, 7, 39, 7)
+    set(mut other, 9, -60, 7, named(f, "stone"), "unrelated edit")
+    other.cache_chunk_for_reads(east)
+    check(other.env_hit(39, -60, 7, 39, -60, 7, saved, EnvRead.Blocks) != 0u64, "lost unchanged saved chunk")
+    set(mut other, 39, -60, 7, named(f, "stone"), "edit saved chunk")
+    check(other.env_hit(39, -60, 7, 39, -60, 7, saved, EnvRead.Blocks) == 0u64, "stale after first edit of saved chunk")
+    var traveller = Body.made(3, 123, 7.5, -59.25, 7.5, 0.6f32, 1.8f32, 1.6f32, 0.08)
+    let dry = traveller.update_fluids(f, t, other, false, false, mut sounds)
+    let wet = traveller.update_fluids(f, t, level, false, false, mut sounds)
+    check(not dry and wet, "dry result carried into another level")
+
+    // a cached walk through air must still describe debug contacts, and see a new fluid
+    let at = (7.5, -60.0, 7.5)
+    let moves: List<Movement> = [Movement { from: at, to: at }]
+    var plain = EnvBox()
+    let (first, _) = inside_check_cached(f, t.inside, other, moves, 0.6f32, 1.8f32, none, 0.0, false, mut plain)
+    check(first.is_empty() and plain.stamp.edits != 0u64, "didn't cache the walk through air")
+    let (again, _) = inside_check_cached(f, t.inside, other, moves, 0.6f32, 1.8f32, none, 0.0, false, mut plain)
+    check(again.is_empty(), "contact in air")
+    let (_, told) = inside_check_cached(f, t.inside, other, moves, 0.6f32, 1.8f32, none, 0.0, true, mut plain)
+    check(not told.met.is_empty(), "skipped debug contacts")
+    other.begin_region(ChunkPos { x: 0, z: 0 })
+    check(other.env_save(7, 7, 7, 7).edits == 0u64, "saved a region read")
+    check(other.env_hit(7, -60, 7, 7, -59, 7, plain.stamp, EnvRead.Blocks) == 0u64, "reused a full read in a region")
+    other.end_region()
+    other.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    check(other.env_hit(7, -60, 7, 7, -59, 7, plain.stamp, EnvRead.Blocks) == 0u64, "stale after reload")
+    _ = inside_check_cached(f, t.inside, other, moves, 0.6f32, 1.8f32, none, 0.0, false, mut plain)
+    check(other.env_hit(7, -60, 7, 7, -59, 7, plain.stamp, EnvRead.Blocks) != 0u64, "no fresh stamp after reload")
+    set(mut other, 7, -60, 7, named(f, "water"), "flood the walk")
+    let (flooded, _) = inside_check_cached(f, t.inside, other, moves, 0.6f32, 1.8f32, none, 0.0, false, mut plain)
+    check(not flooded.is_empty() and flooded[0].fluid, "missed a new fluid contact")
+    set(mut other, 7, -60, 7, 0u32, "drain the walk")
+
+    // a reversed box can reach below its origin into the next block
+    set(mut other, 10, -61, 7, named(f, "cobweb"), "web under a reversed box")
+    let up = (10.5, -59.25, 7.5)
+    let down = (10.5, -59.75, 7.5)
+    var reversed = EnvBox()
+    let (air, _) = inside_check_cached(f, t.inside, other, [Movement { from: up, to: up }], 0.6f32, -0.5f32, none, 0.0, false, mut reversed)
+    check(air.is_empty() and reversed.stamp.edits != 0u64, "no air above web")
+    let (web, _) = inside_check_cached(f, t.inside, other, [Movement { from: down, to: down }], 0.6f32, -0.5f32, none, 0.0, false, mut reversed)
+    check(not web.is_empty() and web[0].y == -61, "missed web below reversed box")
+
+    let stamp = other.env_save(6, 6, 8, 8)
+    check(other.env_hit(7, -60, 7, 7, -58, 7, stamp, EnvRead.FluidSections) != 0u64, "unchanged area missed")
+    check(level.env_hit(7, -60, 7, 7, -58, 7, stamp, EnvRead.FluidSections) == 0u64, "shared across levels")
+    let m = MovementStates.new(f)
+    var lf = LivingFacts.new(f)
+    lf.suffocation.add(f.block(named(f, "stone")))
+    var kind: u32? = none
+    let kinds = builtin_entries(7)
+    for i in 0..kinds.len() {
+        if kinds[i] == "armor_stand" { kind = some(u32.wrap(i)) }
+    }
+    var l = Living.made(lf, kind ?? panic("missing armor stand"), 12, 160, 7.5, -60.0, 7.5, 0.5f32, 1.975f32, 1.7775f32, armor_stand_data())
+    check(not l.in_wall_cached(f, m, lf, other), "air at eye height")
+    check(not l.in_wall_cached(f, m, lf, other), "same empty eye box")
+    set(mut other, 7, -59, 7, named(f, "stone"), "wall")
+    check(other.env_hit(7, -60, 7, 7, -58, 7, stamp, EnvRead.FluidSections) == 0u64, "stale after edit")
+    check(l.in_wall_cached(f, m, lf, other) and l.in_wall(f, m, lf, other), "wall at eye height")
+    set(mut other, 7, -59, 7, 0u32, "clear wall")
+    check(not l.in_wall_cached(f, m, lf, other), "removed wall")
+    l.body.on_ground = true
+    l.body.vy = -0.0784
+    l.body.support = some((7, -61, 7))
+    l.ai_rest(lf, f, m, t, other, false, true, mut sounds)
+    // a plugin can change this mob's collision without changing the level
+    var phased = l.copy()
+    phased.body.through = phased.body.support
+    phased.ai_rest(lf, f, m, t, other, false, true, mut sounds)
+    check(not phased.body.on_ground and phased.body.y < -60.0, "walked on ignored support")
+
+    // travel still asks for the previous support's chunk after a teleport
+    var moved = l.copy()
+    moved.snap_to(23.5, -60.0, 7.5, 0.0f32, 0.0f32)
+    other.clear_reads()
+    _ = other.peek_chunk(ChunkPos { x: 1, z: 0 })
+    other.clear_pending_chunk_tickets()
+    moved.ai_rest(lf, f, m, t, other, false, true, mut sounds)
+    check(other.asked_chunks_snapshot().find("pending=[0:0@33]") != none, "forgot old support ticket")
+
+    set(mut other, -1, -61, 7, named(f, "stone"), "support at edge")
+    set(mut other, 0, -61, 7, named(f, "magma_block"), "hot edge")
+    moved.snap_to(-1.0e-17, -60.0, 7.5, 0.0f32, 0.0f32)
+    moved.body.support = some((-1, -61, 7))
+    _ = other.collision_state(-1, -61, 7)
+    _ = other.collision_state(0, -61, 7)
+    moved.ai_rest(lf, f, m, t, other, false, true, mut sounds)
+    check(moved.step_on_block_fast(lf, f, t, other) == Stepped.Magma, "lost a support tie at the edge")
+
+    set(mut other, 7, -61, 7, named(f, "magma_block"), "hot ground")
+    check(l.step_on_block_fast(lf, f, t, other) == Stepped.Magma, "changed step effect")
+    l.body.on_ground = false
+    l.body.stands_on_lava = true
+    l.body.lava = 0.5
+    l.body.fall = 3.0
+    l.check_fall_dy(lf, f, m, t, other, -0.25, mut sounds)
+    check(l.body.fall == 0.0, "fall retained in lava")
+    println("ok")
+}

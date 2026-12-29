@@ -31,13 +31,17 @@ module test.cal_1843
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
+import server.level.{Level}
+import server.network.{check_spawning_chunks}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
+import std.pool.{workers}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped}
 import world.entity_facts.{AMBIENT, AXOLOTLS, CREATURE, MONSTER, UNDERGROUND_WATER_CREATURE, WATER_AMBIENT, WATER_CREATURE}
 import world.natural.{MobSettings, Mobs, SpawnCost, SpawnLevel, SpawnState, Spawner, StartAt, category_mask, filter_categories_by_mask, max_per_chunk}
+import world.pos.{ChunkPos}
 import world.spawners.{SpawnerPlayer}
 import worldgen.providers.{IntProvider}
 
@@ -122,6 +126,8 @@ fn test_spawn_state_local_cap_masks() {
     assert(state.local_cap_gen() == 0u32, "9 creatures must not trigger local cap transition")
     assert(state.can_spawn_any_local(CREATURE), "CREATURE still eligible at 9/10")
 
+    let both = state.preview_local_mask(5, 0)
+    let east = state.preview_local_mask(11, 0)
     // 10th creature near player 0 caps player 0 for CREATURE while player 1 stays uncapped.
     state.after_spawn(mut level, mobs, CREATURE, 1, -24.0, 64.0, 8.0)
     assert(state.local_cap_gen() == 1u32, "10th creature must bump local_cap_gen")
@@ -130,9 +136,13 @@ fn test_spawn_state_local_cap_masks() {
     let m0 = state.local_eligible_mask_for_span(s0, e0)
     assert((m0 & creature_bit) == 0u32, "player 0 chunk must lose CREATURE bit")
     assert((m0 & ambient_bit) != 0u32 and (m0 & monster_bit) != 0u32, "player 0 chunk must keep other categories")
-    let (s_ov, e_ov) = state.local_span_for_chunk(mut level, 5, 0)
+    let (sx, ex) = state.local_span_for_chunk(mut level, -1, 0, some(east))
+    assert((state.local_eligible_mask_for_span(sx, ex) & creature_bit) == 0u32, "wrong chunk reused a preview")
+    let (s_ov, e_ov) = state.local_span_for_chunk(mut level, 5, 0, some(both))
     let m_ov = state.local_eligible_mask_for_span(s_ov, e_ov)
     assert((m_ov & creature_bit) != 0u32, "overlapping chunk near uncapped player 1 must keep CREATURE bit")
+    let (sa, ea) = state.local_span_for_chunk(mut level, 11, 0, some(east))
+    assert((state.local_eligible_mask_for_span(sa, ea) & creature_bit) != 0u32, "lost an uncapped category in the east")
     let (s1, e1) = state.local_span_for_chunk(mut level, 12, 0)
     let m1 = state.local_eligible_mask_for_span(s1, e1)
     assert((m1 & creature_bit) != 0u32, "player 1 chunk must keep CREATURE bit")
@@ -147,6 +157,8 @@ fn test_spawn_state_local_cap_masks() {
         state.after_spawn(mut level, mobs, CREATURE, 1, 200.0, 64.0, 8.0)
     }
     assert(state.local_cap_gen() == 2u32, "second player hitting cap must bump local_cap_gen to 2")
+    let (se, ee) = state.local_span_for_chunk(mut level, 11, 0, some(east))
+    assert((state.local_eligible_mask_for_span(se, ee) & creature_bit) == 0u32, "reused the old category mask")
     assert(not state.can_spawn_any_local(CREATURE), "CREATURE must be exhausted once all active players hit cap")
     assert((state.local_eligible_mask() & creature_bit) == 0u32, "local_eligible_mask must clear CREATURE bit")
     assert((state.local_eligible_mask_for_span(s_ov, e_ov) & creature_bit) == 0u32, "overlapping chunk must lose CREATURE once both players cap")
@@ -752,13 +764,165 @@ fn test_differential_cap_masks_vs_direct_local_counts() {
     println("ok 7 independent differential cap-mask oracle vs direct per-player counts (420 steps, 7 categories)")
 }
 
+// A stamped hint can point to a player exactly 128 blocks away. Their open cap
+// cannot vouch for a nearer player after the latter's cap fills.
+fn test_spawn_stamp_hint() {
+    var level = MockLevel { far: 100 }
+    let mobs = empty_mobs()
+    var players = List<SpawnerPlayer>()
+    players.push(mock_player(8.0, 8.0, false))
+    for _ in 0..8 { players.push(mock_player(136.0, 8.0, false)) }
+    var state = SpawnState.new(425, players)
+    state.sync_grid_cell_masks()
+    let ahead = state.preview_local_mask(0, 0)
+    for _ in 0..10 { state.after_spawn(mut level, mobs, CREATURE, 1, -24.0, 64.0, 8.0) }
+    assert(state.can_spawn_any_local(CREATURE), "east should still allow creatures")
+    let (a, b) = state.local_span_for_chunk(mut level, 0, 0, some(ahead))
+    assert((state.local_eligible_mask_for_span(a, b) & (1u32 << u32.wrap(CREATURE))) == 0u32, "stale stamp let a distant player reopen the cap")
+}
+
+// Compare a spread of farms to a single pass, including chunks at a partial border and
+// outside the simulation distance. A spawn at the first farm changes the caps mid-pass.
+fn test_spawning_checks() {
+    var level = Level.new(8, 4)
+    var players = List<SpawnerPlayer>()
+    var near = List<(f64, f64)>()
+    for i in 0..10 {
+        let pos = ChunkPos { x: i * 32, z: 0 }
+        let x = f64(pos.x * 16 + 8)
+        players.push(mock_player(x, 8.0, false))
+        near.push((x, 8.0))
+        level.add_player(pos, i + 1)
+    }
+    level.pump()
+    let chunks = level.spawning_chunks(near)
+    assert(chunks.len() == 1930usize, "missing spawn chunks")
+    let basis = level.dm.settled_spawn_candidates()
+    assert(level.spawning_list_current(basis))
+    let border = (-15.5, 4639.0, -112.0, 112.0)
+    var mock = MockLevel { far: 5000 }
+    let mobs = empty_mobs()
+    for keep in [false, true] {
+        var state = SpawnState.new(2890, players.copy())
+        for _ in 0..9 { state.count_batched(mut mock, mobs, CREATURE, 1, 8.0, 64.0, 8.0) }
+        state.finish_count()
+        var direct = state.copy()
+        var eligible = List<bool>()
+        var extra = List<ChunkPos>()
+        let (count, checks) = check_spawning_chunks(level, chunks, mut state, border, keep, true, mut eligible, mut extra)
+        assert(count > 0 and count < chunks.len(), "missing border or entity filtering")
+        let cores = unsafe { workers() }
+        assert(checks.len() == (if cores > 1usize { chunks.len() } else { 0usize }), "wrong spawn check path")
+        var expected = List<ChunkPos>()
+        var total = 0usize
+        for i in 0usize..chunks.len() {
+            let pos = chunks[i]
+            let tick = level.entities_tick(pos.x, pos.z)
+            if tick and (not keep or not level.in_entity_ticking_range(pos)) { expected.push(pos) }
+            let inside = tick and pos.x >= 0 and pos.x < 289 and pos.z >= -7 and pos.z < 7
+            assert(eligible[i] == inside, "different eligibility at {i}")
+            if i == chunks.len() / 4usize {
+                state.after_spawn(mut mock, mobs, CREATURE, 1, 8.0, 64.0, 8.0)
+                direct.after_spawn(mut mock, mobs, CREATURE, 1, 8.0, 64.0, 8.0)
+            }
+            if not inside { continue }
+            total += 1
+            let ahead = if not checks.is_empty() { checks[i].local } else { none }
+            let listed = level.spawning_list_current(basis)
+            let (a, b) = state.local_span_for_chunk(mut level, pos.x, pos.z, ahead, listed)
+            let (c, e) = direct.local_span_for_chunk(mut level, pos.x, pos.z)
+            assert(state.local_eligible_mask_for_span(a, b) == direct.local_eligible_mask_for_span(c, e), "different caps at {i}")
+            state.finish_local_span(a)
+        }
+        assert(count == total and extra == expected, "changed count or extra light order")
+    }
+    let first = ChunkPos { x: 0, z: 0 }
+    level.dm.remove_player(first.pack(), 1)
+    assert(not level.spawning_list_current(basis))
+    var changed = SpawnState.new(2890, players)
+    let listed = level.spawning_list_current(basis)
+    assert(changed.local_span_for_chunk(mut level, 0, 0, none, listed) == (0usize, 0usize))
+    level.dm.add_player(first.pack(), 1)
+    _ = level.dm.spawn_candidates_shared()
+    assert(not level.spawning_list_current(basis))
+    assert(level.spawning_list_current(level.dm.settled_spawn_candidates()))
+    let (a, b) = changed.local_span_for_chunk(mut level, 0, 0)
+    let old = changed.local_eligible_mask_for_span(a, b)
+    for _ in 0..4 {
+        let (c, e) = changed.local_span_for_chunk(mut level, 1, 0)
+        assert(c == b and e == b + 1usize)
+        changed.finish_local_span(c)
+        assert(changed.local_eligible_mask_for_span(a, b) == old)
+    }
+}
+
+// A full turn over more chunks than the worker threshold. The players at the other
+// farms must still be counted when the first farm fills a cap. Move everyone in Y
+// only, crossing the 24 and 128 block cuts while the horizontal layout stays fixed.
+fn place_farmers(rig: mut Rig, y: i32, joining: bool) {
+    for i in 0..15 {
+        let name = if i == 0 { String("tester") } else { "farm{i}" }
+        let at = if joining and i != 0 { rig.join(name.copy()) } else { usize.wrap(i) }
+        let x = (i % 5) * 512 + 8
+        let z = (i / 5) * 512 + 8
+        rig.console("tp {name} {x}.5 {y} {z}.5")
+        rig.accept_pending(at)
+    }
+}
+
+fn farm_rig(v: Vanilla, rsa: RsaKey, unhoisted: bool) -> Rig {
+    var rig = prepare_rig(v, rsa, "cal_1843_many_{unhoisted}", unhoisted)
+    place_farmers(mut rig, -60, true)
+    rig.tick_n(8)
+    let zombie = rig.server.entity_type_for_test("minecraft:zombie")
+    let settings = make_settings(some([Spawner { type_id: zombie, count: IntProvider.Constant(2), weight: 10 }]), none, List<SpawnCost>())
+    rig.server.set_mobs_for_test(0, settings)
+    for _ in 0..69 {
+        rig.console_fast("summon minecraft:zombie 8 -60 8 \{\}")
+    }
+    rig.settle()
+    assert(rig.server.mob_rows_for_test(0).len() == 69usize, "did not place the first farm's zombies")
+    enable_spawning(mut rig)
+    return rig
+}
+
+fn test_farm_pass(v: Vanilla, rsa: RsaKey) {
+    var h = farm_rig(v, rsa, false)
+    var r = farm_rig(v, rsa, true)
+    for y in [69, 68, -36, -35, -60] {
+        place_farmers(mut h, y, false)
+        place_farmers(mut r, y, false)
+        let seed = 184360i64 + i64(y) * 97i64
+        h.server.set_game_time_for_test(0, 1)
+        r.server.set_game_time_for_test(0, 1)
+        h.server.set_level_random_for_test(0, seed)
+        r.server.set_level_random_for_test(0, seed)
+        let before = h.server.inhabited_total_for_test(0, 136)
+        h.server.tick_chunks_for_test(0)
+        r.server.tick_chunks_for_test(0)
+        let (attempted, total) = h.server.last_spawn_chunks_attempted_for_test()
+        assert(total >= 1024usize and attempted > 0usize, "did not reach the large spawn pass at y={y}: {attempted}/{total}")
+        assert(h.server.inhabited_total_for_test(0, 136) - before == i64.wrap(total), "missed a chunk at y={y}")
+        assert_pass_parity(mut h, mut r, 136, "farms across the 24 and 128 block cuts")
+        if y == 69 {
+            assert(h.server.mob_rows_for_test(0).len() == 69usize, "a zombie spawned beyond 128 blocks")
+        }
+    }
+    assert(h.server.mob_rows_for_test(0).len() > 69usize, "no new zombies spawned across the farms")
+    stopped(mut h)
+    stopped(mut r)
+}
+
 pub fn main() {
+    test_spawning_checks()
+    test_spawn_stamp_hint()
     test_spawn_state_local_cap_masks()
     test_differential_cap_masks_vs_direct_local_counts()
     test_non_entity_ticking_chunks_preserve_inhabit_and_thunder(RsaKey.generate(1024))
     let v = load_spawning_vanilla(4, 4)
     let rsa = RsaKey.generate(1024)
     test_world_border_filtering_preserves_inhabit_and_thunder(v, rsa)
+    test_farm_pass(v, rsa)
     test_local_cap_exhaustion_mid_pass_and_pre_loop(v, rsa)
     for split in [true, false] { test_asymmetric_local_caps(v, rsa, split) }
     test_cross_category_swamp_slime_when_monster_locally_capped(v, rsa)

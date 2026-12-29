@@ -5,6 +5,8 @@ module world.entity_errors
 
 import nbt.tag.{Tag}
 import registry.components.{ItemCodecs}
+import registry.pending_enchantments.{MissingSlots}
+import world.inventory.{ENDER_SLOTS, SLOTS}
 import world.body.{ARROW_TYPES, CHESTED_TYPES, FieldErrors, MINECART_TYPES, PROJECTILE_TYPES, THROWN_ITEM_TYPES, among, own_steps}
 import worldgen.block_entities.{listener_error}
 
@@ -30,9 +32,8 @@ pub fn player_field_errors(codecs: ItemCodecs, tag: JavaHashMap<String, Tag>) ->
             }
         }
     }
-    for key in ["Inventory", "EnderItems"] {
-        list_errors(codecs, tag, key, true, mut out)
-    }
+    list_errors(codecs, tag, "Inventory", true, mut out, SLOTS)
+    list_errors(codecs, tag, "EnderItems", true, mut out, ENDER_SLOTS)
     return out
 }
 
@@ -59,9 +60,12 @@ fn field_errors(codecs: ItemCodecs, tag: JavaHashMap<String, Tag>) -> FieldError
     }
     for key in ["attributes", "Brain", "equipment", "locator_bar_icon", "drop_chances", "leash"] {
         if tag.contains(key) {
-            if let e = codecs.entity_field_error(key, tag[key].copy()) {
-                out.by_key.push((String(key), e))
+            let error = if key == "equipment" {
+                codecs.saved_field_error(key, tag[key].copy(), mut out.missing_levels)
+            } else {
+                codecs.entity_field_error(key, tag[key].copy())
             }
+            if let e = error { out.by_key.push((String(key), e)) }
         }
     }
     return out
@@ -106,7 +110,7 @@ fn family_field_errors(codecs: ItemCodecs, type_id: String, tag: JavaHashMap<Str
     }
     for key in stacks {
         if tag.contains(key) {
-            if let e = codecs.stack_reporting(tag[key].copy()).1 {
+            if let e = codecs.saved_stack_reporting(tag[key].copy(), false, mut out.missing_levels).1 {
                 out.by_key.push((String(key), e))
             }
         }
@@ -125,7 +129,7 @@ fn own_field_errors(codecs: ItemCodecs, type_id: String, tag: JavaHashMap<String
     steps.extend(own_steps(type_id.copy(), false))
     for (kind, key) in steps {
         if kind == 4 and tag.contains(key) {
-            if let e = own_field_error(codecs, type_id.copy(), key, tag[key]) {
+            if let e = own_field_error(codecs, type_id.copy(), key, tag[key], mut out.missing_levels) {
                 out.by_key.push((String(key), e))
             }
         } else if kind == 5 {
@@ -148,9 +152,10 @@ fn own_field_errors(codecs: ItemCodecs, type_id: String, tag: JavaHashMap<String
 // error; a spawner's spawns, the block entity's codecs; a vibration listener,
 // `VibrationSystem.Data.CODEC`; and the rest with the codecs `ItemCodecs.own_field_error` finds.
 // A boat's leash is read as a mob's is, by `field_errors`.
-fn own_field_error(codecs: ItemCodecs, type_id: String, key: str, t: Tag) -> String? {
+fn own_field_error(codecs: ItemCodecs, type_id: String, key: str, t: Tag, missing: mut List<String>) -> String? {
+    if key == "Offers" { return codecs.saved_field_error(key, t, mut missing) }
     if key == "Item" or key == "item" or key == "FireworksItem" {
-        return codecs.stack_reporting(t.copy()).1
+        return codecs.saved_stack_reporting(t.copy(), false, mut missing).1
     }
     if key == "BlockState" or key == "block_state" or key == "carriedBlockState" {
         return codecs.state_reporting(t.copy()).1
@@ -185,15 +190,24 @@ fn own_field_error(codecs: ItemCodecs, type_id: String, key: str, t: Tag) -> Str
 // Each element of the list `key` of `tag` that doesn't read whole, as `TagValueInput`'s typed list
 // reports it, with `ItemStackWithSlot.CODEC`'s message where `slotted`, else `ItemStack.CODEC`'s,
 // added to `out` by its index (CAL-830, CAL-963).
-fn list_errors(codecs: ItemCodecs, tag: JavaHashMap<String, Tag>, key: str, slotted: bool, out: mut FieldErrors) {
+fn list_errors(codecs: ItemCodecs, tag: JavaHashMap<String, Tag>, key: str, slotted: bool, out: mut FieldErrors, size: usize = 0) {
     if not tag.contains(key) {
         return
     }
     let Tag.List(items) = tag[key] else return
+    var by_slot = MissingSlots {}
     for i in 0..items.len() {
-        let e = if slotted { codecs.slotted_reporting(items[i].copy()).1 } else { codecs.stack_reporting(items[i].copy()).1 }
-        if let message = e {
-            out.by_index.push((String(key), i, message))
+        var names = List<String>()
+        let (stack, error) = codecs.saved_stack_reporting(items[i].copy(), slotted, mut names)
+        if let message = error { out.by_index.push((String(key), i, message)) }
+        if size == 0 {
+            if not names.is_empty() { out.missing_levels.extend(names) }
+        } else if let Tag.Compound(m) = stack {
+            if let Tag.Byte(b) = m.find("Slot") {
+                let slot = usize(u8.wrap(b))
+                if slot < size { by_slot.remember(slot, names) }
+            }
         }
     }
+    by_slot.collect(size, mut out.missing_levels)
 }

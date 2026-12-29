@@ -2,9 +2,19 @@
 /// `play_hostile.calx` so the unit suite and stack-depth check run them in parallel.
 module test.play_hostile_world
 
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse as snbt}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{ServerboundClientTickEnd}
+import protocol.state.{State}
 import protocol.wire.{Writer}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, Vanilla, answer, answer_fast, check_before, entity_tagged, load_vanilla_data, named, one_player, put_text, stopped, use_item, use_on, vehicle_move}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, answer_fast, check_before, entity_tagged, load_vanilla_data, named, one_player, packet, put_text, stopped, use_item, use_on, vehicle_move}
 import world.pos.{BlockPos}
 
 pub fn main() {
@@ -25,6 +35,7 @@ pub fn main() {
     book_sign_between_ticks(v, rsa)
     stick_rod_components(v, rsa)
     piston_block_event_order(v, rsa)
+    silent_effects(v, rsa)
     println("ok")
 }
 
@@ -566,4 +577,56 @@ fn piston_block_event_order(v: Vanilla, rsa: RsaKey) {
     assert(e1 < add and add < e2, "expected piston 1 block_event ({e1}) < torch add_entity ({add}) < piston 2 block_event ({e2}): {heard.join(" ")}")
     stopped(mut rig)
     println("ok piston block event order")
+}
+
+// A silent player eating chorus fruit teleports and shows level event 2017 without its teleport
+// sound, `TeleportRandomlyConsumeEffect.apply`; a falling silent brushable block breaks with 2014
+// rather than 2001, `LevelEvent.playParticlesAndSoundDestroyBlock`.
+fn silent_effects(v: Vanilla, rsa: RsaKey) {
+    let folder = String("silent-effects")
+    let (made, _watcher) = one_player(v, rsa, folder.copy(), String("Watcher"), true)
+    var rig = made
+    var lines = List<Entry>()
+    let world = WorldFolder.open(String(WORLDS), folder.copy(), mut lines)!
+    let files = PlayerFiles.open(world)
+    for (name, silence) in [("Loud", 0), ("Quiet", 1)] {
+        let data = snbt("\{DataVersion:{DATA_VERSION},Silent:{silence}b,Dimension:\"minecraft:overworld\",Pos:[0.5d,-60.0d,0.5d]\}")!
+        assert(files.save_checked(GameProfile.offline(String(name)).id, String(name), data, mut lines), "player save")
+    }
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files))
+    let loud = rig.join(String("Loud"))
+    let quiet = rig.join(String("Quiet"))
+    let sounds = v.registries.value.find_builtin(String("sound_event"))!
+    let chorus_id = v.registries.value.builtin[sounds].id_named(String("item.chorus_fruit.teleport"))!
+    for (client, name, silent) in [(loud, "Loud", false), (quiet, "Quiet", true)] {
+        rig.console_fast("gamemode survival {name}")
+        rig.console_fast("tp {name} 0.5 -60 0.5 0 0")
+        rig.accept_pending(client)
+        rig.tick()
+        rig.console_fast("item replace entity {name} weapon.mainhand with minecraft:chorus_fruit 4")
+        rig.tick()
+        rig.clients[client].sound_ids = List<i32>()
+        rig.clients[client].level_event_ids = List<i32>()
+        rig.clients[client].listening = true
+        rig.send(client, use_item(1, 0.0f32, 0.0f32))
+        rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick_n(40)
+        rig.clients[client].listening = false
+        assert(rig.clients[client].level_event_ids.contains(2017), "player chorus fruit didn't teleport, silent={silent}")
+        assert(rig.clients[client].sound_ids.contains(chorus_id) == not silent, "player chorus fruit teleport sound wrong, silent={silent}")
+        rig.console_fast(String("setblock 4 -60 4 minecraft:stone"))
+        if silent {
+            rig.console_fast(String("summon minecraft:falling_block 4.5 -58.5 4.5 \{BlockState:\"minecraft:suspicious_sand\",Time:1,CancelDrop:1b,Silent:1b\}"))
+        } else {
+            rig.console_fast(String("summon minecraft:falling_block 4.5 -58.5 4.5 \{BlockState:\"minecraft:suspicious_sand\",Time:1,CancelDrop:1b\}"))
+        }
+        rig.clients[client].level_event_ids = List<i32>()
+        rig.clients[client].listening = true
+        rig.tick_n(12)
+        rig.clients[client].listening = false
+        let want = if silent { 2014 } else { 2001 }
+        assert(rig.clients[client].level_event_ids.contains(want), "falling brushable block didn't show level event {want}, silent={silent}")
+    }
+    stopped(mut rig)
+    println("ok silent effects")
 }

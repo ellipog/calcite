@@ -418,6 +418,7 @@ fn check_nearest_parity(players: List<SpawnerPlayer>, idx: SpawnPlayerIndex, x: 
         none => none,
     }
     let got = idx.nearest_spawn(x, y, z, mut hint)
+    check(idx.height_gap_sq(y) <= (want ?? 576.0), "{label}: height bound exceeded the nearest distance")
     check(got == want, "{label}: nearest_spawn mismatch at ({x}, {y}, {z}): got={got} want={want}")
 }
 
@@ -574,7 +575,96 @@ fn test_player_index_parity_and_edge_cases() {
     println("ok player_index_parity_and_edge_cases")
 }
 
+fn test_isolated_pack_hints() {
+    for count in [8, 9, 20, 64, 65] {
+        var players = List<SpawnerPlayer>()
+        players.push(p_at(0.0, 144.0, 0.0, true, true))
+        for i in 0..count {
+            players.push(p_at(0.0, 144.0, f64(i - 10) * 768.0, false, i != 0))
+        }
+        let idx = SpawnPlayerIndex.build(players)
+        for i in 0..count {
+            let z = f64(i - 10) * 768.0
+            let lane = idx.hint_for_player(usize.wrap(i + 1))
+            var hint = lane
+            for x in [24.0, 24.125, 255.875, 256.0] {
+                check_nearest_parity(players, idx, x, 144.0, z, mut hint, "isolated hint")
+                check(hint == lane, "lost the closest player")
+            }
+            check_nearest_parity(players, idx, 0.0, 144.0, z + 736.0, mut hint, "previous lane")
+        }
+    }
+
+    // These two are 32 chunks apart. At x=267.75 the dead player
+    // is closer, even though the old hint is within 256 blocks.
+    var players = List<SpawnerPlayer>()
+    players.push(p_at(15.75, 0.0, 0.0, false, true))
+    players.push(p_at(512.0, 0.0, 0.0, false, false))
+    for i in 1..8 { players.push(p_at(0.0, 0.0, f64(-i * 768), false, true)) }
+    let idx = SpawnPlayerIndex.build(players)
+    var hint = idx.hint_for_player(0)
+    check_nearest_parity(players, idx, 267.75, 0.0, 0.0, mut hint, "adjacent ranges")
+    check(hint == idx.hint_for_player(1), "kept the more distant player")
+}
+
+// The carried hint is a place in the tree's player list. The four equal-sized
+// groups sort into leaves 0..4, 4..8, 8..12 and 12..16 on the X axis.
+fn test_nearest_pack_hint() {
+    var players: List<SpawnerPlayer> = [p_at(0.0, 64.0, 0.0, true, true), p_at(3.0e10, 64.0, 8.0, true, true)]
+    for x in [-128.0, -24.0, 24.0, 128.0] {
+        for _ in 0..4 {
+            players.push(p_at(x, 64.0, 0.0, false, x != -24.0))
+        }
+    }
+    let idx = SpawnPlayerIndex.build(players)
+    check(idx.has_bvh() and idx.active_count() == 16, "spectators changed the active tree")
+    var h = 999usize
+    check(idx.nearest_spawn(0.0, 64.0, 0.0, mut h) == none and h == 4, "left tied leaf rejects at 24 first")
+    h = 9
+    check(idx.nearest_spawn(0.0, 64.0, 1.0, mut h) == some(577.0) and h == 9, "a tied hint survives the next step")
+    h = 999
+    check(idx.nearest_spawn(0.0, 64.0, 1.0, mut h) == some(577.0) and h == 4, "left tied leaf wins with no hint")
+    check(idx.nearest_spawn(256.0, 64.0, 0.0, mut h) == some(16384.0) and h == 12, "pack step at 128")
+    // The nearer box straddles z=0 but holds no one within 50. Its deferred
+    // sibling wins, both for an accepted position and one rejected at 24.
+    for x in [30.0, 4.0] {
+        var groups = List<SpawnerPlayer>()
+        for (px, pz) in [(-120.0, 0.0), (-2.0, 50.0), (x, 1.0), (120.0, 0.0)] {
+            for _ in 0..4 {
+                groups.push(p_at(px, 64.0, pz, false, true))
+            }
+        }
+        let overlap = SpawnPlayerIndex.build(groups)
+        h = 999
+        let got = overlap.nearest_spawn(0.0, 64.0, 0.0, mut h)
+        check(got == (if x == 30.0 { some(901.0) } else { none }) and h == 8, "lost deferred sibling at {x}")
+    }
+}
+
+fn test_pack_height() {
+    var players = List<SpawnerPlayer>()
+    for i in 0..10 { players.push(p_at(f64(i * 100), 200.0, 0.0, false, true)) }
+    players.push(p_at(0.0, 0.0, 0.0, true, true))
+    let idx = SpawnPlayerIndex.build(players)
+    for dy in [24.0, 64.0, 128.0] {
+        let limit = dy * dy
+        for sign in [-1.0, 1.0] {
+            let edge = 200.0 + sign * dy
+            check(idx.height_gap_sq(edge) == limit, "wrong distance at {edge}")
+            check(idx.height_gap_sq(edge + sign * 0.125) > limit, "missed a vertical separation")
+            check(idx.height_gap_sq(edge - sign * 0.125) < limit, "overstated a vertical separation")
+        }
+    }
+    players.push(p_at(0.0, -20.0, 0.0, false, false))
+    check(SpawnPlayerIndex.build(players).height_gap_sq(10.0) == 0.0, "skipped a non-spectator")
+    players.push(p_at(f64.INFINITY, 1.0, 0.0, false, true))
+    check(SpawnPlayerIndex.build(players).height_gap_sq(500.0) == 0.0, "assumed a tree for invalid coordinates")
+}
+
 pub fn main() {
+    test_pack_height()
+    test_nearest_pack_hint()
+    test_isolated_pack_hints()
     test_unloaded_edge_skips_non_overriding_load()
     test_unloaded_edge_overriding_and_short_circuit()
     test_fortress_precedence_and_chunk_reads_parity()

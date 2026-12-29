@@ -34,7 +34,7 @@ Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slut
 | Type | Beskrivelse |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Blokker](#fake-blocks) som vises i stedet for de virkelige blokkene. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), også visningsentiteter. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), også visningsentiteter og [falske spillere](#fake-players). |
 | `VIRTUAL_KIND_HOLOGRAM` | [Tekstlinjer](#fake-entities-and-holograms) som svever på en posisjon. |
 | `VIRTUAL_KIND_BOSS_BAR` | En [bosslinje](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | Et [sidepanel, et lag eller poeng](#virtual-hud) i spillerlisten eller under navnene. |
@@ -186,7 +186,7 @@ Bare klienten ser den falske blokken. Serveren bruker den virkelige blokken i al
 
 ## Falske entiteter og hologrammer {#fake-entities-and-holograms}
 
-En falsk entitet er én entitet av en type klienten kan motta, med unntak av spillere og enderdrager. Et hologram er en tekstvisning med flere linjer som vender mot den som ser på.
+En falsk entitet er én entitet av en type klienten kan motta, med unntak av enderdrager. Et hologram er en tekstvisning med flere linjer som vender mot den som ser på.
 
 | Felt | Type | Beskrivelse |
 | --- | --- | --- |
@@ -198,12 +198,18 @@ En falsk entitet er én entitet av en type klienten kan motta, med unntak av spi
 | `data` | Heltall | Bare falske entiteter. Data fra spawnpakken, for eksempel tilstands-ID-en til en fallende blokk. Hver klient får ID-en etter sin egen nummerering, som for en virkelig fallende blokk. Standard er 0. |
 | `invisible` | Byte | Bare falske entiteter. 1 for usynlig, ellers 0. |
 | `pose` | Streng | Bare falske entiteter. Navnet på kroppsstillingen med små bokstaver, for eksempel `"crouching"` eller `"sleeping"`. |
+| `name` | Streng | Bare [falske spillere](#fake-players). Navnet, fra 1 til 16 tegn. En falsk spiller må ha et navn. |
+| `skin` | Sammensatt verdi | Bare [falske spillere](#fake-players). Skinnet i samme form som `player_skin` gir. En tom verdi gir standardskinnet, som også brukes hvis feltet utelates. |
+| `equipment` | Sammensatt verdi | Bare falske entiteter av en levende type. Det entiteten holder og har på seg, i samme form som `item_make` gir, per plass: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` og `saddle`. En tom verdi tømmer plassen. Krever API 1.65. |
+| `look_range` | Heltall | Bare falske entiteter av en levende type. Hvor mange blokker unna en spiller kan være for at entiteten skal se på spilleren, fra 0 til 64. Hver spiller ser at den ser på akkurat dem, og spillere lenger unna ser den vendt etter `rotation`. Standard er 0, altså aldri. Krever API 1.65. |
 | `lines` | Liste | Bare hologrammer. Opptil 256 linjer med en streng eller tekstkomponent per linje. |
 | `nbt` | Sammensatt verdi | Verdier i samme format som lagringsdataene til entiteten, fra listen nedenfor. |
 
 `nbt` kan angi `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` og `TicksFrozen` for alle typer. En blokk-, item- eller tekstvisning kan også angi visningsfeltene (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) og egne felt. For blokker er det `block_state`, for items `item` og `item_display` og for tekst `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` og `alignment`. En interaksjon kan angi `width`, `height` og `response`. Verdiene leses som ved innlasting av entiteten. Uleselige verdier beholder standardverdien. Hologramteksten hentes fra `lines` og påvirkes ikke av `nbt`.
 
-En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
+En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. `name` og `skin` til en falsk spiller fjernes også, og det gjør `equipment` og `look_range` også. I en oppdatering endrer `equipment` bare plassene som er angitt. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En oppdatering som bare gir `pos`, `rotation` eller begge teller som én blokk, pluss én for hver spiller den vises til, så utelat de andre feltene når du flytter en entitet. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
+
+En oppdatering kan også gi `animation`, som en falsk entitet av en levende type gjør én gang: `swing_main_hand`, `swing_off_hand` eller `hurt`. Hånden svinger slik gjenstanden i den gjør, og `hurt` lager ingen lyd. Bare spillere som har entiteten innen rekkevidde akkurat da, ser det, og ingenting av det lagres. Gi den alene eller sammen med `pos` og `rotation`, som til sammen ikke teller mer enn en flytting. Krever API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +229,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-En spiller får tilsendt en falsk entitet når klienten har chunken og den horisontale avstanden ikke overstiger den korteste av entitetens rekkevidde og spillerens synsavstand, som for en virkelig entitet. Den fjernes når den kommer utenfor rekkevidde og sendes igjen når den kommer tilbake. Flytting og verdiendringer sendes som endringer. Ved bytte av type eller verden fjernes entiteten og sendes på nytt.
+En spiller får tilsendt en falsk entitet når klienten har chunken og den horisontale avstanden ikke overstiger den korteste av entitetens rekkevidde og spillerens synsavstand, som for en virkelig entitet. Den fjernes når den kommer utenfor rekkevidde og sendes igjen når den kommer tilbake. Flytting og verdiendringer sendes som endringer. Ved bytte av type, verden, navn eller skin fjernes entiteten og sendes på nytt.
 
 Bare klienten ser den falske entiteten. Den beveger seg ikke, faller ikke og lager ingen lyd av seg selv. Nettverks-ID-en er negativ, så den tar eller deler aldri ID-en til en virkelig entitet. Hvis en råpakke fra en plugin spawner en virkelig entitet med ID-en til en falsk entitet på en klient, får den falske entiteten en annen ID på den klienten.
 
 Abonner på `virtual_interact` for å motta angrep og bruk på falske entiteter du selv har spawnet. Hendelsen oppgir spilleren, handlet til det virtuelle objektet og handlingen. Ved bruk får du også hånden, treffposisjonen relativt til entiteten og om spilleren holdt inne sniketasten. Disse tre verdiene kommer fra klienten. Ingen vanilla-handling kjøres. Klikk på en falsk entitet som ble fjernet ved ny innlasting av pluginen, ignoreres.
+
+## Falske spillere {#fake-players}
+
+En falsk entitet av typen `player` er en falsk spiller, for eksempel en butikkeier. Dette krever API 1.65. En eldre server svarer med `bad_argument`.
+
+`calcite.kit.FakeEntity` bygger spesifikasjonen. Til en oppdatering starter du med en tom og angir bare det som endres.
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+Den virker som andre falske entiteter, også når noen klikker på den. Den står ikke i spillerlisten, og serveren regner den ikke som en spiller. Klienten foreslår likevel navnet når noen skriver i chatten.
+
+Teksten over hodet er `name`, ikke `CustomName`. Vil du farge eller skjule teksten, eller legge til noe foran eller bak, oppretter du et [lag](#virtual-hud) med navnet i `members` og viser det til de samme spillerne. En falsk spiller med samme navn som en ekte deler laget med den, så et prefiks eller en farge på den ene vises også på den andre.
+
+Klienten viser bare skin som Mojang har signert, så ta også med `signature`. Uten den vises standardskinnet.
 
 ## Ny innlasting og omstart {#reloads-and-restarts}
 
