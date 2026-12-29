@@ -120,6 +120,25 @@ Usa rutas como `craft/rank` con letras ASCII minúsculas, dígitos, `_`, `-`, `.
 
 `copy_to(mut target, false)` conserva los valores existentes. Pasa `true` para sobrescribir los que coincidan. `bytes()` codifica un único compuesto NBT sin nombre con rutas relativas. `read_bytes(bytes)` sustituye el contenido y `read_bytes(bytes, false)` lo combina dando prioridad a los valores entrantes en caso de conflicto. El límite es de 64 contenedores anidados y 2 MiB tanto para los datos codificados como para la memoria contabilizada. Si la importación falla, el contenido queda intacto.
 
+### Datos de una entidad de bloque propia {#data-on-a-custom-block-entity}
+
+Usa `BlockIdentity` con un tipo registrado por tu plugin. Al colocar el bloque, llama a `initialize` con un número de serie positivo nuevo. En una llamada de región posterior, `load_data(ctx, serial)` comprueba el tipo, el mundo, la posición y el número de serie. Devuelve un `PersistentData` vacío si aún no hay registro.
+
+`save_data` requiere `world_write` y sustituye el registro completo cuando la llamada termina bien. Hasta entonces `load_data` devuelve el anterior, así que carga una vez, modifica el registro y guárdalo. Si guardas varias veces en una llamada, vale la última. Usa `remove` o `clear` para quitar claves. La entidad de bloque completa debe caber en 1 MiB; si no, el guardado falla con `budget_exceeded`. Un bloque que ocupe el lugar de este empieza con un registro vacío. Uno que no se puede leer falla con `bad_layout`, y guardar un `PersistentData` vacío lo restablece.
+
+La sincronización está activada por defecto. Registra el tipo con `sync:0b` para excluir el registro de las actualizaciones normales del cliente. Los comandos y las copias de seguridad pueden copiar los datos. Guarda los secretos y verifica la propiedad por separado.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Llamadas de datos {#data-calls}
 
 Funcionan en una región y en la instancia global, y requieren `persistence`.
