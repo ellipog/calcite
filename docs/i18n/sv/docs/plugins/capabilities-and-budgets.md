@@ -46,7 +46,7 @@ Om ett fel inaktiverar en plugin gäller dess regler för `reserved_loot` även 
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time), eller dess hanterare av en [annan plugins händelse](events.md#a-plugins-own-events) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
-| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
+| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 5 s för varje anrop, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` om det är mindre, vid sidan av tickbudgeten. Dubbelt så länge för instansens `start`. |
 | `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"` och `"server_stopping"` | 5 s |
 
 När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
