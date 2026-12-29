@@ -272,7 +272,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"unknown_command"` | nei | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
 | `"commands_sent"` | nei | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `at`, `item`? |
-| `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `at` |
+| `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `drop_leads`*, `at` |
 | `"player_sign_command"` | ja | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_attack_block"` | ja | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | ja | `player`, `entity`, `aimed`? |
@@ -370,6 +370,8 @@ Vil du skjule en melding for noen av spillerne, setter du `excluded_recipients` 
 `"block_command"` kjører i den globale instansen før en kommandoblokk, eller en gruvevogn med en, kjører kommandoen sin. `pos` eller `minecart` sier hvilken det er. Den kommer én gang for hele linjen, ikke på nytt for det `execute` kjører. Avbryter du, kjøres ikke kommandoen, og blokken får 0 vellykkede kjøringer. Å endre `command` krever `console`, som for konsollens egne. Hendelsen utløses hver gang en blokk kjører, og det kan være hver tick, så hold håndtereren kort.
 
 Samhandling med blokker, items og entiteter bruker klientbudsjettet. Ved avbrudd av samhandling med en blokk eller entitet hoppes den vanlige handlingen over. I en håndterer for `"player_interact_entity"` leser `entity_snapshot` entiteten spilleren klikket på.
+
+Fra API 1.110 starter `drop_leads` på `true` ved hver `"player_interact_entity"`. Bruk `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` for å løsne båndene uten at de faller som gjenstander. Når du klipper flere bånd fra samme knute på et gjerde, slites saksa fortsatt bare én gang. Med `true` gjelder de vanlige reglene. Løsner du ditt eget bånd i kreativ modus, faller det fortsatt ingenting. Dette påvirker ikke dispensere eller bånd som ryker på grunn av avstand. Å slå på knuten er et angrep og ikke denne hendelsen, så båndene faller fortsatt. Det gjør også båndene til en spiller som bruker en rakett under glideflukt.
 
 `"player_attack_block"` er et venstreklikk på en blokk, før noe skjer med den: før en noteblokk spiller, redstone-malm lyser opp eller den første sprekken vises. Den kommer én gang hver gang en spiller begynner på en blokk, ikke for hver tick spilleren graver, og i kreativ modus for hver blokk som brytes. Bruk den til et verktøy som markerer eller undersøker blokker, eller for å hindre at en noteblokk spiller. For å hindre at en blokk brytes, avbryter du `"player_break_check"` eller bruker en [boks](worlds-and-blocks.md#protect-log-and-edit-a-world), siden en endret klient kan fullføre en graving den aldri startet. I kreativ modus kommer den også med et sverd i hånden, som ikke bryter noe der. Å avbryte den avslutter gravingen. Spilleren får blokken og det som er i den, tilbake, og ingen andre ser en sprekk. Spillerens egen klient tegner sprekker så lenge knappen holdes inne, noe en server ikke kan stoppe, og når den tror at blokken er brutt, begynner den på nytt, så hendelsen kommer igjen. En tilskuer, eller en spiller i eventyrmodus med et verktøy som ikke kan bryte blokken, sender ikke mer enn en `"player_swing"`.
 
@@ -792,7 +794,7 @@ Sett `inventory_events_actor_only = true` i `plugin.toml` bare hvis `container_o
 | `"entity_left"` | nei | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
 | `"entity_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`?, `sweep`? |
 | `"entity_death"` | ja | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
+| `"entity_heal"` | ja | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | ja | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"entity_effect_tick"` | ja | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -970,6 +972,8 @@ Bruk `BlockIdentity` for å lagre et serienummer i en egen blokkenhet. Velg hels
 Bruk `progression.Track` med en stabil nøkkel og stigende kumulative grenser for lagret spillerprogresjon. Send revisjonen fra `read` til `change`. Gjentatte revisjoner og overtrekk avvises. `unlocked` viser bare nye nivåer. Unngå doble belønninger ved nye forsøk.
 
 `"entity_heal"` utløses når en skadet spiller eller mob er i ferd med å få tilbake helse. `reason` er `eating` for mat, metthet og det en spiller gir en mob, for eksempel jernbarren til en jerngolem, `peaceful` for vanskelighetsgraden Fredelig, `regen` for Regenerering og for en mob som får tilbake helse av seg selv, for eksempel en wither, en allay, en hest eller en happy ghast, `magic` for øyeblikkelig helse, eller `wither` når en witherskalle den skjøt, dreper noe. Sett `amount` til et endelig antall helsepoeng, minst 0. Helsen stopper fortsatt ved maksimum. Avbryter du, stoppes bare helbredelsen: Drikken eller maten brukes likevel opp, og naturlig helbredelse koster fortsatt metthet eller mat. Endringer en behandler ber om, gjennomføres etter det pågående steget. En plugins eget kall til `entity_heal` og spillere og mober med full helse utløser den ikke. Det gjør heller ikke rustningsstativer eller en enderdrage som krystallene helbreder.
+
+Fra 1.111 kan du lese `HealSource` med `e.get<u32>("source")`. Verdien kan ikke endres. Når `reason` er `regen`, skiller den mellom regenereringseffekten (`regeneration`), en mob som får helse tilbake av seg selv (`passive`), og en wither som dukker opp (`wither_spawn`). For `eating` betyr `food` at spilleren selv får helse tilbake, og `interaction` at spilleren mater eller reparerer en mob. Eldre verter utelater `source`. Senere versjoner kan legge til flere, så gå etter `reason` for verdier du ikke kjenner.
 
 `"entity_land"` kjøres én gang ved positiv fallavstand før blokken reagerer, også på egne blokker. Endre `distance` for å justere avstanden blokken og fallskaden bruker. Ved null kan blokken fortsatt reagere. Avbryt for å hindre reaksjonen og skaden. Landingen, bevegelsen, støvet og vibrasjonen i bakken blir som før. En passasjer som bare deler skaden, utløser ingen ny hendelse. Andre endringer behandleren ber om, skjer etter landingen, så avbryt for å stoppe reaksjonen. Behandleren kan ikke lese NBT-en til en mobb: `entity_nbt_read` returnerer `unsupported`. Uten et entitetsfilter får den alle levende typer. Hver mobbtype den får, holder mobber på hovedtråden til serveren, så ta bare med typene du trenger. Et filter med bare spillere koster ikke mobbene noe.
 

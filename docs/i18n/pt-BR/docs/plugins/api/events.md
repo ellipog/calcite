@@ -236,6 +236,7 @@ Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `drop_leads` | `bool` | sim | Indica se os laços soltos por este clique caem como itens. O padrão é `true`. Use `false` para evitar que caiam sem cancelar o clique. Desde a versão 1.110. |
 | `at` | `vec3` | não | Em que parte da entidade clicou, a partir dos pés dela. Desde a 1.900. |
 
 ## block_break
@@ -490,6 +491,7 @@ Um jogador ou uma criatura está prestes a recuperar vida.
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `amount` | `f32` | sim | Pontos de vida, finitos e no mínimo 0. |
 | `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic` ou `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | não | A ação que restaura a vida. Desde a versão 1.111. Servidores anteriores indicam a causa apenas em `reason`. Opcional. |
 
 ## effect_apply
 

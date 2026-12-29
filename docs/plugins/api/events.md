@@ -236,6 +236,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `drop_leads` | `bool` | yes | Whether this click drops the leads it releases. Defaults to `true`. Set it to `false` to keep the leads from dropping without cancelling the click. Since 1.110. |
 | `at` | `vec3` | no | Where on the entity they clicked, from its feet. Since 1.900. |
 
 ## block_break
@@ -490,6 +491,7 @@ A player or a mob is about to heal.
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `amount` | `f32` | yes | Health points, finite and at least 0. |
 | `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic` or `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | The action that restores health. Since 1.111. Older hosts send only `reason` for the cause. Optional. |
 
 ## effect_apply
 

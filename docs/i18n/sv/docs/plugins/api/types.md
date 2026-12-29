@@ -1189,6 +1189,21 @@ En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga 
 | `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
 | `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
 
+### HealSource
+
+Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten ger entiteten hälsa tillbaka. |
+| `passive` | 1 | En mobb återfår hälsa på egen hand. |
+| `wither_spawn` | 2 | En wither återfår hälsa när den dyker upp. |
+| `instant_effect` | 3 | En omedelbar effekt återställer hälsan. |
+| `peaceful` | 4 | En spelare återfår hälsa för att svårighetsgraden är inställd på Fridfull. |
+| `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
+| `interaction` | 6 | En spelare matar eller reparerar en mobb. |
+| `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

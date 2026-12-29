@@ -236,6 +236,7 @@ Gracz użył przedmiotu na bycie lub kliknął byt pustą ręką.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `drop_leads` | `bool` | tak | Czy smycze odpięte tym kliknięciem wypadają jako przedmioty. Domyślnie `true`. Ustaw `false`, aby temu zapobiec bez anulowania kliknięcia. Od 1.110. |
 | `at` | `vec3` | nie | Kliknięte miejsce na bycie, licząc od jego stóp. Dostępne od wersji 1.900. |
 
 ## block_break
@@ -490,6 +491,7 @@ Gracz lub mob ma odzyskać zdrowie.
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `amount` | `f32` | tak | Liczba punktów zdrowia. Musi być skończona i wynosić co najmniej 0. |
 | `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic` lub `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nie | Co przywraca zdrowie. Od wersji 1.111. Starsze hosty podają przyczynę tylko w polu `reason`. Opcjonalne. |
 
 ## effect_apply
 

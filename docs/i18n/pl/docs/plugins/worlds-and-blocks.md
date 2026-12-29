@@ -410,6 +410,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 Domyślna wartość `target_cooldown_length` przywoływacza to 36 000 ticków, a `required_player_range` to 14 bloków (1–128). Dla skarbca wartości `activation_range` i `deactivation_range` wynoszą domyślnie 4 i 4,5 bloku. Do `decode(state, bytes)` przekaż pasujące do siebie `BlockData` i pełny zapisany tag z tego samego ticka, do 1 MiB. Niezgodność typów daje `bad_argument`, a nieprawidłowe czasy lub zasięgi dają `bad_layout`.
 
+### Ustawienia przywoływaczy {#spawner-settings}
+
+Użyj `calcite.spawners`, aby edytować kopię danych. `SpawnerSettings.read` odczytuje zwykły przywoływacz stworzeń. `decode(bytes)` oczekuje pełnego zapisanego znacznika o identyfikatorze `minecraft:mob_spawner`. Opóźnienie `-1` oznacza ponowne losowanie. Zasięg wykrywania gracza równy `0` wyłącza aktywację, a wartość ujemna pomija sprawdzanie odległości.
+
+`TrialSettings.read` osobno przechowuje warianty `normal` i `ominous`. `TrialConfig.Named` zachowuje klucz rejestru. `TrialConfig.Inline` zawiera reguły przywoływania i nagrody z przypisanymi wagami. `targets(additional_players)` zaokrągla w dół po uwzględnieniu każdego gracza poza pierwszym. Przykład przygotowuje zmianę tylko dla złowrogiego wariantu zapisanego bezpośrednio w bloku.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Podczas odczytu sprawdzane są typy pól, dzięki czemu możesz poprawić nietypowe zapisane wartości. `patch()` sprawdza i zwraca tylko pola, które różnią się od wartości z pierwszego odczytu. Bez zmian otrzymasz pusty znacznik złożony. Zmieniona lista zastępuje całą poprzednią listę i zachowuje dodatkowe pola wpisów, które przenosisz.
+
+W tym samym wywołaniu zwrotnym użyj `block_entity_nbt_merge` na odczytanym bloku, aby dodać zmianę do kolejki. Wymagane są uprawnienia `world_write` i `console`. Serwer sprawdza blok i stosuje własne reguły zapisu. Po każdym scaleniu odczytaj blok ponownie, zanim wprowadzisz kolejne zmiany.
+
+W obu rodzajach przywoływaczy zmiana `potentials` nie wpływa na już wylosowane stworzenie. Scalanie nie pozwala usuwać kluczy. Jeśli zastąpienie `next_spawn` w zwykłym przywoływaczu usunęłoby reguły, wyposażenie lub inne dane, `patch()` zwraca `bad_argument`. Zastąp `potentials` i ustaw `delay = -1`, aby przy aktywacji nastąpiło ponowne losowanie. `SpawnPotential.of` sprawdza składnię identyfikatora bez wyszukiwania stworzenia. W próbnym przywoływaczu czas odnowienia i zasięg wykrywania gracza są tylko do odczytu.
+
 ## Cofanie zmian {#restoring-changes}
 
 Od wersji 1.5 API funkcja `world_restore(world, plan)` pozwala cofnąć grupę powiązanych zmian. Możesz na przykład przywrócić zniszczoną skrzynię i zebrać przedmioty, które z niej wypadły, również te podniesione już przez graczy. Serwer wykona plan tylko wtedy, gdy stan bloków, przedmiotów i slotów nadal odpowiada temu, czego oczekuje plan. W przeciwnym razie zgłosi konflikt i niczego nie zmieni.

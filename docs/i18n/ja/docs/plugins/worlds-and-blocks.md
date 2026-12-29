@@ -410,6 +410,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
 
+### スポナーの設定 {#spawner-settings}
+
+`calcite.spawners` でスナップショットを編集できます。`SpawnerSettings.read` は通常のスポナーを読み取ります。`decode(bytes)` には ID が `minecraft:mob_spawner` の完全な保存タグを渡します。遅延が `-1` なら再抽選します。プレイヤーの検出範囲が `0` なら起動せず、負の値なら距離を確認しません。
+
+`TrialSettings.read` は `normal` と `ominous` を個別に保持します。`TrialConfig.Named` はレジストリのキーを、`TrialConfig.Inline` はスポーン条件と重み付き報酬を保持します。`targets(additional_players)` は 2 人目以降の人数を反映してから小数点以下を切り捨てます。この例ではインラインの不吉な設定だけに変更を用意します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+読み取り時には各フィールドの型を確認するので、通常の範囲を外れた保存値も修正できます。`patch()` は最初に読み取った値と異なるフィールドだけを検証して返します。変更がなければ空の複合タグを返します。リストを編集するとリスト全体が置き換わりますが、引き継いだ項目の追加フィールドは保持されます。
+
+同じコールバック内で、読み取ったブロックに対して `block_entity_nbt_merge` を呼ぶと、変更がキューに入ります。`world_write` と `console` の両方が必要です。サーバーがブロックを確認し、保存規則を適用します。マージするたびに、次の編集の前にブロックを読み直してください。
+
+どちらのスポナーでも、`potentials` を変更しても選択済みの Mob は変わりません。マージではキーを削除できません。通常のスポナーで `next_spawn` を置き換えるとルールや装備などのデータが失われる場合、`patch()` は `bad_argument` を返します。代わりに `potentials` を置き換えて `delay = -1` にすると、起動時に再抽選します。`SpawnPotential.of` は ID の書式だけを確認し、Mob が存在するかは調べません。トライアルスポナーのクールダウンとプレイヤーの検出範囲は読み取り専用です。
+
 ## 変更の復元 {#restoring-changes}
 
 API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチェスト、そこからこぼれたアイテム、プレイヤーがその中から拾ったものなど、関連する一連の変更を元に戻します。ブロック、アイテム、スロットがプランの想定どおりのときだけ変更します。そうでなければ競合を報告し、何も変更しません。

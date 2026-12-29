@@ -102,6 +102,7 @@ import plugin.abi_v1.{LOOT_ACTION_RESUME, LOOT_ACTION_ROLL}
 import plugin.abi_v1.{EVENT_ENTITY_LAND, EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK}
 import plugin.abi_v1.{EVENT_FISHING_HOOK_PROGRESS, FISHING_HOOK_PROGRESS_BITE, FISHING_HOOK_PROGRESS_LURED, FISHING_HOOK_PROGRESS_MISSED}
+import plugin.abi_v1.{HEAL_SOURCE_FOOD, HEAL_SOURCE_INSTANT_EFFECT, HEAL_SOURCE_INTERACTION, HEAL_SOURCE_PASSIVE, HEAL_SOURCE_PEACEFUL, HEAL_SOURCE_REGENERATION, HEAL_SOURCE_WITHER_SKULL, HEAL_SOURCE_WITHER_SPAWN}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_ARRIVING, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_RESPAWNED}
@@ -229,6 +230,7 @@ import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, Syn
 import world.living.{HEARS_BODY_WEAR}
 import world.living.{HEARS_LAND}
 import world.living.{HEARS_EFFECT_TICK}
+import world.living.{HealOrigin}
 import plugin.text.{markup as rank_text}
 import plugin.command_trees.{NoCommands, led_to, with_trees}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions, turn_call, own_line}
@@ -5353,11 +5355,11 @@ impl CombatCalls for CombatCaller {
         return allowed
     }
 
-    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         var turn = unsafe { turn_at(self.at) }
         var left: f32? = some(amount)
         if let frame = turn.value.combat.copy() {
-            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_HEAL, heal_fields(mob_handle(victim.id), amount, reason)) { left = heal_left(outcome, amount) }
+            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_HEAL, heal_fields(mob_handle(victim.id), amount, origin)) { left = heal_left(outcome, amount) }
         }
         unsafe { _ = turn.into_ptr() }
         return left
@@ -5516,12 +5518,23 @@ fn landing_left(outcome: EventOutcome, distance: f64) -> f64? {
     return some(distance)
 }
 
-// The fields of an `entity_heal` of `amount` of the entity whose handle is `entity`, `reason` why.
-fn heal_fields(entity: u64, amount: f32, reason: str) -> JavaHashMap<String, Tag> {
+// Derive both the original `reason` and the more precise `source` from the same action.
+fn heal_fields(entity: u64, amount: f32, origin: HealOrigin) -> JavaHashMap<String, Tag> {
+    let (reason, source) = match origin {
+        HealOrigin.Regeneration => ("regen", HEAL_SOURCE_REGENERATION),
+        HealOrigin.Passive => ("regen", HEAL_SOURCE_PASSIVE),
+        HealOrigin.WitherSpawn => ("regen", HEAL_SOURCE_WITHER_SPAWN),
+        HealOrigin.InstantEffect => ("magic", HEAL_SOURCE_INSTANT_EFFECT),
+        HealOrigin.Peaceful => ("peaceful", HEAL_SOURCE_PEACEFUL),
+        HealOrigin.Food => ("eating", HEAL_SOURCE_FOOD),
+        HealOrigin.Interaction => ("eating", HEAL_SOURCE_INTERACTION),
+        HealOrigin.WitherSkull => ("wither", HEAL_SOURCE_WITHER_SKULL),
+    }
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
     fields.insert(String("amount"), Tag.Float(amount))
     fields.insert(String("reason"), Tag.Str(String(reason)))
+    fields.insert(String("source"), Tag.Int(i32.wrap(source)))
     return fields
 }
 
@@ -79275,7 +79288,7 @@ impl Network {
             if let taken = self.take_conn(slot) {
                 var con = taken
                 let (max_health, _) = player_maxes(con.player.attributes)
-                self.heal_player(mut con, 5.0f32, max_health, "wither")
+                self.heal_player(mut con, 5.0f32, max_health, HealOrigin.WitherSkull)
                 self.put_conn(slot, con)
             }
             return
@@ -79284,7 +79297,7 @@ impl Network {
             if self.entities[k] == none { continue }
             let es = self.take_entities(k)
             let mob = es.list.is_mob(id)
-            let back = if mob { self.heal_mob(es, k, id, 5.0f32, "wither") } else { es }
+            let back = if mob { self.heal_mob(es, k, id, 5.0f32, HealOrigin.WitherSkull) } else { es }
             self.put_entities(k, back)
             if mob { return }
         }
@@ -96175,8 +96188,8 @@ impl Network {
             if let fed = asked { con.player.status = fed }
             if hurt == NO_HURT and amount > 0.0f32 {
                 let (max_health, _) = player_maxes(con.player.attributes)
-                let reason = if lf.effects[usize.wrap(e.id)].ticks == HEALS { "regen" } else { "magic" }
-                self.heal_player(mut con, amount, max_health, reason)
+                let origin = if lf.effects[usize.wrap(e.id)].ticks == HEALS { HealOrigin.Regeneration } else { HealOrigin.InstantEffect }
+                self.heal_player(mut con, amount, max_health, origin)
             }
             if e.id == FREEZING and acted and not spectator {
                 player_freeze_ticks(mut con, lf, self.world.portal_delay == 0, 1)
@@ -100241,7 +100254,7 @@ impl Network {
                             all.list.mail(EntityMail.Shooter(o.id, o.player ?? o.living!, Box(ShooterEffect.Heal)))
                         } else if o.mob {
                             if all.list.is_mob(o.id) {
-                                all = self.heal_mob(all, d, o.id, 5.0f32, "wither")
+                                all = self.heal_mob(all, d, o.id, 5.0f32, HealOrigin.WitherSkull)
                             } else {
                                 for k in 0..self.entities.len() {
                                     if k == d or self.entities[k] == none {
@@ -100249,7 +100262,7 @@ impl Network {
                                     }
                                     let other = self.take_entities(k)
                                     let has = other.list.is_mob(o.id)
-                                    let healed = if has { self.heal_mob(other, k, o.id, 5.0f32, "wither") } else { other }
+                                    let healed = if has { self.heal_mob(other, k, o.id, 5.0f32, HealOrigin.WitherSkull) } else { other }
                                     self.put_entities(k, healed)
                                     if has {
                                         break
@@ -100261,7 +100274,7 @@ impl Network {
                             if let taken = self.take_conn(slot) {
                                 var con = taken
                                 let (max_health, _) = player_maxes(con.player.attributes)
-                                self.heal_player(mut con, 5.0f32, max_health, "wither")
+                                self.heal_player(mut con, 5.0f32, max_health, HealOrigin.WitherSkull)
                                 self.put_conn(slot, con)
                             }
                         } else if o.living != none {
@@ -100948,15 +100961,14 @@ impl Network {
         return potion_result(effect, instant, outcome)
     }
 
-    // `heal` of the player by the game, `reason` why, first offered to the plugins' `entity_heal`
-    // where they're hurt. What a plugin itself heals isn't offered, so a handler can't set itself
-    // off.
-    fn heal_player(mut self, con: mut Connection, amount: f32, max_health: f32, reason: str) {
+    // Offer a hurt player's recovery to plugins first. Healing requested by a plugin
+    // itself skips this event so a handler cannot trigger itself.
+    fn heal_player(mut self, con: mut Connection, amount: f32, max_health: f32, origin: HealOrigin) {
         var gained = amount
         if amount > 0.0f32 and self.dry == none and self.plugins_listen(EVENT_ENTITY_HEAL) and player_alive(con) and con.player.entity_data.float(HEALTH) < max_health {
             let entity = player_handle(mut con.player, mut self.plugin_entities)
             if self.lend_player(con) {
-                let outcome = self.slot_event_apart(con.conn.slot(), EVENT_ENTITY_HEAL, heal_fields(entity, amount, reason))
+                let outcome = self.slot_event_apart(con.conn.slot(), EVENT_ENTITY_HEAL, heal_fields(entity, amount, origin))
                 self.take_lent(mut con, true)
                 let left = heal_left(outcome, amount) else return
                 gained = left
@@ -100965,9 +100977,8 @@ impl Network {
         heal(mut con.player.entity_data, gained, max_health)
     }
 
-    // `heal` of the mob `id` of the level `d`, whose entities are `es`, by the game and not in its
-    // own turn, `reason` why, as `heal_player` offers a player's (CAL-2822).
-    fn heal_mob(mut self, es: own LevelEntities, d: usize, id: i32, amount: f32, reason: str) -> LevelEntities {
+    // Heal a mob outside its own turn, with the same event as for a player (CAL-2822).
+    fn heal_mob(mut self, es: own LevelEntities, d: usize, id: i32, amount: f32, origin: HealOrigin) -> LevelEntities {
         var all = es
         var gained = amount
         if amount > 0.0f32 and self.dry == none and self.plugins_listen(EVENT_ENTITY_HEAL) {
@@ -100989,7 +101000,7 @@ impl Network {
                     match unsafe {
                         isolate_unsafe(|| {
                             var net = network_at(at)
-                            let told = net.value.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot)
+                            let told = net.value.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, origin), snapshot)
                             _ = net.into_ptr()
                             told
                         })
@@ -101000,7 +101011,7 @@ impl Network {
                         },
                         err(p) => self.step_back_from(EVENT_ENTITY_HEAL, p),
                     }
-                } else { self.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, reason), snapshot) }
+                } else { self.entity_region_event(d, EVENT_ENTITY_HEAL, heal_fields(snapshot.entity, amount, origin), snapshot) }
                 self.after_hit(d, queued)
                 all = self.take_entities(d)
                 let left = heal_left(outcome, amount) else return all
@@ -101091,7 +101102,7 @@ impl Network {
             let amount = i32.saturate(scale * f64(4 << amplifier) + 0.5)
             all.list.give_back_mob(mob)
             self.living_facts = some(lf)
-            return self.heal_mob(all, d, id, f32.nearest(amount), "magic")
+            return self.heal_mob(all, d, id, f32.nearest(amount), HealOrigin.InstantEffect)
         }
         let (tx, tz) = (mob.living.body.x, mob.living.body.z)
         all.list.give_back_mob(mob)
@@ -101173,7 +101184,7 @@ impl Network {
         } else if e.id == INSTANT_HEALTH or e.id == INSTANT_DAMAGE {
             let amount = i32.saturate(scale * f64(4 << (strength & 31)) + 0.5)
             let (max_health, _) = player_maxes(con.player.attributes)
-            self.heal_player(mut con, f32.nearest(amount), max_health, "magic")
+            self.heal_player(mut con, f32.nearest(amount), max_health, HealOrigin.InstantEffect)
         } else {
             self.feed(mut con, strength + 1, eaten_saturation(strength + 1, 1.0f32), none, "effect")
         }
@@ -106221,7 +106232,7 @@ impl Network {
     // their hand holding what a swap gives them, what it puts on heard, `SUCCESS_SERVER`, their
     // arm swung; then, where it did something, their `PLAYER_INTERACTED_WITH_ENTITY` of what they
     // held.
-    fn use_stand(mut self, con: mut Connection, d: usize, es: own LevelEntities, stand: own ArmorStand, hand: i32, at_y: f64) {
+    fn use_stand(mut self, con: mut Connection, d: usize, es: own LevelEntities, stand: own ArmorStand, hand: i32, at_y: f64, drop_leads: bool) {
         var all = es
         var a = stand
         let b = a.living.body.bounding_box()
@@ -106310,7 +106321,7 @@ impl Network {
         // `ArmorStand.interact` calls `super.interact` when marker or when `swapItem` did not
         // consume (CAL-1441).
         if fall_through and item == "minecraft:shears" {
-            if self.shear_holder(mut con, d, id, hand, kind, duration) {
+            if self.shear_holder(mut con, d, id, hand, kind, duration, drop_leads) {
                 return
             }
         }
@@ -124952,7 +124963,7 @@ impl Network {
     // sound first. Either swings their arm, and is `BLOCK_CHANGE` where the frame is, made by them,
     // and meets their `player_interacted_with_entity` with what their hand held, as
     // `handleInteract` has a `SUCCESS` (CAL-497).
-    fn use_hanging(mut self, con: mut Connection, d: usize, es: own LevelEntities, hanging: own Hanging, hand: i32) {
+    fn use_hanging(mut self, con: mut Connection, d: usize, es: own LevelEntities, hanging: own Hanging, hand: i32, drop_leads: bool) {
         var all = es
         var h = hanging
         let b = h.body.bounding_box()
@@ -124994,7 +125005,7 @@ impl Network {
             all.list.give_back_hanging(h)
             self.put_entities(d, all)
             let (kind, duration) = self.interact_animation(con, hand)
-            _ = self.shear_holder(mut con, d, pid, hand, kind, duration)
+            _ = self.shear_holder(mut con, d, pid, hand, kind, duration, drop_leads)
             return
         }
         if h.fixed {
@@ -125639,7 +125650,7 @@ impl Network {
     // that may be tied to it tied; or, none and not sneaking, those tied to it that may be tied to
     // the player tied to them, the knot gone as the last leaves; either, `item.lead.tied` heard
     // from it, `SUCCESS`. A use that succeeded counts `PLAYER_INTERACTED_WITH_ENTITY`.
-    fn use_knot(mut self, con: mut Connection, d: usize, es: own LevelEntities, knot: own LeashKnot, hand: i32, secondary: bool) {
+    fn use_knot(mut self, con: mut Connection, d: usize, es: own LevelEntities, knot: own LeashKnot, hand: i32, secondary: bool, drop_leads: bool) {
         var all = es
         let kid = knot.body.id
         let kb = knot.body.bounding_box()
@@ -125711,7 +125722,7 @@ impl Network {
         let pre_knot: LootEntity? = if used { level_looted(all.list, kid) } else { none }
         self.put_entities(d, all)
         if not steps.is_empty() {
-            self.send_leash_steps(d, steps, mut con)
+            self.send_leash_steps(d, steps, mut con, drop_leads)
         }
         if let event = knot_event {
             self.post_by_player_at(mut con, event, knot_at)
@@ -125740,7 +125751,7 @@ impl Network {
     // that they lead let go, `dropAllLeashConnections`, its lead dropped and link ended, `SHEAR`
     // posted at their position by `con`, `item.shears.snip` heard at their block's middle, shears
     // worn by 1, `PLAYER_INTERACTED_WITH_ENTITY`, and `SUCCESS` swung for those who see `con`.
-    fn use_player(mut self, con: mut Connection, d: usize, es: own LevelEntities, slot: usize, hand: i32) {
+    fn use_player(mut self, con: mut Connection, d: usize, es: own LevelEntities, slot: usize, hand: i32, drop_leads: bool) {
         let (target_dim, target_id, target_joined, tx, ty, tz, tb) = match self.connections[slot] {
             some(cx_cb_76953) => {
                 let c = cx_cb_76953.value else panic("empty conn")
@@ -125782,7 +125793,7 @@ impl Network {
         if steps.is_empty() {
             return
         }
-        self.send_leash_steps(d, steps, mut con)
+        self.send_leash_steps(d, steps, mut con, drop_leads)
         self.post_by_player_at(mut con, "minecraft:shear", (tx, ty, tz))
         self.play_item_sound(d, EntitySound { sound: String("item.shears.snip"), x: tx.floor() + 0.5, y: ty.floor() + 0.5, z: tz.floor() + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
         self.send_level_events_with(d, mut con)
@@ -125795,7 +125806,7 @@ impl Network {
 
     // `Entity.interact`'s shears check (`heldItem.is(Items.SHEARS) && shearOffAllLeashConnections`)
     // for non-mob/non-boat/non-knot/non-player entities holding leashes (CAL-1441).
-    fn shear_holder(mut self, con: mut Connection, d: usize, id: i32, hand: i32, kind: i32, duration: i32) -> bool {
+    fn shear_holder(mut self, con: mut Connection, d: usize, id: i32, hand: i32, kind: i32, duration: i32, drop_leads: bool) -> bool {
         let held = held_in(con, hand)
         if stack_item(held.copy()) != "minecraft:shears" {
             return false
@@ -125820,7 +125831,7 @@ impl Network {
             return false
         }
         let (tx, ty, tz) = place
-        self.send_leash_steps(d, steps, mut con)
+        self.send_leash_steps(d, steps, mut con, drop_leads)
         self.post_by_player_at(mut con, "minecraft:shear", (tx, ty, tz))
         self.play_item_sound(d, EntitySound { sound: String("item.shears.snip"), x: tx.floor() + 0.5, y: ty.floor() + 0.5, z: tz.floor() + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
         self.send_level_events_with(d, mut con)
@@ -125869,7 +125880,7 @@ impl Network {
         return if let a = answer { answered_handled(a) } else { false }
     }
 
-    fn use_other_entity(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32) {
+    fn use_other_entity(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, drop_leads: bool) {
         let b = es.list.bounds_of(id) else {
             self.put_entities(d, es)
             return
@@ -125888,7 +125899,7 @@ impl Network {
             return
         }
         let (kind, duration) = self.interact_animation(con, hand)
-        _ = self.shear_holder(mut con, d, id, hand, kind, duration)
+        _ = self.shear_holder(mut con, d, id, hand, kind, duration, drop_leads)
     }
 
     // `BlockAttachedEntity.hurtServer` or `push` of the knot `knot` of the level `d`, in `es`, as a
@@ -128354,7 +128365,7 @@ impl Network {
             let ticks = con.player.own_ticks
             let regenerates = self.regenerates(con, max_health)
             if regeneration_step(mut con.player.status, con.player.entity_data.float(HEALTH), ticks, peaceful, regenerates, max_health) {
-                self.heal_player(mut con, 1.0f32, max_health, "peaceful")
+                self.heal_player(mut con, 1.0f32, max_health, HealOrigin.Peaceful)
             }
             // `Player.aiStep`'s: what's in their inventory ticks (D603).
             self.inventory_tick(mut con)
@@ -128486,7 +128497,7 @@ impl Network {
         let regenerates = self.regenerates(con, max_health)
         let (starves, fed) = food_step(mut con.player.status, con.player.entity_data.float(HEALTH), difficulty, regenerates, max_health)
         if fed > 0.0f32 {
-            self.heal_player(mut con, fed, max_health, "eating")
+            self.heal_player(mut con, fed, max_health, HealOrigin.Food)
         }
         if starves {
             self.player_hurt_by(mut con, "starve", 1.0f32)
@@ -147046,7 +147057,7 @@ impl Network {
     // `interactWithContainerVehicle`, `SUCCESS`, `open_boat_chest`; either meets their
     // `player_interacted_with_entity`. A spectator only opens a chest boat's chest. Before any of
     // that, its leashes, `Entity.interact`'s, `leash_boat`.
-    fn ride_boat(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool) {
+    fn ride_boat(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool, drop_leads: bool) {
         let all = es
         let b = all.list.bounds_of(id) else {
             self.put_entities(d, all)
@@ -147071,7 +147082,7 @@ impl Network {
             }
             return
         }
-        if self.leash_boat(mut con, d, id, hand, secondary) {
+        if self.leash_boat(mut con, d, id, hand, secondary, drop_leads) {
             return
         }
         let held = held_in(con, hand)
@@ -147110,7 +147121,7 @@ impl Network {
     // one lead used, `SUCCESS_SERVER`. A use that succeeded counts their
     // `player_interacted_with_entity`, and one the server took swings their arm. Whether it took
     // the use, else it passes to the boat's own.
-    fn leash_boat(mut self, con: mut Connection, d: usize, id: i32, hand: i32, secondary: bool) -> bool {
+    fn leash_boat(mut self, con: mut Connection, d: usize, id: i32, hand: i32, secondary: bool, drop_leads: bool) -> bool {
         let held = held_in(con, hand)
         let item = stack_item(held.copy())
         let who = player_id(con)
@@ -147225,7 +147236,7 @@ impl Network {
             }
         }
         if not steps.is_empty() {
-            self.send_leash_steps(d, steps, mut con)
+            self.send_leash_steps(d, steps, mut con, drop_leads)
         }
         if tied_to_player {
             // `item.lead.tied` heard from it once `setLeashedTo` has had it get off what it rode,
@@ -147263,7 +147274,7 @@ impl Network {
     // `SUCCESS_SERVER` or else `CONSUME`, either meeting their `player_interacted_with_entity`. A
     // chest minecart opens, `interactWithContainerVehicle`, `SUCCESS`, for a spectator too, as what
     // offers a menu.
-    fn ride_cart(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool) {
+    fn ride_cart(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool, drop_leads: bool) {
         let all = es
         let b = all.list.bounds_of(id) else {
             self.put_entities(d, all)
@@ -147344,7 +147355,7 @@ impl Network {
         if not rideable {
             // `MinecartTNT` and `MinecartSpawner` inherit `Entity.interact`, shearing any leashes
             // they hold (CAL-1441).
-            _ = self.shear_holder(mut con, d, id, hand, kind, duration)
+            _ = self.shear_holder(mut con, d, id, hand, kind, duration, drop_leads)
             return
         }
         if secondary or not room {
@@ -150965,7 +150976,7 @@ impl Network {
     // `notifyLeasheeRemoved`: after the link where the leash was let go, `dropLeash`, before it
     // where it was tied to another, `setLeashedTo`; and one that rode something off it after its
     // link, `leashed_off`, each before the next step (CAL-953).
-    fn send_leash_steps(mut self, d: usize, steps: List<LeashStep>, con: mut Connection) {
+    fn send_leash_steps(mut self, d: usize, steps: List<LeashStep>, con: mut Connection, drop_leads: bool = true) {
         let me = con.player.entity_id
         var n = 0usize
         for s in steps {
@@ -150978,9 +150989,11 @@ impl Network {
                 }
                 j += 1
             }
-            if let (x, y, z) = s.drop {
-                if let made = self.make_drop(d, Dropped.Item(x, y, z, lead_stack()), some(me)) {
-                    self.item_sees(d, made, mut con)
+            if drop_leads {
+                if let (x, y, z) = s.drop {
+                    if let made = self.make_drop(d, Dropped.Item(x, y, z, lead_stack()), some(me)) {
+                        self.item_sees(d, made, mut con)
+                    }
                 }
             }
             if last_of_knot and s.dest != 0 {
@@ -151072,19 +151085,20 @@ impl Network {
         return some(interaction_event_entity(es, dim, self.plugin_world_handle(dim), id, owners, body, health, on_fire, shared, kind))
     }
 
-    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32, at: (f64, f64, f64)) -> bool {
-        let target = self.entity_interact_handle(id) else return false
+    fn entity_interact_event(mut self, con: mut Connection, id: i32, hand: i32, at: (f64, f64, f64)) -> EventOutcome {
+        let target = self.entity_interact_handle(id) else return EventOutcome {}
         let lent = self.lend_player(con)
-        if not lent { return false }
+        if not lent { return EventOutcome {} }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
         fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("drop_leads"), Tag.Byte(1))
         fields.insert(String("at"), point_tag(at))
         let non_player = if target == mob_handle(id) { some((con.player.dim, id)) } else { none }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
-        return outcome.cancelled
+        return outcome
     }
 
     // Whether plugins let the player hit the entity `id` in their reach, and they're still where
@@ -151479,13 +151493,17 @@ impl Network {
                 if self.barred(mut con, act, x, y, z, what) { return true }
             }
         }
+        // Only the leads this click would drop. Other ways of losing a lead can run
+        // while handling an interaction and must keep their own rules.
+        var drop_leads = true
         if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
             let teleport = con.player.teleport_id
-            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand, read_lp_vec3(p.rest, 0).0)
-            if cancelled or con.player.teleport_id != teleport or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
+            let outcome = self.entity_interact_event(mut con, p.entity_id, hand, read_lp_vec3(p.rest, 0).0)
+            if outcome.cancelled or con.player.teleport_id != teleport or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
                 self.send_inventory(mut con)
                 return true
             }
+            drop_leads = outcome.field("drop_leads") != some(Tag.Byte(0))
         }
         if not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.name_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.treat_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
             self.send_inventory(mut con)
@@ -151511,7 +151529,7 @@ impl Network {
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
-                self.use_knot(mut con, d, es, knot, hand, secondary)
+                self.use_knot(mut con, d, es, knot, hand, secondary, drop_leads)
                 return true
             }
             if let hanging = es.list.lend_hanging(p.entity_id) {
@@ -151521,7 +151539,7 @@ impl Network {
                 let (kind, duration) = self.interact_animation(con, hand)
                 let cushion = hanging.is_cushion()
                 self.server_swing = false
-                self.use_hanging(mut con, d, es, hanging, hand)
+                self.use_hanging(mut con, d, es, hanging, hand, drop_leads)
                 if self.server_swing {
                     // What the use heard is sent first, before the swing.
                     let here = con.player.dim
@@ -151533,15 +151551,15 @@ impl Network {
             }
             if let stand = es.list.lend_stand(p.entity_id) {
                 let ((_, at_y, _), _) = read_lp_vec3(p.rest, 0)
-                self.use_stand(mut con, d, es, stand, hand, at_y)
+                self.use_stand(mut con, d, es, stand, hand, at_y, drop_leads)
                 return true
             }
             if es.list.is_boat(p.entity_id) {
-                self.ride_boat(mut con, d, es, p.entity_id, hand, secondary)
+                self.ride_boat(mut con, d, es, p.entity_id, hand, secondary, drop_leads)
                 return true
             }
             if es.list.is_cart(p.entity_id) {
-                self.ride_cart(mut con, d, es, p.entity_id, hand, secondary)
+                self.ride_cart(mut con, d, es, p.entity_id, hand, secondary, drop_leads)
                 return true
             }
             if es.list.prop_kind(p.entity_id) == some(INTERACTION) {
@@ -151549,7 +151567,7 @@ impl Network {
                 return true
             }
             if let slot = self.slot_of_entity(p.entity_id) {
-                self.use_player(mut con, d, es, slot, hand)
+                self.use_player(mut con, d, es, slot, hand, drop_leads)
                 return true
             }
             // A custom entity's `interact` first, and the default not where its plugin handled
@@ -151562,7 +151580,7 @@ impl Network {
                 }
             }
             // Any other entity inherits `Entity.interact`, shearing any leashes it holds (CAL-1441).
-            self.use_other_entity(mut con, d, es, p.entity_id, hand)
+            self.use_other_entity(mut con, d, es, p.entity_id, hand, drop_leads)
             return true
         }
         let b = mob.living.body.bounding_box()
@@ -151939,7 +151957,7 @@ impl Network {
             let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             let lent = self.lend_player(con)
-            es = self.heal_mob(es, d, p.entity_id, done.heals, "eating")
+            es = self.heal_mob(es, d, p.entity_id, done.heals, HealOrigin.Interaction)
             self.take_lent(mut con, lent)
             mob = lent_again(mut es.list, p.entity_id, was, "a mob fed")
         }
@@ -152626,7 +152644,7 @@ impl Network {
         // What the use did to leashes (CAL-179), in order: each lead dropped, `spawnAtLocation`,
         // made and seen by the player too, then the link sent those who see the mob.
         if not leash_steps.is_empty() {
-            self.send_leash_steps(d, leash_steps, mut con)
+            self.send_leash_steps(d, leash_steps, mut con, drop_leads)
             // Its `item.lead.tied` heard once `setLeashedTo` has had it get off what it rode,
             // from where it got off (CAL-465).
             if rides_tied.contains(id) {
@@ -152686,7 +152704,7 @@ impl Network {
                 untied.push(LeashStep { source: id, dest: 0, drop: some(at), knot: knot })
             }
             self.put_entities(d, tied)
-            self.send_leash_steps(d, untied, mut con)
+            self.send_leash_steps(d, untied, mut con, drop_leads)
             let after = self.take_entities(d)
             var seen = List<i32>()
             if after.trackers.contains(id) {
@@ -193074,7 +193092,7 @@ impl Network {
         if not harms {
             let amount = i32.saturate(f64(4 << (amplifier & 31)) + 0.5)
             let (max_health, _) = player_maxes(con.player.attributes)
-            self.heal_player(mut con, f32.nearest(amount), max_health, "magic")
+            self.heal_player(mut con, f32.nearest(amount), max_health, HealOrigin.InstantEffect)
             return
         }
         let who = player_id(con)

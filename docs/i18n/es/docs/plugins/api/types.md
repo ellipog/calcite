@@ -1189,6 +1189,21 @@ Un cambio mientras el anzuelo flota en el agua. Versiones posteriores pueden añ
 | `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
 | `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
 
+### HealSource
+
+Qué restaura la salud en `entity_heal`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | El efecto de regeneración cura a la entidad. |
+| `passive` | 1 | Una criatura recupera salud por sí sola. |
+| `wither_spawn` | 2 | Un wither se cura al aparecer. |
+| `instant_effect` | 3 | Un efecto instantáneo restaura la salud. |
+| `peaceful` | 4 | Un jugador recupera salud gracias a la dificultad pacífica. |
+| `food` | 5 | Un jugador se cura gracias a la comida o la saturación. |
+| `interaction` | 6 | Un jugador alimenta o repara a una criatura. |
+| `wither_skull` | 7 | Una calavera de wither mata a una entidad y cura a quien la disparó. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

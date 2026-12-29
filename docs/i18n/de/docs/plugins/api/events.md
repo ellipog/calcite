@@ -236,6 +236,7 @@ Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leere
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `drop_leads` | `bool` | ja | Ob die bei diesem Klick gelösten Leinen als Gegenstände herunterfallen. Standardwert ist `true`. Mit `false` verhinderst du das Fallenlassen, ohne den Klick abzubrechen. Seit 1.110. |
 | `at` | `vec3` | nein | Die angeklickte Stelle der Entität, von ihren Füßen aus. Seit 1.900. |
 
 ## block_break
@@ -490,6 +491,7 @@ Ein Spieler oder Mob erhält gleich Lebenspunkte zurück.
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `amount` | `f32` | ja | Lebenspunkte, endlich und mindestens 0. |
 | `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic` oder `wither`). |
+| `source` | [`enum:HealSource`](types.md#healsource) | nein | Was die Heilung auslöst. Seit 1.111. Ältere Hosts geben als Ursache nur `reason` an. Optional. |
 
 ## effect_apply
 

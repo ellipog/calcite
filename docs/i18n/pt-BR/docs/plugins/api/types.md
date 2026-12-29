@@ -1189,6 +1189,21 @@ Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar 
 | `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
 | `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
 
+### HealSource
+
+O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | O efeito de regeneração cura a entidade. |
+| `passive` | 1 | Uma criatura recupera vida por conta própria. |
+| `wither_spawn` | 2 | Um wither se cura ao surgir. |
+| `instant_effect` | 3 | Um efeito instantâneo restaura a vida. |
+| `peaceful` | 4 | O jogador recupera vida porque a dificuldade está no modo pacífico. |
+| `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
+| `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
+| `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

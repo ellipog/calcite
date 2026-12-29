@@ -272,7 +272,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"unknown_command"` | no | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
 | `"commands_sent"` | no | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `at`, `item`? |
-| `"player_interact_entity"` | yes | `player`, `entity`, `hand`, `at` |
+| `"player_interact_entity"` | yes | `player`, `entity`, `hand`, `drop_leads`*, `at` |
 | `"player_sign_command"` | yes | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_attack_block"` | yes | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | yes | `player`, `entity`, `aimed`? |
@@ -370,6 +370,8 @@ To hide a message from some players, set `excluded_recipients` to a list of play
 `"block_command"` runs in the global instance before a command block, or a minecart with one, runs its command. `pos` or `minecart` says which one it is. It comes once for the whole line, not again for what `execute` runs. Cancelling keeps the command from running, and the block then has 0 successes. Changing `command` needs `console`, as for the console's own. It fires each time a block runs, which can be every tick, so keep the handler short.
 
 Block, item and entity interactions run on the client's budget. Cancelling a block or entity interaction skips its normal action. In a `"player_interact_entity"` handler, `entity_snapshot` reads the entity that was clicked.
+
+In API 1.110, `drop_leads` starts at `true` on each `"player_interact_entity"`. Use `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` to release the links without dropping any leads. Cutting several leads off a fence knot still wears the shears once. Setting the field to `true` keeps the usual rules, so taking off your own lead in creative mode still drops nothing. Dispensers and leads that snap from distance are unaffected. Hitting the knot is an attack and not this event, so its leads still drop. So do those of a player who fires a rocket while gliding.
 
 `"player_attack_block"` is a left click on a block, before anything happens to it: before a note block plays, redstone ore lights up or the first crack shows. It comes once each time a player starts on a block, not for every tick they dig, and in creative for each block they break. Use it for a tool that marks or inspects blocks, or to keep a note block from playing. To keep a block from being broken, cancel `"player_break_check"` or use a [box](worlds-and-blocks.md#protect-log-and-edit-a-world), as a changed client can finish a dig it never started. In creative it also comes with a sword in hand, which breaks nothing there. Cancelling ends the dig. The player gets the block and what's in it back, and nobody else sees a crack. Their own client draws cracks for as long as they hold the button, which a server can't stop, and when it thinks the block is broken it starts again, so the event comes again. A spectator, or a player in adventure mode whose tool can't break the block, sends no more than a `"player_swing"`.
 
@@ -792,7 +794,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"entity_left"` | no | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
 | `"entity_damage"` | yes | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`?, `sweep`? |
 | `"entity_death"` | yes | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"entity_heal"` | yes | `entity`, `amount`*, `reason` |
+| `"entity_heal"` | yes | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | yes | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"entity_effect_tick"` | yes | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | yes | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -970,6 +972,8 @@ Use `BlockIdentity` for a serial saved on your own custom block entity. Prefer a
 For a saved player track, give `progression.Track` a stable key and increasing cumulative thresholds. Call `read`, then pass its revision to `change`. A repeated revision fails. Spending cannot overdraw the balance. `unlocked` reports only first-time gains. Keep external rewards separate and retry-safe.
 
 `"entity_heal"` runs when a hurt player or mob is about to heal. `reason` is `eating` for food, saturation and what a player gives a mob, such as an iron golem's ingot, `peaceful` for the Peaceful difficulty, `regen` for Regeneration and for a mob that heals by itself, such as a wither, an allay, a horse or a happy ghast, `magic` for instant health, or `wither` when a wither skull they shot kills something. Set `amount` to a finite number of health points, at least 0. Health still stops at the maximum. Cancelling stops only the healing: the drink or food is still used up and natural healing still costs saturation or food. Changes a handler asks for apply after the current step. A plugin's own `entity_heal` call and players and mobs at full health don't fire it. Armor stands and an ender dragon healed by its crystals don't fire it either.
+
+Since 1.111, `e.get<u32>("source")` gives you the read-only `HealSource`. When `reason` is `regen`, the source distinguishes the Regeneration effect (`regeneration`), a mob healing on its own (`passive`) and a wither spawning (`wither_spawn`). For `eating`, `food` means the player recovers health and `interaction` means the player feeds or repairs a mob. Older hosts omit `source`. Later versions may add sources, so handle a value you don't know as `reason` says.
 
 `"entity_land"` runs once for a positive fall before the block reacts, including on a custom block. Set `distance` to change the fall damage and how far the block counts the fall. A distance of zero still lets the block react. Cancel to skip the reaction and damage. The landing itself, movement, dust and the ground vibration still happen. It does not fire again for a rider who only shares the damage. Other changes the handler asks for apply after the landing, so cancel to stop the reaction. The handler can't read a mob's NBT: `entity_nbt_read` returns `unsupported`. Without an entity filter it hears every living type. Any mob type it hears keeps mobs on the server's main thread, so name only the types you need. A filter with only players costs mobs nothing.
 

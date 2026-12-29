@@ -236,6 +236,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
+| `drop_leads` | `bool` | sí | Indica si las riendas que se sueltan con este clic caen como objetos. El valor inicial es `true`. Usa `false` para evitar que caigan sin cancelar el clic. Desde 1.110. |
 | `at` | `vec3` | no | En qué parte de la entidad hizo clic, desde sus pies. Desde la 1.900. |
 
 ## block_break
@@ -490,6 +491,7 @@ Un jugador o una criatura está a punto de recuperar salud.
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `amount` | `f32` | sí | Puntos de salud, finitos y como mínimo 0. |
 | `reason` | `str` | no | El motivo: `eating`, `peaceful`, `regen`, `magic` o `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | La acción que restaura la salud. Desde la versión 1.111. Los servidores anteriores solo indican la causa en `reason`. Opcional. |
 
 ## effect_apply
 

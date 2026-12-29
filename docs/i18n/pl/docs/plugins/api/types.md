@@ -1189,6 +1189,21 @@ Zmiana podczas unoszenia się haczyka na wodzie. W kolejnych wersjach mogą poja
 | `bite` | 1 | Ryba bierze. Gracz może ją wyciągnąć. |
 | `missed` | 2 | Ryba uciekła, zanim gracz zwinął żyłkę. |
 
+### HealSource
+
+Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `regeneration` | 0 | Efekt regeneracji przywraca zdrowie bytowi. |
+| `passive` | 1 | Mob sam odzyskuje zdrowie. |
+| `wither_spawn` | 2 | Wither odzyskuje zdrowie podczas pojawiania się. |
+| `instant_effect` | 3 | Natychmiastowy efekt przywraca zdrowie. |
+| `peaceful` | 4 | Gracz odzyskuje zdrowie dzięki pokojowemu poziomowi trudności. |
+| `food` | 5 | Gracz odzyskuje zdrowie dzięki jedzeniu lub nasyceniu. |
+| `interaction` | 6 | Gracz karmi lub naprawia moba. |
+| `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

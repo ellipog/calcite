@@ -272,7 +272,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"unknown_command"` | 否 | `player`?、`command`、`message`*?、`rcon`?、`world`?、`pos`?、`minecart`?、`name`? |
 | `"commands_sent"` | 否 | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`at`、`item`? |
-| `"player_interact_entity"` | 是 | `player`、`entity`、`hand`、`at` |
+| `"player_interact_entity"` | 是 | `player`、`entity`、`hand`、`drop_leads`*、`at` |
 | `"player_sign_command"` | 是 | `player`、`world`、`pos`、`front`、`command`* |
 | `"player_attack_block"` | 是 | `player`、`world`、`pos`、`face`、`state`、`item`? |
 | `"player_attack_entity"` | 是 | `player`, `entity`, `aimed`? |
@@ -370,6 +370,8 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 `"block_command"` 在命令方块或命令方块矿车运行命令之前，于全局实例中触发。`pos` 或 `minecart` 说明是哪一个。整行命令只触发一次，`execute` 所运行的部分不会再次触发。取消后命令不会运行，方块的成功次数为 0。更改 `command` 需要 `console`，与控制台自己的命令相同。方块每次运行都会触发，可能每个 tick 一次，因此处理函数应当简短。
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
+
+从 API 1.110 起，每次 `"player_interact_entity"` 事件开始时，`drop_leads` 均为 `true`。调用 `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` 即可解开连接而不掉落拴绳。剪断同一个栅栏结上的多条拴绳仍然只会消耗剪刀 1 点耐久度。设置为 `true` 时遵循原有规则，因此在创造模式下解开自己牵着的拴绳仍不会掉落物品。这一设置不影响发射器剪断的拴绳，也不影响因距离过远而断开的拴绳。击打栅栏结属于攻击，不会触发此事件，因此拴绳仍会掉落。玩家滑翔时使用烟花火箭而松开的拴绳也是如此。
 
 `"player_attack_block"` 是对方块的左键点击，发生在方块出现任何变化之前：在音符盒发声、红石矿石发亮或出现第一道裂纹之前。玩家每次开始挖掘一个方块时触发一次，而不是挖掘的每一刻都触发；在创造模式下，每破坏一个方块触发一次。可以用它制作标记或查看方块的工具，或阻止音符盒发声。要阻止方块被破坏，请取消 `"player_break_check"` 或使用[区域框](worlds-and-blocks.md#protect-log-and-edit-a-world)，因为被修改过的客户端可以完成一次从未开始的挖掘。在创造模式下，手持剑时也会触发，而剑在那里不会破坏任何东西。取消会结束挖掘。玩家会重新收到该方块及其内容，其他人都看不到裂纹。只要按住按键，玩家自己的客户端就会一直绘制裂纹，服务器无法阻止；当客户端认为方块已被破坏时，它会重新开始，因此事件会再次触发。旁观者，或工具无法破坏该方块的冒险模式玩家，只会发送 `"player_swing"`。
 
@@ -792,7 +794,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"entity_left"` | 否 | `entity`、`reason`、`why`?、`body`?、`world`?、`at`? |
 | `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`direct`?、`amount`*、`knockback`*, `gone`?, `guards`?, `final`*?, `critical`?、`sweep`? |
 | `"entity_death"` | 是 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`revive`*?、`sound`*?、`sound_category`*?、`sound_volume`*?、`sound_pitch`*?、`by`?、`dealt_by`?、`gone`? |
-| `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
+| `"entity_heal"` | 是 | `entity`、`amount`*、`reason`、`source`? |
 | `"entity_land"` | 是 | `entity`、`world`、`pos`、`state`、`distance`* |
 | `"entity_effect_tick"` | 是 | `entity`、`effect`、`duration`、`amplifier`、`flags`、`player`? |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
@@ -970,6 +972,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 为 `progression.Track` 设置固定键和递增的累计阈值以保存玩家进度。将 `read` 的版本传给 `change`。重复版本或透支会被拒绝。`unlocked` 只报告首次解锁的等级。重试时应避免重复发放外部奖励。
 
 `"entity_heal"` 在受伤的玩家或生物即将恢复生命值时触发。`reason` 的取值：饥饿值、饱和度以及玩家喂给生物的东西（例如给铁傀儡的铁锭）为 `eating`，和平难度为 `peaceful`，生命恢复以及凋灵、悦灵、马、快乐恶魂等自行恢复的生物为 `regen`，瞬间治疗为 `magic`，其发射的凋灵之首杀死目标时为 `wither`。`amount` 须为不小于 0 的有限生命值点数，恢复后仍不会超过上限。取消只会阻止恢复：饮品或食物照样消耗，自然恢复仍会消耗饱和度或饥饿值。处理函数请求的更改会在当前步骤结束后应用。插件自己调用 `entity_heal` 以及玩家和生物满生命值时不会触发。盔甲架和由水晶治疗的末影龙也不会触发。
+
+从 1.111 开始，可用 `e.get<u32>("source")` 获取只读的 `HealSource`。当 `reason` 为 `regen` 时，可以区分生命恢复效果（`regeneration`）、生物自行恢复（`passive`）和凋灵生成（`wither_spawn`）。当原因为 `eating` 时，`food` 表示玩家自身恢复生命值，`interaction` 表示玩家喂养或修复生物。旧版宿主不提供 `source`。以后的版本可能会增加新的来源，遇到不认识的值时请以 `reason` 为准。
 
 当摔落距离大于零时，`"entity_land"` 在方块反应前触发一次，自定义方块也一样。修改 `distance` 可调整计算摔落伤害和方块反应所用的距离。设为零时方块仍可反应。取消事件会跳过反应和伤害。着地、移动、尘土和地面振动照常发生。仅分担伤害的乘客不会再次触发事件。处理函数请求的其他更改在着地之后才生效，因此要阻止反应请取消事件。处理函数无法读取生物的 NBT：`entity_nbt_read` 会返回 `unsupported`。没有实体过滤器时，它会收到所有活体类型。只要它监听任何生物类型，生物就会留在服务器主线程上处理，因此请只列出需要的类型。只包含玩家的过滤器不会给生物带来任何开销。
 

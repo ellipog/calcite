@@ -410,6 +410,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 
 En el spawner, `target_cooldown_length` vale 36 000 ticks y `required_player_range` 14 bloques (1–128) de forma predeterminada. En la bóveda, `activation_range` y `deactivation_range` valen 4 y 4,5 bloques. Para `decode(state, bytes)` usa los `BlockData` correspondientes y la etiqueta guardada completa del mismo tick, de hasta 1 MiB. Si los tipos no coinciden se obtiene `bad_argument`. Los tiempos o alcances no válidos dan `bad_layout`.
 
+### Ajustes del spawner {#spawner-settings}
+
+Usa `calcite.spawners` para editar una instantánea. `SpawnerSettings.read` lee un spawner de criaturas. `decode(bytes)` espera la etiqueta guardada completa con el ID `minecraft:mob_spawner`. Un retraso de `-1` solicita un nuevo sorteo. Un alcance de jugador de `0` impide la activación y un valor negativo omite la comprobación de distancia.
+
+`TrialSettings.read` mantiene separados `normal` y `ominous`. `TrialConfig.Named` conserva la clave del registro. `TrialConfig.Inline` contiene las reglas de aparición y las recompensas con sus pesos. `targets(additional_players)` redondea hacia abajo después de contar a los jugadores que se suman al primero. El ejemplo prepara un cambio solo para la configuración ominosa incluida directamente.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Al leer se comprueban los tipos de los campos para que puedas corregir valores guardados inusuales. `patch()` valida y devuelve solo los campos que difieren de la lectura original. Si nada cambió, devuelve una etiqueta compuesta vacía. Una lista modificada sustituye a la lista completa y conserva los campos adicionales de las entradas que mantengas.
+
+Llama a `block_entity_nbt_merge` en la misma función de retorno y sobre el bloque que leíste. Así pones el cambio en cola. Necesitas tanto `world_write` como `console`. El servidor comprueba el bloque y aplica sus propias reglas de guardado. Vuelve a leer el bloque después de cada combinación antes de editarlo de nuevo.
+
+En ambos tipos de spawner, cambiar `potentials` conserva la criatura ya elegida. La combinación no puede borrar claves. Si al sustituir `next_spawn` en un spawner de criaturas se perderían reglas, equipamiento u otros datos, `patch()` devuelve `bad_argument`. Sustituye `potentials` y establece `delay = -1` para que se haga otro sorteo al activarse. `SpawnPotential.of` valida la sintaxis del ID sin buscar la criatura. En los spawners de desafío, el tiempo de recarga y el alcance de detección de jugadores son de solo lectura.
+
 ## Restaurar cambios {#restoring-changes}
 
 La API 1.5 añade `world_restore(world, plan)`, que deshace un grupo de cambios relacionados, como un cofre roto, los objetos que soltó y lo que los jugadores recogieron de ellos. Solo los cambia si los bloques, los objetos y las ranuras siguen teniendo lo que el plan espera. Si no, informa de un conflicto y no cambia nada.

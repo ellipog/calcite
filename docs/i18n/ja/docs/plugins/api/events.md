@@ -236,6 +236,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `drop_leads` | `bool` | はい | このクリックで外れたリードをアイテムとして落とすかどうかです。既定値は `true` です。`false` にするとクリックをキャンセルせずにドロップを防げます。1.110 以降。 |
 | `at` | `vec3` | いいえ | クリックしたエンティティ上の位置。足元からの相対位置です。1.900 から。 |
 
 ## block_break
@@ -490,6 +491,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `amount` | `f32` | はい | 体力のポイント数。0 以上の有限の値。 |
 | `reason` | `str` | いいえ | 回復の理由。`eating`、`peaceful`、`regen`、`magic`、`wither` のいずれか。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | いいえ | 体力が回復するきっかけです。1.111 で追加されました。それ以前のホストでは原因を示すのは `reason` だけです。 省略できます。 |
 
 ## effect_apply
 
