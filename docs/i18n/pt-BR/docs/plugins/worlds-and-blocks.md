@@ -296,6 +296,25 @@ A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo,
 
 A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
 
+### Altura do fluido {#fluid-height}
+
+`FluidState.of(info)` lê um `BlockInfo` sem chamar o servidor. Em um bloco seco, `entry` vale `none` e `amount` vale 0. Tanto uma fonte (`source`) quanto um fluido em queda têm quantidade 8. Use `is_falling()` para verificar se o fluido está caindo.
+
+`own_height()` expressa a quantidade em nonos de bloco. `height(above)` retorna 1 se o bloco logo acima contiver o mesmo fluido. Nos demais casos, retorna a altura do próprio fluido no bloco. A fonte e seus estados de fluxo compartilham uma entrada no registro. A água de um bloco alagado também conta como água.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.

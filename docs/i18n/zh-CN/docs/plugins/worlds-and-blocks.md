@@ -296,6 +296,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 流体高度 {#fluid-height}
+
+`FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
+
+`own_height()` 将流体的量换算为高度，每单位相当于方块高度的九分之一。如果正上方的方块中有相同的流体，`height(above)` 返回 1，否则返回当前方块中流体自身的高度。流体源及其流动状态共用同一个注册表条目。含水方块中的水也算作水。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
