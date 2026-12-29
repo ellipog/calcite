@@ -117,7 +117,7 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `change` 检查修改记录，`component` 读取实际生效的值。`unset` 屏蔽默认值，`reset` 恢复默认值，`copy_component` 复制一个解析后的值。`set` 可设置编解码器支持的持久化组件。`Tool` 按顺序分别判断挖掘速度和掉落资格。`modifier` 替换一个属性与 ID 的组合，`on_consume` 追加一个效果。
 
-`parry` 将普通攻击的最大距离设为四格，并在格挡时将符合条件的攻击伤害减半。`read` 会读取继承的值，若组件不存在则返回 `none`。`set` 只替换该组件。`damage_reductions` 中所有匹配的规则都会依次生效。列表为空时不会减免伤害。`types` 或 `bypassed_by` 使用 `REGISTRY_DAMAGE_TYPE` 的 `RegistrySet`，物品损耗使用 `BlockingWear`，音效使用 `SoundEvent`。
+`parry` 将普通攻击的最大距离设为四格，并在格挡时将符合条件的攻击伤害减半。没有 `attack_range` 的物品使用玩家的 `entity_interaction_range`。经过 `parry` 后改用该组件的值，碰撞箱边距为 0.3，创造模式的攻击距离为 5。`read` 会读取继承的值，若组件不存在则返回 `none`。`set` 只替换该组件。`damage_reductions` 中所有匹配的规则都会依次生效。列表为空时不会减免伤害。`types` 或 `bypassed_by` 使用 `REGISTRY_DAMAGE_TYPE` 的 `RegistrySet`，物品损耗使用 `BlockingWear`，音效使用 `SoundEvent`。
 
 `put_data` 和 `put_tag` 将带命名空间的数据存入客户端可见的 `custom_data`。请勿依赖这些值判定剩余次数或所有权。私有组件只保留在服务器上，其他服务器插件也可读取。
 

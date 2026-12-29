@@ -117,7 +117,7 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
 
-`parry` は通常の最大リーチを 4 ブロックに設定し、ガード中に条件を満たす攻撃のダメージを半減させます。`read` は継承した値も読み取り、コンポーネントがなければ `none` を返します。`set` が置き換えるのはそのコンポーネントだけです。`damage_reductions` では一致するすべてのルールが順番に適用されます。空のリストではダメージを軽減しません。`types` と `bypassed_by` には `REGISTRY_DAMAGE_TYPE` の `RegistrySet`、アイテムの消耗には `BlockingWear`、効果音には `SoundEvent` を使います。
+`parry` は通常の最大リーチを 4 ブロックに設定し、ガード中に条件を満たす攻撃のダメージを半減させます。`attack_range` のないアイテムはプレイヤーの `entity_interaction_range` を使います。`parry` のあとはコンポーネントの値に切り替わり、当たり判定の余白は 0.3、クリエイティブのリーチは 5 になります。`read` は継承した値も読み取り、コンポーネントがなければ `none` を返します。`set` が置き換えるのはそのコンポーネントだけです。`damage_reductions` では一致するすべてのルールが順番に適用されます。空のリストではダメージを軽減しません。`types` と `bypassed_by` には `REGISTRY_DAMAGE_TYPE` の `RegistrySet`、アイテムの消耗には `BlockingWear`、効果音には `SoundEvent` を使います。
 
 `put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
 
