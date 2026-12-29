@@ -891,6 +891,12 @@ Den ber om `commands`, `permissions`, `persistence` og `world_write`.
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.
 
+I et regionkall eller et `whole_world`-kall lagrer `calcite.chunk_view.ChunkView` en kopi av en innlastet chunk. Bruk `ChunkView.section(ctx, world, cx, sy, cz)` for én seksjon der `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` leser alle seksjonene etter tur. Ingen av kallene laster inn terreng. Hvis en lesing mislykkes, avbrytes kopieringen.
+
+`state(x, y, z)` og `biome(x, y, z)` tar lokale X- og Z-koordinater fra 0 til 15 og verdens Y-koordinat. De gir `none` utenfor kopien. `non_air(sy)` teller blokker i seksjonen som ikke er luft. `contains_state` og `contains_biome` søker i kopien. Disse kallene leser aldri fra verden på nytt.
+
+For å få kolonnehøyder angir du `some(HEIGHTMAP_WORLD_SURFACE)` som siste argument til `capture`. Det gir 256 ekstra lesinger. `top_y(x, z)` gir Y-koordinaten rett over den høyeste blokken som oppfyller vilkåret, eller `none` hvis høydekartet mangler eller kolonnen er utenfor chunken.
+
 ## Speilvend og roter et utvalg {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` tar bytene `blocks_read` ga for en boks, speilvender dem og roterer dem deretter. Du får tilbake byte du kan sende til `blocks_write`. Trapper, dører og lignende roteres med boksen, som i strukturer i vanilla. Kallet endrer ingen blokker. Blokkentiteter og entiteter er ikke med i bytene, så en kiste blir tom.

@@ -891,6 +891,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
+在区域调用或 `whole_world` 调用中，可用 `calcite.chunk_view.ChunkView` 保存已加载区块的副本。用 `ChunkView.section(ctx, world, cx, sy, cz)` 读取单个区段，其中 `sy = y >> 4`。`ChunkView.capture(ctx, world, cx, cz)` 依次读取所有区段。两者都不会加载地形。任何一次读取失败都会中止整个操作。
+
+`state(x, y, z)` 和 `biome(x, y, z)` 使用 0 到 15 的局部 X、Z 坐标和世界 Y 坐标。超出副本范围时返回 `none`。`non_air(sy)` 统计区段内的非空气方块。`contains_state` 和 `contains_biome` 在副本中查找。这些查询都不会再次读取世界。
+
+如需各列的高度，可将 `some(HEIGHTMAP_WORLD_SURFACE)` 作为 `capture` 的最后一个参数。这会多读取 256 次。`top_y(x, z)` 返回符合条件的最高方块上方一格的 Y 坐标。没有高度图或坐标超出区块时返回 `none`。
+
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。
