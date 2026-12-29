@@ -1,0 +1,155 @@
+/// One test's own server: its files, its start, the keys of those who play on it, and its end.
+module server
+
+import build.{give_vanilla, keep_vanilla}
+import link.{CONSOLE, Link, PID, pause, rows_at, text_at, whole_at}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read_text, write_text}
+import std.json.{Json}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant}
+
+/// The agent whose key the test itself has, which no player's is named after.
+const OWNER: str = "calcite-test"
+// How long the server may print nothing while it starts, also while it downloads vanilla's data.
+const QUIET_S: f64 = 300.0
+const ANSWERS_S: f64 = 60.0
+// The world is loaded from here to there both ways from its middle, also with no player on.
+const LOADED: i32 = 48
+// The world stands still but for what the test does.
+const RULES: [str; 9] = ["advance_time false", "advance_weather false", "spawn_mobs false", "spawn_patrols false", "spawn_phantoms false", "spawn_wandering_traders false", "random_tick_speed 0", "fire_spread_radius_around_player 0", "respawn_radius 0"]
+
+/// What a test's server runs.
+pub struct Plan {
+    /// Calcite's program.
+    pub server: String
+    /// The folder the server is to have for itself.
+    pub folder: String
+    /// The packed plugin, its ID, and what it's to run as: `native` or `wasm`.
+    pub bundle: String
+    pub id: String
+    pub runtime: String
+    /// The folder that's kept between runs.
+    pub kept: String
+    /// A folder whose files each server starts with, if the plugin's tests have one.
+    pub files: String
+}
+
+fn free_port() -> u16 {
+    let n = Net.new()!
+    let port = n.listen("127.0.0.1", 0)!
+    n.free()
+    return port
+}
+
+// The properties file `name`: `first`, then what the test's own files say, then `last`, which has to be so.
+fn write_properties(p: Plan, name: str, first: str, last: String) {
+    let theirs = if let ok(some(text)) = read_text(join(p.files.copy(), name)) { text } else { String() }
+    write_text(join(p.folder.copy(), name), "{first}{theirs}\n{last}")!
+}
+
+/// Writes the files the server starts with, and gives the line to it.
+pub fn set_up(p: Plan) -> Link {
+    let port = free_port()
+    make_dir_all(join(p.folder.copy(), "plugins"))!
+    if is_dir(p.files.copy()) { copy_dir_all(p.files.copy(), p.folder.copy())! }
+    give_vanilla(p.kept, p.folder.copy())
+    write_text(join(p.folder.copy(), "eula.txt"), "eula=true\n")!
+    write_properties(p, "server.properties", "level-seed=1\nlevel-type=minecraft:flat\nspawn-protection=0\npause-when-empty-seconds=0\n", "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nmanagement-server-host=127.0.0.1\nmanagement-server-port={port}\n")
+    let runs = if p.runtime == "wasm" { "wasm-plugins" } else { "trusted-plugins" }
+    write_properties(p, "calcite.properties", "", "{runs}={p.id}\nagent-tools=true\nconsole-dashboard=off\ncrash-guard=false\nheartbeat=false\nauto-update=off\n")
+    copy(p.bundle.copy(), join(p.folder.copy(), "plugins/{p.id}.calcite"))!
+    return Link { folder: p.folder.copy(), port: port, key: String() }
+}
+
+// The end of what the server printed, for a start that failed.
+fn last_lines(link: Link) -> String {
+    let lines = link.console().trim().lines()
+    return lines[lines.len() - lines.len().min(15)..].join("\n")
+}
+
+/// Starts the server in `link`'s folder and waits until it's ready.
+pub fn start(p: Plan, link: Link) -> Child ! String {
+    let command = Command.new(p.server.copy()).dir(p.folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.File(join(p.folder.copy(), CONSOLE))).stderr(Stdio.Stdout).own_group().ends_with_this()
+    let child = match command.spawn() {
+        ok(c) => c,
+        err(e) => fail "Calcite didn't start: {e}",
+    }
+    write_text(join(p.folder.copy(), PID), "{child.id()}")!
+    var printed: usize = 0
+    var since = unsafe { Instant.now() }
+    loop {
+        // Asked first, so that what it printed is all it did if it ended.
+        let ended = child.try_wait()
+        let text = link.console()
+        if text.contains("Done (") and text.contains("AI agents with a key can connect at") { break }
+        if let how = ended { fail "Calcite {how} as it started:\n{last_lines(link)}" }
+        let now = unsafe { Instant.now() }
+        if text.len() != printed {
+            printed = text.len()
+            since = now
+        }
+        if now.secs_since(since) > QUIET_S { fail "Calcite didn't get ready:\n{last_lines(link)}" }
+        pause(5)
+    }
+    keep_vanilla(p.kept, p.folder.copy(), link.port)
+    return child
+}
+
+/// Gives the agent `name` a key with `level` and waits until it opens the tools.
+pub fn key_for(child: Child, link: Link, name: String, level: str) -> String ! String {
+    let before = link.console().len()
+    if let err(e) = child.write_text("agents add {name} {level}\n") { fail "the server takes no commands: {e}" }
+    let began = unsafe { Instant.now() }
+    loop {
+        let said = link.console()
+        let new = said[before.min(said.len())..]
+        if new.contains("Added the agent {name} ") { break }
+        if new.contains("agent") and unsafe { Instant.now() }.secs_since(began) > 5.0 { fail "{name} got no key: {new.trim()}" }
+        if unsafe { Instant.now() }.secs_since(began) > ANSWERS_S { fail "{name} got no key" }
+        pause(5)
+    }
+    let ok(some(key)) = read_text(join(link.folder.copy(), "agents/{name}.key")) else fail "{name}'s key can't be read"
+    return key.trim().copy()
+}
+
+/// The first key, the plugin's own state, and a world that stands still.
+pub fn make_ready(p: Plan, child: Child, link: mut Link) ! String {
+    link.key = try key_for(child, link, String(OWNER), "full")
+    try plugin_runs(p, link)
+    for rule in RULES { _ = try link.run("gamerule {rule}") }
+    for command in [String("time set noon"), String("weather clear"), "forceload add {-LOADED} {-LOADED} {LOADED - 1} {LOADED - 1}"] { _ = try link.run(command) }
+    let began = unsafe { Instant.now() }
+    for (x, z) in [(-LOADED, -LOADED), (LOADED - 1, -LOADED), (-LOADED, LOADED - 1), (LOADED - 1, LOADED - 1), (0, 0)] {
+        loop {
+            match link.call("read_blocks", #"{"x1":#{x},"y1":0,"z1":#{z},"x2":#{x},"y2":0,"z2":#{z}}"#) {
+                ok(_) => break,
+                err(why) => if unsafe { Instant.now() }.secs_since(began) > ANSWERS_S { fail "the world didn't load: {why}" },
+            }
+            pause(5)
+        }
+    }
+}
+
+/// Fails where the plugin wasn't loaded, isn't what it was to run as, was turned off, or faulted.
+pub fn plugin_runs(p: Plan, link: Link) ! String {
+    let all = try link.call("list_plugins", String("\{\}"))
+    for row in rows_at(all, "/plugins") {
+        if text_at(row, "/id") != p.id { continue }
+        let ran = text_at(row, "/runtime")
+        if ran != p.runtime { fail "the plugin {p.id} runs as {ran}, not {p.runtime}" }
+        let faults = whole_at(row, "/faults")
+        if faults > 0 { fail "the plugin {p.id} faulted{if faults > 1 { " {faults} times" } else { "" }}" }
+        if not ((row.get("enabled") ?? Json.Null).as_bool() ?? false) { fail "the plugin {p.id} was turned off" }
+        return
+    }
+    fail "the server didn't load the plugin {p.id}"
+}
+
+/// Has the server save and end, and fails where it doesn't end well.
+pub fn stop(child: Child) ! String {
+    if let err(e) = child.write_text("stop\n") { fail "the server takes no commands: {e}" }
+    let how = child.wait_timeout(60000) else fail "the server didn't stop within a minute"
+    if not how.success() { fail "the server {how} as it stopped" }
+}

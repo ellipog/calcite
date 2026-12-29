@@ -1,0 +1,150 @@
+/// What a run of the tests needs before the first one: the plugin built and packed as a server gets
+/// it, Calcite, and vanilla's data once it has been downloaded.
+module build
+
+import std.env.{arch, os, variable}
+import std.fs.{copy, copy_dir_all, is_dir, is_file, make_dir_all, list, read_text, real_path, rename, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command, which}
+import std.toml.{Toml, parse}
+
+/// The plugin a run tests, packed.
+pub struct Built {
+    pub id: String
+    pub bundle: String
+}
+
+fn text_of(path: String) -> String ! String {
+    let ok(some(text)) = read_text(path.copy()) else fail "{path} isn't there, or isn't UTF-8"
+    return text
+}
+
+fn named(path: String, key: str) -> String ! String {
+    let doc = match parse(try text_of(path.copy())) {
+        ok(d) => d,
+        err(e) => fail "{path}: {e}",
+    }
+    let value = (doc.path(key) ?? Toml.Bool(false)).as_str() else fail "{path} has no {key}"
+    return value
+}
+
+// Runs `command`, whose own words say what's wrong if it fails.
+fn done(command: Command, what: String) ! String {
+    let out = match command.output() {
+        ok(o) => o,
+        err(e) => fail "{what}: {e}",
+    }
+    if not out.status.success() { fail "{what}:\n{out.error_text().trim()}{out.text().trim()}" }
+}
+
+/// Where the library of Wasmtime is that `server` would open, or why there's none.
+pub fn needs_wasmtime(server: String) ! String {
+    if let named_one = variable("CALCITE_WASMTIME") {
+        if is_file(named_one.copy()) { return }
+        fail "CALCITE_WASMTIME is {named_one}, which isn't there"
+    }
+    let name = if os() == "windows" { "wasmtime.dll" } else if os() == "macos" { "libwasmtime.dylib" } else { "libwasmtime.so" }
+    let beside = join(parent_dir(server.copy()) ?? String("."), name)
+    if not is_file(beside.copy()) { fail "There's no Wasmtime for the WASM build: {beside} isn't there. Calcite's release archives have it beside the server. Copy it there, set CALCITE_WASMTIME to it, or test the native build alone with --native" }
+}
+
+/// The server to test on: the one that's named, else `CALCITE`'s, else `calcite` on the PATH.
+pub fn find_server(given: String?) -> String ! String {
+    let name = given.copy() ?? variable("CALCITE") ?? String("calcite")
+    let found = which(name.copy()) else fail "Calcite isn't at {name}. Name the server's program with --server, or in the variable CALCITE, or put it on the PATH"
+    return match real_path(found.copy()) {
+        ok(p) => p,
+        err(_) => found,
+    }
+}
+
+/// Builds the plugin in `folder` for each runtime that's asked for and packs both in one bundle in `out`.
+pub fn build(folder: String, out: String, server: String, native: bool, wasm: bool) -> Built ! String {
+    let name = try named(join(folder.copy(), "calx.toml"), "package.name")
+    var manifest = join(folder.copy(), "plugin.toml")
+    if not is_file(manifest.copy()) { manifest = join(folder.copy(), "{name}.toml") }
+    let id = try named(manifest.copy(), "id")
+    let main = "{name}.calx"
+    let package = join(out.copy(), id.copy())
+    let calx = variable("CALX") ?? String("calx")
+    make_dir_all(join(package.copy(), "native"))!
+    if native {
+        let end = if os() == "windows" { "dll" } else if os() == "macos" { "dylib" } else { "so" }
+        let cpu = if arch() == "aarch64" { "arm64" } else { "x64" }
+        // Built beside the package, as calx writes a header with it.
+        let library = join(out.copy(), "{id}.{end}")
+        try done(Command.new(calx.copy()).args(["build", "--plugin", "--release", main.copy(), "-o", library.copy()]).dir(folder.copy()), "The native build failed")
+        copy(library, join(package.copy(), "native/{os()}-{cpu}.{end}"))!
+    }
+    if wasm {
+        let module_file = join(package.copy(), "plugin.wasm")
+        try done(Command.new(calx).args(["build", "--target", "wasm32", "--release", main, "-o", module_file]).dir(folder.copy()), "The WASM build failed. With --native, only the native build is tested")
+    }
+    copy(manifest, join(package.copy(), "plugin.toml"))!
+    for part in ["data", "assets"] {
+        let from = join(folder.copy(), part)
+        if is_dir(from.copy()) { copy_dir_all(from, join(package.copy(), part))! }
+    }
+    let meta = join(folder.copy(), "pack.mcmeta")
+    if is_file(meta.copy()) { copy(meta, join(package.copy(), "pack.mcmeta"))! }
+    try done(Command.new(server.copy()).args(["--pack-plugin", package.copy()]).dir(out.copy()), "The plugin couldn't be packed")
+    return Built { id: id, bundle: "{package}.calcite" }
+}
+
+/// The folder that's kept between runs, for vanilla's data and the EULA that was accepted.
+pub fn kept() -> String ! String {
+    let base = if os() == "windows" {
+        variable("LOCALAPPDATA")
+    } else if let given = variable("XDG_CACHE_HOME") {
+        some(given)
+    } else if let home = variable("HOME") {
+        some(join(home, if os() == "macos" { "Library/Caches" } else { ".cache" }))
+    } else {
+        none
+    }
+    let place = base else fail String("There's no folder to keep things in: HOME isn't set")
+    let folder = join(place, "calcite-test")
+    if let err(e) = make_dir_all(folder.copy()) { fail "{folder}: {e}" }
+    return folder
+}
+
+/// Whether Minecraft's EULA was accepted here, which `now` does.
+pub fn accepts_eula(folder: String, now: bool) ! String {
+    let file = join(folder.copy(), "eula.txt")
+    if now { write_text(file.copy(), "eula=true\n")! }
+    if not is_file(file) { fail "The tests run a Minecraft server, for which you have to accept Minecraft's EULA: https://aka.ms/MinecraftEULA. If you do, add --accept-eula. That's needed once on this computer" }
+}
+
+// The files with vanilla's data in `folder`.
+fn data_in(folder: String) -> List<String> {
+    var found: List<String> = []
+    if let ok(all) = list(folder) {
+        for e in all {
+            if e.starts_with("vanilla-") and e.ends_with(".data") { found.push(e.copy()) }
+        }
+    }
+    return found
+}
+
+/// Whether vanilla's data was kept, so no server has to download it.
+pub fn has_vanilla(folder: String) -> bool { return not data_in(folder).is_empty() }
+
+/// Puts vanilla's data that was kept where the server in `startup` looks for it.
+pub fn give_vanilla(folder: String, startup: String) {
+    let cache = join(startup, "cache")
+    make_dir_all(cache.copy())!
+    for name in data_in(folder) { copy(join(folder.copy(), name), join(cache.copy(), name))! }
+}
+
+/// Keeps vanilla's data that the server in `startup`, which listens on `port`, downloaded.
+pub fn keep_vanilla(folder: String, startup: String, port: u16) {
+    let cache = join(startup, "cache")
+    for name in data_in(cache) {
+        let to = join(folder.copy(), name)
+        if is_file(to.copy()) { continue }
+        // Under a name of its own first, so no other run finds half of it.
+        let part = "{to}.{port}"
+        copy(join(cache.copy(), name), part.copy())!
+        rename(part, to)!
+    }
+}
