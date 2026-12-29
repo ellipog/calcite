@@ -408,3 +408,25 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
 
 结果： `bool`. 是否通过。
+
+## entity_swing
+
+调用成功后安排生物挥臂，不重置攻击强度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.71 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、生物或盔甲架。 |
+| `hand` | `u32` | 主手为 0，副手为 1。 |
+| `kind` | `u32` | 0 表示无动作，1 表示挥击，2 表示刺击。 |
+| `duration` | `i32` | 基础时长，以游戏刻为单位，不能为负。 |
+| `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
+
+成功时返回 0。

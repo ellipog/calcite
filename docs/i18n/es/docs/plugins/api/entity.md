@@ -408,3 +408,25 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | El filtro, uno de este plugin. |
 
 Resultado: `bool`. Si pasa.
+
+## entity_swing
+
+Programa un movimiento de brazo si la llamada tiene éxito. La entidad debe ser un ser vivo. Conserva la fuerza del ataque.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.71 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura o un soporte para armaduras. |
+| `hand` | `u32` | 0 para la mano principal, 1 para la secundaria. |
+| `kind` | `u32` | 0 sin animación, 1 para un golpe, 2 para una estocada. |
+| `duration` | `i32` | Duración base en ticks, como mínimo cero. |
+| `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
+
+Devuelve 0 si la operación se completa correctamente.

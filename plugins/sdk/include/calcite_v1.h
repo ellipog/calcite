@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 70u
-#define CALCITE_V1_ABI_VERSION 0x10046u
-#define CALCITE_V1_FN_COUNT 453u
+#define CALCITE_V1_ABI_MINOR 71u
+#define CALCITE_V1_ABI_VERSION 0x10047u
+#define CALCITE_V1_FN_COUNT 459u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2414,6 +2414,12 @@ typedef struct CalciteHostV1 {
     int32_t (*ore_setting)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*live_storage_read)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_storage_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+    int32_t (*player_post_effects)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_post_effects)(void* host, uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+    int32_t (*player_change_post_effect)(void* host, uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+    int32_t (*player_update_post_effects)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*entity_swing)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+    int32_t (*live_entity_swing_animation)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4663,6 +4669,24 @@ CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint
  * `abi_version()` is at least `0x10045` (1.69). (ID 452)
  */
 CALCITE_V1_IMPORT("live_storage_move") int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+/* Lists the player's post effects in order, including changes staged by this call. (ID 453) */
+CALCITE_V1_IMPORT("player_post_effects") int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty list
+ * clears all effects. (ID 454)
+ */
+CALCITE_V1_IMPORT("player_set_post_effects") int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+/* Appends a missing post effect or removes the first match. (ID 455) */
+CALCITE_V1_IMPORT("player_change_post_effect") int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+/* Sends the current list again when this call succeeds, even if it has not changed. (ID 456) */
+CALCITE_V1_IMPORT("player_update_post_effects") int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+/* Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack
+ * strength alone. (ID 457)
+ */
+CALCITE_V1_IMPORT("entity_swing") int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+/* Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, with the animation
+ * and base duration you choose. (ID 458)
+ */
+CALCITE_V1_IMPORT("live_entity_swing_animation") int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

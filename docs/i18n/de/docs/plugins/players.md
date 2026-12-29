@@ -223,6 +223,10 @@ Für diese Aufrufe brauchst du ein Manifest für API 1.1. Der Spieler muss sich 
 | `player_set_food(player, food, saturation)` | Setzt beide Werte und übermittelt sie an den Client. Die Erschöpfung bleibt unverändert. Benötigt `world_write`. | `bad_argument` bei Werten außerhalb dieser Bereiche. |
 | `player_open_book(player, book)` | Öffnet ein beschriebenes Buch auf dem Bildschirm des Spielers, ohne es ihm zu geben. `book` ist ein Gegenstandsstapel im NBT-Format. Der Client meldet weder das Umblättern noch das Schließen des Buchs. Verwende für Bestätigungen daher einen [Dialog](virtual-objects.md). Benötigt `virtual`. | `bad_argument`, wenn der Stapel kein `minecraft:written_book` mit `written_book_content` ist oder mehr als 1 MiB umfasst. |
 
+`player_post_effects` liest die geordnete Liste der Shader, die der Client auf die Welt anwendet. `player_set_post_effects` nimmt eine Liste von IDs entgegen, `player_change_post_effect` eine ID und einen Schalter. Beide melden, ob sich die Liste geändert hat. Eine leere Liste entfernt alle Effekte. Änderungen erreichen den Client normalerweise am Ende des Ticks. `player_update_post_effects` fordert bei erfolgreichem Aufruf ein neues Paket an. Ändern und erneutes Senden erfordern `world_write`.
+
+Verwende eine namenlose NBT-Liste aus Zeichenketten mit höchstens 1.024 IDs und 1 MiB vor und nach dem Ergänzen der Namensräume. Eine vollständige ID darf bis zu 32.767 ASCII-Bytes lang sein. Fehlerhaftes NBT ergibt `bad_layout`, eine ungültige ID oder eine zu große Liste `bad_argument`. Bei einer zu großen gespeicherten Liste liefern Lesen, Ändern eines Eintrags und erneutes Senden `budget_exceeded`. Die Liste lässt sich weiterhin ersetzen oder leeren.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

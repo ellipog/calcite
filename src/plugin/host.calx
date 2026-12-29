@@ -104,12 +104,13 @@ import server.ore_settings.{validate as validate_ore_setting}
 import world.anti_xray.{KEY_EXTRA_BLOCKS}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
+import server.post_effects.{PostEffects}
 import server.users.{Profiles}
 import server.world_opens.{OpenRequest, WorldOpens}
 import storage.generators.{CONFIG_MAX}
 import storage.unsynced.{Unsynced}
 import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
-import std.bytes.{i32_le, put_u32_le, u32_le, u64_le}
+import std.bytes.{i32_be, i32_le, put_u32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.text.mutf8.{encoded_len}
@@ -121,7 +122,7 @@ import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.light_again.{LightAgain, add_light}
 import world.pos.{pack_chunk}
-import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
+import world.entity_facts.{PEACEFUL, SUMMON, living_type_index, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.item_binding.{allowed as binding_allows, bound as soulbound}
 import world.strict_stack.{strict_error}
@@ -949,6 +950,8 @@ pub enum PlayerChange {
     /// The seed a player's enchanting tables make their offers from.
     EnchantmentSeed(u64, i32)
     Visibility(u64, u64, u32, i64, i32)
+    SetPostEffects(u64, PostEffects)
+    UpdatePostEffects(u64)
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
     ItemLore(u64, u64, JavaHashMap<String, Tag>)
@@ -1012,6 +1015,58 @@ fn valid_burst(spread: Vec3, count: i32, speed: f32) -> bool {
 
 /// The longest host name `player_transfer` takes, in bytes: the packet's string limit.
 pub const MAX_TRANSFER_HOST: usize = 32767
+
+// Plugin replacements are bounded before deduplication. The vanilla packet has
+// a VarInt count but no smaller limit. IDs are ASCII, including the namespace.
+const MAX_POST_EFFECTS: usize = 1024
+
+fn post_effect_id(text: String) -> Identifier ! i32 {
+    if text.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
+    let ok(id) = Identifier.parse(text) else fail STATUS_BAD_ARGUMENT
+    if id.path.is_empty() or id.namespace.len() + 1 + id.path.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
+    return id
+}
+
+// One unnamed list, its element kind and count, then UTF strings. A bare
+// name on input expands by the length of "minecraft:" before it is sent.
+fn post_effect_bytes(effects: PostEffects) -> usize? {
+    var size = 6usize
+    let ids = effects.ids else return some(size)
+    if ids.value.len() > MAX_POST_EFFECTS { return none }
+    for id in ids.value {
+        let n = id.namespace.len() + 1 + id.path.len()
+        if n > usize.wrap(MAX_STRING) or n + 2 > MAX_PAYLOAD - size { return none }
+        size += n + 2
+    }
+    return some(size)
+}
+
+fn read_post_effects(bytes: List<u8>) -> PostEffects ! i32 {
+    if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    if bytes.len() >= 6 and bytes[0] == 9 {
+        let count = i32_be(bytes, 2)
+        if count > i32.wrap(MAX_POST_EFFECTS) { fail STATUS_BAD_ARGUMENT }
+        if bytes[1] != 8 and bytes[1] != 0 { fail STATUS_BAD_ARGUMENT }
+    }
+    // The string contents take at most twice their encoded length. Count
+    // the list, its slots and the string headers too.
+    var quota = Accounter.new(2 * i64.wrap(MAX_PAYLOAD) + 36 + 40 * i64.wrap(MAX_POST_EFFECTS), 1)
+    var at = 0usize
+    let ok(tag) = read_any(bytes, mut at, mut quota) else fail STATUS_BAD_LAYOUT
+    if at != bytes.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.List(rows) = tag else fail STATUS_BAD_ARGUMENT
+    var ids = List<Identifier>()
+    var seen = Set<String>()
+    for row in rows {
+        let Tag.Str(text) = row else fail STATUS_BAD_ARGUMENT
+        let id = try post_effect_id(text)
+        let key = id.to_string()
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        ids.push(id)
+    }
+    return PostEffects.of(ids)
+}
 
 // A level, bar and total a player could have: the bar short of full, as a full one is a level.
 fn valid_experience(s: ExperienceStatus) -> bool {
@@ -1441,6 +1496,7 @@ pub struct SpawnOrder {
 pub enum EntityAction {
     Spawn(SpawnOrder)
     Modify(MobOrder)
+    Swing(i32, i32, i32, bool)
     Remove
     Teleport(Location)
     MergeNbt(Tag)
@@ -2137,6 +2193,7 @@ pub struct OnlinePlayer {
     // threads' timing, which no log keeps, so a plugin isn't told (D2525).
     pub views_withheld: bool = false
     pub abilities: Abilities = Abilities()
+    pub post_effects: PostEffects = PostEffects {}
     pub food: FoodStatus = FoodStatus { food: 20, saturation: 5.0f32 }
     // Committed progress when this directory was built. Completion indices belong
     // to this registry, even if a later reload changes their order.
@@ -2712,6 +2769,7 @@ impl Bindings {
             PlayerChange.SetExperience(id, _) => if self.whole { id } else { return },
             PlayerChange.Mode(id, _) => id,
             PlayerChange.Abilities(id, _) => id,
+            PlayerChange.SetPostEffects(id, _) => id,
             PlayerChange.Food(id, _) => id,
             _ => return,
         }
@@ -2727,6 +2785,10 @@ impl Bindings {
                         v.pending = true
                     }
                 }
+                break
+            }
+            if let PlayerChange.SetPostEffects(_, effects) = change {
+                p.post_effects = effects.copy()
                 break
             }
             if let PlayerChange.Food(_, status) = change {
@@ -3202,6 +3264,15 @@ impl CoreState {
             e.value.load = some(b.registration())
         }
         return e
+    }
+
+    // A staged spawn has no health yet, so its type tells us whether it can swing.
+    fn living_type(self, id: u32) -> bool {
+        if living_type_index(id) >= 0 { return true }
+        let b = self.bindings else return false
+        let e = b.custom.value.entry(REGISTRY_ENTITY_TYPE, id) else return false
+        let Def.Entity(def) = e.def else return false
+        return def.mob != none
     }
 
     fn resolve(self, registry: u32, name: String) -> u32? {
@@ -4850,6 +4921,11 @@ impl CoreHost {
     // world, as it is now, or as the event the call is for has it, then as the orders given it
     // since leave it, by the calls before this one and by this one. None where it isn't there.
     fn seen_entity(self, raw: u64) -> EventEntity? {
+        return self.seen_with_living(raw, false).0
+    }
+
+    // Keep a staged spawn's ability to swing separate from the snapshot's health flag.
+    fn seen_with_living(self, raw: u64, check_living: bool) -> (EventEntity?, bool) {
         var s = unsafe { state_at(self.state) }
         var view: EventEntity? = none
         var spawned = String()
@@ -4867,22 +4943,28 @@ impl CoreHost {
             view = after_orders(e.value.entity_orders, raw, view, mut spawned)
             unsafe { _ = e.into_ptr() }
         }
+        var living = false
         if let v = mut view {
+            living = v.snapshot.flags & 64 != 0
             if v.snapshot.kind == 0 and not spawned.is_empty() {
-                if let id = s.value.resolve(REGISTRY_ENTITY_TYPE, spawned) { v.snapshot.kind = entry_handle(REGISTRY_ENTITY_TYPE, id).raw }
+                if let id = s.value.resolve(REGISTRY_ENTITY_TYPE, spawned) {
+                    v.snapshot.kind = entry_handle(REGISTRY_ENTITY_TYPE, id).raw
+                    if check_living { living = s.value.living_type(id) }
+                }
             }
         }
         unsafe { _ = s.into_ptr() }
-        return view
+        return (view, living)
     }
 
     // What `region_entity` gives a call in the server scope (CAL-2839), whichever region and world
     // `entity` is in.
-    fn any_entity(self, entity: AbiHandle, attacker: bool) -> (u64, u32, u64) ! i32 {
+    fn any_entity(self, entity: AbiHandle, attacker: bool, living: bool) -> (u64, u32, u64) ! i32 {
         if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
         if entity.generation() == MOB_HANDLE_GENERATION {
-            let v = self.seen_entity(entity.raw) else fail STATUS_STALE_HANDLE
-            if attacker and v.owned { fail STATUS_BAD_ARGUMENT }
+            let (view, can_swing) = self.seen_with_living(entity.raw, living)
+            let v = view else fail STATUS_STALE_HANDLE
+            if (attacker and v.owned) or (living and not can_swing) { fail STATUS_BAD_ARGUMENT }
             return (v.world, v.region, 0)
         }
         let players = self.players_with(entity.raw) else fail STATUS_STALE_HANDLE
@@ -4913,15 +4995,15 @@ impl CoreHost {
 
     // The world and region of `entity` where the call hears of it as it's about to spawn: it can be changed,
     // which waits till it's there (CAL-2896).
-    fn coming_entity(self, entity: AbiHandle) -> (u64, u32, u64)? {
+    fn coming_entity(self, entity: AbiHandle) -> (u64, u32, bool)? {
         let s = unsafe { state_at(self.state) }
-        var found: (u64, u32, u64)? = none
+        var found: (u64, u32, bool)? = none
         if let b = s.value.bindings {
             if let e = b.event {
                 if let target = e.entity {
                     let heard = e.event == EVENT_ENTITY_SPAWN and target.snapshot.entity == entity.raw
                     let here = b.region != 0 and b.region == target.region and b.region_world == target.world
-                    if heard and here and b.subject == none and not b.serving and b.mob == none { found = some((target.world, target.region, 0)) }
+                    if heard and here and b.subject == none and not b.serving and b.mob == none { found = some((target.world, target.region, target.snapshot.flags & 64 != 0)) }
                 }
             }
         }
@@ -4929,31 +5011,45 @@ impl CoreHost {
         return found
     }
 
-    fn region_entity(self, entity: AbiHandle, attacker: bool = false) -> (u64, u32, u64) ! i32 {
-        if self.whole() { return try self.any_entity(entity, attacker) }
-        if not attacker { if let coming = self.coming_entity(entity) { return coming } }
+    fn region_entity(self, entity: AbiHandle, attacker: bool = false, living: bool = false) -> (u64, u32, u64) ! i32 {
+        if self.whole() { return try self.any_entity(entity, attacker, living) }
+        if not attacker {
+            if let (world, region, can_swing) = self.coming_entity(entity) {
+                if living and not can_swing { fail STATUS_BAD_ARGUMENT }
+                return (world, region, 0)
+            }
+        }
         let (entities, region, world) = try self.region_entities()
         if region == 0 or world == 0 { fail STATUS_OUT_OF_REGION }
         if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
         if entity.generation() == MOB_HANDLE_GENERATION {
             if let target = entities.entity(entity.raw, world) {
                 if target.region != region or target.world != world { fail STATUS_OUT_OF_REGION }
-                if attacker and target.owned { fail STATUS_BAD_ARGUMENT }
+                if (attacker and target.owned) or (living and target.snapshot.flags & 64 == 0) { fail STATUS_BAD_ARGUMENT }
                 return (world, region, 0)
             }
             // A spawn staged by this invocation can be acted on after its spawn applies.
             var s = unsafe { state_at(self.state) }
             var staged = false
+            var can_swing = false
             if s.value.effects != 0 {
                 let e = s.value.changes()
                 for order in e.value.entity_orders {
                     if order.world != world or order.region != region or order.target != entity.raw { continue }
-                    if let EntityAction.Spawn(_) = order.action { staged = true }
+                    if let EntityAction.Spawn(spawn) = order.action {
+                        staged = true
+                        if living {
+                            if let id = s.value.resolve(REGISTRY_ENTITY_TYPE, spawn.kind) { can_swing = s.value.living_type(id) }
+                        }
+                    }
                 }
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = s.into_ptr() }
-            if staged and not attacker { return (world, region, 0) }
+            if staged and not attacker {
+                if living and not can_swing { fail STATUS_BAD_ARGUMENT }
+                return (world, region, 0)
+            }
         } else if let players = self.players_with(entity.raw) {
             for p in players.value {
                 if p.snapshot.entity != entity.raw { continue }
@@ -5067,7 +5163,8 @@ impl CoreHost {
     }
 
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
-        let (world, region, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        let swinging = match action { EntityAction.Swing(_, _, _, _) => true, _ => false }
+        let (world, region, player) = match self.region_entity(entity, living: swinging) { ok(v) => v, err(e) => return e }
         if not valid { return STATUS_BAD_ARGUMENT }
         if player != 0 {
             if let EntityAction.Remove = action { return STATUS_DENIED }
@@ -7251,6 +7348,43 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.OwnWeather(player.raw, epoch, weather), 0, some(player))
     }
 
+    fn player_post_effects(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        let size = post_effect_bytes(p.post_effects) else return STATUS_BUDGET_EXCEEDED
+        out.clear()
+        out.reserve(size)
+        if let err(_) = p.post_effects.tag().write_any(mut out) { return STATUS_BAD_LAYOUT }
+        return STATUS_OK
+    }
+
+    fn player_set_post_effects(mut self, ctx: CtxToken, player: AbiHandle, effects: List<u8>, out: mut bool) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let next = match read_post_effects(effects) { ok(v) => v, err(e) => return e }
+        let size = post_effect_bytes(next) else return STATUS_BAD_ARGUMENT
+        out = not p.post_effects.same(next)
+        if not out { return STATUS_OK }
+        return self.queue_player(PlayerChange.SetPostEffects(player.raw, next), size, some(player))
+    }
+
+    fn player_change_post_effect(mut self, ctx: CtxToken, player: AbiHandle, effect: String, add: bool, out: mut bool) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let id = match post_effect_id(effect) { ok(v) => v, err(e) => return e }
+        if post_effect_bytes(p.post_effects) == none { return STATUS_BUDGET_EXCEEDED }
+        var next = p.post_effects.copy()
+        out = next.change(id, add)
+        if not out { return STATUS_OK }
+        let size = post_effect_bytes(next) else return STATUS_BAD_ARGUMENT
+        return self.queue_player(PlayerChange.SetPostEffects(player.raw, next), size, some(player))
+    }
+
+    fn player_update_post_effects(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        let size = post_effect_bytes(p.post_effects) else return STATUS_BUDGET_EXCEEDED
+        return self.queue_player(PlayerChange.UpdatePostEffects(player.raw), size, some(player))
+    }
+
     fn player_food(mut self, ctx: CtxToken, player: AbiHandle, out: mut FoodStatus) -> i32 {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.food
@@ -8059,6 +8193,11 @@ impl HostV1 for CoreHost {
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
+    }
+
+    fn entity_swing(mut self, ctx: CtxToken, entity: AbiHandle, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {
+        let valid = hand <= 1 and kind <= 2 and duration >= 0
+        return self.queue_entity(entity, EntityAction.Swing(i32.wrap(hand), i32.wrap(kind), duration, to_self), valid)
     }
 
     fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {

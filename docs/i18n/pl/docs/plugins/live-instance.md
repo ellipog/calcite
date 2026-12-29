@@ -343,6 +343,8 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
 | `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` przyjmuje te same argumenty co `entity_swing` i działa od razu. W pierwszej połowie wymachu nie można rozpocząć kolejnego. Może go też zablokować przedmiot w ręce gracza. `live_entity_swing` nadal stosuje uderzenie trwające sześć ticków.
+
 Własny typ bytu [zarejestruj](registries.md#what-can-be-registered) podczas ładowania wtyczki. Stan bytu przechowuj tak jak stan bytu blokowego. W pamięci trzymaj strukturę, a dane, które mają przetrwać, zapisuj za pomocą `live_entity_keep`. Przy `entity_unload` jest już za późno na zapis. Zapisuj dane na bieżąco przy każdej zmianie albo w odpowiedzi na `entity_save` zwróć dane NBT do zachowania. Serwer wysyła to wywołanie tuż przed zapisem lub odczytem bytu.
 
 ```calx

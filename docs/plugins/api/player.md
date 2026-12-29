@@ -1327,3 +1327,78 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | The seed. A player saved with 0 gets a random one when they next join. |
 
 Returns 0 on success.
+
+## player_post_effects
+
+Lists the player's post effects in order, including changes staged by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.71 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT list of strings with the full effect IDs.
+
+## player_set_post_effects
+
+Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty list clears all effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.71 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `effects` | `bytes` | An unnamed NBT list of up to 1,024 strings. Both the input and the full IDs must fit in 1 MiB. |
+
+Result: `bool`. Whether the list changed.
+
+## player_change_post_effect
+
+Appends a missing post effect or removes the first match.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.71 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `effect` | `str` | An effect ID. Omit the namespace for `minecraft`. |
+| `add` | `bool` | True to add, false to remove. |
+
+Result: `bool`. Whether the list changed.
+
+## player_update_post_effects
+
+Sends the current list again when this call succeeds, even if it has not changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.71 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Returns 0 on success.

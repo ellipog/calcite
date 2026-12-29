@@ -1327,3 +1327,78 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Frøet. En spiller som er lagret med 0, får et tilfeldig neste gang vedkommende blir med. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_post_effects
+
+Lister spillerens ettereffekter i rekkefølge, med endringene i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.71 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. En navnløs NBT-liste med strenger som inneholder hele effekt-ID-ene.
+
+## player_set_post_effects
+
+Erstatter listen når kallet lykkes. Første forekomst av hver ID beholdes. En tom liste fjerner alle effekter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.71 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `effects` | `bytes` | En navnløs NBT-liste med opptil 1 024 strenger. Både inndataene og listen med hele ID-er må få plass i 1 MiB hver. |
+
+Resultat: `bool`. Om listen ble endret.
+
+## player_change_post_effect
+
+Legger til en manglende ettereffekt sist eller fjerner det første treffet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.71 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `effect` | `str` | En effekt-ID. Uten navnerom brukes `minecraft`. |
+| `add` | `bool` | True for å legge til, false for å fjerne. |
+
+Resultat: `bool`. Om listen ble endret.
+
+## player_update_post_effects
+
+Sender den gjeldende listen på nytt når kallet lykkes, selv om den er uendret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.71 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Returnerer 0 når kallet lykkes.

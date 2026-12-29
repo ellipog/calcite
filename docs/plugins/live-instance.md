@@ -343,6 +343,8 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_watchers` | The players who see it. |
 | `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
 
+For a swing of your choice, `live_entity_swing_animation(entity, hand, kind, duration, to_self)` takes the same arguments as `entity_swing` and acts immediately. The first half of a swing blocks another one. An item that disables swinging in a player's hand also blocks it. `live_entity_swing` still uses a six-tick whack.
+
 An entity type of the plugin's is [registered](registries.md#what-can-be-registered) at load. Its state is kept as a block entity's is: a struct in memory, and `live_entity_keep` for what lasts. At `entity_unload` it's too late to keep anything. Either keep it as it changes, or answer `entity_save` with the NBT to keep, which comes right before the entity is saved or read.
 
 ```calx

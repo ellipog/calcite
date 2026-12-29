@@ -1,0 +1,162 @@
+/// Post effects through the player directory, including staged reads and
+/// rollback when a callback fails.
+module test.plugin_post_effects
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{
+    AbiHandle, CAP_WORLD_WRITE, CtxToken, FEATURES_ALL, FN_PLAYER_CHANGE_POST_EFFECT, FN_PLAYER_POST_EFFECTS,
+    FN_PLAYER_SET_POST_EFFECTS, FN_PLAYER_UPDATE_POST_EFFECTS, HANDLE_PLAYER, HANDLE_WORLD, HostV1, Invocation, PlayerInfo,
+    SCOPE_GLOBAL, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED,
+    STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, check_call,
+}
+import plugin.host.{Bindings, HostBox, OnlinePlayer, PlayerChange, collect_effects}
+import resources.identifier.{Identifier}
+import server.post_effects.{PostEffects}
+
+fn encoded(names: List<String>) -> List<u8> {
+    var bytes = List<u8>()
+    Tag.List(names.map(|name| Tag.Str(name.copy()))).write_any(mut bytes)!
+    return bytes
+}
+
+fn read(host: mut dyn HostV1, ctx: CtxToken, player: AbiHandle) -> List<u8> {
+    var out = List<u8>()
+    assert(host.player_post_effects(ctx, player, mut out) == STATUS_OK)
+    return out
+}
+
+fn directory(player: AbiHandle, initial: PostEffects, whole: bool) -> Bindings {
+    var bindings = Bindings.empty(none)
+    bindings.whole = whole
+    bindings.region = 3
+    bindings.region_world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = PlayerInfo { player: player.raw, world: bindings.region_world }
+    let other = PlayerInfo { player: AbiHandle.make(HANDLE_PLAYER, 6, 1).raw, world: bindings.region_world }
+    bindings.online = some(Shared([
+        OnlinePlayer { info: info, name: "One", region: 3, post_effects: initial.copy() },
+        OnlinePlayer { info: other, name: "Two", region: 4 },
+    ]))
+    return bindings
+}
+
+fn dispatch(scope: u32, keep: bool) {
+    let player = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    var bindings = directory(player, PostEffects.of([Identifier.parse("old")!]), scope == SCOPE_SERVER)
+    var h = HostBox.new(String("shaders"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(scope, false, [])
+    var host = h.wasm_host()
+    var changed = false
+    let old = encoded(["minecraft:old"])
+    assert(read(mut host, ctx, player) == old)
+    let start = encoded(["creeper", "pack:blue", "minecraft:creeper"])
+    assert(host.player_set_post_effects(ctx, player, start, mut changed) == STATUS_OK and changed)
+    let canonical = encoded(["minecraft:creeper", "pack:blue"])
+    assert(read(mut host, ctx, player) == canonical)
+    assert(host.player_set_post_effects(ctx, player, canonical, mut changed) == STATUS_OK and not changed)
+    assert(host.player_change_post_effect(ctx, player, "creeper", true, mut changed) == STATUS_OK and not changed)
+    assert(host.player_change_post_effect(ctx, player, "missing", false, mut changed) == STATUS_OK and not changed)
+    assert(host.player_set_post_effects(ctx, player, encoded([]), mut changed) == STATUS_OK and changed)
+    assert(host.player_set_post_effects(ctx, player, encoded([]), mut changed) == STATUS_OK and not changed)
+    assert(read(mut host, ctx, player) == encoded([]))
+    assert(host.player_change_post_effect(ctx, player, "pack:green", true, mut changed) == STATUS_OK and changed)
+    assert(host.player_change_post_effect(ctx, player, "invert", true, mut changed) == STATUS_OK and changed)
+    assert(host.player_change_post_effect(ctx, player, "pack:green", false, mut changed) == STATUS_OK and changed)
+    let final = encoded(["minecraft:invert"])
+    assert(read(mut host, ctx, player) == final)
+    assert(host.player_update_post_effects(ctx, player) == STATUS_OK)
+    let effects = collect_effects(state, keep)
+    h.end()
+    if keep {
+        assert(effects.players.len() == 6)
+        let PlayerChange.SetPostEffects(raw, first) = effects.players[0] else panic("missing replacement")
+        assert(raw == player.raw and first.values() == [Identifier.parse("creeper")!, Identifier.parse("pack:blue")!])
+        let PlayerChange.UpdatePostEffects(who) = effects.players[5] else panic("missing refresh")
+        assert(who == raw)
+        for change in effects.players { bindings.project_player(change) }
+    } else {
+        assert(effects.players.is_empty() and effects.reserved == 0)
+    }
+    // The next callback sees only accepted changes. The first snapshot
+    // still held both names after every subsequent edit.
+    _ = h.attach(bindings)
+    let after = h.begin(scope, false, [])
+    var next = h.wasm_host()
+    assert(read(mut next, after, player) == (if keep { final } else { old }))
+    h.end()
+}
+
+fn refused() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    var h = HostBox.new(String("shaders"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = h.attach(directory(player, PostEffects {}, false))
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    var changed = false
+    var out = List<u8>()
+    let other = AbiHandle.make(HANDLE_PLAYER, 6, 1)
+    let stale = AbiHandle.make(HANDLE_PLAYER, 5, 2)
+    assert(host.player_post_effects(ctx, other, mut out) == STATUS_OUT_OF_REGION)
+    assert(host.player_update_post_effects(ctx, other) == STATUS_OUT_OF_REGION)
+    assert(host.player_change_post_effect(ctx, stale, "invert", true, mut changed) == STATUS_STALE_HANDLE)
+    assert(host.player_set_post_effects(ctx, player, [], mut changed) == STATUS_BAD_LAYOUT)
+    assert(host.player_set_post_effects(ctx, player, [9, 8, 0, 0, 0, 1], mut changed) == STATUS_BAD_LAYOUT)
+    assert(host.player_set_post_effects(ctx, player, [9, 8, 0, 0, 0, 0, 1], mut changed) == STATUS_BAD_LAYOUT)
+    assert(host.player_set_post_effects(ctx, player, [10, 0], mut changed) == STATUS_BAD_ARGUMENT)
+    assert(host.player_set_post_effects(ctx, player, [9, 3, 0, 0, 0, 1, 0, 0, 0, 1], mut changed) == STATUS_BAD_ARGUMENT)
+    assert(host.player_set_post_effects(ctx, player, encoded(["first", "Bad"]), mut changed) == STATUS_BAD_ARGUMENT)
+    assert(host.player_change_post_effect(ctx, player, "pack:", true, mut changed) == STATUS_BAD_ARGUMENT)
+    var text = String("x")
+    for _ in 0..15 {
+        let half = text.copy()
+        text.push_str(half)
+    }
+    assert(host.player_change_post_effect(ctx, player, text[..32758], true, mut changed) == STATUS_BAD_ARGUMENT)
+    var names = List<String>()
+    for _ in 0..1025 { names.push("repeat") }
+    assert(host.player_set_post_effects(ctx, player, encoded(names), mut changed) == STATUS_BAD_ARGUMENT)
+    names.clear()
+    // Each ID fits, and so does the input, until bare IDs gain their namespace.
+    for i in 0..33 {
+        let prefix = "{i}"
+        names.push("{prefix}{text[..31770 - prefix.len()]}")
+    }
+    let large = encoded(names)
+    assert(large.len() < 1048576)
+    assert(host.player_set_post_effects(ctx, player, large, mut changed) == STATUS_BAD_ARGUMENT)
+    assert(read(mut host, ctx, player) == encoded([]))
+    assert(collect_effects(state, true).players.is_empty())
+    h.end()
+
+    // A list loaded from a save may be larger than the plugin API allows.
+    // A plugin can still replace or clear it.
+    var initial = List<Identifier>()
+    for i in 0..1025 { initial.push(Identifier.parse("test:{i}")!) }
+    let loaded = h.attach(directory(player, PostEffects.of(initial), false))
+    let again = h.begin(SCOPE_REGION, false, [])
+    var second = h.wasm_host()
+    assert(second.player_post_effects(again, player, mut out) == STATUS_BUDGET_EXCEEDED)
+    assert(second.player_update_post_effects(again, player) == STATUS_BUDGET_EXCEEDED)
+    assert(second.player_set_post_effects(again, player, encoded([]), mut changed) == STATUS_OK and changed)
+    assert(collect_effects(loaded, true).players.len() == 1)
+    h.end()
+}
+
+pub fn main() {
+    let global = CtxToken.make(SCOPE_GLOBAL, false, 1, 1)
+    assert(check_call(FN_PLAYER_POST_EFFECTS, global, Invocation { token: global, granted: 0, features: FEATURES_ALL }) == STATUS_WRONG_SCOPE)
+    for scope in [SCOPE_REGION, SCOPE_SERVER] {
+        let ctx = CtxToken.make(scope, false, 1, 1)
+        let untrusted = Invocation { token: ctx, granted: 0, features: FEATURES_ALL }
+        assert(check_call(FN_PLAYER_POST_EFFECTS, ctx, untrusted) == STATUS_OK)
+        for id in [FN_PLAYER_SET_POST_EFFECTS, FN_PLAYER_CHANGE_POST_EFFECT, FN_PLAYER_UPDATE_POST_EFFECTS] {
+            assert(check_call(id, ctx, untrusted) == STATUS_MISSING_CAPABILITY)
+            let granted = 1u64 << u64(CAP_WORLD_WRITE)
+            assert(check_call(id, ctx, Invocation { token: ctx, granted: granted, features: FEATURES_ALL }) == STATUS_OK)
+            assert(check_call(id, ctx, Invocation { token: ctx, granted: granted, features: FEATURES_ALL, query: true }) == STATUS_WRONG_PHASE)
+        }
+        dispatch(scope, true)
+        dispatch(scope, false)
+    }
+    refused()
+}
