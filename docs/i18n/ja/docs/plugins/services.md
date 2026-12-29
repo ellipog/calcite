@@ -180,7 +180,23 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 プラグインの読み込み時にサービスを検索します。以降の変更は `@on("service_change")` と `GlobalCtx` で受け取れます。`events` と `messaging` が必要です。`plugin` と `name` の両方を照合してください。通知には登録情報が含まれ、ハンドルは含まれません。現在のサービスを取得するには `service_lookup` にバージョン条件を渡します。
 
-`calcite.services` の `ServiceChange.read(e)` で提供元、名前、バージョン、理由を取得します。`lookup` を呼ぶ前に `matches` で確認します。再読み込みで古いサービスが削除される時点でも、検索対象はすでに新しいサービスです。
+`calcite.services` の `ServiceChange.read(e)` で提供元、名前、バージョン、理由を取得します。`lookup` を呼ぶ前に `matches` で確認します。再読み込みで古い登録の削除が通知された時点でも、`lookup` は新しい登録を検索します。同じ名前のサービスがなくなった場合やバージョンが条件に合わない場合は `not_found` が返ります。サーバーが障害として数えないように、この場合を処理してください。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
 
 `service_lookup` がサービスを見つけ、`service_call` がその関数の 1 つを呼び出します。型付きの呼び出しも内部ではこれを使います。次のショップは、プレイヤーが `/sell` を実行すると上の銀行にコインを 5 枚預けます：
 

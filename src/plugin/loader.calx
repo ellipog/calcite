@@ -3502,7 +3502,7 @@ pub struct EventOutcome {
     pub check_failed: bool = false
     /// The priorities whose skipped handlers those were, one bit each, `1 << priority`.
     pub skipped_priorities: u32 = 0
-    /// The same for each plugin with one, for an event told to all of them that none may miss.
+    /// Missed priorities by plugin. Service notices keep each callback in dispatch order.
     pub skipped_by: List<(usize, u32)> = []
     pub suggestion_plugin: String? = none
     pub container_slots: List<(usize, Tag?)> = []
@@ -3515,13 +3515,15 @@ impl EventOutcome {
     }
 
     // The handlers of `plugin` at the priority `bit` were skipped.
-    fn skip(mut self, plugin: usize, bit: u32) {
+    fn skip(mut self, plugin: usize, bit: u32, ordered: bool) {
         self.skipped = true
         self.skipped_priorities = self.skipped_priorities | bit
-        for i in 0..self.skipped_by.len() {
-            if self.skipped_by[i].0 == plugin {
-                self.skipped_by[i].1 = self.skipped_by[i].1 | bit
-                return
+        if not ordered {
+            for i in 0..self.skipped_by.len() {
+                if self.skipped_by[i].0 == plugin {
+                    self.skipped_by[i].1 = self.skipped_by[i].1 | bit
+                    return
+                }
             }
         }
         self.skipped_by.push((plugin, bit))
@@ -4047,6 +4049,16 @@ struct PluginNotice {
     loading: bool
 }
 
+// A skipped listener gets the original export, even if the provider
+// changes again. Its replacement must never inherit that subscription.
+struct LateService {
+    subject: usize
+    listener: usize
+    epoch: u64
+    priority_bit: u32
+    input: Shared<List<u8>>
+}
+
 enum PluginChange {
     Enabled
     Unload
@@ -4395,6 +4407,7 @@ pub struct PluginHost {
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
     plugin_changes: Deque<(usize, PluginChange, List<(String, String)>)> = Deque<(usize, PluginChange, List<(String, String)>)>()
+    late_services: Deque<LateService> = Deque<LateService>()
     next_snapshot: u64 = 0
     // The high 47 bits of a view number count eligible calls across plugin reloads.
     // The low 16 bits distinguish menus opened in the same call.
@@ -7657,14 +7670,24 @@ impl PluginHost {
     // Only called between callbacks. A listener that trips its guard appends to
     // the same queue, behind the remaining priorities and any paired reload.
     fn publish_changes(mut self, loading: bool, before: usize? = none) {
-        if self.plugin_changes.is_empty() or self.bindings.event != none or self.bindings.service_ctx != 0 { return }
+        if self.plugin_changes.is_empty() and self.late_services.is_empty() { return }
+        if self.bindings.event != none or self.bindings.service_ctx != 0 { return }
         let saved = self.bindings.plugin
         let client = self.client
         let unrouted = self.bindings.unrouted
         self.client = 0
         if self.unload_prepared { self.bindings.unrouted = true }
+        let end = before ?? self.plugins.len()
+        // Try each missed delivery once before dispatching newer changes. A
+        // listener can be out of time for just its later priorities.
+        for _ in 0..self.late_services.len() {
+            let late = self.late_services.pop_first()!
+            if late.listener >= end or self.plugins[late.listener].reload_epoch != late.epoch { continue }
+            let notice = some(PluginNotice { subject: late.subject, before: end, loading: loading })
+            let out = self.dispatch_without_tape(EVENT_SERVICE_CHANGE, SCOPE_GLOBAL, late.input.value, none, false, none, only: some(late.listener), notice: notice, retry: some(late.priority_bit))
+            if out.skipped { self.late_services.push_last(late) }
+        }
         while let (subject, change, exports) = self.plugin_changes.pop_first() {
-            let end = before ?? self.plugins.len()
             self.plugin_change(subject, change, exports, end, loading)
         }
         self.bindings.unrouted = unrouted
@@ -7703,7 +7726,13 @@ impl PluginHost {
             fields.insert(String("version"), Tag.Str(version.copy()))
             fields.insert(String("reason"), Tag.Str(String(reason)))
             if let ok(input) = frame_event(fields) {
-                _ = self.dispatch_without_tape(EVENT_SERVICE_CHANGE, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+                let out = self.dispatch_without_tape(EVENT_SERVICE_CHANGE, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+                if out.skipped {
+                    let bytes = Shared(input.copy())
+                    for (listener, bit) in out.skipped_by {
+                        self.late_services.push_last(LateService { subject: subject, listener: listener, epoch: self.plugins[listener].reload_epoch, priority_bit: bit, input: bytes.copy() })
+                    }
+                }
             }
         }
     }
@@ -8293,7 +8322,7 @@ impl PluginHost {
                     if mining_check(event) { outcome.check_failed = true }
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
-                    outcome.skip(plugin, bit)
+                    outcome.skip(plugin, bit, ordered: event == EVENT_SERVICE_CHANGE)
                     if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
@@ -9106,6 +9135,7 @@ impl PluginHost {
                 self.plugins.insert(i, p)
                 if final_stop {
                     self.queue_change(i, PluginChange.Unload)
+                    if let s = mut self.services { s.value.retire_exports(id) }
                     self.publish_changes(true, some(i))
                 }
             }
@@ -9180,6 +9210,7 @@ impl PluginHost {
         }
         self.load_order.clear()
         self.plugin_changes.clear()
+        self.late_services.clear()
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.stage_claims.clear()

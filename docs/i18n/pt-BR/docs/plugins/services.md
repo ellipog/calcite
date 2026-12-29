@@ -180,7 +180,23 @@ Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo �
 
 Procure o serviço ao carregar o plugin. Para acompanhar as alterações, use `@on("service_change")` com `GlobalCtx`, `events` e `messaging`. Confira `plugin` e `name`. A notificação descreve um registro e não fornece um identificador de serviço. Chame `service_lookup` com o requisito de versão para encontrar o serviço atual.
 
-Use `ServiceChange.read(e)` de `calcite.services` para obter o provedor, o nome, a versão e o motivo. Confira `matches` antes de chamar `lookup`. Mesmo durante a remoção em uma recarga, a consulta já vê o substituto.
+Use `ServiceChange.read(e)` de `calcite.services` para obter o provedor, o nome, a versão e o motivo. Confira `matches` antes de chamar `lookup`. Na recarga, `lookup` consulta o novo registro mesmo ao receber o aviso de remoção do antigo. Se o provedor não oferecer mais esse nome ou a versão não atender ao requisito, a chamada retorna `not_found`. Trate esse caso para que o servidor não o conte como uma falha.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
 
 `service_lookup` encontra o serviço e `service_call` chama uma das funções dele, como uma chamada tipada faz por baixo. Esta loja deposita 5 moedas no banco acima quando um jogador executa `/sell`:
 

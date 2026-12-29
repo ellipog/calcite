@@ -180,7 +180,23 @@ Ett anrop till en exporterad tjänst kommer som ett `service`-anrop: dess mål �
 
 Slå upp tjänsten när ditt plugin laddas. Följ senare ändringar med `@on("service_change")` tillsammans med `GlobalCtx`, `events` och `messaging`. Kontrollera både `plugin` och `name`. Aviseringen beskriver en registrering och ger inget handtag. Anropa `service_lookup` med ditt versionskrav för att hitta den aktuella tjänsten.
 
-Använd `ServiceChange.read(e)` från `calcite.services` för att få leverantör, namn, version och orsak. Kontrollera med `matches` före anropet till `lookup`. Även när den gamla tjänsten tas bort vid omladdning hittar sökningen den nya tjänsten.
+Använd `ServiceChange.read(e)` från `calcite.services` för att få leverantör, namn, version och orsak. Kontrollera med `matches` före anropet till `lookup`. Vid omladdning söker `lookup` i den nya registreringen även när du får besked om att den gamla har tagits bort. Om leverantören inte längre erbjuder samma namn eller versionen inte uppfyller kravet får du `not_found`. Hantera det fallet så att servern inte räknar det som ett fel.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
 
 `service_lookup` hittar tjänsten och `service_call` anropar en av dess funktioner, som ett typat anrop gör under ytan. Den här butiken sätter in 5 mynt i banken ovan när en spelare kör `/sell`:
 
