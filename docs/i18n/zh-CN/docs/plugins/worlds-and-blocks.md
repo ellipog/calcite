@@ -352,6 +352,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### 流体的流向 {#fluid-current}
+
+从 API 1.119 起，`block_fluid_current(world, pos, state)` 给出流体在某处的流动方向，也就是它在那里推动实体的方向。结果是长度为 1 的向量，方块没有流体或流体静止时为零向量。它不表示推力的大小。传入 `block_get` 的结果可获取该处当前的流向，也可以传入其他状态来试算。落差会使水流偏向一侧，墙壁会使下落的水沿墙向下流动。
+
+相邻方块只计入已生效的变化。在服务器作用域中，`block_get` 能看到本次调用刚放置的方块，但流向仍是放置之前的。
+
+状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
+
 ## 营火 {#campfires}
 
 `Campfire.read` 在当前区域内一次读取普通营火或灵魂营火的数据。通过服务器上下文读取时需要 `whole_world`。物品编解码器会检查每个物品堆。用 `slots` 查看全部四个位置，或用 `slot(index)` 检查索引是否在 0 到 3 之间。空位的 `item == none`，但 `elapsed` 和 `total` 仍可能保留游戏刻数。编辑快照中的 `ItemEdit` 不会改变方块。

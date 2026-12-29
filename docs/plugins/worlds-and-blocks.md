@@ -352,6 +352,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Fluid current
+
+Since API 1.119, `block_fluid_current(world, pos, state)` gives the direction a fluid flows in at one place, the way it pushes entities there. It's a vector of length 1, or zero for a dry block or still fluid, and says nothing about how hard the push is. Pass the result of `block_get` for the current there now, or another state to try it out. A ledge can pull a stream sideways and a wall can turn falling water down.
+
+Only committed neighbors count. In the server scope `block_get` shows a block the call has just set, but the current is still the one from before.
+
+It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
+
 ## Campfires
 
 `Campfire.read` reads a regular or soul campfire once in the current region, or on the server with `whole_world`. It checks each stack with the item codec. Use `slots` to inspect all four positions, or `slot(index)` for a checked index from 0 to 3. An empty position has `item == none` and can still have `elapsed` and `total` ticks. Editing an `ItemEdit` in the snapshot leaves the block alone.

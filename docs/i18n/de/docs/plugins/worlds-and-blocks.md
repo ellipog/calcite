@@ -352,6 +352,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Strömung einer Flüssigkeit {#fluid-current}
+
+Seit API 1.119 gibt `block_fluid_current(world, pos, state)` an, in welche Richtung eine Flüssigkeit an einer Stelle fließt und Entitäten dort schiebt. Das Ergebnis ist ein Vektor der Länge 1 oder null bei einem trockenen Block oder ruhender Flüssigkeit. Es sagt nichts über die Stärke des Schubs aus. Übergib das Ergebnis von `block_get` für die jetzige Strömung oder einen anderen Zustand, um ihn auszuprobieren. Eine Kante kann die Strömung seitwärts lenken und eine Wand fallendes Wasser nach unten.
+
+Nur bereits übernommene Nachbarblöcke zählen. Im Server-Bereich zeigt `block_get` einen Block, den der Aufruf gerade gesetzt hat. Die Strömung ist aber noch die von vorher.
+
+Die Funktion gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
+
 ## Lagerfeuer {#campfires}
 
 `Campfire.read` liest ein Lagerfeuer oder Seelenlagerfeuer einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Der Gegenstandscodec prüft jeden Stapel. `slots` liefert alle vier Plätze, `slot(index)` prüft den Index von 0 bis 3. Auf einem leeren Platz gilt `item == none`, doch `elapsed` und `total` können noch Tickwerte enthalten. Änderungen an einem `ItemEdit` der Momentaufnahme lassen den Block unverändert.

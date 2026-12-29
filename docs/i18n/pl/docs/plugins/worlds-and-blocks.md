@@ -352,6 +352,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Prąd płynu {#fluid-current}
+
+Od API 1.119 `block_fluid_current(world, pos, state)` podaje kierunek, w którym płyn płynie w danym miejscu, czyli dokąd popycha tam byty. To wektor o długości 1 albo zerowy, jeśli blok jest suchy lub płyn stoi, i nie mówi nic o sile popychania. Przekaż wynik `block_get`, aby poznać obecny prąd, albo inny stan, aby go wypróbować. Krawędź może skierować nurt w bok, a ściana skierować spadającą wodę w dół.
+
+Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get` pokazuje blok, który wywołanie właśnie ustawiło, ale prąd jest jeszcze taki jak wcześniej.
+
+Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
+
 ## Ogniska {#campfires}
 
 `Campfire.read` odczytuje zwykłe ognisko lub ognisko dusz jeden raz w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Kodek przedmiotów sprawdza każdy stos. Użyj `slots`, aby przejrzeć cztery miejsca, lub `slot(index)`, aby sprawdzić indeks od 0 do 3. Dla pustego miejsca `item == none`, ale `elapsed` i `total` mogą nadal zawierać liczbę ticków. Zmiany w `ItemEdit` w tej migawce pozostawiają blok bez zmian.

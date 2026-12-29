@@ -50,7 +50,7 @@ const CAPABILITIES: str = "\"commands\", \"registries\", \"modded_clients\", \"p
 const LONG_MS: i32 = 5000
 
 const GEOLOGIST: str = #"
-import calcite.{AbiError, BLOCK_FLAG_FALLS, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_SOLID, GlobalCtx, PROVIDER_MOB_AI_OP_SENSE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, BLOCK_FLAG_FALLS, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_SOLID, GlobalCtx, PROVIDER_MOB_AI_OP_SENSE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_WRONG_PHASE}
 import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BlockPos, REGISTRY_FLUID, STATUS_MISSING_CAPABILITY}
 import calcite.artwork.{placed_banner_layers, set_placed_banner_layers}
 import calcite.attrs.{block, command, override, plugin}
@@ -67,7 +67,7 @@ import calcite.spawners.{SpawnPotential, SpawnerSettings, TrialConfig, TrialRewa
 import calcite.trials.{TrialPhase, TrialSpawner, Vault, VaultPhase, ticks_until}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "geologist", api: "1.39")
+@plugin(id: "geologist", api: "1.119")
 pub struct Geologist {
     rocks: Rocks
     crystal: Crystal
@@ -652,6 +652,52 @@ fn transform_checks(ctx: RegionCtx) -> String ! AbiError {
     return String("transforms checked.")
 }
 
+fn current_checks(ctx: RegionCtx) -> String ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let pos = BlockPos { x: 8, y: -58, z: 8 }
+    let dry = try ctx.block_get(world, pos)
+    let water = try ctx.block_state_resolve("minecraft:water")
+    let down = try ctx.block_state_resolve("minecraft:water[level=8]")
+    let lava = try ctx.block_state_resolve("minecraft:lava")
+    let still = try ctx.block_fluid_current(world, pos, dry)
+    assert(still.x == 0.0 and still.y == 0.0 and still.z == 0.0)
+    // A waterlogged slab one down to the west draws water over the edge.
+    let west = try ctx.block_fluid_current(world, pos, water)
+    assert(west.x == -1.0 and west.y == 0.0 and west.z == 0.0)
+    // The same ledge doesn't pull lava. The block on the other side makes a
+    // falling stream run down the wall.
+    let other = try ctx.block_fluid_current(world, pos, lava)
+    assert(other.x == 0.0 and other.y == 0.0 and other.z == 0.0)
+    let fall = try ctx.block_fluid_current(world, pos, down)
+    assert(fall.x < -0.16 and fall.x > -0.17 and fall.y < -0.98 and fall.y > -0.99 and fall.z == 0.0)
+    let err(unknown) = ctx.block_fluid_current(world, pos, 4294967295u32) else panic("accepted an unknown state")
+    assert(unknown.code == STATUS_BAD_ARGUMENT)
+    for outside in [
+        BlockPos { x: i32.MAX, y: 12, z: 0 },
+        BlockPos { x: i32.MIN, y: 12, z: 0 },
+        BlockPos { x: 0, y: -65, z: 0 },
+        BlockPos { x: 0, y: 12, z: i32.MIN },
+        BlockPos { x: 0, y: 12, z: i32.MAX },
+    ] {
+        let err(bad) = ctx.block_fluid_current(world, outside, water) else panic("flow outside the world")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    assert(try ctx.block_get(world, pos) == dry)
+    // The last row of the last chunk to the south that this call may read. The current there
+    // needs the chunk beyond it.
+    var edge = BlockPos { x: 8, y: -58, z: 15 }
+    var ends = 0
+    while ends == 0 {
+        if let err(end) = ctx.block_fluid_current(world, edge, water) {
+            assert(end.code == STATUS_NOT_FOUND or end.code == STATUS_OUT_OF_REGION, "{end.code}")
+            ends = end.code
+        } else { edge.z += 16 }
+    }
+    if let err(e) = ctx.block_get(world, edge) { fail e }
+    edge.z -= 1
+    if let err(e) = ctx.block_fluid_current(world, edge, water) { fail e }
+    return String("currents checked.")}
+
 // The same calls, from a player's region.
 @command("near")
 pub fn near(ctx: RegionCtx, src: Source, line: Greedy) -> Text {
@@ -662,6 +708,7 @@ pub fn near(ctx: RegionCtx, src: Source, line: Greedy) -> Text {
     if line.text == "trials" or line.text == "advanced" {
         return Text.plain(match trial_timers(ctx, line.text == "advanced") { ok(s) => s, err(e) => "trial failed {e.code}." })
     }
+    if line.text == "flow" { return Text.plain(match current_checks(ctx) { ok(s) => s, err(e) => "current failed {e.code}." }) }
     if line.text == "data" { return Text.plain(match data_checks(ctx) { ok(s) => s, err(e) => "data failed {e.code}." }) }
     if line.text == "beacon" { return Text.plain(match beacon_at(ctx) { ok(s) => s, err(e) => "beacon failed {e.code}." }) }
     if line.text == "turn" { return Text.plain(match transform_checks(ctx) { ok(s) => s, err(e) => "transform failed {e.code}." }) }
@@ -1376,6 +1423,14 @@ fn scene(rig: mut Rig) -> List<String> {
     assert(i32.parse(count.copy())! >= 6, hopper.copy())
     trace.push(hopper)
 
+    rig.console("setblock 7 -59 8 oak_slab[waterlogged=true]")
+    rig.console("setblock 9 -58 8 stone")
+    rig.tick()
+    let current = asked(mut rig, "near flow")
+    assert(current.contains("currents checked."), current.copy())
+    trace.push(current)
+    rig.console("setblock 7 -59 8 air")
+    rig.console("setblock 9 -58 8 air")
     // The same saved tag at two positions. Only the original placement matches.
     for x in [6, 7] {
         rig.console("setblock {x} -60 5 geologist:ore\{'geologist:block_identity_v1':\{serial:701L,world:'minecraft:overworld',pos:[I;6,-60,5]\}\}")
@@ -1597,7 +1652,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), ID, String(GEOLOGIST), CAPABILITIES, runtime == "wasm", "1.39"), "building geologist needs calx")
+            assert(build_plugin(dir.copy(), ID, String(GEOLOGIST), CAPABILITIES, runtime == "wasm", "1.119"), "building geologist needs calx")
             assert(build_plugin(dir.copy(), CARETAKER_ID, String(CARETAKER), "\"commands\", \"world_write\", \"console\"", runtime == "wasm", "1.39"), "building caretaker needs calx")
             // A prebuilt library can't make terrain.
             if runtime == "wasm" { assert(build_plugin(dir.copy(), MASON_ID, String(MASON), "\"providers\"", true, "1.39"), "building mason needs calx") }

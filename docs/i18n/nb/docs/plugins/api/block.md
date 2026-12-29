@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
 
 Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## block_fluid_current
+
+Beregner hvilken vei væsken i en tilstand strømmer på et sted, ut fra de utførte blokkene i de fire nabosøylene. En blokk satt tidligere i samme kall teller ikke. Resultatet er en retning og sier ingenting om hvor hardt væsken skyver. Gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Midtblokken og de fire naboene må ligge i innlastede chunker i denne regionen. |
+| `state` | `u32` | Tilstands-ID-en som skal prøves i midten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller null for en tørr blokk eller stillestående væske.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 118u
-#define CALCITE_V1_ABI_VERSION 0x10076u
-#define CALCITE_V1_FN_COUNT 497u
+#define CALCITE_V1_ABI_MINOR 119u
+#define CALCITE_V1_ABI_VERSION 0x10077u
+#define CALCITE_V1_FN_COUNT 498u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2567,6 +2567,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
     int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
     int32_t (*live_explode_with_source)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+    int32_t (*block_fluid_current)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5030,6 +5031,14 @@ CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_al
  * usually because it was cancelled. (ID 496)
  */
 CALCITE_V1_IMPORT("live_explode_with_source") int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+/* Calculates which way a state's fluid flows at a place, from the committed blocks in the four
+ * columns beside it. A block set earlier in the same call doesn't count. The result is a direction
+ * and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or
+ * height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't
+ * loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check. (ID
+ * 497)
+ */
+CALCITE_V1_IMPORT("block_fluid_current") int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

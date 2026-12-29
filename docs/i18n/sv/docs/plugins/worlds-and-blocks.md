@@ -352,6 +352,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Ström i en vätska {#fluid-current}
+
+Sedan API 1.119 ger `block_fluid_current(world, pos, state)` riktningen som en vätska strömmar i på en plats, alltså åt vilket håll den knuffar entiteter. Det är en vektor med längden 1, eller noll för ett torrt block eller stillastående vätska, och den säger inget om hur hårt vätskan knuffar. Använd resultatet från `block_get` för strömmen som är där nu, eller ett annat tillstånd för att pröva det. En kant kan leda strömmen åt sidan och en vägg styra fallande vatten nedåt.
+
+Bara genomförda ändringar hos grannarna räknas. I serveromfånget visar `block_get` ett block som anropet just har satt, men strömmen är fortfarande den från innan.
+
+Funktionen ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
+
 ## Lägereldar {#campfires}
 
 `Campfire.read` läser en vanlig lägereld eller en själslägereld en gång i den aktuella regionen eller på servern med `whole_world`. Föremålskodeken kontrollerar varje stapel. Använd `slots` för att se alla fyra platserna eller `slot(index)` för att kontrollera ett index från 0 till 3. En tom plats har `item == none` men kan ha kvar tickvärden i `elapsed` och `total`. Ändringar i en `ItemEdit` i ögonblicksbilden lämnar blocket orört.

@@ -4016,4 +4016,12 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
     return t->live_explode_with_source(t->host, ctx, world, at_ptr, at_len, power, fire, blocks, source, damage_ptr, damage_len, flags);
 }
 
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 497u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_fluid_current) + sizeof(t->block_fluid_current) || t->block_fluid_current == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_fluid_current(t->host, ctx, world, pos_ptr, pos_len, state, out_ptr, out_cap);
+}
+
 #endif

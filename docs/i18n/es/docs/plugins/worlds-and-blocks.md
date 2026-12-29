@@ -352,6 +352,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Corriente de un fluido {#fluid-current}
+
+Desde la API 1.119, `block_fluid_current(world, pos, state)` da la dirección en la que fluye un fluido en un lugar, que es hacia donde empuja a las entidades. Es un vector de longitud 1, o cero si el bloque está seco o el fluido está quieto, y no dice nada de la fuerza del empuje. Pasa el resultado de `block_get` para la corriente actual, u otro estado para probarlo. Un borde puede desviar la corriente y una pared puede dirigir hacia abajo el agua que cae.
+
+Solo cuentan los vecinos cuyos cambios ya se aplicaron. En el ámbito del servidor, `block_get` muestra un bloque que la llamada acaba de poner, pero la corriente sigue siendo la de antes.
+
+Devuelve `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite de una región, `not_found` si un chunk vecino no está cargado o se está descargando, y `wrong_phase` en la llamada de un proveedor o en una comprobación de permisos.
+
 ## Hogueras {#campfires}
 
 `Campfire.read` lee una sola vez una hoguera normal o de almas en la región actual o en el servidor con `whole_world`. El códec de objetos comprueba cada pila. Usa `slots` para consultar las cuatro posiciones o `slot(index)` para validar un índice de 0 a 3. Una posición vacía tiene `item == none` y puede conservar los ticks de `elapsed` y `total`. Editar un `ItemEdit` de la instantánea deja el bloque intacto.

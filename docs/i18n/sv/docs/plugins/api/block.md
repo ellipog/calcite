@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Vilken form. |
 
 Resultat: `bytes`. 48 byte per låda: X, Y och Z för dess minsta hörn och sedan för dess största, som little-endian `f64`, i block från blockets minsta hörn. Ingenting för en tom form. En låda kan nå utanför blocket, som ett stakets kollision gör.
+
+## block_fluid_current
+
+Beräknar åt vilket håll vätskan i ett tillstånd strömmar på en plats, utifrån de genomförda blocken i de fyra intilliggande kolumnerna. Ett block som satts tidigare i samma anrop räknas inte. Resultatet är en riktning och säger inget om hur hårt vätskan knuffar. Ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Mittblocket och dess fyra grannar måste ligga i inlästa chunks i den här regionen. |
+| `state` | `u32` | Tillståndets ID att prova i mitten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller noll för ett torrt block eller stillastående vätska.
