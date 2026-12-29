@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-This shows breaking particles to players less than 64 blocks away in the same world, except `player`. Omit `silent` to include the sound. Omit `some(player)` to include everyone nearby. Send `BlockCue.brush_complete(state)` and `BlockCue.bone_meal()` the same way. The packet can represent `pos.y` from -2048 to 2047.
+This shows breaking particles to players less than 64 blocks away in the same world, except `player`. Omit `silent` to include the sound. Omit `some(player)` to include everyone nearby. Send `BlockCue.brush_complete(state)` and `BlockCue.bone_meal()` the same way. Both have a sound too. Bone meal's particles depend on the block the client has at `pos`: it must be water or a block that bone meal works on. The packet can represent `pos.y` from -2048 to 2047.
 
 ### Marks on maps
 

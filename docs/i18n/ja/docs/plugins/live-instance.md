@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-この例では、同じワールド内で距離が 64 ブロック未満のプレイヤーのうち、`player` 以外にブロック破壊時のパーティクルを表示します。`silent` を省略すると音も鳴ります。`some(player)` を省略すると付近の全員が対象になります。`BlockCue.brush_complete(state)` と `BlockCue.bone_meal()` も同じ方法で送れます。パケットで表現できる `pos.y` の範囲は -2048 から 2047 までです。
+この例では、同じワールド内で距離が 64 ブロック未満のプレイヤーのうち、`player` 以外にブロック破壊時のパーティクルを表示します。`silent` を省略すると音も鳴ります。`some(player)` を省略すると付近の全員が対象になります。`BlockCue.brush_complete(state)` と `BlockCue.bone_meal()` も同じ方法で送れます。どちらも音が鳴ります。骨粉のパーティクルは、クライアント側で `pos` にあるブロックによって決まり、水か骨粉を使えるブロックでなければ表示されません。パケットで表現できる `pos.y` の範囲は -2048 から 2047 までです。
 
 ### 地図の印 {#marks-on-maps}
 

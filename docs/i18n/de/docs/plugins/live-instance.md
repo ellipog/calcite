@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen die Abbaupartikel, außer `player`. Lass `silent` weg, um auch das Geräusch abzuspielen. Ohne `some(player)` sehen alle in der Nähe den Effekt. `BlockCue.brush_complete(state)` und `BlockCue.bone_meal()` sendest du genauso. Im Paket kann `pos.y` Werte von -2048 bis 2047 annehmen.
+Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen die Abbaupartikel, außer `player`. Lass `silent` weg, um auch das Geräusch abzuspielen. Ohne `some(player)` sehen alle in der Nähe den Effekt. `BlockCue.brush_complete(state)` und `BlockCue.bone_meal()` sendest du genauso. Beide spielen auch ein Geräusch ab. Die Partikel des Knochenmehls hängen vom Block ab, den der Client an `pos` hat: Es muss Wasser oder ein Block sein, auf den Knochenmehl wirkt. Im Paket kann `pos.y` Werte von -2048 bis 2047 annehmen.
 
 ### Markierungen auf Karten {#marks-on-maps}
 

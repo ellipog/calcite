@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-Alla spelare i samma värld som är mindre än 64 block bort, utom `player`, ser partiklarna från ett block som går sönder. Utelämna `silent` för att även spela upp ljudet. Utelämna `some(player)` för att inkludera alla i närheten. Skicka `BlockCue.brush_complete(state)` och `BlockCue.bone_meal()` på samma sätt. Paketet kan ange värden från -2048 till 2047 för `pos.y`.
+Alla spelare i samma värld som är mindre än 64 block bort, utom `player`, ser partiklarna från ett block som går sönder. Utelämna `silent` för att även spela upp ljudet. Utelämna `some(player)` för att inkludera alla i närheten. Skicka `BlockCue.brush_complete(state)` och `BlockCue.bone_meal()` på samma sätt. Båda har också ljud. Benmjölets partiklar beror på blocket som klienten har vid `pos`: det måste vara vatten eller ett block som benmjöl fungerar på. Paketet kan ange värden från -2048 till 2047 för `pos.y`.
 
 ### Märken på kartor {#marks-on-maps}
 

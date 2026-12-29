@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-Os jogadores no mesmo mundo a menos de 64 blocos de distância veem as partículas de quebra, exceto `player`. Omita `silent` para reproduzir o som também. Omita `some(player)` para incluir todos os jogadores próximos. Envie `BlockCue.brush_complete(state)` e `BlockCue.bone_meal()` da mesma forma. O pacote aceita valores de `pos.y` de -2048 a 2047.
+Os jogadores no mesmo mundo a menos de 64 blocos de distância veem as partículas de quebra, exceto `player`. Omita `silent` para reproduzir o som também. Omita `some(player)` para incluir todos os jogadores próximos. Envie `BlockCue.brush_complete(state)` e `BlockCue.bone_meal()` da mesma forma. Ambos também têm som. As partículas da farinha de osso dependem do bloco que o cliente tem em `pos`: precisa ser água ou um bloco em que a farinha de osso funcione. O pacote aceita valores de `pos.y` de -2048 a 2047.
 
 ### Marcas em mapas {#marks-on-maps}
 

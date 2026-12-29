@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
+同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
 
 ### 地图上的标记 {#marks-on-maps}
 

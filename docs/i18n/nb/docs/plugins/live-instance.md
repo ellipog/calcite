@@ -487,7 +487,7 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 }
 ```
 
-Alle spillere i samme verden som er mindre enn 64 blokker unna, unntatt `player`, ser partiklene fra en knust blokk. Utelat `silent` for å spille av lyden også. Utelat `some(player)` for å ta med alle i nærheten. Send `BlockCue.brush_complete(state)` og `BlockCue.bone_meal()` på samme måte. Pakken kan angi verdier fra -2048 til 2047 for `pos.y`.
+Alle spillere i samme verden som er mindre enn 64 blokker unna, unntatt `player`, ser partiklene fra en knust blokk. Utelat `silent` for å spille av lyden også. Utelat `some(player)` for å ta med alle i nærheten. Send `BlockCue.brush_complete(state)` og `BlockCue.bone_meal()` på samme måte. Begge har også lyd. Partiklene fra beinmel avhenger av blokken klienten har på `pos`: den må være vann eller en blokk beinmel virker på. Pakken kan angi verdier fra -2048 til 2047 for `pos.y`.
 
 ### Merker på kart {#marks-on-maps}
 
