@@ -161,9 +161,9 @@ pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
 }
 ```
 
-Ange ändliga vinkelvärden i grader. Alla tre vinklar ställs in för varje kroppsdel som du anger. Utelämnade axlar får värdet noll. Övriga kroppsdelar och utrustningen förblir oförändrade. Använd `edit.spawn(ctx, world, at)` för att skapa ett nytt ställ. Läs resultatet i ett senare anrop.
+Ange ändliga vinkelvärden i grader. Alla tre vinklar ställs in för varje kroppsdel som du anger. Utelämnade axlar får värdet noll. Övriga kroppsdelar och utrustningen förblir oförändrade. Använd `edit.spawn(ctx, world, at)` för att skapa ett nytt ställ. Läs eller redigera det i ett senare anrop. Hela varv tas bort, så 405 läses som 45.
 
-`state.locked(slot, lock)` kontrollerar ett uttryckligt lås på en hand- eller rustningsplats. Med `Disabled` hoppas platsen över när spelet väljer var ett föremål ska placeras. `Add` hindrar att en tom plats fylls och `RemoveOrReplace` skyddar en upptagen plats. Dolda armar och markörläget påverkar också hur spelare kan använda stället. Kommandon kan fortfarande ändra utrustningen. Skicka `false` till `set_lock` för att ta bort ett lås. Samla alla låsändringar i en redigering eftersom de lagras i samma tal.
+`state.locked(slot, lock)` kontrollerar ett uttryckligt lås på en hand- eller rustningsplats. Med `Disabled` hoppas platsen över när spelet väljer var ett föremål ska placeras. `Add` hindrar att en tom plats fylls och `RemoveOrReplace` skyddar en upptagen plats. Dolda armar och markörläget påverkar också hur spelare kan använda stället. Kommandon kan fortfarande ändra utrustningen. Utskjutare kontrollerar bara `Disabled`, som inte håller kvar ett föremål i huvudhanden: använd `RemoveOrReplace` till det. Skicka `false` till `set_lock` för att ta bort ett lås. Samla alla låsändringar i en redigering eftersom de lagras i samma tal. En andra redigering i samma anrop utgår från de gamla låsen och upphäver låsändringarna från den första.
 
 ## Egna entitetstyper {#custom-entity-types}
 

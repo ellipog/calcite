@@ -161,9 +161,9 @@ pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
 }
 ```
 
-Informe valores finitos para os ângulos em graus. Cada parte que você definir receberá os três ângulos. Os eixos omitidos recebem o valor zero. As outras partes e os equipamentos permanecem como estavam. Use `edit.spawn(ctx, world, at)` para criar um suporte. Leia o resultado em uma chamada posterior.
+Informe valores finitos para os ângulos em graus. Cada parte que você definir receberá os três ângulos. Os eixos omitidos recebem o valor zero. As outras partes e os equipamentos permanecem como estavam. Use `edit.spawn(ctx, world, at)` para criar um suporte. Leia ou edite o suporte em uma chamada posterior. Voltas completas são descartadas, então 405 é lido como 45.
 
-`state.locked(slot, lock)` verifica um bloqueio explícito de um espaço de mão ou armadura. `Disabled` ignora o espaço ao escolher onde colocar um item. `Add` impede o preenchimento de um espaço vazio e `RemoveOrReplace` protege um espaço ocupado. Braços ocultos e o modo de marcador também afetam a interação do jogador. Os comandos ainda podem alterar os equipamentos. Passe `false` para `set_lock` para remover um bloqueio. Agrupe as mudanças de bloqueio em uma só edição porque elas são salvas no mesmo número.
+`state.locked(slot, lock)` verifica um bloqueio explícito de um espaço de mão ou armadura. `Disabled` ignora o espaço ao escolher onde colocar um item. `Add` impede o preenchimento de um espaço vazio e `RemoveOrReplace` protege um espaço ocupado. Braços ocultos e o modo de marcador também afetam a interação do jogador. Os comandos ainda podem alterar os equipamentos. Os ejetores verificam só `Disabled`, que não segura um item na mão principal: use `RemoveOrReplace` para isso. Passe `false` para `set_lock` para remover um bloqueio. Agrupe as mudanças de bloqueio em uma só edição porque elas são salvas no mesmo número. Uma segunda edição na mesma chamada parte dos bloqueios antigos e desfaz as mudanças de bloqueio da primeira.
 
 ## Tipos de entidade personalizados {#custom-entity-types}
 

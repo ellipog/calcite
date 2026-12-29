@@ -161,9 +161,9 @@ pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
 }
 ```
 
-Gib endliche Winkel in Grad an. Für jedes angegebene Körperteil werden alle drei Winkel gesetzt. Ausgelassene Achsen erhalten den Wert null. Andere Körperteile und die Ausrüstung bleiben unverändert. Mit `edit.spawn(ctx, world, at)` erzeugst du einen neuen Ständer. Lies das Ergebnis in einem späteren Aufruf.
+Gib endliche Winkel in Grad an. Für jedes angegebene Körperteil werden alle drei Winkel gesetzt. Ausgelassene Achsen erhalten den Wert null. Andere Körperteile und die Ausrüstung bleiben unverändert. Mit `edit.spawn(ctx, world, at)` erzeugst du einen neuen Ständer. Lies oder bearbeite ihn in einem späteren Aufruf. Volle Umdrehungen entfallen, 405 wird also als 45 gelesen.
 
-`state.locked(slot, lock)` prüft eine ausdrückliche Sperre für einen Hand- oder Rüstungsplatz. Bei `Disabled` wird der Platz bei der Auswahl übersprungen. `Add` verhindert das Belegen eines leeren Platzes und `RemoveOrReplace` schützt einen belegten Platz. Verborgene Arme und Markierungen beeinflussen ebenfalls die Interaktion. Befehle können die Ausrüstung weiterhin ändern. Mit `false` bei `set_lock` hebst du eine Sperre auf. Fasse alle Änderungen an Sperren in einer Bearbeitung zusammen, da sie in derselben Zahl gespeichert werden.
+`state.locked(slot, lock)` prüft eine ausdrückliche Sperre für einen Hand- oder Rüstungsplatz. Bei `Disabled` wird der Platz bei der Auswahl übersprungen. `Add` verhindert das Belegen eines leeren Platzes und `RemoveOrReplace` schützt einen belegten Platz. Verborgene Arme und Markierungen beeinflussen ebenfalls die Interaktion. Befehle können die Ausrüstung weiterhin ändern. Werfer beachten nur `Disabled`. Das hält einen Gegenstand in der Haupthand nicht fest, verwende dafür `RemoveOrReplace`. Mit `false` bei `set_lock` hebst du eine Sperre auf. Fasse alle Änderungen an Sperren in einer Bearbeitung zusammen, da sie in derselben Zahl gespeichert werden. Eine zweite Bearbeitung im selben Aufruf geht von den alten Sperren aus und macht die Änderungen der ersten daran rückgängig.
 
 ## Eigene Entitätstypen {#custom-entity-types}
 

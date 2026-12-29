@@ -161,9 +161,9 @@ pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
 }
 ```
 
-Give finite angles in degrees. Each part you set gets all three angles. Omitted axes default to zero. Other parts and equipment stay as they were. Use `edit.spawn(ctx, world, at)` for a new stand. Read the result in a later call.
+Give finite angles in degrees. Each part you set gets all three angles. Omitted axes default to zero. Other parts and equipment stay as they were. Use `edit.spawn(ctx, world, at)` for a new stand. Read or edit it in a later call. Full turns are dropped, so 405 reads back as 45.
 
-`state.locked(slot, lock)` checks an explicit lock on a hand or armor slot. `Disabled` skips the slot when choosing where an item goes. `Add` prevents filling an empty slot and `RemoveOrReplace` protects an occupied one. Hidden arms and markers also affect player use. Commands can still change equipment. Pass `false` to `set_lock` to clear a lock. Group lock changes in one edit because they share one saved number.
+`state.locked(slot, lock)` checks an explicit lock on a hand or armor slot. `Disabled` skips the slot when choosing where an item goes. `Add` prevents filling an empty slot and `RemoveOrReplace` protects an occupied one. Hidden arms and markers also affect player use. Commands can still change equipment. Dispensers check only `Disabled`, which doesn't keep an item in the main hand: use `RemoveOrReplace` for that. Pass `false` to `set_lock` to clear a lock. Group lock changes in one edit because they share one saved number. A second edit in the same callback starts from the old locks and undoes the first one's lock changes.
 
 ## Custom entity types
 

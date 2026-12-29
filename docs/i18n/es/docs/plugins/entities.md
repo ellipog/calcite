@@ -161,9 +161,9 @@ pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
 }
 ```
 
-Indica ángulos finitos en grados. Cada parte que modifiques recibe los tres ángulos. Los ejes omitidos toman el valor cero. Las demás partes y el equipo se conservan. Usa `edit.spawn(ctx, world, at)` para crear un soporte. Lee el resultado en una llamada posterior.
+Indica ángulos finitos en grados. Cada parte que modifiques recibe los tres ángulos. Los ejes omitidos toman el valor cero. Las demás partes y el equipo se conservan. Usa `edit.spawn(ctx, world, at)` para crear un soporte. Léelo o edítalo en una llamada posterior. Las vueltas completas se descartan, así que 405 se lee como 45.
 
-`state.locked(slot, lock)` comprueba un bloqueo explícito en una ranura de mano o armadura. `Disabled` excluye la ranura al elegir dónde va un objeto. `Add` impide ocupar una ranura vacía y `RemoveOrReplace` protege una ocupada. Ocultar los brazos o usar el soporte como marcador también afecta a la interacción. Los comandos aún pueden cambiar el equipo. Pasa `false` a `set_lock` para quitar un bloqueo. Agrupa los cambios de bloqueo en una sola edición porque se guardan en el mismo número.
+`state.locked(slot, lock)` comprueba un bloqueo explícito en una ranura de mano o armadura. `Disabled` excluye la ranura al elegir dónde va un objeto. `Add` impide ocupar una ranura vacía y `RemoveOrReplace` protege una ocupada. Ocultar los brazos o usar el soporte como marcador también afecta a la interacción. Los comandos aún pueden cambiar el equipo. Los dispensadores solo comprueban `Disabled`, que no retiene un objeto en la mano principal: usa `RemoveOrReplace` para eso. Pasa `false` a `set_lock` para quitar un bloqueo. Agrupa los cambios de bloqueo en una sola edición porque se guardan en el mismo número. Una segunda edición en la misma llamada parte de los bloqueos anteriores y deshace los cambios de bloqueo de la primera.
 
 ## Tipos de entidad personalizados {#custom-entity-types}
 
