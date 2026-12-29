@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` es un número positivo de ticks. `SoundSettings.push_sound_cooldown` se expresa en segundos. Usa `DamageAmount` para aplicar daño por contacto constante o con una distribución uniforme, normal acotada o trapezoidal. `location_based_effects` conserva el JSON de cada efecto y su condición opcional. Al cargar el paquete, el servidor comprueba el contenido y las referencias al registro.
 
+## Tipos de daño {#damage-types}
+
+Usa `calcite.damage_types` para preparar un paquete de datos. Guarda el JSON de `frost_file` en la ruta devuelta, `data/bells/damage_type/frost.json`. Cuando el servidor cargue el paquete, pasa `bells:frost` a `live_entity_hurt`. El campo `message_id` es el sufijo de la clave de traducción del mensaje de muerte.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` lee JSON y `DamageType.live` lee el archivo seleccionado del paquete. Ninguna de las dos funciones modifica el registro. `exhaustion` debe poder representarse como un `f32` finito. `DamageType.json` omite `effects` y `death_message_type` cuando tienen sus valores predeterminados, `hurt` y `default`. Las etiquetas de tipos de daño van en archivos separados.
+
 ## Clientes {#clients}
 
 Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.

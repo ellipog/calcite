@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` er et positivt antall ticks. `SoundSettings.push_sound_cooldown` angis i sekunder. Bruk `DamageAmount` for fast kontaktskade, jevn fordeling, avgrenset normalfordeling eller trapesfordeling. `location_based_effects` beholder JSON for hver effekt og det valgfrie vilkåret. Serveren kontrollerer innholdet og registerreferansene når pakken lastes.
 
+## Skadetyper {#damage-types}
+
+Bruk `calcite.damage_types` til å lage en datapakke. Lagre JSON-innholdet fra `frost_file` på filstien funksjonen returnerer, `data/bells/damage_type/frost.json`. Når serveren har lastet inn pakken, kan du sende `bells:frost` til `live_entity_hurt`. Feltet `message_id` er suffikset i oversettelsesnøkkelen for dødsmeldingen.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` leser JSON, og `DamageType.live` leser den valgte filen i datapakken. Ingen av dem endrer registeret. `exhaustion` må kunne uttrykkes som en endelig `f32`. `DamageType.json` utelater `effects` og `death_message_type` når de har standardverdiene `hurt` og `default`. Tagger for skadetyper hører hjemme i egne filer.
+
 ## Klienter {#clients}
 
 Biomer, dimensjonstyper, enchantments og skadetyper har synkroniserte registre. Serveren sender dem til hver klient under konfigureringen og tar med egendefinerte oppføringer.

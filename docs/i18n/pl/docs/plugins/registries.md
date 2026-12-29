@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` to dodatnia liczba ticków. `SoundSettings.push_sound_cooldown` podaje się w sekundach. Za pomocą `DamageAmount` ustawisz stałe obrażenia przy kontakcie lub wybierzesz rozkład jednostajny, ograniczony normalny albo trapezowy. `location_based_effects` zachowuje JSON każdego efektu i jego opcjonalnego warunku. Podczas ładowania paczki serwer sprawdza ich zawartość oraz odwołania do rejestru.
 
+## Typy obrażeń {#damage-types}
+
+Przygotuj paczkę danych za pomocą `calcite.damage_types`. Zapisz JSON zwrócony przez `frost_file` pod ścieżką zwróconą przez tę funkcję, czyli `data/bells/damage_type/frost.json`. Gdy serwer wczyta paczkę, przekaż `bells:frost` do `live_entity_hurt`. Pole `message_id` to końcówka klucza tłumaczenia komunikatu o śmierci.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` odczytuje JSON, a `DamageType.live` odczytuje wybrany plik paczki. Żadna z tych funkcji nie zmienia rejestru. Wartość `exhaustion` musi mieścić się w zakresie skończonych liczb typu `f32`. `DamageType.json` pomija pola `effects` i `death_message_type`, gdy mają wartości domyślne, odpowiednio `hurt` i `default`. Tagi typów obrażeń zapisz w osobnych plikach.
+
 ## Klienci {#clients}
 
 Rejestry biomów, typów wymiarów, zaklęć i typów obrażeń podlegają synchronizacji. Podczas konfiguracji serwer wysyła je każdemu klientowi wraz z wpisami dodanymi przez wtyczki.
