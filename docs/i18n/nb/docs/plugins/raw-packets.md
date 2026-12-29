@@ -78,6 +78,7 @@ Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens kl
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` krever ingen rettighet. [Referansen](api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
 
@@ -188,19 +189,49 @@ Fra et nettverkskall sendes pakken til samme tilkobling i gjeldende tilstand nå
 
 ### Tegn på et kart {#drawing-on-a-map}
 
-Bruk `calcite.maps` for å sende et rektangel med piksler til én tilkobling. Sending krever `raw_packets` og protokoll 779. Kartets markører og lagrede data bevares. Senere oppdateringer fra serveren kan dekke tegningen. `filled_map(id)` lager en gjenstand for en eksisterende ID. `map_id(ctx, item)` leser den. Hent målestokk og låsestatus med `live_map` i en aktiv instans.
+Bruk `calcite.maps` for å sende et rektangel med piksler til én tilkobling. Sending krever `raw_packets` og protokoll 779. `Patch.send` beholder alltid markørene. Det lagrede kartet er uendret. Senere oppdateringer fra serveren kan dekke tegningen. `filled_map(id)` lager en gjenstand for en eksisterende ID. `map_id(ctx, item)` leser den. Hent målestokk og låsestatus med `live_map` i en aktiv instans.
+
+Bruk `send_markers` for å sende bare markører. For å sende pikslene samtidig gir du `markers: list` til `Patch.send_with_markers`. Begge listene erstatter alle markører denne spilleren ser på kartet, også serverens. En tom liste fjerner dem. Senere kartoppdateringer kan erstatte dem igjen. Bruk `live_map_mark` for et lagret merke.
+
+`MarkerKind.named` godtar de 40 nøklene fra grunnspillet som `marker_names()` returnerer som en `List<String>`. Koordinatene `x` og `y` for en `Marker` måles i halve piksler fra midten og går fra -128 til 127. Positiv `x` peker mot høyre og positiv `y` nedover. På hver akse svarer piksel `p` på lerretet til markørkoordinaten `2 * p - 128`. `rotation` går fra 0 til 15 i sekstendeler av en omdreining. Valgfrie `label` er ren tekst. SDK-en godtar opptil 256 markører og til sammen 65 535 byte i modifisert UTF-8 for alle etikettene. Ugyldige verdier gir `bad_argument` før noen del av oppdateringen sendes.
 
 Bruk et eget `Canvas` for hver visning som er forskjellig. `Canvas.new()` starter gjennomsiktig. `Canvas.new(base)` tar 16 384 byte i radrekkefølge. `put` og `fill` viser bakgrunnen når du gir dem `none`. Byteverdiene 0–3 tegner gjennomsiktige piksler, og 248–255 er ugyldige. `draw` kontrollerer hele kilden før bildet beskjæres til koordinatene 0–127. `packed` kombinerer blokkens `map_color` med en nyanse fra 0 til 3. Gi `Palette.from_rgb` dine 244 farger i rekkefølgen til byteverdiene 4–247. `nearest` sjekker høyst 244 farger og returnerer 0 for alfa under 128.
 
+Har du den lyse nyansen av hver grunnfarge, gir du `Palette.from_bases` 61 verdier i formatet `0xRRGGBB` i rekkefølge fra grunnfarge 1 til 61. Da får du alle fire nyansene. For piksler i formatet `0xAARRGGBB` bruker `nearest_argb`, `pack_argb` og `draw_argb` som standard de samme faste RGB-vektene som `nearest` (`ColorMatch.Fixed`). Velg `ColorMatch.RedMean` for å justere vektene for rødt og blått ut fra gjennomsnittlig rødverdi i hvert fargepar. Ved lik avstand vinner den laveste byteverdien.
+
+Selv med mellomlagring kan det å konvertere et detaljert bilde på 128 ganger 128 piksler med mange ulike farger overskride pluginens budsjett for én tick. Konverter bildet i `on_load` hvis du kan beholde resultatet, eller konverter det stripe for stripe over flere ticks.
+
+Begge operasjonene som tar lister, godtar opptil 16 384 piksler. Tegning krever positiv bredde og høyde og nøyaktig én piksel per posisjon i radrekkefølge, også utenfor tegneflaten. Alfa under 128 skjuler bakgrunnen med byteverdien 0. `Palette.argb` og `Patch.argb` eksporterer byteverdiene 0–3 som null og ugjennomsiktige farger med alfa 255. Forhåndsvisningen nedenfor plasserer et ikon på 8 × 8 piksler midt på et helt kart.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -229,7 +260,11 @@ Et nettverkskall har ikke tilgang til verdenen. For å bruke dataene i spillet h
 
 ## Konfigurasjonsoppgaver {#configuration-tasks}
 
-`config_task_register(name)` registrerer en oppgave ved innlasting. Hver tilkobling setter pluginoppgavene i kø når konfigureringen starter og kjører dem i registreringsrekkefølge når serverens registre er synkronisert med klienten. Konfigureringen avsluttes først når alle oppgavene er ferdige.
+`config_task_register(name)` registrerer en oppgave ved innlasting. Ved innlogging kjører tilkoblingen alle oppgavene i registreringsrekkefølge etter at registrene er synkronisert, og venter på at hver oppgave blir ferdig.
+
+Du kan gjenta én oppgave for en spiller som allerede er i spill, ved å kalle `player_reconfigure(player, task)` fra spillerens region eller serverens virkeområde med både `player_admin` og `modded_clients`. Bruk en oppgave som pluginen din registrerte. Et vellykket kall legger forespørselen i kø, og oppgavens eget kall viser at den ble utført. En opptatt spiller gir `conflict`: en som sover, har en meny åpen, har gjenstander på markøren eller i håndverksrutene, eller nettopp har koblet til eller teleportert. Spør igjen litt senere. En klient som en plugin oversetter, eller som kom gjennom en gateway, gir `unsupported`, og det gjør også alle forespørsler mens serveren tar opp eller spiller av. Tickbarrieren kan fortsatt forkaste en forespørsel hvis spilleren ble opptatt i samme tick, en annen plugin spurte først, eller serveren stopper, starter på nytt eller bytter registre.
+
+Spilleren blir i verden, og andre kan koble seg til. Når klienten har bekreftet byttet og synkronisert registrene, kjøres bare den valgte oppgaven. Bruk `connection_state_write` og `connection_state_read` for å huske en tidligere kjøring. Svar med `config_task_finish` i oppgavens tilbakekall. Godkjenning starter det siste håndtrykket med klienten. Spilleren kobles fra ved avslag eller feil, hvis eierens programtillegg deaktiveres eller erstattes, eller hvis hele utvekslingen tar mer enn 30 sekunder. De vanlige fristene for klientens bekreftelser gjelder fortsatt. I mellomtiden kan spilleren ikke gjøre noe, men fortsatt ta skade, så velg et trygt øyeblikk.
 
 En oppgave starter som et `CALL_KIND_CONFIG_TASK`-kall i nettverkets virkeområde med oppgavens handle som mål. Inndataene er kanalene klienten har annonsert så langt, atskilt med NUL-byte. Oppgaven kan fullføres i det kallet eller vente på klienten. Mens den venter, kommer hver sending fra klienten på en av pluginens kanaler til oppgaven som et nytt kall. Inndataene er kanalnavnet som en protokollstreng (lengden som VarInt og deretter UTF-8) etterfulgt av dataene.
 

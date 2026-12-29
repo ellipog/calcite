@@ -296,6 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | レッドストーン信号を読み取り、プラグインのブロックが出す信号を設定します。 |
 | `live_tick_schedule`、`live_fluid_tick` | その場所のブロックや液体のティックを予約します。ブロックは最大 72,000 ティック先までです。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | ブロックエンティティの保存データと、クライアントが受け取るもの。 |
+| `live_sign_editor`、`live_sign_editor_set` | 読み込み済みの看板の編集予約を確認、設定、解除します。予約しても画面は開かず、予約はメモリ内にのみ保持されます。送信されたテキストには引き続きサーバーのチェックが適用されます。編集画面は、プレイヤーが看板をクリックするか、プラグインが `raw_packets` でパケットを送ると開きます。 |
 | `live_chunk_state`、`live_chunk_watchers` | チャンクがどこまで読み込まれているか、だれに見えているか。 |
 | `live_chunk_pause` | チャンクを止める、または再開する。 |
 | `live_drops`、`live_tree` | ブロックが何を落とすか、苗木が何に育つか。 |
@@ -380,9 +381,28 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 何かを移すプラグインは、ある呼び出しで取り出し、別の呼び出しで渡します。このとき、最初の呼び出しだけが拒否されることがあります。保護された場所の端にある機械は、そこのチェストを中身ごと複製したり、そこに落ちているアイテムを毎 tick 複製したりしてしまいます。そのため、取り出したり渡したりする前に、それぞれの位置を `live_guarded` で確認し、保護されているものはないものとして扱ってください。プラグインが何も変えられない位置では 2、保護されているのがほかの位置だけなら 1、ワールドに保護されているものが何もなければ 0 を返し、0 なら確認は 1 回で足ります。
 
-ほかのプラグインのイベントのうち、live 呼び出し中に発火するのは `"entity_damage"` と `"entity_heal"` だけです。そのハンドラーは、呼び出しがプレイヤーやモブに与えるダメージや回復を変更したり、キャンセルしたりできます。攻撃がキャンセルされると `live_entity_hurt` は false を返し、押し出しも `entity_hit` もドロップもありません。先に確認されるのは保護です。保護で拒否された攻撃では、どのハンドラーも呼ばれません。プラグイン自身のこの 2 つのハンドラーは、自分の live 呼び出し中には実行されません。その呼び出しから使われているサービスのプラグインや、その呼び出しが発火したイベントを処理しているプラグインのハンドラーも同じです。プラグインの型のエンティティでは発火せず、いつもどおり `hurt` コールバックが呼ばれます。ハンドラーによる変更は live 呼び出しの後に適用されますが、攻撃を受けているプレイヤーに渡したものだけはすぐに使われます。このときハンドラーはチャンクの読み込みもワールドの作成もできず、かかった時間は live 呼び出しの時間に数えられます。
+ほかのプラグインのイベントのうち、live 呼び出し中に発火するのは `"entity_damage"` と `"entity_heal"` です。そのハンドラーは、呼び出しがプレイヤーやモブに与えるダメージや回復を変更したり、キャンセルしたりできます。攻撃がキャンセルされると `live_entity_hurt` は false を返し、押し出しも `entity_hit` もドロップもありません。先に確認されるのは保護です。保護で拒否された攻撃では、どのハンドラーも呼ばれません。プラグイン自身のこの 2 つのハンドラーは、自分の live 呼び出し中には実行されません。その呼び出しから使われているサービスのプラグインや、その呼び出しが発火したイベントを処理しているプラグインのハンドラーも同じです。プラグインの型のエンティティでは発火せず、いつもどおり `hurt` コールバックが呼ばれます。ハンドラーによる変更は live 呼び出しの後に適用されますが、攻撃を受けているプレイヤーに渡したものだけはすぐに使われます。このときハンドラーはチャンクの読み込みもワールドの作成もできず、かかった時間は live 呼び出しの時間に数えられます。live 呼び出し中に `"explosion"` が発火するのは `live_explode_with_source` だけです。そのハンドラーにも同じことが当てはまり、プラグイン自身のものは実行されず、かかった時間は live 呼び出しの時間に数えられます。
 
 クリックの呼び出しは、サーバーがクリックに対して何かをする前に届きます。1 で応答すると、処理は済んだことになり、ブロックは使われず、アイテムは置かれず、ほかのプラグインの live インスタンスにも尋ねません。自分に関わるクリックにだけ、そう応答してください。
+
+### プレイヤーの統計 {#player-statistics}
+
+`StatisticKind.Mined` はブロックを数えます。`Crafted`、`Used`、`Broken`、`PickedUp`、`Dropped` はアイテムを、`Killed` と `KilledBy` はエンティティの種類を数えます。ブロックとアイテムの名前が同じ場合も `from_entry` はレジストリを確認します。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` には短い ID または名前空間付きの ID を渡します。組み込みカウンターは `StatisticKind.Custom.named("jump")` のように名前でのみ指定できます。サーバーは読み取りや加算のたびに名前を確認します。未知の名前には `not_found` を返します。既知の統計の初期値はゼロです。
+
+`award` は既定で 1 を加算します。ゼロまたは負の値を指定すると `bad_argument` を返します。サーバーはカウントの上限を `2147483647` とし、対応するスコアボードの目標を通常どおり更新します。
 
 ## コンテナとスタック {#containers-and-stacks}
 
@@ -394,7 +414,8 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_container_side`、`live_container_may` | ある面から届くスロットと、スタックを出し入れできるかどうか。 |
 | `live_storage_read`、`live_storage_move` | ほかのプラグインのリソースストレージを、面を通して Fabric の Transfer API の `Storage<T>` と同じ形で扱う：アイテム、液体、エネルギーのビュー、指定した量までの出し入れ、または移動する量の確認だけ。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
-| `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
+| `live_item`、`live_item_info`、`live_burn_time` | アイテムの既定のコンポーネント、設置するブロックとコンテナアイテムに入るかどうか、燃える時間。 |
+| `live_fluid_info` | あるワールドでの液体の性質。`calcite.fluids.FluidInfo` として、翻訳キー、ブロック、バケツ、流れ方、物理を返します。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
 | `live_craft_preview` | live スタックを行順に並べて `calcite.crafting.preview(ctx, world, width, height, grid)` に渡すと、`recipe`、`result`、1 回のクラフト後の `matrix`、元のマスに収まらない `overflow` (それぞれ `slot` 付き) が得られます。アイテムを移動したりプレイヤーイベントを発生させたりしません。プレイヤーのクラフト欄や作業台でのクラフトを調べます。クラフターはレシピが返すアイテムをすべて排出し、`player_only` の付いたレシピは作りません。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
@@ -465,11 +486,14 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 近くのプレイヤーへの音、パーティクル、レベルイベント、ひび。 |
 | `live_game_event`、`live_explode` | スカルクセンサーに知らせる、爆発を起こす。 |
 | `live_minecart_explode` | TNT 付きトロッコを爆発させます。ダメージは `igniter` に帰属し、`none` の場合はトロッコに点火した者に帰属します。`speed` は 1 ティックあたりのブロック数で、`-1.0` を渡すとトロッコ自身の水平速度を使います。`tnt_explodes` が無効なら false を返し、点火済みのトロッコだけを削除します。ダメージのハンドラーは実行できますが、入れ子の `explosion` イベントは発生しません。 |
+| `live_explode_with_source` | `live_explode` と違い、発生元のエンティティを必ず指定します。`flags` に `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` を入れると発生元もダメージとノックバックの対象になります。どちらの設定でも、他のプラグインは `explosion` で威力を変えたり、ブロックを破壊対象から外したり、爆発をキャンセルしたりできます。イベントの `entities` には、爆発が当たりうる場合に発生元が入りますが、ほかのプレイヤーは入りません。爆発が起きなかった場合（たいていはキャンセルされたとき）は false を返します。`live_explode` は発生元を対象から外し、呼び出し中に `explosion` を発火しません。 |
 | `live_loot` | ルートテーブルを引きます。 |
 | `live_portal_exit` | ネザーポータルの行き先。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
 | `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
+
+API 1.97 以降、`live_particles` の振動パーティクルは移動中のエンティティを追跡できます。`destination` に対象の UUID を使った `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` を、`arrival_in_ticks` に正の整数を指定します。既定では対象の足元に向かいます。送信先の `y_offset` で足元からの高さを指定できます。立っているプレイヤーの目の高さなら 1.62 です。対象は同じワールドにいる必要があります。`far` や `only` を使っても、対象を追跡中のプレイヤーと対象のプレイヤー本人にしか見えません。
 
 `live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
 

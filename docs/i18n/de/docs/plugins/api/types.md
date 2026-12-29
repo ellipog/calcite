@@ -541,6 +541,22 @@ Grund für die Bewegung eines Spielers. `player_move_block` meldet derzeit nur `
 | `vehicle` | 2 | Ein Fahrzeug, in dem der Spieler mitfährt. |
 | `pushed` | 3 | Durch eine Entität, einen Kolben oder Wasser verschoben. |
 
+### TeleportRelative
+
+Welche Teile der Teleportation zu Beginn des Ereignisses relativ sind. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `x` | 1 | Die Bewegung bezieht sich auf die aktuelle X-Koordinate des Spielers. |
+| `y` | 2 | Die Bewegung bezieht sich auf die aktuelle Y-Koordinate des Spielers. |
+| `z` | 4 | Die Bewegung bezieht sich auf die aktuelle Z-Koordinate des Spielers. |
+| `yaw` | 8 | Die Drehung bezieht sich auf den aktuellen Gierwinkel des Spielers. |
+| `pitch` | 16 | Die Neigung bezieht sich auf den aktuellen Nickwinkel des Spielers. |
+| `velocity_x` | 32 | Die Geschwindigkeit entlang der X-Achse beibehalten. |
+| `velocity_y` | 64 | Die Geschwindigkeit entlang der Y-Achse beibehalten. |
+| `velocity_z` | 128 | Die Geschwindigkeit entlang der Z-Achse beibehalten. |
+| `rotate_velocity` | 256 | Den Geschwindigkeitsvektor vor der Übernahme entsprechend der Änderung von Gier- und Nickwinkel drehen. |
+
 ### TeleportCause
 
 Grund für eine Teleportation außerhalb des Respawns.
@@ -649,6 +665,17 @@ Grund für das Erscheinen einer Entität.
 | `structure` | 7 | Eine Struktur, die in der Welt platziert wird, etwa mit `/place`. |
 | `conversion` | 8 | Umwandlung einer anderen Entität, etwa bei der Heilung eines Zombiedorfbewohners. |
 | `other` | 9 | Alles andere, etwa ein fallen gelassener Gegenstand, ein Projektil, ein fallender Block, ein gebauter Golem oder ein Überfall. |
+
+### OrbSource
+
+Der Anlass für eine neue Erfahrungskugel. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `bottle` | 0 | Ein Erfahrungsfläschchen ist zerbrochen. |
+| `trade` | 1 | Ein Händler hat einen Handel belohnt. |
+| `breeding` | 2 | Tiere haben sich gepaart. |
+| `fishing` | 3 | Ein Spieler hat einen Fang eingeholt. |
 
 ### WorldgenStage
 
@@ -1085,6 +1112,54 @@ Wie es um den Überfall eines Angreifers steht.
 | `victory` | 2 | Die Spieler haben gewonnen. |
 | `loss` | 3 | Die Angreifer haben gewonnen. |
 | `stopped` | 4 | Abgebrochen. |
+
+### QuitCause
+
+Warum ein Spieler den Server verlassen hat.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `disconnected` | 0 | Die Gegenseite hat die Verbindung geschlossen oder der genaue Grund ist unbekannt. |
+| `kicked` | 1 | Ein Rauswurf, eine Sperre oder der Entzug der Zugangsberechtigung beendete die Sitzung. |
+| `timed_out` | 2 | Die Frist für das Lesen oder die Antwort auf ein Keep-alive lief ab. |
+| `fault` | 3 | Das Lesen, Verarbeiten oder Kodieren eines Pakets ist fehlgeschlagen. |
+| `server` | 4 | Der Server beendete die Sitzung aus einem anderen Grund, etwa wegen zu vieler Nachrichten. |
+| `transferred` | 5 | Das Gateway gab den Spieler für den Wechsel auf einen anderen Server frei. |
+| `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
+| `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
+
+### FishingHookProgress
+
+Eine Änderung, während der Angelhaken im Wasser schwimmt. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `lured` | 0 | Ein Fisch nähert sich dem Haken. |
+| `bite` | 1 | Ein Fisch beißt an. Der Angler kann ihn einholen. |
+| `missed` | 2 | Der Fisch hat vor dem Einholen losgelassen. |
+
+### HealSource
+
+Was bei `entity_heal` die Gesundheit wiederherstellt. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `regeneration` | 0 | Der Effekt Regeneration heilt die Entität. |
+| `passive` | 1 | Ein Mob heilt sich von selbst. |
+| `wither_spawn` | 2 | Ein Wither heilt sich beim Erscheinen. |
+| `instant_effect` | 3 | Ein Soforteffekt stellt Gesundheit wieder her. |
+| `peaceful` | 4 | Im Schwierigkeitsgrad Friedlich erhält ein Spieler Lebenspunkte zurück. |
+| `food` | 5 | Ein Spieler heilt sich durch Nahrung oder Sättigung. |
+| `interaction` | 6 | Ein Spieler füttert oder repariert einen Mob. |
+| `wither_skull` | 7 | Ein Witherschädel tötet eine Entität und heilt den Schützen. |
+
+### LiveExplodeFlag
+
+Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen können weitere ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
 
 ## Layouts {#layouts}
 

@@ -391,13 +391,33 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.
 
+## block_fluid_current
+
+Oblicza, w którą stronę płynie płyn danego stanu w danym miejscu, na podstawie zastosowanych bloków w czterech sąsiednich kolumnach. Blok ustawiony wcześniej w tym samym wywołaniu się nie liczy. Wynik jest kierunkiem i nie mówi nic o sile popychania. Zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Środek i czterej sąsiedzi muszą znajdować się we wczytanych chunkach tego regionu. |
+| `state` | `u32` | Identyfikator stanu do sprawdzenia w środku. |
+
+Wynik: [`layout:Vec3`](types.md#vec3). Wektor jednostkowy lub zerowy, jeśli blok jest suchy albo płyn stoi.
+
 ## block_poi
 
 Punkt zainteresowania dla danego stanu bloku. Wywołanie ma takie same warunki dostępności jak `block_info` i nie odczytuje żadnego chunka. Zwraca `not_found` dla prawidłowego stanu bez punktu, `bad_argument` dla nieprawidłowego stanu i `wrong_phase` podczas ładowania lub bez dostępu do rejestrów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -407,4 +427,4 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | --- | --- | --- |
 | `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
 
-Wynik: `bytes`. Bezimienny związek NBT z polami `type` (ciąg znaków z przestrzenią nazw), `max_tickets` (Int, pojemność typu) i `valid_range` (Int, odległość w blokach, na jaką musi się zbliżyć mob).
+Wynik: `bytes`. Bezimienny związek NBT z polami `type` (ciąg znaków z przestrzenią nazw), `max_tickets` (Int, pojemność typu) i `valid_range` (Int, odległość w blokach, na jaką musi się zbliżyć mob). Późniejsze wersje mogą dodać klucze oraz typy, których nie znasz.

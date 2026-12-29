@@ -243,6 +243,23 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+### 設置済みの旗 {#placed-banners}
+
+`placed_banner_layers` は地面や壁に設置した旗の `BannerLayer` のリストを順番に読み取ります。無地の旗では空のリストを返します。`set_placed_banner_layers` には `world_write` が必要で、模様だけを置き換えます。`[]` を渡すと模様を消せます。名前、地の色、向きは変わりません。
+
+リストが空でなければ、SDK は `block_entity_nbt_merge` をキューに入れる前に、アイテムのコーデックでリスト全体を検証します。データパック内の名前付き模様も検証の対象です。インベントリは変わりません。変更後の旗のデータ全体が読み取り上限の 1 MiB に収まる必要があります。リージョン呼び出しが正常に終了するまでは、同じ呼び出し内で読み取れるのは変更前の模様です。後から別の置き換えで上書きされることがあります。`block_set` で置いた旗に模様を付けられるのは、次の呼び出しからです。その位置にブロックエンティティがなければ `not_found`、別の種類なら `bad_argument` になります。書き込みの前に別の旗に置き換わると、その旗に模様が付きます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## ブロックのデータと面 {#block-data-and-faces}
 
 `BlockFace.relative` はブロック単位で位置をずらし、座標が範囲を超えると `none` を返します。`axis()` と `id()` に値があるのはブロックの 6 面だけです。この例では、指定したブロックの真上にあるオークの階段を、形や向きを保ったまま水没させます。
@@ -318,7 +335,7 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 ### 関心地点 {#points-of-interest}
 
-API 1.96 以降、`calcite.blocks` の `point_of_interest(ctx, state)` は `PointOfInterest` または `none` を返します。赤色のベッドの頭側では `kind` が `minecraft:home` になります。足側やわらのベッドには関心地点がありません。プラグインのブロックはテンプレートの関心地点を引き継ぎません。
+API 1.120 以降、`calcite.blocks` の `point_of_interest(ctx, state)` は `PointOfInterest` または `none` を返します。赤色のベッドの頭側では `kind` が `minecraft:home` になります。足側やわらのベッドには関心地点がありません。プラグインのブロックには、テンプレートに関心地点があっても今のところ関心地点がありません。今後のバージョンで持てるようになる可能性があります。
 
 鐘の場合、`kind` は `minecraft:meeting`、`max_tickets` は 32、`valid_range` は 6 ブロックです。Mob がチケットを取得しても定員は変わりません。養蜂箱は定員が 0 の関心地点です。この関数は `block_poi(state)` の `not_found` を `none` に変換し、それ以外のエラーはそのまま返します。`block_info` と同様にワールドや権限は不要です。
 
@@ -340,6 +357,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### 流体の流れ {#fluid-current}
+
+API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所で流体が流れる向き、つまりそこにいるエンティティを押す向きを返します。長さ 1 のベクトルで、流体がない場合や流れがない場合はゼロベクトルです。押す強さは分かりません。現在の流れには `block_get` の結果を渡し、試したいときは別の状態を渡します。段差があると横へ流れ、落下中の水は壁に沿って下へ流れることがあります。
+
+隣のブロックは反映済みの状態だけを使います。サーバースコープでは、その呼び出しで置いたばかりのブロックが `block_get` で見えますが、流れはまだ置く前のものです。
+
+状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
 ## 焚き火 {#campfires}
 
@@ -389,6 +414,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
+
+### スポナーの設定 {#spawner-settings}
+
+`calcite.spawners` でスナップショットを編集できます。`SpawnerSettings.read` は通常のスポナーを読み取ります。`decode(bytes)` には ID が `minecraft:mob_spawner` の完全な保存タグを渡します。遅延が `-1` なら再抽選します。プレイヤーの検出範囲が `0` なら起動せず、負の値なら距離を確認しません。
+
+`TrialSettings.read` は `normal` と `ominous` を個別に保持します。`TrialConfig.Named` はレジストリのキーを、`TrialConfig.Inline` はスポーン条件と重み付き報酬を保持します。`targets(additional_players)` は 2 人目以降の人数を反映してから小数点以下を切り捨てます。この例ではインラインの不吉な設定だけに変更を用意します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+読み取り時には各フィールドの型を確認するので、通常の範囲を外れた保存値も修正できます。`patch()` は最初に読み取った値と異なるフィールドだけを検証して返します。変更がなければ空の複合タグを返します。リストを編集するとリスト全体が置き換わりますが、引き継いだ項目の追加フィールドは保持されます。
+
+同じコールバック内で、読み取ったブロックに対して `block_entity_nbt_merge` を呼ぶと、変更がキューに入ります。`world_write` と `console` の両方が必要です。サーバーがブロックを確認し、保存規則を適用します。マージするたびに、次の編集の前にブロックを読み直してください。
+
+どちらのスポナーでも、`potentials` を変更しても選択済みの Mob は変わりません。マージではキーを削除できません。通常のスポナーで `next_spawn` を置き換えるとルールや装備などのデータが失われる場合、`patch()` は `bad_argument` を返します。代わりに `potentials` を置き換えて `delay = -1` にすると、起動時に再抽選します。`SpawnPotential.of` は ID の書式だけを確認し、Mob が存在するかは調べません。トライアルスポナーのクールダウンとプレイヤーの検出範囲は読み取り専用です。
 
 ## 変更の復元 {#restoring-changes}
 
