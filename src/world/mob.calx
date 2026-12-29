@@ -167,7 +167,7 @@ import world.callbacks.{BLOCK_OPEN}
 import world.living.{HEARS_DAMAGE, HEARS_HEAL, KNOCK_HURT, SavedLiving, WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
 import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component, template_string}
-import world.menu.{count_of, empty_stack, same_components, same_stack, with_count}
+import world.menu.{count_of, empty_stack, same_components, same_held_components, same_stack, with_count}
 import world.modes.{Difficulty}
 import world.clip.{box_within_border, clip_collider, clip_outline, clip_visual, border_collides, widest_border, within_border}
 import world.movement.{Mover, MovementStates, none_marked}
@@ -2511,6 +2511,12 @@ pub struct Mob {
     held_range: bool = false
     held_spear: Kinetic? = none
     held_reach: Reach? = none
+    held_cache_valid: bool = false
+    held_cache_stack: Tag? = none
+    saddle_cache_valid: bool = false
+    saddle_cache_stack: Tag? = none
+    body_cache_valid: bool = false
+    body_cache_stack: Tag? = none
     pub stab_due: StabDue? = none
     /// Whether its level's game rule `mob_griefing` lets it break blocks, and whether
     /// `universal_anger` has it, where it's neutral and a player hurt it, angry at all players, as
@@ -12810,18 +12816,19 @@ impl Mob {
             self.living.body.x_rot = 0.0f32
         }
         self.living.keep_health(lf)
-        // `refreshDirtyAttributes`' `SCALE` (CAL-359).
-        let updated = self.living.attributes.take_updated()
-        if not updated.is_empty() and updated.contains(attribute("scale")) {
-            self.rescaled(f, m, blocks)
+        // `refreshDirtyAttributes`' `SCALE` (CAL-359) and `Mob.onAttributeUpdated` (CAL-697).
+        if self.living.attributes.has_updated() {
+            let updated = self.living.attributes.take_updated()
+            if updated.contains(30u32) {
+                self.rescaled(f, m, blocks)
+            }
+            if updated.contains(lf.follow_range) or updated.contains(lf.tempt_range) {
+                self.live_ai[0].navigation.update_max_visited(self.living.cached_follow_range_val(lf))
+            }
+            self.living.waypoint_at_end(lf, updated, sounds.len())
+        } else {
+            self.living.waypoint_at_end_unchanged(lf, sounds.len())
         }
-        // `Mob.onAttributeUpdated` of its follow or tempt range, changed or made since it was last
-        // looked at, a spawn's `random_spawn_bonus` among them: its searches' nodes made again by
-        // its follow range now, `updatePathfinderMaxVisitedNodes` (CAL-697).
-        if updated.contains(lf.follow_range) or updated.contains(lf.tempt_range) {
-            self.live_ai[0].navigation.update_max_visited(self.living.cached_follow_range_val(lf))
-        }
-        self.living.waypoint_at_end(lf, updated, sounds.len())
         self.living.tick_end()
         if self.living.body.tick_count % 5 == 0 {
             // `Mob.tick`'s `updateControlFlags` (D710): its goals that move, jump and look off
@@ -33300,22 +33307,45 @@ impl Mob {
     /// spear, its `KineticWeapon` kept; and whether it reaches as its own, its reach with it kept,
     /// `getAttackRangeWith`.
     pub fn read_held<W: Wearing>(mut self, items: W) {
-        self.attack_kind = 1
-        self.attack_ticks = 6
-        self.held_kinetic = false
-        self.held_range = false
-        self.held_spear = none
-        self.held_reach = none
+        if self.living.equipment[0] == none {
+            if self.held_cache_valid and self.held_cache_stack == none {
+                return
+            }
+            self.attack_kind = 1
+            self.attack_ticks = 6
+            self.held_kinetic = false
+            self.held_range = false
+            self.held_spear = none
+            self.held_reach = none
+            self.held_cache_stack = none
+            self.held_cache_valid = true
+            return
+        }
+        var hit = false
         var kinetic: Tag? = none
         var range: Tag? = none
         var animation: Tag? = none
+        var copied: Tag? = none
         if let held = self.living.equipment[0] {
-            kinetic = items.worn_component(held, String("minecraft:kinetic_weapon"))
-            range = items.worn_component(held, String("minecraft:attack_range"))
-            animation = items.worn_component(held, String("minecraft:attack_animation"))
-        } else {
+            if self.held_cache_valid {
+                if let cached = self.held_cache_stack {
+                    if same_held_components(cached, held) {
+                        hit = true
+                    }
+                }
+            }
+            if not hit {
+                kinetic = items.worn_component(held, String("minecraft:kinetic_weapon"))
+                range = items.worn_component(held, String("minecraft:attack_range"))
+                animation = items.worn_component(held, String("minecraft:attack_animation"))
+                copied = some(held.copy())
+            }
+        }
+        if hit {
             return
         }
+        self.held_kinetic = false
+        self.held_spear = none
         if let k = kinetic {
             self.held_kinetic = true
             self.held_spear = some(kinetic_of(k))
@@ -33325,6 +33355,8 @@ impl Mob {
         let (kind, duration) = swing_of(animation)
         self.attack_kind = kind
         self.attack_ticks = duration
+        self.held_cache_stack = copied
+        self.held_cache_valid = true
     }
 
     /// Its main hand's `interact_animation`, `getInteractAnimation`, as a player uses it, a whack
@@ -45441,6 +45473,14 @@ impl Mob {
     pub fn read_saddle<W: Wearing>(mut self, items: W) {
         // Most mobs wear nothing in either slot, with nothing kept of what was there.
         if self.living.equipment[7] == none and self.living.equipment[BODY_SLOT] == none and self.saddle_misfit == none and self.body_misfit == none {
+            if self.saddle_cache_valid and self.saddle_cache_stack != none {
+                self.saddle_cache_valid = false
+                self.saddle_cache_stack = none
+            }
+            if self.body_cache_valid and self.body_cache_stack != none {
+                self.body_cache_valid = false
+                self.body_cache_stack = none
+            }
             return
         }
         let can_saddle = self.can_use_slot(7)
@@ -45450,16 +45490,74 @@ impl Mob {
         }
         if can_saddle {
             if self.living.equipment[7] != none {
-                self.saddle_misfit = self.misfit_in(items, 7)
-            } else if self.saddle_misfit != none {
-                self.saddle_misfit = none
+                var hit = false
+                var copied: Tag? = none
+                if let worn = self.living.equipment[7] {
+                    if self.saddle_cache_valid {
+                        if let cached = self.saddle_cache_stack {
+                            if same_held_components(cached, worn) {
+                                hit = true
+                                if self.saddle_misfit != none {
+                                    copied = some(worn.copy())
+                                }
+                            }
+                        }
+                    }
+                    if not hit {
+                        copied = some(worn.copy())
+                    }
+                }
+                if hit {
+                    if copied != none {
+                        self.saddle_misfit = copied
+                    }
+                } else {
+                    self.saddle_misfit = self.misfit_in(items, 7)
+                    self.saddle_cache_stack = copied
+                    self.saddle_cache_valid = true
+                }
+            } else {
+                if self.saddle_misfit != none {
+                    self.saddle_misfit = none
+                }
+                self.saddle_cache_valid = false
+                self.saddle_cache_stack = none
             }
         }
         if can_body {
             if self.living.equipment[BODY_SLOT] != none {
-                self.body_misfit = self.misfit_in(items, BODY_SLOT)
-            } else if self.body_misfit != none {
-                self.body_misfit = none
+                var hit = false
+                var copied: Tag? = none
+                if let worn = self.living.equipment[BODY_SLOT] {
+                    if self.body_cache_valid {
+                        if let cached = self.body_cache_stack {
+                            if same_held_components(cached, worn) {
+                                hit = true
+                                if self.body_misfit != none {
+                                    copied = some(worn.copy())
+                                }
+                            }
+                        }
+                    }
+                    if not hit {
+                        copied = some(worn.copy())
+                    }
+                }
+                if hit {
+                    if copied != none {
+                        self.body_misfit = copied
+                    }
+                } else {
+                    self.body_misfit = self.misfit_in(items, BODY_SLOT)
+                    self.body_cache_stack = copied
+                    self.body_cache_valid = true
+                }
+            } else {
+                if self.body_misfit != none {
+                    self.body_misfit = none
+                }
+                self.body_cache_valid = false
+                self.body_cache_stack = none
             }
         }
     }
@@ -45467,12 +45565,12 @@ impl Mob {
     // What's in its slot `slot` where its equippable doesn't put it there for its kind, none where
     // it does or the slot's empty.
     fn misfit_in<W: Wearing>(self, items: W, slot: usize) -> Tag? {
-        let worn = self.living.equipment[slot].copy() else return none
-        let fits = match items.worn_component(worn.copy(), String("minecraft:equippable")) {
-            some(Tag.Compound(e)) => equippable_slot(items, worn.copy()) == some(slot) and (not e.contains("allowed_entities") or items.worn_types(e["allowed_entities"].copy()).contains(i32.wrap(self.living.kind))),
+        let worn = self.living.equipment[slot] else return none
+        let fits = match items.worn_component(worn, String("minecraft:equippable")) {
+            some(Tag.Compound(e)) => equippable_slot_of(e) == some(slot) and (not e.contains("allowed_entities") or items.worn_types(e["allowed_entities"].copy()).contains(i32.wrap(self.living.kind))),
             _ => false,
         }
-        return if fits { none } else { some(worn) }
+        return if fits { none } else { some(worn.copy()) }
     }
 
     /// Whether it glides, `isFallFlying`, its shared flags' eighth (CAL-1136).
@@ -50687,19 +50785,25 @@ fn binds<W: Wearing>(items: W, stack: Tag) -> bool {
 
 // The slot of `stack`'s equippable, by `EquipmentSlot`'s order, none where it hasn't one or it
 // names no slot (CAL-159).
-fn equippable_slot<W: Wearing>(items: W, stack: Tag) -> usize? {
-    let Tag.Compound(e) = items.worn_component(stack, String("minecraft:equippable")) ?? Tag.End else return none
+fn equippable_slot_of(e: JavaHashMap<String, Tag>) -> usize? {
     if not e.contains("slot") {
         return none
     }
     let Tag.Str(named) = e["slot"] else return none
-    let names = slot_names()
-    for i in 0..names.len() {
-        if names[i] == named {
-            return some(i)
-        }
-    }
+    if named == "mainhand" { return some(0usize) }
+    if named == "offhand" { return some(1usize) }
+    if named == "feet" { return some(2usize) }
+    if named == "legs" { return some(3usize) }
+    if named == "chest" { return some(4usize) }
+    if named == "head" { return some(5usize) }
+    if named == "body" { return some(6usize) }
+    if named == "saddle" { return some(7usize) }
     return none
+}
+
+fn equippable_slot<W: Wearing>(items: W, stack: Tag) -> usize? {
+    let Tag.Compound(e) = items.worn_component(stack, String("minecraft:equippable")) ?? Tag.End else return none
+    return equippable_slot_of(e)
 }
 
 // `canReplaceEqualItem` (CAL-159): `stack` replaces `old` with more enchantments, or as many and

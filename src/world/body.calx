@@ -27,7 +27,6 @@ import world.block_facts.{place_sound_pitches, place_sound_volumes, step_sound_n
 import world.callbacks.{BLOCK_FALL_ON, BLOCK_INSIDE, BLOCK_LAND, BLOCK_STEP_ON, BodyAsk}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
-import world.vibrations.{post_chunk_reads}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead, counted_in, full_block_at}
 import world.currents.{FlowFacts, InFluids, InOwn, apply_impulses, current_impulse, fluids_seen_in, in_own, own_impulse}
@@ -134,6 +133,7 @@ pub struct BodyFacts {
     /// `#rails`, in which a minecart's speed isn't cut, `AbstractMinecart.getBlockSpeedFactor`
     /// (CAL-1137).
     pub rails: BlockSet
+    pub crystal: BlockSet
     pub inside: InsideFacts
     body_flags: Shared<List<u16>>
     /// The types that never freeze, `#freeze_immune_entity_types` as the world's tags have it, by
@@ -194,6 +194,7 @@ impl BodyFacts {
             powered_rail: f.block_named(String("minecraft:powered_rail")),
             activator_rail: f.block_named(String("minecraft:activator_rail")),
             rails: f.tag_or_empty(String("minecraft:rails")),
+            crystal: f.tag_or_empty(String("minecraft:crystal_sound_blocks")),
             inside: InsideFacts.new(f),
             body_flags: Shared(flags),
         }
@@ -1030,6 +1031,9 @@ impl Body {
 
     /// Takes the game events it made since last asked, each where it was, `posted` (CAL-275).
     pub fn take_posted(mut self) -> List<(String, (f64, f64, f64))> {
+        if self.posted.is_empty() {
+            return List<(String, (f64, f64, f64))>()
+        }
         let out = self.posted.copy()
         self.posted.clear()
         return out
@@ -1281,7 +1285,20 @@ impl Body {
     /// vanilla's dispatcher does where `gameEvent` is called, in the middle of its tick: before the blocks
     /// it reads after that. Its level posts the event after the tick without asking again (CAL-3053).
     pub fn ask_event<B: CollisionBlocks>(self, blocks: B, event: str) {
-        post_chunk_reads(blocks, String(event), self.x, self.z)
+        let radius = if event == "minecraft:shriek" {
+            32
+        } else if event == "minecraft:jukebox_play" or event == "minecraft:jukebox_stop_play" {
+            10
+        } else {
+            16
+        }
+        let bx = i32.saturate(self.x.floor())
+        let bz = i32.saturate(self.z.floor())
+        for cx in ((bx - radius) >> 4)..(((bx + radius) >> 4) + 1) {
+            for cz in ((bz - radius) >> 4)..(((bz + radius) >> 4) + 1) {
+                _ = blocks.now_at(cx * 16, 0, cz * 16)
+            }
+        }
     }
 
     // `waterSwimSound`'s loudness: as fast as it moves, mostly up and down, at 0.35 of that, or as
@@ -1304,10 +1321,13 @@ impl Body {
     // it's on what chimes, 20 ticks or more since the last, `playAmethystStepSound`; a swim's,
     // `waterSwimSound`, its pitch drawn; each unheard where it's silent, `playSound`, its draws
     // made all the same; then its `STEP` of the block or its `SWIM`.
-    fn stepped_acts(mut self, f: Facts, out: mut List<(Acted, usize)>, sounds: mut List<EntitySound>) {
+    fn stepped_acts(mut self, f: Facts, crystal: BlockSet, out: mut List<(Acted, usize)>, sounds: mut List<EntitySound>) {
+        if self.stepped.is_empty() {
+            return
+        }
         let steps = self.stepped.copy()
         self.stepped.clear()
-        let silent = self.extras.contains("Silent")
+        let silent = not self.extras.is_empty() and self.extras.contains("Silent")
         for s in steps {
             let (x, y, z) = s.at
             if s.heard {
@@ -1317,7 +1337,7 @@ impl Body {
                     if not name.is_empty() {
                         sounds.push(EntitySound { sound: name, x: x, y: y, z: z, volume: volume * 0.15f32, pitch: pitch, source: self.sound_source })
                     }
-                    if f.in_set(state, f.tag_or_empty(String("minecraft:crystal_sound_blocks"))) and self.tick_count >= self.chimed_at + 20 {
+                    if f.in_set(state, crystal) and self.tick_count >= self.chimed_at + 20 {
                         self.chime = self.chime * f32.nearest(java_pow(0.997, f64(self.tick_count - self.chimed_at)))
                         self.chime = (self.chime + 0.07f32).min(1.0f32)
                         let chimed = 0.5f32 + self.chime * self.random.next_float() * 1.2f32
@@ -1346,7 +1366,10 @@ impl Body {
     /// client made has them, `handleMoveVehicle` (CAL-1106).
     pub fn take_stepped(mut self, f: Facts, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
         var out = List<(Acted, usize)>()
-        self.stepped_acts(f, mut out, mut sounds)
+        if self.stepped.is_empty() {
+            return out
+        }
+        self.stepped_acts(f, f.tag_or_empty(String("minecraft:crystal_sound_blocks")), mut out, mut sounds)
         return out
     }
 
@@ -1741,7 +1764,8 @@ impl Body {
                 (dm.mx, dm.my, dm.mz)
             } else {
                 let border = border_shape(raw_border, self.x, self.z, area)
-                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near.copy(), border)
+                let near_for_c = if near.is_empty() { List<Aabb>() } else { near.copy() }
+                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near_for_c, border)
                 collide_with(c, b, dx, dy, dz)
             }
             if self.step > 0.0f32 and (dx != cx or dz != cz) {
@@ -2261,7 +2285,7 @@ impl Body {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
             out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by, true)), sounds.len()))
         }
-        self.stepped_acts(f, mut out, mut sounds)
+        self.stepped_acts(f, t.crystal, mut out, mut sounds)
         return out
     }
 

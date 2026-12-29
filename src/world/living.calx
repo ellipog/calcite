@@ -3042,38 +3042,44 @@ impl Living {
     }
 
     pub fn detect_equipment<W: Wearing>(mut self, items: W, heard: usize) {
-        var any_changed = false
+        let n = self.equipment.len()
+        var first: usize = n
         if self.last_equipment.is_empty() {
-            for slot in 0..self.equipment.len() {
+            for slot in 0..n {
                 if self.equipment[slot] != none {
-                    any_changed = true
+                    first = slot
                     break
                 }
             }
-            if not any_changed {
+            if first == n {
                 return
             }
             self.last_equipment = unworn()
         } else {
-            for slot in 0..self.equipment.len() {
-                if self.last_equipment[slot] == none and self.equipment[slot] == none {
+            for slot in 0..n {
+                let a_none = self.last_equipment[slot] == none
+                let b_none = self.equipment[slot] == none
+                if a_none and b_none {
                     continue
                 }
-                if not same_stack(self.last_equipment[slot], self.equipment[slot]) {
-                    any_changed = true
+                if a_none != b_none or not same_stack(self.last_equipment[slot], self.equipment[slot]) {
+                    first = slot
                     break
                 }
             }
-            if not any_changed {
+            if first == n {
                 return
             }
         }
         var changed = List<usize>()
-        for slot in 0..self.equipment.len() {
-            if self.last_equipment[slot] == none and self.equipment[slot] == none {
+        changed.push(first)
+        for slot in (first + 1)..n {
+            let a_none = self.last_equipment[slot] == none
+            let b_none = self.equipment[slot] == none
+            if a_none and b_none {
                 continue
             }
-            if not same_stack(self.last_equipment[slot], self.equipment[slot]) {
+            if a_none != b_none or not same_stack(self.last_equipment[slot], self.equipment[slot]) {
                 changed.push(slot)
             }
         }
@@ -3085,6 +3091,16 @@ impl Living {
                 continue
             }
             sent.push((slot, self.equipment[slot].copy()))
+        }
+        var all_empty = true
+        for slot in 0..n {
+            if self.last_equipment[slot] != none {
+                all_empty = false
+                break
+            }
+        }
+        if all_empty {
+            self.last_equipment.clear()
         }
         if not self.body.removed {
             if swapped {
@@ -4980,6 +4996,19 @@ impl Living {
 
     /// Takes any `Shown.BrittleIce` recorded by `step_on_block`, for a player's tick.
     pub fn take_brittle_ice(mut self) -> (i32, i32, i32)? {
+        if self.shown.is_empty() {
+            return none
+        }
+        var has_ice = false
+        for k in 0..self.shown.len() {
+            if let Shown.BrittleIce(_) = self.shown[k] {
+                has_ice = true
+                break
+            }
+        }
+        if not has_ice {
+            return none
+        }
         var found: (i32, i32, i32)? = none
         var kept = List<Shown>()
         var kept_after = List<usize>()
@@ -5011,7 +5040,9 @@ impl Living {
         // At zero either branch leaves zero. Still clear any old speed penalty below.
         let can = frozen != 0 and self.can_freeze(lf)
         let thawed = if not can or (not self.body.in_powder_snow and not self.has_effect(FREEZING)) { if frozen - 2 > 0 { frozen - 2 } else { 0 } } else { frozen }
-        self.data.set(TICKS_FROZEN, Value.Number(thawed))
+        if thawed != frozen {
+            self.data.set(TICKS_FROZEN, Value.Number(thawed))
+        }
         if thawed > 0 {
             let snow = powder_snow_id()
             let part = f32.nearest(f64(thawed.min(TICKS_TO_FREEZE))) / f32.nearest(f64(TICKS_TO_FREEZE))
@@ -5091,6 +5122,27 @@ impl Living {
     /// waited out, `fireIgnite`: 1 or 2 more ticks of it.
     pub fn ignite_draws(self) -> bool {
         return self.body.player and not self.fire_immune and self.body.fire >= 0
+    }
+
+    /// Fast path of `waypoint_at_end` when `attributes.has_updated()` is false.
+    pub fn waypoint_at_end_unchanged(mut self, lf: LivingFacts, heard: usize) {
+        let moved_at = self.moved_heard.take()
+        let tx_on = if self.attributes.version() == self.cached_attrs_ver {
+            self.cached_waypoint_tx_on
+        } else {
+            self.attributes.value(lf.waypoint_transmit) > 0.0
+        }
+        if not tx_on {
+            return
+        }
+        let went = self.body.x != self.body.xo or self.body.y != self.body.yo or self.body.z != self.body.zo
+        var (at, place) = (heard, self.shown.len())
+        if let (moved_sounds, moved_shown) = moved_at {
+            at = moved_sounds
+            place = moved_shown.min(self.shown.len())
+        }
+        self.shown.insert(place, Shown.Waypoint((went, false)))
+        self.shown_after.insert(place, at)
     }
 
     /// Its waypoint as its tick ends, of the attributes its tick's end refreshed, `updated`,
@@ -5253,7 +5305,8 @@ impl Living {
         let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
         let below = m.jump_factor(f.block(blocks.collision_state(px, py, pz) ?? 0))
         let factor = if f64(here) == 1.0 { below } else { here }
-        return f32.nearest(self.attributes.value(lf.jump_strength)) * multiplier * factor + jump_boost_power(self.effect_amplifier(JUMP_BOOST))
+        let boost = if self.effects.is_empty() { 0.0f32 } else { jump_boost_power(self.effect_amplifier(JUMP_BOOST)) }
+        return f32.nearest(self.cached_jump_strength_val(lf)) * multiplier * factor + boost
     }
 
     /// `jumpFromGround`: up as fast as it jumps, `getJumpPower`, its jump strength by the jump
@@ -5548,9 +5601,10 @@ impl Living {
                 }
             }
         }
+        let attrs_cached = self.cached_attrs_ver == self.attributes.version()
         let friction = if self.body.on_ground {
             let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
-            let fmod = if self.cached_attrs_ver == self.attributes.version() { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
+            let fmod = if attrs_cached { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
             modified_friction(m.friction_of(f, counted_ground(f, blocks, px, py, pz)), fmod)
         } else {
             1.0f32
@@ -5569,7 +5623,7 @@ impl Living {
         if (self.body.horizontal_collision or self.jumping) and (self.on_climbable(lf, f, blocks) or (self.body.was_in_powder_snow and self.walks_on_snow())) {
             my = 0.2
         }
-        let levitation = self.effect_amplifier(LEVITATION)
+        let levitation = if self.effects.is_empty() { -1 } else { self.effect_amplifier(LEVITATION) }
         if levitation >= 0 {
             my = my + (0.05 * f64(levitation + 1) - my) * 0.2
         } else {
@@ -6159,6 +6213,16 @@ impl Living {
     pub fn take_game_events(mut self) -> List<(String, (f64, f64, f64), u32?, EventSource, bool)> {
         var out = List<(String, (f64, f64, f64), u32?, EventSource, bool)>()
         if self.shown.is_empty() {
+            return out
+        }
+        var has_event = false
+        for k in 0..self.shown.len() {
+            if let Shown.GameEvent(_) = self.shown[k] {
+                has_event = true
+                break
+            }
+        }
+        if not has_event {
             return out
         }
         var kept = List<Shown>()
@@ -7762,11 +7826,15 @@ impl ArmorStand {
         // `refreshDirtyAttributes`' `SCALE` (CAL-359): its size made again where it is,
         // `ArmorStand.refreshDimensions` setting it back where it was after any move for room
         // (CAL-1136).
-        let updated = self.living.attributes.take_updated()
-        if not updated.is_empty() and updated.contains(attribute_id(String("scale")) ?? 0) {
-            self.refresh_size()
+        if self.living.attributes.has_updated() {
+            let updated = self.living.attributes.take_updated()
+            if updated.contains(30u32) {
+                self.refresh_size()
+            }
+            self.living.waypoint_at_end(lf, updated, sounds.len())
+        } else {
+            self.living.waypoint_at_end_unchanged(lf, sounds.len())
         }
-        self.living.waypoint_at_end(lf, updated, sounds.len())
         self.living.tick_end()
     }
 
