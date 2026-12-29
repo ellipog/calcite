@@ -34,7 +34,7 @@ pub struct LampItem {
 | Atributo | Registra |
 | --- | --- |
 | `@block(id, template:)` | Un bloque que se comporta como `template` (por defecto `minecraft:stone`). Cada campo es una de sus propiedades: un `bool` tiene los valores `false` y `true`, un entero los de `@range(min, max)`, que caben en su tipo y, si empiezan dentro de un `i32`, no pasan de 2.147.483.647, y un `String` los de `@values("a", "b")`, escritos con minúsculas, dígitos y `_`. El valor por defecto de cada campo es un literal, y esos valores forman su estado por defecto. Un bloque tiene como máximo 65.536 estados. |
-| `@item(id, base:)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` y `crafting_remainder` (`String`), `creative`, `swings` y `breaks_blocks` (`bool`), `use_duration` (`i32`) y `callbacks` (una `List<String>` de literales). `base` puede ser el argumento en lugar de un campo. Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` o `base` que no es un ID, hace fallar la compilación. |
+| `@item(id, base:)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` y `crafting_remainder` (`String`), `creative`, `swings` y `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (una `List<String>` de literales), `reloadable` y `retired` (`bool`). `base` puede ser el argumento en lugar de un campo. Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` o `base` que no es un ID, hace fallar la compilación. |
 | `@entity(id)` | Un tipo de entidad, de la misma forma, con `template` y `display` (`String`), `width`, `height` y `eye_height` (`f32`), `category` (`String`), `tracking_range` y `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` e `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (un `String` con el SNBT de una lista de 3 números), `mob` (un `String` con el SNBT de un compuesto), `data` (un `String` con el SNBT de una lista de compuestos de ranuras) y `callbacks` (`List<String>`). El servidor comprueba el `codec` de una ranura de `data`, y que su `default` encaje en él, al cargar el plugin. |
 
 Las claves que un campo no puede dar, como la `resistance` de un bloque o su señal de redstone en algunos estados, se registran con `registry_register` y `block_states_register` en una parte propia. La misma lámpara, tan resistente a las explosiones como la piedra y con una señal de redstone de 15 cuando está encendida:
@@ -87,6 +87,26 @@ Estas llamadas solo funcionan en la instancia global mientras se carga el plugin
 
 `id_resolve` encuentra las entradas personalizadas por nombre, igual que encuentra las de vanilla.
 
+Un `calcite.registry_sets.RegistrySet` guarda entradas de un registro en el orden en que las añadiste. `add` y `add_entry` devuelven false si la entrada ya existe. `names` da una copia de los nombres. `entries` los resuelve para la llamada actual.
+
+Usa `from_nbt` y `to_nbt` para predicados que aceptan un nombre, una lista de nombres o una etiqueta como `#minecraft:logs`. La etiqueta se conserva. `contains` consulta los paquetes actuales con `id_in_tag`. Puede fallar durante la carga o si la etiqueta es desconocida. Para una etiqueta, `names` devuelve `none` y `entries` devuelve `unsupported`. `entries` da `not_found` si una recarga quitó uno de los nombres. `contains` sigue funcionando con los demás. En una [instancia live](live-instance.md), `live_tag` enumera el contenido de una etiqueta. En una llamada `"feature"` solo se pueden comprobar etiquetas de bloques, y una etiqueta que no existe no contiene nada.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## Eventos de juego {#game-events}
+
+En cualquier ámbito, usa `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obtener el identificador de un paso. Pásalo a `ctx.game_event_info` para leer su alcance (`range`) de 16 bloques y su frecuencia (`frequency`) de 1. La consulta no requiere permisos adicionales. Un plugin en vivo puede enviar el evento con `live_game_event`.
+
+El alcance determina en qué secciones de chunk busca el servidor. Cada receptor también comprueba su propia distancia. Usa `id_in_tag` para consultar las etiquetas actuales de los paquetes de datos. Una frecuencia de 0 indica que el evento carece de frecuencia de vibración. Los eventos propios de los plugins devuelven `unsupported`.
+
 ## Qué se puede registrar {#what-can-be-registered}
 
 | Registro | Claves de la definición |
@@ -109,7 +129,7 @@ Las claves que una entrada no tiene toman su valor predeterminado, y las que el 
 
 Un bloque cuya definición tiene `container` solo es accesible para la instancia live de otro plugin cuando la definición tiene también `container_shared: 1b`; sin ella esas llamadas dan `not_found` y la instancia del bloque no se consulta, mientras las tolvas, los soltadores y los fabricadores siguen llegando a él.
 
-Un bloque cuya definición tiene `storage: 1b` permite que las instancias de otros plugins accedan a su almacenamiento de recursos con `live_storage_read` y `live_storage_move`, indicando un `StorageKind`: objeto, fluido o energía. Su instancia responde `storage_read` y `storage_move`; a los tipos que no admite no responde nada. Sin `storage`, esas llamadas dan `not_found` y no se pregunta a la instancia del bloque. La interfaz `container`, basada en ranuras, sigue aparte para tolvas e inventarios.
+Un bloque cuya definición tiene `storage: 1b` permite que las instancias de otros plugins accedan a su almacenamiento de recursos con `live_storage_read` y `live_storage_move`, indicando un `StorageKind`: objeto, fluido o energía. Su instancia responde `storage_read` y `storage_move`; a los tipos que no admite no responde nada. Sin `storage`, esas llamadas dan `not_found` y no se pregunta a la instancia del bloque. La interfaz `container`, basada en ranuras, sigue aparte para tolvas e inventarios. Un plugin que hace las llamadas puede usar los almacenamientos con tipo de [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Bloques que giran {#blocks-that-turn}
 
@@ -287,6 +307,36 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 Un bloque personalizado indica su tipo de entidad de bloque en `block_entity`. Con `ticks: 1b` en ese tipo, el plugin que lo registró recibe una llamada cada tick en el que la entidad puede actualizarse, en el orden de las entidades de bloque. El destino es el identificador de la entrada del tipo; la entrada es `BLOCK_CALLBACK_TICK` seguido de `BlockTickCall`, y la respuesta debe estar vacía. Usa `block_entity_nbt_read` y `block_entity_nbt_merge` para sus datos guardados. Con `sync: 1b` (por defecto), se envían los cambios y los datos iniciales del chunk a los clientes con un remapeo o una vista vanilla para el tipo.
 
+## Arquetipos del cubo de azufre {#sulfur-cube-archetypes}
+
+Usa `calcite.sulfur` para describir el efecto de un bloque cuando lo traga un cubo de azufre. Guarda el JSON de `cube_file` en la ruta que devuelve dentro del paquete de datos. `Archetype.read` acepta JSON directamente. `Archetype.live` usa `live` para leer el archivo del paquete seleccionado de mayor prioridad y devuelve `not_found` si falta.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` acepta el nombre de una etiqueta sin el prefijo `#`. Otra etiqueta de objetos, `#minecraft:sulfur_cube_swallowable`, determina qué objetos puede tragar el cubo. Un mismo objeto puede corresponder a varios arquetipos.
+
+`ExplosionSettings.fuse` es un número positivo de ticks. `SoundSettings.push_sound_cooldown` se expresa en segundos. Usa `DamageAmount` para aplicar daño por contacto constante o con una distribución uniforme, normal acotada o trapezoidal. `location_based_effects` conserva el JSON de cada efecto y su condición opcional. Al cargar el paquete, el servidor comprueba el contenido y las referencias al registro.
+
 ## Clientes {#clients}
 
 Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.
@@ -328,6 +378,44 @@ Un dispensador suelta el objeto de un plugin, haga lo que haga con la `base`, sa
 En el modo creativo `custom_data` lo escribe el cliente, como en vanilla, así que un jugador en creativo puede crear un stack de cualquier objeto personalizado dando la marca a un stack de su base. El servidor lo convierte en el objeto personalizado, sin los componentes propios del plugin, que nunca se envían al cliente. Un objeto con `creative` en false (por defecto true) no se puede crear así. El servidor ignora un slot de creativo que lo llenaría, y en creativo un stack que lo es o lo contiene no se puede mover ni quitar: al cliente se le vuelve a enviar el slot.
 
 `"calcite:item"` en `custom_data` es del servidor: `registry_register` rechaza una definición de objeto cuyos componentes lo ponen, y `item_make` rechaza componentes que lo ponen.
+
+## Patrones y cuadros {#patterns-and-paintings}
+
+Usa `calcite.artwork` para preparar entradas de un paquete de datos. Antes de empaquetarlo, guarda el JSON de `gallery_file` en `data/gallery/painting_variant/dawn.json`. Incluye la textura en un paquete de recursos. Los cuadros miden de 1 a 16 bloques de ancho y de alto. Tanto el título como el autor son opcionales.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| Carpeta del paquete de datos | Crear JSON | Leer JSON | Leer con `live` |
+| --- | --- | --- | --- |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+Las llamadas en vivo leen el archivo del paquete seleccionado de mayor prioridad y devuelven `not_found` si falta. Las descripciones de los adornos de armadura, los títulos de los cuadros y los nombres de los autores conservan el formato del texto. Si se omite `decal`, su valor es false.
+
+En un `ItemEdit`, `ArmorTrim.set` y `ArmorTrim.read` admiten entradas por nombre o definidas en el propio objeto, al igual que `set_banner_layers` y `banner_layers`. Las descripciones de adornos incluidas en el objeto usan `Tag`. Usa `TrimMaterialRef.set` para un ingrediente de herrería. `set_painting` y `set_pottery_pattern` requieren claves de registro. Llama a `build` para comprobar las referencias.
 
 ## Recetas {#recipes}
 
@@ -391,6 +479,33 @@ Si un paquete de datos tiene una receta con el mismo nombre, prevalece la suya. 
 Con `plugin-reload-registry-policy=reconfigure`, declara la lista completa en `on_load`. Conserva el nombre para cambiar una receta, usa un nombre nuevo para añadir otra u omítela para eliminarla. Si la recarga se completa, se conserva el orden de los plugins y se actualizan los libros de recetas y las vistas previas de fabricación abiertas. Si el servidor rechaza la recarga, se mantienen las recetas anteriores.
 
 Falla con `bad_argument` para una definición que no se puede leer o de más de 8192 bytes, o un nombre de más de 256 bytes o de otro espacio de nombres; con `conflict` para un nombre ya usado; con `budget_exceeded` al pasar de 256 recetas para el plugin o 1024 para todos los plugins, y con `wrong_phase` después de la carga.
+
+## Instrumentos y canciones de la caja de música {#instruments-and-jukebox-songs}
+
+Usa `calcite.sounds` para crear el JSON de un paquete de datos. Antes de empaquetarlo, guarda el resultado de `song_file()` en `data/bells/jukebox_song/chime.json`. Para un instrumento, pasa un `Instrument<Json>` a `Instrument.json` y usa `data/bells/instrument/chime.json`. Las duraciones se indican en segundos. Con `registries`, `register_sound` registra un evento de sonido durante la carga.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+Con `live`, `JukeboxSong.live` y `Instrument.live` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. Si falta, devuelven `not_found`. Usa `JukeboxSong.read` o `Instrument.read` si ya tienes el JSON. En un `ItemEdit`, `set_song` acepta la clave de una canción y `song_of` lee la clave efectiva. `InstrumentRef.set` e `InstrumentRef.read` también admiten un `Instrument<Tag>` definido en el objeto. Las referencias se comprueban al construir el objeto.
 
 ## En un paquete de datos {#in-a-data-pack}
 

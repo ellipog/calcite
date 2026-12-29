@@ -1,0 +1,144 @@
+/// Common values for registry entries in data packs and item components.
+module pack_entries
+
+import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+/// The error for an entry that the format doesn't allow, `bad_argument`.
+pub fn bad_entry() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+/// A resource key, with the default namespace made explicit. A pack file can
+/// have subfolders, but no empty or relative path segments.
+pub fn resource_key(name: String) -> String ! AbiError {
+    let colon = name.find(":")
+    let ns = if let at = colon { if at == 0 { String("minecraft") } else { name[..at].copy() } } else { String("minecraft") }
+    let path = if let at = colon { name[at + 1..].copy() } else { name.copy() }
+    if path.is_empty() or path.starts_with("/") or path.ends_with("/") or ns.contains("/") or ns == "." or ns == ".." { fail bad_entry() }
+    for part in path.split("/") {
+        if part.is_empty() or part == "." or part == ".." { fail bad_entry() }
+    }
+    for i in 0..name.len() {
+        let c = name.byte_at(i)
+        if not ((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46 or c == 47 or (c == 58 and some(i) == colon)) {
+            fail bad_entry()
+        }
+    }
+    return "{ns}:{path}"
+}
+
+fn pack_parts(folder: String, name: String) -> (String, String) ! AbiError {
+    if folder.contains(":") { fail bad_entry() }
+    _ = try resource_key(folder)
+    let id = try resource_key(name)
+    let at = id.find(":") else fail bad_entry()
+    return (id[..at].copy(), "{folder}/{id[at + 1..]}.json")
+}
+
+/// A relative path inside a data pack. The folder and key may include subfolders.
+pub fn pack_path(folder: String, name: String) -> String ! AbiError {
+    let (ns, path) = try pack_parts(folder, name)
+    return "data/{ns}/{path}"
+}
+
+/// Selected file IDs under `folder`, including subfolders and extensions, in
+/// the host's order. Pass an ID unchanged to `ctx.live_resource`.
+pub fn pack_files(ctx: LiveCtx, folder: String) -> List<String> ! AbiError {
+    return try listed(ctx, folder, false)
+}
+
+/// Keys of the JSON entries under `folder`, in file ID order. Pass each key to
+/// `pack_value` with the same folder. A key names the selected file once,
+/// even if several packs have it. No file contents are read here.
+pub fn pack_keys(ctx: LiveCtx, folder: String) -> List<String> ! AbiError {
+    return try listed(ctx, folder, true)
+}
+
+fn listed(ctx: LiveCtx, folder: String, keys: bool) -> List<String> ! AbiError {
+    if folder.contains(":") or folder.contains("..") { fail bad_entry() }
+    _ = try resource_key(folder)
+    let prefix = "{folder}/"
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let names = String.from_utf8(try ctx.live_resources(folder)) else fail bad
+    var start = 0usize
+    var out = List<String>()
+    for end in 0..names.len() {
+        if names.byte_at(end) != 0 { continue }
+        let file = names[start..end]
+        start = end + 1
+        let at = file.find(":") else fail bad
+        if at == 0 or not file[at + 1..].starts_with(prefix) { fail bad }
+        if not keys {
+            out.push(file.copy())
+            continue
+        }
+        // Both a directory and a key can themselves end in `.json`.
+        let first = at + 1 + prefix.len()
+        if file.len() <= first + 5 or not file.ends_with(".json") { continue }
+        if let ok(key) = resource_key("{file[..at]}:{file[first..file.len() - 5]}") {
+            out.push(key)
+        }
+    }
+    if start != names.len() { fail bad }
+    return out
+}
+
+/// The selected pack's source file. Resolution of references belongs to the host.
+pub fn pack_value(ctx: LiveCtx, folder: String, name: String) -> Json ! AbiError {
+    let (ns, path) = try pack_parts(folder, name)
+    let bytes = try ctx.live_resource("{ns}:{path}")
+    let text = String.from_utf8(bytes) else fail bad_entry()
+    let ok(value) = parse(text) else fail bad_entry()
+    return value
+}
+
+/// A field that can be left out. Null counts as left out, as it does in Minecraft.
+pub fn json_optional(value: Json, name: String) -> Json? {
+    let part = value.get(name) else return none
+    return if part.is_null() { none } else { some(part) }
+}
+
+/// A field that has to be there.
+pub fn json_field(value: Json, name: String) -> Json ! AbiError {
+    let part = json_optional(value, name) else fail bad_entry()
+    return part
+}
+
+/// A whole number, also one written with a decimal point, such as `3.0`.
+pub fn json_whole(value: Json) -> i64 ! AbiError {
+    if let n = value.as_i64() { return n }
+    let f = value.as_f64() else fail bad_entry()
+    // Every whole number a pack's field can take is far below 2^53.
+    if not (f >= -9007199254740992.0 and f <= 9007199254740992.0) or f != f.floor() { fail bad_entry() }
+    return i64.saturate(f)
+}
+
+/// Rich text, with its translation arguments and styling kept. The host
+/// checks its contents when loading the pack or building the stack.
+pub fn json_component(value: Json) -> Json ! AbiError {
+    match value {
+        Json.Str(_) => {},
+        Json.Array(parts) => if parts.is_empty() { fail bad_entry() },
+        Json.Object(parts) => if parts.is_empty() { fail bad_entry() },
+        _ => fail bad_entry(),
+    }
+    return value.copy()
+}
+
+/// A field of an item component that has to be there.
+pub fn tag_field(value: Tag, name: String) -> Tag ! AbiError {
+    let part = value.get(name) else fail bad_entry()
+    return part
+}
+
+/// Rich text in an item component, which is NBT. It stays in that format, since
+/// a plain string would lose its styling.
+pub fn tag_component(value: Tag) -> Tag ! AbiError {
+    match value {
+        Tag.String(_) => {},
+        Tag.List(parts) => if parts.is_empty() { fail bad_entry() },
+        Tag.Compound(parts) => if parts.is_empty() { fail bad_entry() },
+        _ => fail bad_entry(),
+    }
+    return value.copy()
+}

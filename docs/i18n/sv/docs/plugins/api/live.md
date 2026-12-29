@@ -2479,13 +2479,53 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Returnerar 0 vid framgång.
 
+## live_entity_get
+
+Läser ett av de tal hos en entitet som `live_entity_set` sätter. Hittills är det bara `fishing_max_distance`, och alla andra ger `unsupported`. Ger `bad_argument` för en entitet som inte har talet och för ett tal som inte finns, och `stale_handle` för en entitet som är borta.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Vilket. |
+
+Resultat: `f64`. Talet, 0 eller 1 för ett som är sant eller falskt.
+
+## live_entity_hurt_animation
+
+Visar träffanimationen direkt. Mottagare och riktning anges som för `entity_hurt_animation`. Entiteten tar ingen skada och knuffas inte bort.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spelaren, moben eller rustningsstället som ska se ut att bli träffad. |
+| `yaw` | `f32` | Riktningen som träffen kommer från, i grader medurs från rakt fram. Värdet måste vara ändligt. Bara den träffade spelarens kamera använder det. |
+| `viewer` | [`handle:player`](README.md#handles) | En mottagare, även den träffade spelaren själv. Utan mottagare visas träffen för alla som följer entiteten utom den träffade spelaren. Kan vara nollhandtaget. |
+| `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
+
+Returnerar 0 vid framgång.
+
 ## live_minecart_explode
 
 Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan och skadan tillskrivs fortfarande den som tände stubinen. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.75 | live | `live` | `live` | versionstålig |
+| 470 | 1.83 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);

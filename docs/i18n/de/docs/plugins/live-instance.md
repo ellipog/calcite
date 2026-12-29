@@ -332,9 +332,11 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
+| `live_entity_get` | Liest über `LIVE_FIELD_*` einen Zahlenwert der Entität. Bisher ist das nur `LIVE_FIELD_FISHING_MAX_DISTANCE`, der größte Abstand eines Angelhakens vom Angler. Die meisten anderen liefern `live_entity` und `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
+| `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
 | `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Bestimmen, was Clients über die Entität erfahren. Dazu gehören synchronisierte Werte, Daten beim ersten Sichtkontakt, ein eigenes Spawn-Paket der Mod und synchronisierte Werte für fremde Entitäten. |
@@ -400,6 +402,23 @@ Auch die Instanzen anderer Plugins erreichen den Block über die `live_container
 Damit die Instanz eines anderen Plugins den Ressourcenspeicher des Plugins erreicht, hat die Definition des Blocks `storage: 1b` und die Instanz beantwortet zwei Aufrufe, `storage_read` und `storage_move`, so wie die Transfer API von Fabric einen `Storage<T>` liest und einlegt oder entnimmt. Die Art ist ein `StorageKind`: Gegenstand, Flüssigkeit oder Energie. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. Eine Ansicht besteht aus der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Alle Zahlen stehen in Little-Endian-Reihenfolge. Mengen sind Stückzahlen von Gegenständen, Droplets einer Flüssigkeit (81000 je Eimer) oder Energieeinheiten. `storage_read` antwortet nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und jeder über die Seite erreichbaren Ansicht mit vorangestellter Länge als `u32`. `storage_move` erhält die Art, die Höchstmenge, `take`, `simulate` und die Variante und antwortet mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Mit `simulate` ändert sich nichts. Ein Block ohne `storage` ergibt `not_found` und wird nicht gefragt. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig.
 
 Die Instanzen anderer Plugins erreichen den Speicher über `live_storage_read` und `live_storage_move`, mit 6 als Seite, wenn sie keine angeben, und einem `StorageKind`. Eine echte Bewegung (`simulate` ist falsch) an einem geschützten Block ergibt `conflict`, bevor der Besitzer gefragt wird. Beim Lesen und Simulieren ist das nicht so. Während die Instanz antwortet, kann sie nicht in den Speicher eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Speicher des eigenen Plugins. `not_found` kann auch bedeuten, dass die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Versuche es dann in einem späteren Tick erneut. Besitzer sollten zuerst prüfen und zuletzt schreiben: Ein Aufrufer darf `not_found` von `live_storage_move` nicht als Beweis nehmen, dass nichts bewegt wurde, denn ein Besitzer kann die Ressource bewegen und danach fehlschlagen, und keine Transaktion macht das rückgängig. Der Zugriff auf den Speicher eines anderen Plugins ist ab Plugin-API 1.69 möglich. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` (1.69) ist.
+
+Ein Plugin, das auf den Speicher eines anderen Plugins zugreift, kann statt der Bytes `calcite.transfer` verwenden. `ItemStorage`, `FluidStorage` und `EnergyStorage` nennen einen Block und eine Seite, und `views`, `insert` und `extract` arbeiten mit typisierten Werten. Vergleiche Varianten mit `same`, denn ihre Komponenten kommen in beliebiger Reihenfolge. Um eine Flüssigkeit von einem Tank in einen anderen zu bewegen, simuliere zuerst beide Enden:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Nimmt das letzte `insert` weniger auf, als entnommen wurde, oder schlägt es fehl, muss das Plugin den Rest zurücklegen oder behalten.
 
 ## Menüs {#menus}
 
@@ -478,6 +497,36 @@ Der Ordner `data/` deines Plugins ist ein [Datenpaket](registries.md#in-a-data-p
 | `live_data_fix` | Eine Struktur, ein Text, ein Blockzustand oder ein Stapel, den die Funktion von einer älteren Spielversion auf die aktuelle Version aktualisiert hat. |
 
 Lies die benötigten Daten bei `start` und erneut bei `reload` ein. So sparst du dir das Einlesen in jedem Tick. Bei beiden Aufrufen kannst du auch eigene Dateien des Plugins lesen, die Vanilla nicht verwendet, etwa Rezepte für deine Maschinen. Ein unbekannter Name liefert `not_found`. Solche Fehler übersieht man im Protokoll leicht. Lass deshalb einen Test alle Tags, Geräusche und Fortschritte nachschlagen, die im Code vorkommen.
+
+In `calcite.pack_entries` listet `pack_files(ctx, "recipe")` jede ausgewählte Datei einschließlich der Unterordner einmal auf, sortiert nach Datei-ID. Übergib eine vollständige ID wie `probe:recipe/turning/cog.json` an `ctx.live_resource`, um die Datei aus dem höchstpriorisierten Paket zu lesen, das sie enthält.
+
+`pack_keys(ctx, "recipe")` listet gültige Schlüssel der JSON-Einträge in derselben Reihenfolge auf, ohne den Inhalt zu lesen. Im Beispiel ergibt das `probe:turning/cog`. Mit `pack_keys(ctx, "recipe/turning")` lautet der Schlüssel `probe:cog`. Verwende ihn in `pack_value(ctx, "recipe/turning", "probe:cog")`. Nur das letzte `.json` entfällt. Ein leerer Ordner ergibt eine leere Liste.
+
+### Tiervarianten {#animal-variants}
+
+Mit `calcite.variants` erstellst du Varianten für Katzen, Hühner, Kühe, Frösche, Schweine, Wölfe und Zombie-Nautilusse. Frösche und Zombie-Nautilusse haben nur Texturvarianten. Wölfe verwenden `Assets.Wolf` mit Texturen für wilde, gezähmte und wütende Tiere. Speichere den ersten JSON-Wert unter `Animal.Pig.skin_path("farm:reed")` und den zweiten unter `Animal.Pig.sound_path("farm:reed")`. Lege die Textur ins Ressourcenpaket.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Für das natürliche Spawnen fügst du `SpawnRule`-Einträge zu `spawn_conditions` hinzu. Eine Regel ohne Bedingung gilt überall. Beim Erstellen werden fehlende, aber erforderliche Werte für Jungtiere von den erwachsenen Tieren übernommen. Eine ausdrücklich leere Klanggruppe bleibt leer. Kühe verwenden eine gemeinsame Klanggruppe. `SkinVariant.read` und `SoundVariant.read` lesen JSON. Ihre `live`-Methoden lesen die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Beim Lesen sind beide Gruppen erforderlich, wenn das Format sie verlangt.
 
 ## Die reguläre API {#the-ordinary-api}
 

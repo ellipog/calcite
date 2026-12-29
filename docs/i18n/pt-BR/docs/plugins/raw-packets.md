@@ -114,6 +114,12 @@ As interceptações do que um cliente envia usam o orçamento para clientes do p
 
 Se um plugin intercepta handshakes, o Calcite executa a cadeia de interceptações para no máximo 16 handshakes por tick de jogo, somando todos os clientes. Quando o limite é atingido, os handshakes restantes e os pacotes seguintes aguardam. Nos ticks seguintes, os handshakes pendentes são processados na ordem em que suas conexões foram aceitas. Sem interceptação de handshakes, esse limite não se aplica.
 
+Para escolher um host virtual, use `calcite.handshake` ao interceptar o handshake com `raw_packets` e com a versão de protocolo correspondente fixada. `server_hostname(ctx)` lê o nome antes da consulta ou do primeiro marcador. `set_server_hostname(ctx, name)` altera apenas esse nome e preserva a consulta, os marcadores, o protocolo, a porta e a intenção. O endereço, a identidade e a sessão do cliente permanecem iguais. Observadores não podem mudar o nome.
+
+`server_hostname` dá o endereço ao qual o cliente se conectou. Se o domínio tiver um registro SRV, esse é o destino do registro, e `typed_host` de `connection_info` é o nome que o jogador digitou. Mudar o nome não muda `typed_host`. Os nomes mantêm as maiúsculas e o ponto final que o cliente enviou, então ignore ambos ao compará-los. `set_server_hostname` parte do handshake como a chamada o recebeu e substitui um `handshake_replace` anterior na mesma chamada.
+
+Use um nome não vazio que contenha apenas letras e números Unicode, `.`, `-` ou `_`. O campo inteiro, incluindo o sufixo existente, deve ter no máximo 1024 unidades de código UTF-16. Um novo nome inválido retorna `bad_argument` e um handshake malformado retorna `bad_layout`.
+
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Inscreve-se em um tipo de pacote, no carregamento. Retorna a inscrição. | `unsupported` no login. `bad_argument` para um estado ou uma direção que não existe, um ID além dos pacotes do estado nessa direção, ou uma prioridade além de `PRIORITY_OBSERVE`. `denied` para os pacotes acima, e para os pacotes que o servidor envia que [continuam sendo do Calcite](#what-an-interception-may-change). `wrong_phase` depois do carregamento. |
@@ -179,6 +185,28 @@ Em uma chamada net, ele vai para a própria conexão da chamada, no estado atual
 | `stale_handle` | Em uma chamada net, outra conexão. Em uma região ou na instância global, o handle da conexão atual, ou um jogador que saiu ou está saindo. |
 | `bad_handle` | `connection` não é um handle de conexão. |
 | `budget_exceeded` | As alterações na fila da chamada passam de 8 MiB. |
+
+### Desenhar em um mapa {#drawing-on-a-map}
+
+Use `calcite.maps` para enviar um retângulo de pixels a uma conexão. O envio exige `raw_packets` e o protocolo 779. As decorações e os dados salvos do mapa ficam intactos. As próximas atualizações do servidor podem cobrir o desenho. `filled_map(id)` cria um item para um ID existente. `map_id(ctx, item)` lê esse ID. Obtenha a escala e o estado de bloqueio com `live_map` em uma instância ao vivo.
+
+Mantenha um `Canvas` para cada visualização distinta. `Canvas.new()` começa transparente. `Canvas.new(base)` recebe 16.384 bytes em ordem de linhas. Em `put` e `fill`, `none` revela o fundo. Os bytes 0–3 desenham pixels transparentes e 248–255 são inválidos. `draw` verifica toda a origem antes de recortar nas coordenadas 0–127. `packed` combina o `map_color` de um bloco com um tom de 0 a 3. Forneça a `Palette.from_rgb` suas 244 cores na ordem dos bytes 4–247. `nearest` compara no máximo 244 cores e retorna 0 para alfa abaixo de 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` fornece a visualização completa. Envie-a primeiro, mesmo quando o canvas tem um fundo. `changes()` fornece um retângulo que inclui também os pixels entre as mudanças. O canvas não conhece os pixels do mapa salvo, então sem um fundo eles ficam transparentes. Chame `acknowledge(patch)` quando todos os envios previstos desse retângulo estiverem na fila. Os pixels alterados depois de `changes()` continuam pendentes.
+
+Um canvas só permanece na memória em uma instância ao vivo ou em um `Global` de um plugin Wasm. A memória de um plugin nativo comum é limpa após cada chamada. Nesse caso, crie o canvas de novo e envie `snapshot()`.
 
 ## Canais de payload personalizado {#custom-payload-channels}
 

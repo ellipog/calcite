@@ -196,6 +196,26 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
+### 時計とタイムライン {#clocks-and-timelines}
+
+`calcite.clocks` でデータパックのファイルを作れます。最初の JSON 値を `data/market/world_clock/bell.json` に、もう一つを `data/market/timeline/day.json` に保存します。時計のファイルは空のオブジェクトです。経過時間はサーバーが管理します。`add_marker` の最後の引数で `market:open` がコマンドの候補に表示されます。
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` と `Timeline.live` は選択中のパックのファイルを読み込みます。手元の JSON には `Timeline.read` を使います。マーカーのキーは時計ごとに一意にします。マーカーは周期の終点より前に置きますが、トラックの最後のキーフレームは終点にも置けます。繰り返さない場合は `period_ticks` を `none` にします。`occurs_at` と `resolve_to` には対応する時計のティック数を渡します。`WorldState.time` はワールドの既定の時計にのみ使用します。繰り返しマーカーの時刻にいる場合、`resolve_to` は 1 周期先の時刻を返します。
+
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}
 
 `block_get` が読めるのは呼び出し元のリージョンだけです。次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを調べられます。そのため、プラグインは誰かをテレポートさせる前に安全な場所を探せます：
@@ -476,6 +496,10 @@ API 1.42 以降、`held` を指定すると、額縁、防具立て、チェス�
 `Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集が同じブロックを 2 回設定し、取り消しが 1 ページに収まらない場合は、前のページの編集が終わってから次のページをキューに入れてください。そうしないと、そのブロックの一部が元に戻りません。編集はサーバーの停止後には続きません。ほかのプラグインの範囲で保護されたブロックは競合として数えます。API 1.31 以降、`stream: true` のときだけこの競合を `refused` にも数え、それ以外は 0 のままです。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。取り消し用の行を残す編集でブロックエンティティの NBT を書き込めない場合、ブロックをそのまま残し、`failed` に数えます。`stream: true` の場合に限り、取り消し用の行と 64 バイトのページヘッダーの合計が 1 MiB を超えるブロックやエンティティも飛ばし、失敗に数えます。取り除いた壁に付いていた松明や、ドアの残り半分など、編集に伴って壊れたものは、取り消しに含まれません。`flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` を渡すと、それらはそのまま残ります。
 
 `copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。編集やコピーが進んでいる間、そのワールドの絵画と額縁は壁がなくても落ちないので、壁より先に貼り付けられます。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。`stream: true` の場合、64 バイトのページヘッダーと合わせて 1 MiB を超える行の手前でコピーが止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
+
+`rows_in` が返す各行は、`edit.row(row)` で残すか、読み飛ばせます。`ROW_ADD_ENTITY` を飛ばすと、コピーしたエンティティは配置されません。5 ブロック以上の列で `edit.row(try row.block_span(3, 2))` を使うと、回転前に東へ数えて 4 番目と 5 番目のブロックを残せます。4 番目を置き換えるには `edit.row(try row.block_span(3, 1, some(stone)))` を使います。単一のブロックのオフセットは 0 です。結果には `expect` が残り、状態が変わったときだけブロックエンティティのデータが取り除かれます。チェストの向きを変えて中身を残すには、`data: row.data.copy()` でデータを戻してください。
+
+`calcite.world_tools` の `tree_rows(bytes, origin)` は、空気を含む `live_tree` の既存の結果を順に読み取ります。`origin` に苗木の位置を指定するとワールド座標が、省略すると相対位置が得られます。`live_tree` を呼ぶとワールドの乱数生成器が進みますが、行を読み取るだけでは進みません。行に含まれるのはブロックの状態だけなので、ミツバチの巣は空になります。
 
 ある範囲を生成されたときの状態に戻すには、上の設定の `like` を使う `world_like` で一時的なワールドを開き、同じ範囲に `copy_area` を使います。行を動かさずに元のワールドへ貼り付け、`world_delete` で一時的なワールドを削除します。`dynamic_worlds` の権限が必要です。
 

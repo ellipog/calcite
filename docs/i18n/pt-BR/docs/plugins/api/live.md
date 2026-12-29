@@ -2479,13 +2479,53 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Retorna 0 se a operação for bem-sucedida.
 
+## live_entity_get
+
+Lê um dos números de uma entidade que `live_entity_set` define. Por enquanto só `fishing_max_distance`, e qualquer outro devolve `unsupported`. Devolve `bad_argument` para uma entidade que não tem esse número e para um número que não existe, e `stale_handle` para uma entidade que já não está lá.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Qual. |
+
+Resultado: `f64`. O número, 0 ou 1 para um que é verdadeiro ou falso.
+
+## live_entity_hurt_animation
+
+Exibe a animação de impacto imediatamente. Os destinatários e a direção seguem as regras de `entity_hurt_animation`. Não causa dano nem empurra a entidade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O jogador, mob ou suporte de armadura que vai parecer ter sido atingido. |
+| `yaw` | `f32` | Direção do impacto em graus, no sentido horário a partir da frente. O valor precisa ser finito. Só a câmera do jogador atingido usa esse valor. |
+| `viewer` | [`handle:player`](README.md#handles) | Um destinatário, que pode ser o próprio jogador atingido. Quando omitido, todos os jogadores que acompanham a entidade veem o impacto, exceto o atingido. Pode ser um identificador nulo. |
+| `to_self` | `bool` | Mostrar também ao jogador atingido, além do destinatário ou dos jogadores que acompanham a entidade. É ignorado para outras entidades. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## live_minecart_explode
 
 Detona imediatamente um carrinho com TNT. Retorna true se houver uma explosão. O carrinho determina a potência, e o dano continua atribuído a quem acendeu o pavio. Um carrinho com o pavio aceso preserva os trilhos e os blocos que os sustentam. Com `tnt_explodes` desativado, não há explosão e só são removidos carrinhos com o pavio aceso.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.75 | live | `live` | `live` | independente da versão do protocolo |
+| 470 | 1.83 | live | `live` | `live` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);

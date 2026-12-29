@@ -2479,13 +2479,53 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 成功时返回 0。
 
+## live_entity_get
+
+读取 `live_entity_set` 所设置的一个实体数值。目前只有 `fishing_max_distance`，其他数值返回 `unsupported`。实体没有该数值或数值不存在时返回 `bad_argument`，实体已不在时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体。 |
+| `what` | [`enum:LiveField`](types.md#livefield) | 哪一个。 |
+
+结果： `f64`. 该数值；表示是否的数值为 0 或 1。
+
+## live_entity_hurt_animation
+
+立即显示受伤动画。观看者和方向的规则与 `entity_hurt_animation` 相同，不造成伤害或击退。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的玩家、生物或盔甲架。 |
+| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。只影响受击玩家自己的视角。 |
+| `viewer` | [`handle:player`](README.md#handles) | 指定一名观看者，可以是玩家自己。省略时，除实体本身外，所有追踪该实体的玩家都能看到。 可以是空句柄。 |
+| `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
+
+成功时返回 0。
+
 ## live_minecart_explode
 
 立即引爆 TNT 矿车。发生爆炸时返回 true。爆炸威力由矿车决定，伤害仍归于点燃者。已点燃的矿车不会炸毁铁轨和支撑铁轨的方块。关闭 `tnt_explodes` 时不会发生爆炸，且只移除已点燃的矿车。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.75 | live | `live` | `live` | 不绑定协议版本 |
+| 470 | 1.83 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);

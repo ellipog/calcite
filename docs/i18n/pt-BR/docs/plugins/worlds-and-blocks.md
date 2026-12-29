@@ -196,6 +196,26 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
 | `world_set_weather(world, weather, ticks)` | 0 limpo, 1 chuva ou 2 tempestade, por esse tempo. Dispara `"weather_change"`. | `bad_argument` para outro número ou uma duração abaixo de 1. `unsupported` para um mundo sem clima. |
 
+### Relógios e linhas do tempo {#clocks-and-timelines}
+
+Use `calcite.clocks` para preparar os arquivos de um pacote de dados. Salve o primeiro valor JSON em `data/market/world_clock/bell.json` e o segundo em `data/market/timeline/day.json`. O arquivo do relógio contém um objeto vazio. O servidor controla o tempo decorrido. O último argumento de `add_marker` faz `market:open` aparecer nas sugestões de comandos.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` e `Timeline.live` leem os arquivos dos pacotes selecionados. Use `Timeline.read` se já tiver o JSON. As chaves dos marcadores devem ser únicas por relógio. Os marcadores devem vir antes do fim do período, mas o último quadro-chave de uma faixa pode coincidir com esse limite. Para marcadores sem repetição, defina `period_ticks` como `none`. Passe para `occurs_at` e `resolve_to` os ticks do relógio que controla a linha do tempo. Use `WorldState.time` somente para o relógio padrão do mundo. Quando o relógio está em um marcador periódico, `resolve_to` avança um período inteiro.
+
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}
 
 `block_get` só vê a região que chama. Estas veem qualquer mundo carregado, de uma região ou da instância global, então um plugin pode encontrar um lugar seguro antes de teletransportar alguém:
@@ -476,6 +496,10 @@ Cada mundo tem seu próprio registro de mudanças, com seus próprios números, 
 `Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
+
+Para cada linha de `rows_in`, use `edit.row(row)` para mantê-la ou pule a linha. Pule `ROW_ADD_ENTITY` para excluir uma entidade copiada. Em uma linha com pelo menos cinco blocos, `edit.row(try row.block_span(3, 2))` mantém o quarto e o quinto, contando para leste antes de girar. Use `edit.row(try row.block_span(3, 1, some(stone)))` para substituir o quarto. Um bloco isolado tem deslocamento 0. O resultado mantém `expect` e só descarta os dados da entidade de bloco se o estado mudar. Para girar um baú e manter os itens, coloque os dados de volta com `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` de `calcite.world_tools` lê em ordem um resultado anterior de `live_tree`, incluindo o ar. Passe a posição da muda como `origin` para obter coordenadas do mundo ou omita essa posição para obter deslocamentos. Chamar `live_tree` avança o gerador de números aleatórios do mundo. Ler as linhas mantém o estado do gerador. As linhas contêm apenas estados de bloco, então um ninho de abelhas sai vazio.
 
 Para devolver uma área a como foi gerada, abra um mundo temporário com `world_like`, que põe `like` nas configurações acima, e use `copy_area` nele com a mesma caixa. Cole as linhas no mundo real sem movê-las e remova o mundo temporário com `world_delete`. Isso precisa da capacidade `dynamic_worlds`.
 

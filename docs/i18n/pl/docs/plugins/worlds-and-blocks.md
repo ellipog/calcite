@@ -196,6 +196,26 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |
 | `world_set_weather(world, weather, ticks)` | Ustawia pogodę na podaną liczbę ticków. 0 oznacza bezchmurne niebo, 1 deszcz, a 2 burzę. Wywołuje zdarzenie `"weather_change"`. | `bad_argument` dla innej liczby lub czasu trwania krótszego niż 1 tick. `unsupported` dla świata bez pogody. |
 
+### Zegary i osie czasu {#clocks-and-timelines}
+
+Za pomocą `calcite.clocks` przygotujesz pliki paczki danych. Zapisz pierwszą wartość JSON w `data/market/world_clock/bell.json`, a drugą w `data/market/timeline/day.json`. Plik zegara zawiera pusty obiekt. Upływ czasu śledzi serwer. Ostatni argument `add_marker` sprawia, że `market:open` pojawia się w podpowiedziach poleceń.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` i `Timeline.live` odczytują pliki wybranych paczek. Do gotowego JSON użyj `Timeline.read`. Klucze znaczników muszą być unikalne w obrębie zegara. Znaczniki muszą wypadać przed końcem okresu, a ostatnia klatka kluczowa ścieżki może wypadać dokładnie na jego końcu. Dla jednorazowych znaczników ustaw `period_ticks` na `none`. Do `occurs_at` i `resolve_to` przekaż liczbę ticków zegara sterującego osią czasu. Używaj `WorldState.time` tylko dla domyślnego zegara świata. Gdy zegar wskazuje powtarzający się znacznik, `resolve_to` zwraca czas o cały okres późniejszy.
+
 ## Sprawdzanie miejsca docelowego przed teleportacją {#looking-at-a-place-before-a-teleport}
 
 Funkcja `block_get` widzi tylko region wywołania. Poniższe funkcje pozwalają z regionu lub z instancji globalnej sprawdzić teren w dowolnym wczytanym świecie. Dzięki temu wtyczka może znaleźć bezpieczne miejsce przed teleportacją gracza.
@@ -476,6 +496,10 @@ Każdy świat ma własny dziennik z własną numeracją. Serwer nie zapisuje go 
 Obiekt `Edit` gromadzi bloki, a metoda `queue` rozkłada ich ustawianie na kolejne ticki i wczytuje potrzebne chunki. Każdy blok ustawiaj tylko raz, ponieważ serwer wykonuje części dużej edycji równolegle. Funkcja `read_edit` zwraca postęp operacji, a po jej zakończeniu również wiersze potrzebne do jej cofnięcia. Funkcja `queue_rows` stosuje te wiersze, pomijając bloki, które od tego czasu się zmieniły. Jeśli edycja ustawiła niektóre bloki dwukrotnie, a wiersze do jej cofnięcia zajmują więcej niż jedną stronę, dodawaj każdą stronę do kolejki dopiero po zakończeniu edycji z poprzedniej. W przeciwnym razie część tych bloków pozostanie bez zmian. Zatrzymanie serwera przerywa edycję bez możliwości jej wznowienia. Blok chroniony przez obszar innej wtyczki liczy się jako konflikt. Od wersji 1.31 API pole `refused` podaje liczbę takich konfliktów tylko przy `stream: true`, a w pozostałych przypadkach ma wartość zero. Dzięki `set_line` i `fill` każdy rząd bloków biegnący na wschód może zajmować tyle miejsca co pojedynczy blok. Funkcja `set_biome` ustawia biomy, a `add_entity` i `remove_entity` dodają i usuwają byty. Wszystkie te zmiany można cofnąć. Jeśli edycja z możliwością cofnięcia nie może zapisać danych NBT bytu blokowego, pozostawia blok na miejscu i dolicza błąd do `failed`. Tylko przy `stream: true` pomija też blok lub byt i dolicza błąd, gdy wiersz cofania wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Wiersze cofania nie obejmują tego, co zniszczy się obok edytowanych bloków, np. pochodni na usuniętej ścianie lub drugiej połowy drzwi. Aby takie elementy pozostały bez zmian, przekaż `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`.
 
 Funkcja `copy_area` kopiuje prostopadłościenny obszar o wielkości do 268 435 456 bloków, niezależnie od odległości. Kopiuje również dane bytów blokowych, a na żądanie także biomy i byty. Po zakończeniu operacji odczytaj wiersze za pomocą `read_edit`, a następnie wklej każdą stronę za pomocą `paste` z dowolnym przesunięciem. Jeśli chcesz najpierw obrócić lub przefiltrować dane, przejdź po wierszach za pomocą `rows_in`. Podczas edycji lub kopiowania w danym świecie obrazy i ramki na przedmioty nie odpadają nawet wtedy, gdy brakuje ściany, więc możesz je wkleić przed ścianą. Kopie, edycje i wiersze służące do cofania zmian jednej wtyczki mogą łącznie zajmować w danym świecie do 64 MiB. Gdy zabraknie miejsca, bieżąca operacja zatrzymuje się ze stanem `EDIT_STOPPED`. Przy `stream: true` kopiowanie zatrzymuje się przed wierszem, który wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Sprawdzenie ochrony zajmuje znacznie mniej niż mikrosekundę niezależnie od liczby obszarów. Obserwowanie świata nieznacznie zwiększa koszt każdej zmiany bloku. W świecie, którego nie obserwuje żadna wtyczka, serwer niczego nie rejestruje.
+
+Każdy wiersz z `rows_in` możesz zachować za pomocą `edit.row(row)` lub pominąć. Pomiń `ROW_ADD_ENTITY`, aby wykluczyć skopiowany byt. W rzędzie co najmniej pięciu bloków `edit.row(try row.block_span(3, 2))` zachowuje czwarty i piąty blok, licząc na wschód przed obrotem. Aby zastąpić czwarty, użyj `edit.row(try row.block_span(3, 1, some(stone)))`. Pojedynczy blok ma przesunięcie 0. Wynik zachowuje `expect` i pomija dane bytu bloku tylko wtedy, gdy zmienia się stan. Aby obrócić skrzynię i zachować jej zawartość, przywróć dane przez `data: row.data.copy()`.
+
+Funkcja `tree_rows(bytes, origin)` z `calcite.world_tools` odczytuje po kolei wcześniejszy wynik `live_tree`, w tym powietrze. Podaj pozycję sadzonki jako `origin`, aby uzyskać współrzędne świata, lub pomiń ją, aby uzyskać przesunięcia. Wywołanie `live_tree` zmienia stan generatora liczb losowych świata. Odczyt wierszy pozostawia ten stan bez zmian. Wiersze zawierają tylko stany bloków, więc gniazdo pszczół będzie puste.
 
 Aby przywrócić obszar do stanu z chwili wygenerowania, otwórz tymczasowy świat za pomocą `world_like`. Funkcja ta ustawia pole `like` w opisanych wyżej ustawieniach. Skopiuj z tymczasowego świata ten sam obszar za pomocą `copy_area`. Wklej wiersze do właściwego świata bez przesunięcia, po czym usuń tymczasowy świat za pomocą `world_delete`. Ta operacja wymaga uprawnienia `dynamic_worlds`.
 

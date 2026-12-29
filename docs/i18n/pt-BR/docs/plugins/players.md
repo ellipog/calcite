@@ -9,6 +9,10 @@ Um plugin identifica um jogador por um handle `Player`. Os handlers recebem um d
 
 Um jogador na tela de morte continua online. É possível ler o inventário, a comida, a experiência e os progressos dele, mas as chamadas que os alteram ou usam a entidade do jogador falham com `stale_handle` até ele renascer. Versões mais antigas do Calcite também recusam as leituras.
 
+Para consultar os dados de um jogador vivo, importe `calcite.player_history.{PlayerHistory}` e chame `try PlayerHistory.read(ctx, player)` em um manipulador de região, de servidor ou ao vivo. Você recebe a pontuação da tela de morte, o tempo de sono, a exaustão, o modo de jogo anterior se for conhecido, se o jogador já viu os créditos e os avisos dos emissores de gritos de sculk. O local da última morte e o ponto de renascimento escolhido podem estar ausentes. A dimensão e a posição do bloco não indicam se é seguro renascer lá.
+
+A chamada lê todo o composto da entidade uma vez, com os mesmos limites de região e de 1 MiB de `entity_nbt_read`. Reutilize o resultado durante a chamada. Se você já tem o composto, use `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -78,6 +82,24 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_selected_slot(player)` | O índice do slot da barra rápida selecionado pelo jogador, de `0` a `8` (igual aos slots da barra rápida em `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Um `Merchant` para o menu de troca que o jogador tem aberto: a `entity` do mercador, a experiência de troca (`xp`) e o nível (`level`) de um aldeão, e `flags` (1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho). Para um vendedor ambulante, `xp` e `level` são 0. | `not_found` quando não há menu de troca aberto. `out_of_region`, `stale_handle`. |
 
+Para um chunk use `player_chunk_sent(player, chunk_x, chunk_z)`. Para vários chame `player_sent_chunks(player)` uma vez e use `contains(x, z)`, `contains_key(key)` ou `next()`. Um chunk aguardando o primeiro envio fica de fora mesmo quando o servidor já acompanha suas entidades. As chamadas não carregam chunks nem esperam pelo cliente. A cópia não muda depois de obtida. Um chunk que precisa ser enviado de novo não conta como enviado enquanto espera. No `chunk_watch` de uma instância ao vivo, os chunks prestes a sair ainda não contam.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits inferiores e Z nos superiores. Use `rewind()` para voltar ao começo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
+
 ## Alterar um jogador {#changing-a-player}
 
 | Chamada | Faz | Falha com |
@@ -97,7 +119,7 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_merchant_reset(player)` | Gera novas ofertas para o aldeão cujo menu de troca o jogador tem aberto, como o vanilla gera as primeiras ofertas de um aldeão pela profissão e pelo nível, e as mostra ao jogador com os preços. Aplicado quando a chamada retorna, se o menu ainda estiver aberto. Precisa de `world_write`. Quais aldeões podem ser reiniciados é decisão do plugin: leia `player_merchant` antes. | `not_found` quando não há menu de troca aberto. `bad_argument` para o de um vendedor ambulante. |
 | `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. Reserva ofertas futuras e envia a prévia se o menu do mesmo aldeão continuar aberto e o cliente tiver anunciado o canal. A carga contém 0 se estiver vazia ou 1 seguido das ofertas no formato do jogo base. As ofertas ficam salvas e são liberadas quando o aldeão sobe de nível. Sem `protocol` em `plugin.toml`, retorna `unsupported`. As ofertas usam a posição do aldeão no momento da prévia e os preços ignoram a reputação e o efeito Herói da vila. Ao reiniciar, os mapas de exploração do jogo base podem ser sorteados novamente até o nível ser desbloqueado. Nesse momento, o servidor busca destinos em segundo plano a partir da posição atual do aldeão. As ofertas aparecem quando os mapas ficam prontos. Se não encontrar um destino, o servidor tenta outra oferta ainda não usada do mesmo conjunto. Só a combinação do modificador de mapa de exploração com o filtro de descarte do jogo base é adiada. Outros formatos de pacotes de dados podem executar a busca durante o tick. Lotes com mapas já criados são mantidos. Cargas grandes demais são ignoradas sem erro. Solicite outra prévia após cada reinício ou subida de nível. | `not_found` sem menu aberto ou com canal não registrado. `bad_argument` para o vendedor ambulante. `denied` se o plugin não puder usar o canal. |
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
-| `player_kick(player, reason)` | Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`. | `bad_argument` ou `bad_layout` se o motivo não for um componente de texto NBT. `denied` em um manipulador de `"player_kick"` ou `"player_transfer"`. `stale_handle` se o jogador estiver saindo. Requer `player_admin`. |
+| `player_kick(player, reason)` | Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`. Requer `player_admin`. | `bad_argument` ou `bad_layout` se o motivo não for um componente de texto NBT. `denied` em um manipulador de `"player_kick"` ou `"player_transfer"`. `stale_handle` se o jogador estiver saindo. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 | `connection_player(connection)` | O inverso, na thread de rede: o jogador na conexão de que trata a chamada atual, como quem enviou um payload personalizado. | `wrong_phase` fora de uma chamada de rede, ou antes de a conexão estar em jogo. |

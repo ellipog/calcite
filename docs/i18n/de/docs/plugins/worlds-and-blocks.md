@@ -196,6 +196,26 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 | `world_set_time(world, ticks)` | Stellt die Standarduhr der Welt. Ab dann hat die Welt eine eigene Zeit, die du auch mit `/time` in dieser Welt ändern kannst. | `bad_argument` bei negativer Tickzahl. `unsupported` für eine Welt ohne Uhr. |
 | `world_set_weather(world, weather, ticks)` | Stellt das Wetter für die angegebene Dauer ein (0 klar, 1 Regen, 2 Gewitter). Löst `"weather_change"` aus. | `bad_argument` für andere Werte oder eine Dauer unter einem Tick. `unsupported` für eine Welt ohne Wetter. |
 
+### Uhren und Zeitachsen {#clocks-and-timelines}
+
+Mit `calcite.clocks` erstellst du Dateien für ein Datenpaket. Speichere den ersten JSON-Wert als `data/market/world_clock/bell.json` und den zweiten als `data/market/timeline/day.json`. Die Uhrdatei enthält ein leeres Objekt. Die laufende Zeit verwaltet der Server. Das letzte Argument von `add_marker` sorgt dafür, dass `market:open` in den Befehlsvorschlägen erscheint.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` und `Timeline.live` lesen die Dateien der ausgewählten Pakete. Vorhandenes JSON liest du mit `Timeline.read`. Markenschlüssel müssen pro Uhr eindeutig sein. Marken müssen vor dem Ende der Periode liegen, das letzte Schlüsselbild einer Spur darf genau auf das Ende fallen. Setze `period_ticks` für einmalige Marken auf `none`. Übergib `occurs_at` und `resolve_to` die Ticks der zugehörigen Uhr. Verwende `WorldState.time` nur für die Standarduhr der Welt. An einer wiederkehrenden Marke springt `resolve_to` eine ganze Periode weiter.
+
 ## Ziel vor dem Teleportieren prüfen {#looking-at-a-place-before-a-teleport}
 
 `block_get` erfasst nur die aufrufende Region. Mit den folgenden Funktionen kannst du aus einer Region oder der globalen Instanz jede geladene Welt abfragen. So findest du einen sicheren Ort, bevor du jemanden dorthin teleportierst.
@@ -476,6 +496,10 @@ Jede Welt hat ein eigenes, fortlaufend nummeriertes Protokoll, das der Server ni
 In `Edit` sammelst du Blöcke für `queue`. Diese Funktion verteilt die Arbeit auf mehrere Ticks und lädt die benötigten Chunks. Gib jeden Block nur einmal an, da Teile einer großen Bearbeitung parallel laufen. `read_edit` liefert den Fortschritt und nach Abschluss die Zeilen zum Rückgängigmachen. Mit `queue_rows` wendest du sie an. Inzwischen veränderte Blöcke bleiben dabei unberührt. Hat eine Bearbeitung manche Blöcke zweimal gesetzt und umfasst das Rückgängigmachen mehr als eine Seite, merke jede Seite erst vor, wenn die Bearbeitung der vorigen abgeschlossen ist. Sonst bleiben einige dieser Blöcke unverändert. Beim Herunterfahren des Servers gehen laufende Bearbeitungen verloren. Verhindert ein Schutzbereich eines anderen Plugins eine Blockänderung, zählt das als Konflikt. Ab API 1.31 zählt `refused` ausschließlich diese Konflikte, allerdings nur mit `stream: true`. Sonst bleibt der Wert 0. `set_line` und `fill` benötigen für jede nach Osten verlaufende Zeile nur so viel Speicher wie ein einzelner Block. Mit `set_biome` setzt du Biome, mit `add_entity` und `remove_entity` fügst du Entitäten hinzu oder entfernst sie. Auch diese Änderungen kannst du rückgängig machen. Kann eine Bearbeitung mit Rückgängig-Zeilen die NBT-Daten einer Blockentität nicht schreiben, lässt sie den Block unverändert und zählt in `failed` einen Fehlschlag. Nur mit `stream: true` überspringt sie auch Blöcke und Entitäten, deren Rückgängig-Zeile zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde, und zählt dafür jeweils einen Fehlschlag. Was neben einer Bearbeitung zerbricht, kannst du mit ihren Zeilen nicht wiederherstellen. Das betrifft etwa eine Fackel an einer entfernten Wand oder die andere Hälfte einer Tür. Übergib `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`, damit solche Blöcke unverändert bleiben.
 
 `copy_area` kopiert einen beliebig weit entfernten Quader mit bis zu 268.435.456 Blöcken einschließlich der Blockentitätsdaten und auf Wunsch auch der Biome und Entitäten. Lies die Zeilen nach Abschluss mit `read_edit` aus und füge jede Seite mit `paste` um den gewünschten Abstand versetzt ein. Mit `rows_in` kannst du die Zeilen vorher durchlaufen, drehen oder filtern. Solange in einer Welt eine Bearbeitung oder ein Kopiervorgang läuft, fallen Gemälde und Rahmen dort auch ohne Wand nicht herunter. Du kannst sie also vor der Wand einfügen. Pro Plugin und Welt stehen für Kopien, Bearbeitungen und Zeilen zum Rückgängigmachen zusammen höchstens 64 MiB zur Verfügung. Reicht der Platz nicht mehr aus, endet der laufende Vorgang an dieser Stelle mit `EDIT_STOPPED`. Mit `stream: true` stoppt die Kopie vor einer Zeile, die zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde. Die Abfrage eines Schutzbereichs dauert unabhängig von der Zahl der Bereiche deutlich weniger als eine Mikrosekunde. Die Überwachung verursacht bei jeder Blockänderung einen geringen Mehraufwand. Beobachtet kein Plugin eine Welt, zeichnet der Server dort nichts auf.
+
+Jede Zeile aus `rows_in` lässt sich mit `edit.row(row)` übernehmen oder überspringen. Überspringe `ROW_ADD_ENTITY`, um eine kopierte Entität wegzulassen. Bei mindestens fünf Blöcken in einer Reihe übernimmt `edit.row(try row.block_span(3, 2))` den vierten und fünften Block, vor der Drehung nach Osten gezählt. Mit `edit.row(try row.block_span(3, 1, some(stone)))` ersetzt du den vierten. Ein einzelner Block hat den Offset 0. Das Ergebnis behält `expect` und lässt die Daten der Blockentität nur bei einem Zustandswechsel weg. Um eine Truhe zu drehen und ihre Gegenstände zu behalten, setze die Daten mit `data: row.data.copy()` wieder ein.
+
+`tree_rows(bytes, origin)` aus `calcite.world_tools` liest ein vorhandenes Ergebnis von `live_tree` der Reihe nach, einschließlich Luft. Gib die Position des Setzlings als `origin` an, um Weltkoordinaten zu erhalten. Ohne sie erhältst du relative Positionen. Ein Aufruf von `live_tree` lässt den Zufallsgenerator der Welt weiterlaufen. Beim Lesen der Zeilen bleibt sein Zustand erhalten. Die Zeilen enthalten nur Blockzustände, ein Bienennest ist darin also leer.
 
 Um einen Bereich in seinen ursprünglich generierten Zustand zurückzuversetzen, öffne mit `world_like` eine temporäre Welt. Die Funktion setzt in den oben beschriebenen Einstellungen das Feld `like`. Kopiere dort mit `copy_area` denselben Quader. Füge die Zeilen ohne Versatz in die eigentliche Welt ein und entferne die temporäre Welt mit `world_delete`. Dafür brauchst du `dynamic_worlds`.
 

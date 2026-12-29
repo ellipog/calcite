@@ -2479,13 +2479,53 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Gibt bei Erfolg 0 zurück.
 
+## live_entity_get
+
+Liest einen der Zahlenwerte einer Entität, die `live_entity_set` setzt. Bisher ist das nur `fishing_max_distance`, jeder andere liefert `unsupported`. Liefert `bad_argument` für eine Entität ohne diesen Wert und für einen Wert, den es nicht gibt, und `stale_handle` für eine Entität, die nicht mehr da ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Die Auswahl. |
+
+Ergebnis: `f64`. Der Wert, bei Wahrheitswerten 0 oder 1.
+
+## live_entity_hurt_animation
+
+Zeigt die Trefferanimation sofort an. Für Empfänger und Richtung gilt dasselbe wie bei `entity_hurt_animation`. Die Entität erleidet weder Schaden noch Rückstoß.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Spieler, Mob oder Rüstungsständer, der getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. Er wirkt nur auf die Kamera des betroffenen Spielers. |
+| `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+| `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## live_minecart_explode
 
 Lässt eine TNT-Lore sofort explodieren. Gibt bei einer Explosion true zurück. Die Lore bestimmt die Stärke. Der Schaden wird weiterhin dem Zünder zugerechnet. Eine gezündete Lore verschont Schienen und die Blöcke darunter. Ist `tnt_explodes` aus, explodiert die Lore nicht und wird nur entfernt, wenn sie bereits gezündet ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.75 | live | `live` | `live` | versionsunabhängig |
+| 470 | 1.83 | live | `live` | `live` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
