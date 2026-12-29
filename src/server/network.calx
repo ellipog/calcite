@@ -154,7 +154,7 @@ import plugin.abi_v1.{LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, STORAGE_KI
 import plugin.abi_v1.{REGISTRY_FLUID}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
-import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
+import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
 import plugin.registries.{Def as PluginDef, Entry as CustomEntry, MobDef, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -404,7 +404,7 @@ import world.crystal.{EndCrystal}
 import world.explosion.{Blown, Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
-import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
+import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, fishing_limit, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat, exact_class, is_boat_kind}
 import world.minecart.{Minecart, fall_taken, is_minecart_kind}
@@ -3704,7 +3704,43 @@ struct PlayersNow {
     leaving: u64? = none
 }
 
+// Read the sender directly. A chunk can start tracking entities while
+// its light is pending, before its first batch leaves the server.
+fn sent_chunks_now(network: u64, player: u64, world: u64, pos: (i32, i32)?, out: mut List<u8>) -> (i32, bool) {
+    let n = unsafe { network_at(network) }
+    var answer = (STATUS_UNSUPPORTED, false)
+    let at = n.value.conn_of(player)
+    if at != 0 {
+        let con = unsafe { conn_at(at) }
+        let actual = n.value.plugin_world_handle(con.value.player.dim)
+        if con.value.player.removed {
+            // Dead and out of their level (D427).
+            answer = (STATUS_STALE_HANDLE, false)
+        } else if con.value.registry_configuring or con.value.registry_join_waiting or (world != 0 and actual != world) {
+            // A client being reconfigured has dropped every chunk it had.
+            answer = (STATUS_WRONG_PHASE, false)
+        } else {
+            if let (x, z) = pos {
+                // Reject impossible coordinates before subtracting the center in `in_view`.
+                let near = x >= -2000000 and x <= 2000000 and z >= -2000000 and z <= 2000000
+                answer = (STATUS_OK, near and con.value.player.sender.sent_now(ChunkPos { x: x, z: z }))
+            } else if con.value.player.sender.write_sent(actual, MAX_PAYLOAD, mut out) {
+                answer = (STATUS_OK, false)
+            } else {
+                answer = (STATUS_BUDGET_EXCEEDED, false)
+            }
+        }
+        unsafe { _ = con.into_ptr() }
+    }
+    unsafe { _ = n.into_ptr() }
+    return answer
+}
+
 impl LentPlayers for PlayersNow {
+    fn sent(self, player: u64, world: u64, at: (i32, i32)?, out: mut List<u8>) -> (i32, bool) {
+        return sent_chunks_now(self.network, player, world, at, mut out)
+    }
+
     fn nbt(self, player: u64) -> Tag? {
         let network = unsafe { network_at(self.network) }
         var tag: Tag? = none
@@ -21940,6 +21976,27 @@ impl Network {
     /// still to be read (CAL-3075).
     pub fn locates_waiting_for_test(self) -> (usize, usize) {
         return (self.locating.len(), self.locate_reads.len())
+    }
+
+    /// A hurt animation of the player `id` as it's delivered to the player `watcher` alone, whose body
+    /// was another one when the plugin asked where `respawned`.
+    pub fn hurt_animation_for_test(mut self, id: i32, watcher: i32, respawned: bool) -> i32 {
+        let slot = self.slot_of_entity(watcher)!
+        let (d, body) = (self.connections[slot]!.value!.player.dim, self.connections[slot]!.value!.player.plugin_entity)
+        let viewer = plugin_player(self.connections[slot]!.value!)
+        return self.plugin_hurt_animation(d, id, 0.0f32, viewer, if respawned { body + 1 } else { body })
+    }
+
+    /// `player_sent_chunks` and `player_chunk_sent` of the chunk at `x`, `z` for the player on the
+    /// connection of the entity `id`, whom the call knows in the level `d`.
+    pub fn sent_chunks_for_test(mut self, id: i32, d: usize, x: i32, z: i32, out: mut List<u8>) -> (i32, bool) {
+        let player = plugin_player(self.connections[self.slot_of_entity(id)!]!.value!)
+        let world = self.plugin_world_handle(d)
+        let network = unsafe { u64(addr_of(mut self).addr()) }
+        let (status, _) = sent_chunks_now(network, player, world, none, mut out)
+        let (one, sent) = sent_chunks_now(network, player, world, some((x, z)), mut out)
+        assert(one == status)
+        return (status, sent)
     }
 
     pub fn registry_state_count_for_test(self, d: usize) -> u32 {
@@ -45315,6 +45372,13 @@ impl Network {
     // Ask once per player shot, before adding the body. The same add functions also
     // restore projectiles and move them between levels. Neither is a new launch.
     fn launch_event(mut self, con: mut Connection, id: i32, body: mut Body, stack: Tag) -> bool {
+        var no_line: f32? = none
+        return self.launch_with_line(mut con, id, mut body, stack, mut no_line)
+    }
+
+    // A rod supplies a limit before the hook enters the level. No other
+    // projectile has a line, even when it was launched without an item.
+    fn launch_with_line(mut self, con: mut Connection, id: i32, body: mut Body, stack: Tag, distance: mut f32?) -> bool {
         if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_LAUNCH) { return true }
         let shooter = player_handle(mut con.player, mut self.plugin_entities)
         // One who has left has no handle to tell. The shot goes as without a plugin.
@@ -45325,8 +45389,14 @@ impl Network {
         if stack != Tag.End { fields.insert(String("item"), Tag.Str(stack_item(some(stack.copy())))) }
         fields.insert(String("pos"), Tag.List([Tag.Double(body.x), Tag.Double(body.y), Tag.Double(body.z)]))
         fields.insert(String("velocity"), Tag.List([Tag.Double(body.vx), Tag.Double(body.vy), Tag.Double(body.vz)]))
+        if let reach = distance { fields.insert(String("fishing_max_distance"), Tag.Double(f64(reach))) }
         let outcome = self.client_player_event(mut con, EVENT_PROJECTILE_LAUNCH, fields)
         if outcome.cancelled { return false }
+        if distance != none {
+            if let Tag.Double(limit) = outcome.field("fishing_max_distance") {
+                if let checked = fishing_limit(limit) { distance = some(checked) }
+            }
+        }
         let Tag.List(v) = outcome.field("velocity") else return true
         if v.len() != 3 { return true }
         let Tag.Double(x) = v[0] else return true
@@ -48601,6 +48671,12 @@ impl Network {
                     _ = self.swing_hand(mut con, hand, kind, duration, to_self)
                     self.put_conn(slot, con)
                 },
+                EntityAction.HurtAnimation(yaw, viewer, watching, to_self) => {
+                    if self.connections[slot]!.value!.player.removed { return }
+                    let id = self.connections[slot]!.value!.player.entity_id
+                    _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching)
+                    if to_self { self.plugin_hurt_self(slot, yaw, viewer) }
+                },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
                 _ => {},
             }
@@ -48641,6 +48717,7 @@ impl Network {
         let altered: i32? = match order.action {
             EntityAction.Modify(MobOrder.Navigate(_, _, _, _)) | EntityAction.Modify(MobOrder.Stop) | EntityAction.Modify(MobOrder.LookAt(_, _, _)) => none,
             EntityAction.Modify(MobOrder.Target(_)) | EntityAction.Modify(MobOrder.Goals) => none,
+            EntityAction.HurtAnimation(_, _, _, _) => none,
             EntityAction.Modify(MobOrder.Attack(hit)) => some(hit),
             _ => some(id),
         }
@@ -48685,6 +48762,7 @@ impl Network {
                 self.show_outside_tick(d)
             },
             EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
+            EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
@@ -48696,6 +48774,50 @@ impl Network {
             },
             _ => {},
         }
+    }
+
+    // Only the client sees a hit. The packet measures clockwise from the left, the plugin from the
+    // front. A broadcast follows the tracker, which excludes the player's own camera.
+    fn plugin_hurt_animation(mut self, d: usize, id: i32, yaw: f32, viewer: u64, watching: u64 = 0) -> i32 {
+        let packet = ClientboundHurtAnimation { entity_id: id, yaw: yaw + 90.0f32 }
+        if viewer == 0 {
+            if d < self.entities.len() and self.entities[d] != none {
+                let es = self.take_entities(d)
+                if let tr = es.trackers.find(id) {
+                    if not tr.seen_by.is_empty() { self.send_to_viewers(tr, encode_play(packet)) }
+                }
+                self.put_entities(d, es)
+            }
+            return STATUS_OK
+        }
+        let slot = self.plugin_slot(viewer) else return STATUS_STALE_HANDLE
+        {
+            let connected = self.connections[slot] else return STATUS_STALE_HANDLE
+            let c = connected.value else return STATUS_STALE_HANDLE
+            if c.player.removed or (watching != 0 and c.player.plugin_entity != watching) { return STATUS_STALE_HANDLE }
+            if c.player.dim != d { return STATUS_OK }
+            let pid = c.player.entity_id
+            if pid != id {
+                if d >= self.entities.len() { return STATUS_OK }
+                let held = self.entities[d] else return STATUS_OK
+                let es = held.value else return STATUS_OK
+                let tr = es.trackers.find(id) else return STATUS_OK
+                if not tr.seen_set.contains(pid) { return STATUS_OK }
+            }
+        }
+        var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
+        self.send(mut con, packet, State.Play)
+        self.put_conn(slot, con)
+        return STATUS_OK
+    }
+
+    // The hit player's own camera tilted too, once where they're also the call's viewer.
+    fn plugin_hurt_self(mut self, slot: usize, yaw: f32, viewer: u64) {
+        if viewer != 0 and self.plugin_slot(viewer) == some(slot) { return }
+        var con = self.take_conn(slot) else return
+        let me = con.player.entity_id
+        self.send(mut con, ClientboundHurtAnimation { entity_id: me, yaw: yaw + 90.0f32 }, State.Play)
+        self.put_conn(slot, con)
     }
 
     // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,
@@ -112068,6 +112190,8 @@ impl Network {
         // Its owner where it's a projectile, which `Projectile.restoreFrom` gives what's made again
         // whatever it saved (CAL-1137).
         let (_, owned_by) = all.list.projectile_owner(id)
+        // And how far a hook's line reaches, which isn't saved either (D2787).
+        let line = all.list.fishing_max_distance(id)
         // An ender dragon's part, in none of its level's lists, only gone, as its
         // `removeAfterChangingDimensions` has it, so no longer alive (CAL-892).
         if all.list.part_of(id) != none {
@@ -112103,6 +112227,7 @@ impl Network {
                 var hook = t
                 if hook.bobber {
                     hook.owner = owned_by
+                    if let blocks = line { hook.fishing_max_distance = blocks }
                 }
                 ReadEntity.Thrown(hook)
             },
@@ -123859,7 +123984,11 @@ impl Network {
         if batch.is_empty() {
             return
         }
-        if not self.live_on.is_empty() { self.live_chunks_watched(mut con, d, batch) }
+        if not self.live_on.is_empty() {
+            con.player.sender.hold_out(batch.copy())
+            self.live_chunks_watched(mut con, d, batch)
+            con.player.sender.hold_out([])
+        }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
         let private_chunks = mapped_chunks(con.hooks, self.net_hooks)
@@ -166218,7 +166347,9 @@ impl Network {
         let eyes = eyes_of(con.player)
         var hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
         var worn = false
-        if self.launch_event(mut con, id, mut hook.body, Tag.End) {
+        var distance = some(hook.fishing_max_distance)
+        if self.launch_with_line(mut con, id, mut hook.body, Tag.End, mut distance) {
+            hook.fishing_max_distance = distance ?? hook.fishing_max_distance
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, hook)
             self.thrower = none
@@ -166468,13 +166599,12 @@ impl Network {
             }
             return some(0)
         }
-        let (dx, dy, dz) = (p.body.x - o.x, p.body.y - o.y, p.body.z - o.z)
         var wear = 0
         var caught = List<Tag>()
         // A stale hook or another player's hook can still have vanilla
         // effects. Do not attribute those outcomes to this player's cast.
         let observe = live and here and mine and self.hooks.has(EVENT_PLAYER_ACTION)
-        if o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 {
+        if o.can and o.rods and p.in_fishing_range(o.x, o.y, o.z) {
             if let h = p.hooked {
                 // What it hooked pulled a tenth of the way to its owner where it can simulate its
                 // movement here, `pullEntity`: where its level moves it, or a player, as a
@@ -191549,6 +191679,11 @@ enum OthersSaid {
     Moved(i64)
 }
 
+// Whether `what` is one of the fields of `LiveField`.
+fn live_field(what: u32) -> bool {
+    return what <= LIVE_FIELD_FIRE_IMMUNE or (what >= LIVE_FIELD_GLIDING and what <= LIVE_FIELD_FISHING_MAX_DISTANCE)
+}
+
 // The server lent to a plugin's live instance while one call of it runs (CAL-2676): the network at
 // `at`, whose driver is out of its box until the call ends, so nothing it does calls a plugin; the
 // plugin's number; the custom registries, which say whose callbacks `live_event` takes; and a
@@ -191562,6 +191697,17 @@ struct LentServer {
 }
 
 impl HostV1 for LentServer {
+    fn player_sent_chunks(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        return sent_chunks_now(self.at, player.raw, 0, none, mut out).0
+    }
+
+    fn player_chunk_sent(mut self, ctx: CtxToken, player: AbiHandle, chunk_x: i32, chunk_z: i32, out: mut bool) -> i32 {
+        var unused = List<u8>()
+        let (status, sent) = sent_chunks_now(self.at, player.raw, 0, some((chunk_x, chunk_z)), mut unused)
+        out = sent
+        return status
+    }
+
     // `NativeCtx.call_live` checks the call against the plugin's own invocation first.
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         return some(Invocation { token: ctx, granted: u64.MAX, features: u64.MAX })
@@ -191966,6 +192112,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_hurt_animation(mut self, ctx: CtxToken, entity: AbiHandle, yaw: f32, viewer: AbiHandle, to_self: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_hurt_animation(entity, yaw, viewer, to_self)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_event(mut self, ctx: CtxToken, entity: AbiHandle, event: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_event(entity, event)
@@ -192039,6 +192192,13 @@ impl HostV1 for LentServer {
     fn live_entity_place(mut self, ctx: CtxToken, entity: AbiHandle, at: PluginLocation, how: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_place(entity, at, how)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entity_get(mut self, ctx: CtxToken, entity: AbiHandle, what: u32, out: mut f64) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_get(entity, what, mut out)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -195053,9 +195213,21 @@ impl Network {
         return STATUS_OK
     }
 
+    fn on_live_entity_get(self, entity: AbiHandle, what: u32, out: mut f64) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        if not live_field(what) { return STATUS_BAD_ARGUMENT }
+        if what != LIVE_FIELD_FISHING_MAX_DISTANCE { return STATUS_UNSUPPORTED }
+        let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        let held = self.entities[d] else return STATUS_STALE_HANDLE
+        let es = held.value else return STATUS_STALE_HANDLE
+        let distance = es.list.fishing_max_distance(id) else return STATUS_BAD_ARGUMENT
+        out = f64(distance)
+        return STATUS_OK
+    }
+
     fn on_live_entity_set(mut self, entity: AbiHandle, what: u32, value: f64) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or what > LIVE_FIELD_NEEDS_SYNC or not value.is_finite() { return STATUS_BAD_ARGUMENT }
+        if not live_field(what) or not value.is_finite() { return STATUS_BAD_ARGUMENT }
         let slot = match found {
             LiveFound.Mob(d, id) => return if self.live_kept(d, id) { STATUS_CONFLICT } else { self.live_touched(d, id, LiveTouch.Field(what, value)) },
             LiveFound.Player(s) => s,
@@ -195970,6 +196142,29 @@ impl Network {
             },
         }
         return STATUS_OK
+    }
+
+    fn on_live_entity_hurt_animation(mut self, entity: AbiHandle, yaw: f32, viewer: AbiHandle, to_self: bool) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        var hurt: usize? = none
+        let (d, id) = match found {
+            LiveFound.Player(slot) => {
+                if self.connections[slot]!.value!.player.removed { return STATUS_STALE_HANDLE }
+                if to_self { hurt = some(slot) }
+                self.live_player_at(slot)
+            },
+            LiveFound.Mob(ed, eid) => {
+                if not self.entities[ed]!.value!.list.is_mob(eid) and not self.entities[ed]!.value!.list.is_stand(eid) { return STATUS_BAD_ARGUMENT }
+                (ed, eid)
+            },
+        }
+        if not yaw.is_finite() { return STATUS_BAD_ARGUMENT }
+        if not viewer.is_null() and not viewer.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        let status = self.plugin_hurt_animation(d, id, yaw, viewer.raw)
+        if status == STATUS_OK {
+            if let slot = hurt { self.plugin_hurt_self(slot, yaw, viewer.raw) }
+        }
+        return status
     }
 
     fn on_live_entity_event(mut self, entity: AbiHandle, event: u32) -> i32 {

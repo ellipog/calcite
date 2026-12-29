@@ -689,7 +689,7 @@ Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `containe
 | `"projectile_fired"` | não | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | não | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | sim | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | sim | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_prepare"` | sim | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
@@ -742,7 +742,9 @@ Os dois eventos informam a mão usada em `hand` e a pilha completa antes do uso 
 
 `"projectile_launch"` é disparado antes de um jogador lançar uma flecha, um foguete com uma besta, uma poção arremessável, uma pérola do End, uma bola de neve, uma bola de gelo, um ovo, um frasco de experiência, uma carga de vento ou um anzol. Você pode cancelar cada disparo separadamente. O cancelamento impede que o projétil apareça e evita os efeitos de encantamentos ativados nesse momento. O uso do item ainda conta, inclusive o consumo do item e o desgaste da arma.
 
-`shooter` é o handle do jogador como entidade. O handle `projectile` só tem um instantâneo quando a entidade entra no mundo. O anzol não tem `item`. Só é possível alterar `velocity`, em blocos por tick, com cada componente de -10 a 10. Tridentes arremessados, olhos de ender, disparos de criaturas, ejetores, foguetes usados à mão, invocações, transferências e carregamentos de entidades não disparam o evento.
+Ao lançar a vara, `fishing_max_distance` indica o mais longe que o anzol pode ficar de seu dono, em blocos. O valor inicial é 32. Um handler só pode alterá-lo ao lançar a vara, para um valor acima de 0 e até 512, e não pode apagá-lo. No limite exato, o anzol continua preso. A distância é verificada novamente no próximo tick ou ao recolher a linha. Os clientes só mostram um anzol a até cerca de 64 blocos do jogador, e a linha acaba quando o chunk do anzol é descarregado. Para uma linha mais longa, mantenha esse chunk carregado.
+
+`shooter` é o handle do jogador como entidade. O handle `projectile` só tem um instantâneo quando a entidade entra no mundo. O anzol não tem `item`. É possível alterar `velocity`, em blocos por tick, com cada componente de -10 a 10, e desde a API 1.78 também `fishing_max_distance`. Tridentes arremessados, olhos de ender, disparos de criaturas, ejetores, foguetes usados à mão, invocações, transferências e carregamentos de entidades não disparam o evento.
 
 Valem os limites de tempo habituais por cliente. Se o tempo se esgotar e um manipulador que poderia cancelar o disparo for ignorado, o servidor pode impedir o lançamento. O uso do item ainda conta. Durante este evento, `inventory_set` retorna `STATUS_CONFLICT` para o inventário do jogador do evento. Agende as alterações no inventário para depois da ação.
 

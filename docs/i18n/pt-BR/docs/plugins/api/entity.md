@@ -430,3 +430,24 @@ int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, ui
 | `to_self` | `bool` | Enviar a animação também ao jogador que move o braço. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## entity_hurt_animation
+
+Se a chamada for bem-sucedida, coloca na fila uma animação de impacto sem causar dano nem empurrar a entidade. Só a veem os jogadores que acompanham a entidade e, se for escolhido, o próprio jogador atingido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O jogador, mob ou suporte de armadura que vai parecer ter sido atingido. |
+| `yaw` | `f32` | Direção do impacto em graus, no sentido horário a partir da frente. O valor precisa ser finito. Só a câmera do jogador atingido usa esse valor. |
+| `viewer` | [`handle:player`](README.md#handles) | Um destinatário, que pode ser o próprio jogador atingido. Quando omitido, todos os jogadores que acompanham a entidade veem o impacto, exceto o atingido. Pode ser um identificador nulo. |
+| `to_self` | `bool` | Mostrar também ao jogador atingido, além do destinatário ou dos jogadores que acompanham a entidade. É ignorado para outras entidades. |
+
+Retorna 0 se a operação for bem-sucedida.

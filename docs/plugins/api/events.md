@@ -1287,6 +1287,7 @@ This event runs before a player launches an arrow, crossbow rocket, thrown potio
 | `item` | `str` | no | The registry ID of the projectile item or stack it was made from, such as `minecraft:arrow`. Absent for a fishing hook. Optional. |
 | `pos` | `vec3` | no | Where it launches from, in blocks. |
 | `velocity` | `vec3` | yes | Its starting velocity, in blocks per tick. Each edited component must be finite and between -10 and 10 inclusive. |
+| `fishing_max_distance` | `f64` | yes | Only on a rod cast. The farthest the hook may be from its owner, in blocks, 32 at first. A handler can set it above 0 and up to 512, and can't clear it. Optional. |
 
 ## recipe_book_place
 
