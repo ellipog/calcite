@@ -78,6 +78,7 @@ Una llamada net se ejecuta por cada paquete que envía su cliente. Usa el presup
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` no necesita ninguna capacidad. La [referencia](../../../../../docs/plugins/api/net.md) indica la capacidad de cada llamada de conexión y de trama que usa un traductor de protocolo.
 
@@ -188,19 +189,49 @@ Desde una llamada net, va a la propia conexión de la llamada, en el estado actu
 
 ### Dibujar en un mapa {#drawing-on-a-map}
 
-Usa `calcite.maps` para enviar un rectángulo de píxeles a una conexión. El envío requiere `raw_packets` y el protocolo 779. Se conservan las decoraciones y los datos guardados del mapa. Las siguientes actualizaciones del servidor pueden tapar el dibujo. `filled_map(id)` crea un objeto para un ID existente. `map_id(ctx, item)` lo lee. Obtén la escala y el estado de bloqueo con `live_map` en una instancia en vivo.
+Usa `calcite.maps` para enviar un rectángulo de píxeles a una conexión. El envío requiere `raw_packets` y el protocolo 779. `Patch.send` siempre conserva los marcadores. El mapa guardado queda intacto. Las siguientes actualizaciones del servidor pueden tapar el dibujo. `filled_map(id)` crea un objeto para un ID existente. `map_id(ctx, item)` lo lee. Obtén la escala y el estado de bloqueo con `live_map` en una instancia en vivo.
+
+Usa `send_markers` para enviar solo marcadores. Para enviar también los píxeles en la misma actualización, pasa `markers: list` a `Patch.send_with_markers`. Ambas listas reemplazan todos los marcadores que ese jugador ve en el mapa, incluidos los del servidor. Una lista vacía los borra. Otra actualización del mapa puede volver a cambiarlos. Usa `live_map_mark` para guardar una marca.
+
+`MarkerKind.named` acepta las 40 claves de vanilla que `marker_names()` devuelve como `List<String>`. Las coordenadas `x` e `y` de un `Marker` se miden en medios píxeles desde el centro y van de -128 a 127. Los valores positivos de `x` apuntan a la derecha y los de `y` hacia abajo. En cada eje, el píxel `p` del lienzo corresponde a la coordenada `2 * p - 128` del marcador. `rotation` va de 0 a 15 en dieciseisavos de vuelta. La etiqueta opcional `label` es texto sin formato. El SDK admite hasta 256 marcadores y un total de 65.535 bytes en UTF-8 modificado entre todas las etiquetas. Una entrada no válida devuelve `bad_argument` sin enviar ninguna parte de la actualización.
 
 Usa un `Canvas` para cada vista distinta. `Canvas.new()` empieza transparente. `Canvas.new(base)` acepta 16.384 bytes por filas. En `put` y `fill`, `none` revela el fondo. Los bytes 0–3 dibujan píxeles transparentes y 248–255 no son válidos. `draw` comprueba todo el origen antes de recortar a las coordenadas 0–127. `packed` combina el `map_color` de un bloque con un tono de 0 a 3. Pasa a `Palette.from_rgb` tus 244 colores en el orden de los bytes 4–247. `nearest` compara hasta 244 colores y devuelve 0 si el alfa es menor que 128.
 
+Si tienes el tono alto de cada color base, pasa a `Palette.from_bases` 61 valores en formato `0xRRGGBB`, en orden de la base 1 a la 61. Así se obtienen los cuatro tonos. Para píxeles `0xAARRGGBB`, `nearest_argb`, `pack_argb` y `draw_argb` usan por defecto los mismos pesos RGB fijos que `nearest` (`ColorMatch.Fixed`). Elige `ColorMatch.RedMean` para ajustar los pesos del rojo y el azul según el valor medio del rojo de cada par. En caso de empate se elige el byte menor.
+
+Incluso con caché, convertir una imagen detallada de 128 por 128 píxeles con muchos colores distintos puede superar el presupuesto del plugin para un tick. Conviértela en `on_load` si puedes conservar el resultado o hazlo por franjas a lo largo de varios ticks.
+
+Ambas operaciones con listas aceptan hasta 16.384 píxeles. Para dibujar se necesitan dimensiones positivas y exactamente un píxel por posición en orden de filas, incluso fuera del lienzo. Un alfa inferior a 128 oculta el fondo con el byte 0. `Palette.argb` y `Patch.argb` exportan los bytes 0–3 como cero y los colores opacos con alfa 255. La vista previa de abajo coloca un icono de 8 × 8 en el centro de un mapa completo.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -229,7 +260,11 @@ Una llamada de red no puede tocar el mundo. Para actuar en el juego a partir de 
 
 ## Tareas de configuración {#configuration-tasks}
 
-`config_task_register(name)` registra una tarea al cargar. Cada conexión pone en cola las tareas de los plugins al entrar en configuración, las ejecuta en el orden en que se registraron una vez que los registros del servidor están sincronizados con el cliente, y no termina la configuración hasta que todas han terminado.
+`config_task_register(name)` registra una tarea al cargar. Al iniciar sesión, la conexión ejecuta todas las tareas en orden de registro tras sincronizar los registros y espera a que termine cada una.
+
+Para repetir una tarea de un jugador que ya está en partida, llama a `player_reconfigure(player, task)` desde el ámbito de su región o del servidor con `player_admin` y `modded_clients`. Usa una tarea registrada por tu plugin. El éxito indica que la solicitud se ha encolado, y la propia llamada de la tarea indica que se ha atendido. Un jugador ocupado da `conflict`: si duerme, tiene un menú abierto u objetos en el cursor o la cuadrícula de fabricación, o acaba de entrar o de teletransportarse. Vuelve a pedirlo un poco después. Un cliente que traduce un plugin o que llega por una pasarela da `unsupported`, igual que cualquier solicitud mientras el servidor graba o reproduce. La barrera del tick aún puede descartar una solicitud si el jugador se ocupó en el mismo tick, si otro plugin la hizo antes o si el servidor se está apagando, reiniciando o cambiando de registros.
+
+El jugador permanece en el mundo y otros pueden entrar. Tras la confirmación del cambio por parte del cliente y la sincronización de los registros, solo se ejecuta la tarea elegida. Puedes recordar una ejecución previa con `connection_state_write` y `connection_state_read`. Responde con `config_task_finish` en el callback de la tarea. La aceptación inicia la confirmación final del cliente. El rechazo, un fallo, la desactivación o sustitución del plugin responsable o una duración total superior a 30 segundos desconectan al jugador. Se siguen aplicando los plazos normales de confirmación del cliente. Mientras tanto, el jugador no puede actuar pero sí recibir daño, así que elige un momento seguro.
 
 Una tarea empieza como una llamada `CALL_KIND_CONFIG_TASK` en el ámbito net, cuyo objetivo es el handle de la tarea y cuya entrada son los canales que el cliente ha anunciado hasta entonces, unidos por bytes NUL. La tarea puede terminar en esa llamada o esperar al cliente: mientras espera, cada payload que el cliente envía por uno de los canales del plugin llega a la tarea como otra llamada, cuya entrada es el nombre del canal como cadena del protocolo (su longitud como VarInt y después UTF-8) y después el payload.
 

@@ -20,7 +20,7 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.pos.{BlockPos}
 
 const ARCHWAY: str = #"
-import calcite.{AbiError, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_DENIED, World}
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_DENIED, TELEPORT_CAUSE_PORTAL, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 
@@ -29,6 +29,7 @@ pub struct Archway {
     enter: Enter
     seen: Seen
     arrived: Arrived
+    kept: Kept
 }
 
 fn name_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
@@ -40,6 +41,24 @@ pub fn enter(ctx: RegionCtx, e: Event) ! AbiError {
     let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
     let from = e.get<u64>("from") else fail AbiError { code: -1 }
     let at = try ctx.entity_snapshot(Entity { raw: raw })
+    let entry = e.get<BlockPos>("entry")!
+    let to = e.get<u64>("to")!
+    if from == to {
+        // The two gateways in the End, one with no exit and one with a fixed exit.
+        assert(entry.z == 0 and ((entry.x == 0 and entry.y == 200) or (entry.x == 90 and entry.y == 60)))
+    } else if (try name_of(ctx, from)) == "the_end" {
+        assert((entry.x == 92 or entry.x == 96) and entry.y == 60 and entry.z == 0)
+    } else if (try name_of(ctx, to)) == "the_end" {
+        assert(entry.y == 64 and ((entry.x == 0 and entry.z == 3) or (entry.x == 10 and entry.z == 0)))
+    } else {
+        assert((entry.x == 0 or entry.x == 1) and entry.y >= 64 and entry.y <= 66 and entry.z == 0)
+        if at.flags & 128 != 0 and at.z == 2.5 {
+            // The spectator clicks the left block even from the right.
+            assert(entry.x == 0 and entry.y == 64)
+        }
+    }
+    // The block it names can be read, in the next chunk too.
+    let ok(_) = ctx.block_get(World { raw: from }, entry) else panic("the portal block can't be read")
     // Whatever isn't a player goes where it's further than 1 along x.
     if at.flags & 128 == 0 {
         if at.x < 1.0 { try Event.cancel(ctx, true) }
@@ -50,6 +69,8 @@ pub fn enter(ctx: RegionCtx, e: Event) ! AbiError {
     assert((try ctx.player_location(player)).world == from)
     var edited = e.copy()
     if at.x == 0.75 {
+        let err(read_only) = edited.set(ctx, "entry", BlockPos { x: 10, y: 64, z: 0 }) else fail AbiError { code: -1 }
+        assert(read_only.code == STATUS_DENIED)
         let err(problem) = edited.set(ctx, "to", from) else fail AbiError { code: -1 }
         assert(problem.code == STATUS_DENIED)
     }
@@ -65,9 +86,23 @@ pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
     let from = try name_of(ctx, e.get<u64>("from")!)
     let to = try name_of(ctx, e.get<u64>("to")!)
     let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let entry = e.get<BlockPos>("entry")!
+    if at.x == 0.75 { assert(entry.x == 0 and entry.z == 0) }
     var who = String("")
     if at.flags & 128 == 0 { who = "{(try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")} " }
     try ctx.log(LOG_LEVEL_INFO, "{who}{from} to {to} {try ctx.event_cancelled()}")
+}
+
+// What the player keeps: the turn and the motion, but the yaw on the way into the End, and nothing
+// on the way out.
+@on("player_teleport", priority: Priority.Observe)
+pub fn kept(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<u32>("cause") != some(TELEPORT_CAUSE_PORTAL) { return }
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let from = try name_of(ctx, (try ctx.player_location(player)).world)
+    let to = try name_of(ctx, e.get<u64>("to_world")!)
+    let want = if to != "the_end" and from == "the_end" { 0u32 } else if to == "the_end" and from != "the_end" { 496u32 } else { 504u32 }
+    assert(e.get<u32>("relatives") == some(want), "{from} to {to}: {e.get<u32>("relatives") ?? 0}")
 }
 
 @on("player_change_world")
@@ -278,6 +313,12 @@ fn let_go(rig: mut Rig, trace: mut List<String>) {
     rig.tick_n(3)
     expect(mut rig, mut trace, "pig the_end to the_end false")
     passes(mut rig, "in minecraft:the_end positioned 96.5 60 0.5 if entity @e[type=pig,distance=..1]")
+    cleared(mut rig)
+    // In one chunk with its portal in the next, in a world with no players.
+    rig.console("execute in minecraft:the_end run setblock 96 60 0 minecraft:end_portal")
+    rig.console("execute in minecraft:the_end run summon pig 95.6 60 0.5 \{{STILL}\}")
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "pig the_end to overworld false")
     cleared(mut rig)
 }
 

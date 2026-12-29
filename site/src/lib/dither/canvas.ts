@@ -1,7 +1,8 @@
 // Canvases drawn in square cells, each a whole number of screen pixels, so dots stay crisp at
 // any zoom and any screen density. Browser only.
 
-import { INK, rgb, type RGB } from './math';
+import { keep, live } from './ink';
+import { INK, type RGB } from './math';
 import type { Bits } from './bayer';
 
 export interface Surface {
@@ -21,8 +22,6 @@ export interface Surface {
 	flush(): void;
 }
 
-const INK_RGB = rgb(INK);
-
 // A canvas filling its CSS box, drawn in cells of about `dot` CSS pixels.
 export function surface(canvas: HTMLCanvasElement, dot = 2): Surface {
 	const r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
@@ -35,10 +34,11 @@ export function surface(canvas: HTMLCanvasElement, dot = 2): Surface {
 	off.width = cols;
 	off.height = rows;
 	const octx = off.getContext('2d')!, img = octx.createImageData(cols, rows), ctx = canvas.getContext('2d')!;
-	const d = img.data;
+	const d = img.data, u32 = new Uint32Array(d.buffer, d.byteOffset, cols * rows);
+	keep(u32);
 	const S: Surface = {
 		cols, rows, px, dpr, W, H, ctx,
-		u32: new Uint32Array(d.buffer, d.byteOffset, cols * rows),
+		u32,
 		w: r.width,
 		h: r.height,
 		set(i, c) {
@@ -52,7 +52,7 @@ export function surface(canvas: HTMLCanvasElement, dot = 2): Surface {
 			d[j + 2] = c[2];
 			d[j + 3] = 255;
 		},
-		bits(bits, ink = INK_RGB, paper = null) {
+		bits(bits, ink = live().rgb, paper = null) {
 			for (let i = 0; i < bits.length; i++) S.set(i, bits[i] ? ink : paper);
 		},
 		flush() {
@@ -74,7 +74,7 @@ export function painter(canvas: HTMLCanvasElement, n: number, css: number) {
 	canvas.style.imageRendering = 'pixelated';
 	canvas.style.maxWidth = 'none';
 	const g = canvas.getContext('2d')!;
-	return (bits: Bits, ink = INK, paper: string | null = null) => {
+	return (bits: Bits, ink = live().ink, paper: string | null = null) => {
 		g.clearRect(0, 0, canvas.width, canvas.height);
 		if (paper) {
 			g.fillStyle = paper;

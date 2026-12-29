@@ -296,6 +296,7 @@ Positioner är tre `i32` efter världens handtag. Världar följer med de flesta
 | `live_signal`, `live_signal_set` | Läser en redstonesignal, och sätter dem som ett av pluginens block ger. |
 | `live_tick_schedule`, `live_fluid_tick` | Schemalägger en tick för blocket eller vätskan på en plats, ett blocks högst 72 000 tickar framåt. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | En blockentitets sparade data, och det som klienter får av den. |
+| `live_sign_editor`, `live_sign_editor_set` | Läs, ange eller ta bort en reservation för att redigera en inläst skylt. Reservationen öppnar inget fönster och finns bara i minnet. Servern kontrollerar fortfarande texten som skickas in. Redigeringen öppnas när spelaren klickar på skylten eller när pluginen skickar paketet med `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hur långt en chunk är laddad, och vem som ser den. |
 | `live_chunk_pause` | Får en chunk att stå stilla, eller fortsätta. |
 | `live_drops`, `live_tree` | Vad ett block skulle släppa, och vad en planta skulle växa till. |
@@ -384,6 +385,25 @@ Av andra pluginers händelser utlöses bara `"entity_damage"` och `"entity_heal"
 
 Klickanropen kommer innan servern har gjort något med klicket. Svaret 1 betyder att det är klart: inget block används, inget föremål placeras, och ingen annan plugins liveinstans tillfrågas. Svara det bara för klick som är dina.
 
+### Spelarstatistik {#player-statistics}
+
+`StatisticKind.Mined` räknar block. `Crafted`, `Used`, `Broken`, `PickedUp` och `Dropped` räknar föremål. `Killed` och `KilledBy` räknar entitetstyper. `from_entry` kontrollerar registret även när ett block och ett föremål har samma namn.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` tar ett kort ID eller ett ID med namnrymd. Inbyggda räknare väljs bara med namn, som i `StatisticKind.Custom.named("jump")`. Servern kontrollerar namnet varje gång räknaren läses eller ökas. Ett okänt namn ger `not_found`. En känd statistik börjar på noll.
+
+`award` lägger till ett som standard. Noll eller ett negativt tal ger `bad_argument`. Servern begränsar räknaren till `2147483647` och uppdaterar motsvarande mål på poängtavlan som vanligt.
+
 ## Behållare och stackar {#containers-and-stacks}
 
 En stack är dess föremåls körnings-id som en little-endian `u32`, antalet som en little-endian `i32`, sedan dess komponenter som namnlös NBT där den har några. Inga byte är en tom stack. Ett föremåls körnings-id är de låga 32 bitarna i handtaget som `id_resolve(REGISTRY_ITEM, ...)` ger.
@@ -394,7 +414,8 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | `live_container_side`, `live_container_may` | Platserna som en sida når, och om en stack får gå in eller ut. |
 | `live_storage_read`, `live_storage_move` | En annan plugins resurslager genom en sida, så som `Storage<T>` i Fabrics Transfer API läser det: vyer av föremål, vätskor eller energi, och att lägga in eller ta ut upp till en mängd, eller bara ta reda på hur mycket som skulle flyttas. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stack som paket skriver den, läst från ett paket, eller läst från ett recepts JSON. |
-| `live_item`, `live_burn_time` | Ett föremåls standardkomponenter, och hur länge det brinner. |
+| `live_item`, `live_item_info`, `live_burn_time` | Ett föremåls standardkomponenter, blocket det placerar och om det kan ligga i behållarföremål, och hur länge det brinner. |
+| `live_fluid_info` | Hur en vätska är i en värld, som `calcite.fluids.FluidInfo`: dess översättningsnyckel, block, hink, flöde och fysik. |
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
 | `live_craft_preview` | Skicka livestackarna rad för rad till `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutnätet `matrix` efter en tillverkning och `overflow` för föremål som inte fick plats, vart och ett med sin `slot`. Inga föremål flyttas och inga spelarhändelser utlöses. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord: en tillverkare matar ut allt som ett recept ger tillbaka och gör aldrig ett recept som är märkt `player_only`. |
 | `live_act`, `live_dispense` | Använder en stack som en spelare skulle, utan en spelare, eller som en dispenser skulle. |
@@ -417,12 +438,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Om den sista `insert` tar emot mindre än vad som togs ut, eller misslyckas, får pluginen lägga tillbaka resten eller behålla den.
+Simulering kontrollerar inte andra plugins skydd, så fråga `guarded` innan du tar ut något. Om den sista `insert` tar emot mindre än vad som togs ut, eller misslyckas, får pluginen lägga tillbaka resten eller behålla den. För energi gör `calcite.energy` detta: `move(ctx, from, to, most)` ger `amount` som kom fram och hur mycket som är `unconfirmed`, alltså det ingen av ändarna svarar för. Den lägger tillbaka energi bara när det är säkert att målet inte lagrade den.
 
 ## Menyer {#menus}
 
@@ -469,6 +491,8 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
 | `live_text_resolve` | Fyller i poängen, väljarna och NBT i en text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | En kartas plats och skala, och pluginens märken på den. |
+
+Från och med API 1.97 kan en vibration från `live_particles` följa en entitet i rörelse. Ange `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med dess UUID i `destination` och ett positivt heltal i `arrival_in_ticks`. Den går till fötterna. Ange `y_offset` i `destination` för en höjd över dem, till exempel 1.62 för ögonen på en stående spelare. Målet måste vara i den här världen. Även med `far` eller `only` kan bara spelare som spårar entiteten och målspelaren själv se partikeln.
 
 `live_portal_exit` kan behöva ladda chunkar, vilket inte kan ske under ett anrop. Första gången ger den `conflict`, och samma anrop ger svaret från slutet av den ticken, i 100 tickar. Behåll därför önskemålet och fråga igen nästa tick.
 
