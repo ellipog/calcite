@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `address` | `str` | 本地 IP 地址或 localhost，以及 1024 至 65535 范围内的端口号。 |
+| `address` | `str` | 本地 IP 地址或 localhost，以及 1024 至 65535 范围内的端口号。换行后写上 `from`，每个数据报就会附带其来源地址（自 1.900 起），用 kit.udp_messages_from 读取。 |
 | `callback` | `u32` | 回调编号。 |
 
 结果： [`handle:async_op`](README.md#handles). 监听套接字。使用 kit.udp_reply 回复，使用 async_cancel 关闭。

@@ -554,6 +554,8 @@ const LISTEN_TCP: u32 = 0xfffffffeu32
 const MAX_LISTENERS: usize = 8
 pub const MAX_PLUGIN_LISTENERS: usize = 4
 const MAX_DATAGRAM: usize = 4096
+// What a UDP listener's address ends with where each datagram is to have the address it's from (CAL-2839).
+const WITH_SENDER: str = "\nfrom"
 pub const MAX_PEERS: usize = 1024
 const PEER_CUTS: u64 = 1200
 const BATCH_MESSAGES: usize = 256
@@ -568,7 +570,7 @@ struct UdpPeer {
     replied: bool = false
 }
 
-// Driver-owned. The guest sees routing labels, never network addresses.
+// Driver-owned. The guest sees routing labels, and network addresses only where it asked for them.
 // A label identifies a recent endpoint, not an authenticated player.
 pub struct UdpInbox {
     routes: Map<String, u64> = Map<String, u64>()
@@ -581,11 +583,13 @@ pub struct UdpInbox {
     batch: Writer? = none
     // Whether some came since the last cut that there's no room for.
     crowded: bool = false
+    // Whether each message ends with the address it's from.
+    says_from: bool = false
 }
 
 impl UdpInbox {
-    pub fn new(handle: u64) -> UdpInbox {
-        return UdpInbox { handle: handle }
+    pub fn new(handle: u64, says_from: bool = false) -> UdpInbox {
+        return UdpInbox { handle: handle, says_from: says_from }
     }
 
     pub fn peer_count(self) -> usize {
@@ -617,7 +621,9 @@ impl UdpInbox {
     pub fn accept(mut self, from: Address, data: List<u8>, next: mut u64) {
         if data.len() > MAX_DATAGRAM { return }
         let current_bytes = if let b = self.batch { b.len() } else { 0usize }
-        if self.messages >= BATCH_MESSAGES or current_bytes + 10 + data.len() > BATCH_BYTES {
+        let sender = if self.says_from { Address { ip: peer_ip(from.ip), port: from.port }.to_string().to_bytes() } else { List<u8>() }
+        let more = if self.says_from { sender.len() + 1 } else { 0usize }
+        if self.messages >= BATCH_MESSAGES or current_bytes + 10 + data.len() + more > BATCH_BYTES {
             self.crowded = true
             return
         }
@@ -647,6 +653,10 @@ impl UdpInbox {
         batch.i64(i64.wrap(route))
         batch.u16(u16.wrap(data.len()))
         batch.raw(data)
+        if self.says_from {
+            batch.u8(u8.wrap(sender.len()))
+            batch.raw(sender)
+        }
         self.messages += 1
     }
 
@@ -1345,7 +1355,7 @@ impl DriverState {
             }
         }
         let n = self.net else return
-        let (host, port) = host_port(address) ?? (String(), 0u16)
+        let (host, port) = host_port(if k == LISTEN_UDP { address.trim_suffix(WITH_SENDER).copy() } else { address.copy() }) ?? (String(), 0u16)
         if k == SOCKET_KIND_TCP {
             if let ip = Ip.parse(host) {
                 self.connect(h, ip, port, [])
@@ -1367,7 +1377,7 @@ impl DriverState {
             match n.bind_udp(ip.to_string(), port) {
                 ok(u) => {
                     self.live.insert(h, Live.Listener(u))
-                    self.listeners.insert(h, UdpInbox.new(h))
+                    self.listeners.insert(h, UdpInbox.new(h, address.ends_with(WITH_SENDER)))
                     self.done.push((h, success(none), false))
                 },
                 err(e) => self.done.push((h, failure("{e}"), true)),
@@ -2912,7 +2922,7 @@ impl AsyncIo {
     pub fn listen_udp(mut self, queue: mut IoQueue?, plugin: String, address: String, callback: u32) -> (i32, u64) {
         if self.replays { return (STATUS_DENIED, 0) }
         if address.len() > 96 { return (STATUS_BAD_ARGUMENT, 0) }
-        let (host, port) = host_port(address) else return (STATUS_BAD_ARGUMENT, 0)
+        let (host, port) = host_port(address.trim_suffix(WITH_SENDER).copy()) else return (STATUS_BAD_ARGUMENT, 0)
         if port < 1024 or (host != "localhost" and Ip.parse(host) == none) { return (STATUS_BAD_ARGUMENT, 0) }
         let queued_listeners = match queue {
             some(q) => q.queued_listeners_of(plugin),
