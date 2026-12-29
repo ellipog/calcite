@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 结果： `str`. 名称，例如 `world`。
+
+## server_plugins
+
+按加载顺序列出已启用的插件。新版本接管后才会出现在列表中。列表超过 1 MiB 时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. 每行一组 `id version`，不含构建元数据。请跳过一行中在此之后的内容，后续版本可能会增加。没有启用的插件时为空。

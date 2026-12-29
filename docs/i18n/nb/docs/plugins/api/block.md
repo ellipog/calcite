@@ -393,11 +393,11 @@ Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så fo
 
 ## block_fluid_current
 
-Beregner strømmen i væsken i denne tilstanden med de fire nabosøylene slik de står nå.
+Beregner hvilken vei væsken i en tilstand strømmer på et sted, ut fra de utførte blokkene i de fire nabosøylene. En blokk satt tidligere i samme kall teller ikke. Resultatet er en retning og sier ingenting om hvor hardt væsken skyver. Gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 497 | 1.119 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

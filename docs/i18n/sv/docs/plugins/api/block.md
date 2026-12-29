@@ -393,11 +393,11 @@ Resultat: `bytes`. 48 byte per låda: X, Y och Z för dess minsta hörn och seda
 
 ## block_fluid_current
 
-Beräknar strömmen för vätskan i det här tillståndet med de fyra intilliggande kolumnerna som de ser ut nu.
+Beräknar åt vilket håll vätskan i ett tillstånd strömmar på en plats, utifrån de genomförda blocken i de fyra intilliggande kolumnerna. Ett block som satts tidigare i samma anrop räknas inte. Resultatet är en riktning och säger inget om hur hårt vätskan knuffar. Ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | ingen | `core` | versionstålig |
+| 497 | 1.119 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

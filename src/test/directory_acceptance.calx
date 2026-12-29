@@ -20,6 +20,7 @@ module test.directory_acceptance
 // What a server does with the directory is `install` and `update` below, through the fetch on
 // main (`check_directory`, `install_candidate`, `update_check`, `fetch_release`). The install
 // half of `/update --plugins` (CAL-1917) goes in those two, so each case here checks it too.
+import directory.routes.{FORM_TOKEN_HEADER}
 import plugin.directory_client.{Source, check_directory, fetch_release}
 import plugin.directory_index.{Directory, Index}
 import plugin.directory_listing.{VERIFIED_CI_BUILD}
@@ -32,6 +33,7 @@ import std.hash.{sha256}
 import std.http
 import std.http.{Header}
 import std.json.{Json}
+import std.sqlite.{Database}
 import std.zip.{Writer}
 import test.support.directory_uploads.{DIRECTORY, root}
 import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
@@ -397,6 +399,93 @@ fn round(port: u16, admin: List<Header>, mine: List<Header>, gh: FakeGitHub, p: 
     remove_dir_all(client)!
 }
 
+fn credits_at(port: u16, path: String, who: List<Header>) -> List<Json> {
+    let resp = send("GET", port, path.copy(), who, [])
+    check(resp.status == 200, "{path}: HTTP {resp.status}")
+    let Json.Array(rows) = json_of(resp).get(String("credits")) ?? Json.Null else panic("{path}: no credits array")
+    return rows
+}
+
+fn github_account(j: Json?, id: str, login: str) -> bool {
+    let who = j else return false
+    return text(who.get(String("provider"))) == "github" and text(who.get(String("account_id"))) == id and text(who.get(String("login"))) == login
+}
+
+// Credit is public only by agreement. It gives the creator no right to publish.
+fn credit_invites(port: u16, dir: String, admin: List<Header>, mine: List<Header>) {
+    let (guest, form) = signed_in(port, "200")
+    let creator = write_headers(guest, form)
+    let (other, other_form) = signed_in(port, "300")
+    let viewer = write_headers(other, other_form)
+    // The fake GitHub calls everyone "someone". Give the invitee a login of their own.
+    let db = Database.open("{dir}/store/service.sqlite")!
+    _ = db.execute("UPDATE logins SET login = 'Bob-Dev' WHERE account = '200'")!
+    db.close()!
+
+    let p = Project { id: String("garden"), port: false }
+    let project = "/api/v1/ids/{p.id}/credits"
+    let inbox = String("/api/v1/credits")
+    let page = String("/api/v1/publishers/github/200")
+    let invite = #"{"login":"Bob-Dev"}"#
+    let sha = by_hand(port, mine, p.bundle("1.0.0", "first"), "a plugin to credit")
+    refused(send("POST", port, project, mine, String(invite).to_bytes()), 404, "not_found", "inviting before publication")
+    decide(port, admin, sha, #"{"decision":"approve"}"#)
+    refused(send("GET", port, inbox, [], []), 401, "signed_out", "credits without a session")
+    refused(send("POST", port, project, mine.filter(|hd| hd.name != FORM_TOKEN_HEADER), String(invite).to_bytes()), 403, "cross_site", "inviting without a form token")
+    refused(send("POST", port, project, viewer, String(invite).to_bytes()), 403, "not_owner", "inviting as another publisher")
+    refused(send("POST", port, project, viewer, String(#"{"login":"nobody-here"}"#).to_bytes()), 403, "not_owner", "a non-owner probing a login")
+    refused(send("POST", port, project, mine, String(#"{"login":"Bob-Dev","accepted":true}"#).to_bytes()), 400, "bad_request", "an invitation cannot accept itself")
+    refused(send("POST", port, project, mine, String(#"{"login":"someone"}"#).to_bytes()), 404, "unknown_login", "a login shared by several accounts")
+    refused(send("POST", port, project, mine, String(#"{"login":"nobody-here"}"#).to_bytes()), 404, "unknown_login", "inviting an unknown creator")
+
+    // Cancelling and inviting again must not let a stale acceptance act on the new invite.
+    changed(port, mine, project, invite)
+    let first = credits_at(port, inbox, creator)
+    check(first.len() == 1, "one invitation: {first}")
+    let Json.Int(old) = first[0].get(String("credit")) ?? Json.Null else panic("no credit number")
+    check(send("DELETE", port, "{inbox}/{old}", mine, []).status == 200, "the publisher cancelled")
+    check(credits_at(port, inbox, creator).is_empty(), "the cancelled invitation is gone")
+    changed(port, mine, project, invite)
+    refused(send("POST", port, "{inbox}/{old}/accept", creator, []), 404, "not_found", "accepting the cancelled invitation")
+    refused(send("POST", port, project, mine, String(invite).to_bytes()), 409, "credit_conflict", "inviting twice")
+
+    let pending = credits_at(port, project, mine)
+    check(pending.len() == 1 and pending == credits_at(port, inbox, creator), "both see the same invitation: {pending}")
+    let Json.Int(n) = pending[0].get(String("credit")) ?? Json.Null else panic("no credit number")
+    check(n != old and text(pending[0].get(String("id"))) == p.id and pending[0].get(String("accepted")) == some(Json.Bool(false)), "a new pending invitation: {pending}")
+    check(github_account(pending[0].get(String("publisher")), PUBLISHER, "someone") and github_account(pending[0].get(String("creator")), "200", "Bob-Dev"), "the publisher and the invitee: {pending}")
+    check(credits_at(port, inbox, viewer).is_empty(), "no invitation for anyone else")
+    refused(send("GET", port, project, viewer, []), 403, "not_owner", "another publisher reading the invitation")
+    let accept = "{inbox}/{n}/accept"
+    let no_form = creator.filter(|hd| hd.name != FORM_TOKEN_HEADER)
+    refused(send("POST", port, accept, mine, []), 404, "not_found", "the publisher accepting")
+    refused(send("POST", port, accept, viewer, []), 404, "not_found", "a bystander accepting")
+    refused(send("DELETE", port, "{inbox}/{n}", viewer, []), 404, "not_found", "a bystander declining")
+    refused(send("POST", port, accept, no_form, []), 403, "cross_site", "accepting without a form token")
+    let before = releases_of(port, p.id)[0].copy()
+    let empty = Json.Array(List<Json>())
+    check((before.get(String("co_creators")) ?? empty.copy()) == empty, "no public credit while pending")
+    refused(send("GET", port, page, [], []), 404, "not_found", "no profile while pending")
+
+    changed(port, creator, accept, "")
+    let accepted = credits_at(port, inbox, creator)
+    check(accepted.len() == 1 and accepted == credits_at(port, project, mine), "both see the same credit: {accepted}")
+    check(accepted[0].get(String("credit")) == some(Json.Int(n)) and accepted[0].get(String("accepted")) == some(Json.Bool(true)), "the invitation is now accepted: {accepted}")
+    let shown = releases_of(port, p.id)[0].copy()
+    let credited = items(shown.get(String("co_creators")))
+    check(credited.len() == 1 and text(credited[0].get(String("provider"))) == "github" and text(credited[0].get(String("account_id"))) == "200", "the accepted creator on the listing: {credited}")
+    check(shown.get(String("entry")) == before.get(String("entry")), "the signed entry is unchanged")
+    let profile = send("GET", port, page, [], [])
+    check(profile.status == 200 and json_of(profile).get(String("publisher")) == some(credited[0].copy()) and text(json_of(profile).get(String("login"))) == "Bob-Dev", "the credited creator's profile")
+    refused(send("POST", port, String("/api/v1/uploads"), creator, p.bundle("1.1.0", "theirs")), 409, "refused", "credit gives no publishing rights")
+
+    refused(send("DELETE", port, "{inbox}/{n}", no_form, []), 403, "cross_site", "removing without a form token")
+    check(send("DELETE", port, "{inbox}/{n}", creator, []).status == 200, "the creator removed their credit")
+    check(credits_at(port, inbox, creator).is_empty() and credits_at(port, project, mine).is_empty(), "removed for both accounts")
+    check((releases_of(port, p.id)[0].get(String("co_creators")) ?? empty.copy()) == empty, "removed from the listing")
+    refused(send("GET", port, page, [], []), 404, "not_found", "the creator's profile is private again")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     let gh = FakeGitHub.start("kid-1")
@@ -410,6 +499,8 @@ pub fn main() {
     println("ok plugin")
     round(port, admin.copy(), mine.copy(), gh, Project { id: String("lanterns"), port: true }, "jti-lanterns")
     println("ok port")
+    credit_invites(port, dir.copy(), admin, mine)
+    println("ok credits")
     svc.stop()
     gh.stop()
     remove_dir_all(dir)!

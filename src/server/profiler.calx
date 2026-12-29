@@ -718,6 +718,8 @@ pub struct SpikeEntry {
     pub flags: u8
     pub dominant: String
     pub phases: List<u64>
+    /// The longest part of the chunk phase across all dimensions, included in that phase's time.
+    pub chunk_part: (str, u64)? = none
     /// What plugins took of the tick, and the plugin that took most, as `PluginTop` names it:
     /// empty where none ran (CAL-1733).
     pub plugin_ns: u64 = 0
@@ -1037,7 +1039,7 @@ impl TickRing {
         return out
     }
 
-    fn push_tick(mut self, tick_num: i32, at_ns: u64, at_ms: i64, total_ns: u64, phases: List<u64>, flags: u8, spike_threshold_ns: u64, plugin_ns: u64, top: PluginTop?, xray: XrayTop) -> bool {
+    fn push_tick(mut self, tick_num: i32, at_ns: u64, at_ms: i64, total_ns: u64, phases: List<u64>, flags: u8, spike_threshold_ns: u64, plugin_ns: u64, top: PluginTop?, xray: XrayTop, parts: [u64; 5]) -> bool {
         if self.at.len() < HISTORY_CAP {
             self.at.push(at_ns)
             self.busy.push(total_ns)
@@ -1065,6 +1067,7 @@ impl TickRing {
                 total_ns: total_ns,
                 flags: flags | FLAG_SPIKE,
                 dominant: dominant_phase(phases),
+                chunk_part: chunk_part(phases, parts),
                 phases: phases.copy(),
             }, plugin_ns, top), xray)
             self.total_spikes += 1
@@ -1208,6 +1211,22 @@ fn dominant_phase(phases: List<u64>) -> String {
     return String(phase_id(best_i))
 }
 
+// The chunk phase already times tickets, broadcast and tracking, POIs, unload and
+// eager saves. Between tickets and broadcast it ticks chunks and handles their drops
+// and events. The three finer timers inside that interval run only during a profile.
+fn chunk_part(phases: List<u64>, times: [u64; 5]) -> (str, u64)? {
+    var rest = phases[PHASE_CHUNKS]
+    var best = 0usize
+    for i in 0..times.len() {
+        if times[i] > rest { return none }
+        rest -= times[i]
+        if times[i] > times[best] { best = i }
+    }
+    if times[best] == 0 { return none }
+    if rest > times[best] { return some(("tick_and_events", rest)) }
+    return some((chunk_sub_id(CHUNK_SUB_TICKETS + best), times[best]))
+}
+
 // Per-tick working accumulator, reused in place across ticks (zero allocations per tick).
 struct TickWork {
     started: bool = false
@@ -1217,6 +1236,7 @@ struct TickWork {
     flags: u8 = 0
     phases: List<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     dim_phases: List<List<u64>> = List<List<u64>>()
+    chunk_parts: [u64; 5] = [0u64; 5]
     chunk_subs: List<List<u64>> = List<List<u64>>()
     // Anti-xray's time in each of its parts, `XRAY_*`, where it's on (D2490).
     xray: List<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -1275,6 +1295,7 @@ impl TickWork {
         self.at_ms = at_ms
         self.flags = 0
         self.lap_phases = 0
+        self.chunk_parts = [0u64; 5]
         for i in 0..PHASE_COUNT {
             self.phases[i] = 0
         }
@@ -1913,8 +1934,11 @@ impl Profiler {
         self.cur.dim_phases[dim_idx][phase] += ns
     }
 
-    /// Adds `ns` to chunk subphase `sub` under `dim_idx` when deep profiling is active.
+    /// Keep the five times already measured every tick. Only a profile splits them by dimension.
     pub fn add_chunk_sub(mut self, dim_idx: usize, sub: usize, ns: u64) {
+        if sub >= CHUNK_SUB_TICKETS and sub <= CHUNK_SUB_EAGER_SAVE {
+            self.cur.chunk_parts[sub - CHUNK_SUB_TICKETS] += ns
+        }
         if not self.active or sub >= CHUNK_SUB_COUNT {
             return
         }
@@ -1979,6 +2003,7 @@ impl Profiler {
             total_ns: total_ns,
             flags: self.cur.flags,
             dominant: dominant_phase(self.cur.phases),
+            chunk_part: chunk_part(self.cur.phases, self.cur.chunk_parts),
             phases: self.cur.phases.copy(),
         }, plugin_ns, top), xray)
     }
@@ -2011,7 +2036,7 @@ impl Profiler {
             self.ring.push_xray(xray.ns, rays, writers, total_ns)
         }
 
-        let is_spike = self.ring.push_tick(self.cur.tick_num, self.cur.started_ns, self.cur.at_ms, total_ns, self.cur.phases, self.cur.flags, self.spike_threshold_ns, plugin_ns, top.copy(), xray)
+        let is_spike = self.ring.push_tick(self.cur.tick_num, self.cur.started_ns, self.cur.at_ms, total_ns, self.cur.phases, self.cur.flags, self.spike_threshold_ns, plugin_ns, top.copy(), xray, self.cur.chunk_parts)
         let flags = if is_spike { self.cur.flags | FLAG_SPIKE } else { self.cur.flags }
 
         if let s = mut self.session {
@@ -2066,6 +2091,7 @@ impl Profiler {
                         total_ns: total_ns,
                         flags: flags,
                         dominant: dominant_phase(self.cur.phases),
+                        chunk_part: chunk_part(self.cur.phases, self.cur.chunk_parts),
                         phases: self.cur.phases.copy(),
                         steps: if self.cur.stepping { longest_steps(self.cur.steps, total_ns) } else { List<(usize, u64)>() },
                         cpu: cpu,
@@ -2095,6 +2121,7 @@ impl Profiler {
                         total_ns: total_ns,
                         flags: flags,
                         dominant: dominant_phase(self.cur.phases),
+                        chunk_part: chunk_part(self.cur.phases, self.cur.chunk_parts),
                         phases: self.cur.phases.copy(),
                     }, plugin_ns, top), xray),
                     skipped,

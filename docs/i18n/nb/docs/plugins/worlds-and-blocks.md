@@ -243,6 +243,23 @@ Ved skriving angir du [`BlockUpdate`](api/types.md#blockupdate)-flagg som for `s
 | `block_entity_nbt_merge(world, pos, nbt)` | Fletter NBT-data inn i en blokkentitet som `/data merge block` og sender resultatet til klientene. | `out_of_region`. `not_found` når det ikke er noen blokkentitet der. `bad_layout` for byte som ikke er én NBT-tagg, og `bad_argument` for en tagg som ikke er en sammensetning. `denied` uten `console` for blokkene der vanilla bare lar operatører endre data: kommandoblokker, lesepulter, skilt, hengende skilt, spawnere og trial spawners. `budget_exceeded` ved mer enn 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Setter loot-tabellen og seed for en innlastet blokkbeholder i regionen før det trekkes loot, som `/data merge block`. Krever `world_write`. Sett kallet i kø etter `block_set` for å fylle en nyplassert beholder i samme kall. Null bruker den vanlige kilden til tilfeldige tall. | `bad_argument` ved ugyldig tabell-ID eller en blokk som ikke lagrer en loot-tabell. |
 
+### Plasserte bannere {#placed-banners}
+
+`placed_banner_layers` leser listen med `BannerLayer` i rekkefølge fra et banner på bakken eller veggen. Et banner uten mønster gir en tom liste. `set_placed_banner_layers` krever `world_write` og erstatter bare mønstrene. Send inn `[]` for å fjerne dem. Navn, grunnfarge og retning beholdes.
+
+Før SDK-et legger `block_entity_nbt_merge` i kø, sjekker det hele listen med gjenstandskodeken hvis listen har lag. Det gjelder også navngitte mønstre fra datapakker. Innholdet i inventaret endres ikke. Hele banneret må fortsatt få plass innenfor lesegrensen på 1 MiB. I et regionkall leser du fortsatt de gamle lagene til kallet er fullført uten feil. En senere utskifting kan overskrive din. Et banner som er plassert med `block_set`, kan males fra neste kall. Uten en blokkenhet der får du `not_found`, og med en av en annen type `bad_argument`. Hvis et annet banner tar plassen før skrivingen utføres, får det mønstrene.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blokkdata og sider {#block-data-and-faces}
 
 `BlockFace.relative` teller skritt i blokkrutenettet og gir `none` hvis en koordinat kommer utenfor gyldig område. Bare de seks sidene av blokken har en akse (`axis()`) og en ID (`id()`). Her fylles eiketrappen over en blokk med vann uten at den endrer form eller retning.
@@ -264,6 +281,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Med `BlockData.parse` fyller serveren inn standardverdiene. `matches` sjekker bare egenskapene som står i mønsteret. `merge` bruker bare disse egenskapene og krever et mønster lest fra tekst for samme blokktype. `text(true)` utelater standardverdier du ikke oppga. En blokk som er lest fra verdenen, endret, slått sammen eller transformert, er ikke lenger et mønster: Den passer bare med nøyaktig sin egen tilstand, og `merge` avviser den. `transform` bruker `blocks_transform` på én tilstand. Bare `place` endrer verdenen og krever `world_write` på samme måte som `block_set`.
 
+## Beacon {#beacons}
+
+`Beacon.read` tar ett øyeblikksbilde i gjeldende region eller på serveren med `whole_world`. Menyen og betalingen er uendret. `tier` er det sist målte nivået på pyramiden, fra 0 til 4. En nylig innlastet beacon starter på null. Hvis strålen blir blokkert, kan forrige nivå bli stående. `primary` og `secondary` inneholder de valgte `BeaconPower`-verdiene selv om pyramiden siden har blitt mindre. En manglende blokkenhet gir `not_found` og en annen type gir `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` viser hvilke effekter en puls ville gitt. Funksjonen sier ingenting om strålen har fri vei eller hvem som fikk en effekt. Nivå null eller manglende hovedeffekt gir en tom liste. Bare på nivå fire teller det andre valget. Gjentas hovedeffekten, øker `amplifier` fra 0 til 1. En annen tilleggseffekt følger etter hovedeffekten. Hver effekt varer i `ticks` spilltikk. `Beacon.decode(bytes)` leser én lagret sammensatt NBT-tagg av typen `minecraft:beacon` på opptil 1 MiB. Manglende eller ukjente krefter gir `none`. Mangler `Levels`, brukes null. Et ugyldig nivå gir `bad_layout`.
+
 ## Hvordan en blokk er {#what-a-block-is-like}
 
 Disse forteller hvordan en blokktilstand er uansett hvor den plasseres, både for vanilla-blokker og for plugins egne. De kom med API 1.39, trenger verken verden eller kapabilitet og virker i alle scopes når pluginene er lastet inn. Bare et lagringskall, `init` og `shutdown` hos en leverandør for verdensgenerering og handlerne for [hendelsene med handlingsoppføringer](events.md#blocks-items-and-inventories) får `wrong_phase`.
@@ -272,7 +309,6 @@ Disse forteller hvordan en blokktilstand er uansett hvor den plasseres, både fo
 | --- | --- | --- |
 | `block_info(state)` | En [`BlockInfo`](api/types.md#blockinfo): blokken, hardheten og eksplosjonsmotstanden, lyset den gir og tar, væsken og blokkentiteten, hvordan den brenner, de solide sidene, hva et stempel gjør med den, gjenstanden som plasserer den, hvor glatt den er, fargen på et kart, og `BLOCK_FLAG_`-biter som solid, erstattelig, fallende eller krever verktøy. | `bad_argument` for et tall som ikke er en tilstand. `wrong_phase` ved innlasting. |
 | `block_shape(state, kind)` | Boksene i kollisjonen, for `BLOCK_SHAPE_KIND_COLLISION`, eller i omrisset en spiller peker på, for `BLOCK_SHAPE_KIND_OUTLINE`. 48 byte hver, og ingen for en tom form. | Det samme, og `bad_argument` for en annen type form. |
-| `block_fluid_current(world, pos, state)` | Beregner strømmen i væsken i denne tilstanden med de fire nabosøylene slik de står nå. En enhetsvektor eller null for en tørr blokk eller stillestående væske. Bruk resultatet av `block_get` for strømmen på stedet. Bare utførte endringer hos naboene teller. En kant kan lede strømmen til siden og en vegg føre fallende vann nedover. | `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en grense, `not_found` hvis en chunk mangler. Ikke tilgjengelig i `mob_ai`. |
 
 `calcite.blocks` leser svarene for deg. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` og `sturdy(info, face)` tar en `BlockInfo`. `collision(ctx, state)` og `outline(ctx, state)` gir en liste med `ShapeBox`-er, og `top(boxes)` hvor høyt de når.
 
@@ -316,6 +352,32 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Strøm i en væske {#fluid-current}
+
+Siden API 1.119 gir `block_fluid_current(world, pos, state)` retningen en væske strømmer i på ett sted, som er den veien den skyver entiteter. Det er en vektor med lengde 1, eller null for en tørr blokk eller stillestående væske, og den sier ingenting om hvor hardt væsken skyver. Bruk resultatet av `block_get` for strømmen som er der nå, eller en annen tilstand for å prøve den ut. En kant kan lede strømmen til siden og en vegg føre fallende vann nedover.
+
+Bare utførte endringer hos naboene teller. I serveromfanget viser `block_get` en blokk kallet nettopp har satt, men strømmen er fortsatt den fra før.
+
+Funksjonen gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
+
+## Bål {#campfires}
+
+`Campfire.read` leser et vanlig bål eller et sjelebål én gang i den gjeldende regionen eller på serveren med `whole_world`. Kodeken for gjenstander sjekker hver stabel. Bruk `slots` for å se alle fire plassene eller `slot(index)` for å sjekke en indeks fra 0 til 3. En tom plass har `item == none`, men kan fortsatt ha tikkverdier i `elapsed` og `total`. Endringer i en `ItemEdit` i øyeblikksbildet lar blokken stå urørt.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` tar imot én lagret sammensatt NBT-tagg av typen `minecraft:campfire` på opptil 1 MiB. `Items` kan mangle eller ha hull. Hver stabel må ha en egen `Slot` som byte fra 0 til 3. Manglende verdier i `CookingTimes` eller `CookingTotalTimes` starter på null. Bare de fire første heltallene i hver tabell teller. En annen type blokkenhet gir `bad_argument`. Feil format på plasser eller tider gir `bad_layout`. Feil fra blokken og gjenstandene sendes videre.
+
 ## Når blokker endres {#when-blocks-are-set}
 
 Blokker endres ikke mens kallet kjører. Hosten kontrollerer hver skriveoperasjon fortløpende og lagrer den sammen med kallet. Bare vellykkede kall endrer blokker. Et kall som returnerer en feil, krasjer eller går tom for tid, endrer ingen blokker. Et tidligere vellykket kall i samme trinn endrer fortsatt sine blokker.
@@ -325,6 +387,53 @@ Blokkene endres når trinnet som gjorde kallet, avsluttes. Et trinn kan være en
 Håndtererne for `tick_end` utgjør et eget trinn etter at verdener og tilkoblinger er behandlet. Skrivinger i kø utføres samlet når den globale håndtereren er ferdig.
 
 Verken kallet selv eller senere håndterere i samme trinn kan dermed lese endringene. `block_get` rett etter `block_set` gir den gamle tilstanden. Hosten kan ikke vise endringen på forhånd fordi resultatet av `setBlock` kan avvike fra den forespurte tilstanden. Sand i løse luften faller, en fakkel uten støtte løsner, og blokkens `onPlace` kan endre den. Siden blokkene først endres når kallet lykkes, forblir verdenen uendret hvis kallet feiler underveis.
+
+## Trial spawners og hvelv {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` og `Vault.read` leser hver sin innlastede blokk og den lagrede blokkentiteten i gjeldende region, eller på serveren med `whole_world`. Blokken gir `phase` og `ominous`. Øyeblikksbildene inneholder bare disse verdiene, tidsangivelser og rekkevidder. Spillerlister og belønninger følger ikke med.
+
+`cooldown_ends_at`, `next_mob_spawns_at` og hvelvets `state_updating_resumes_at` er absolutte spilltikk. Null betyr at tidspunktet ikke er satt. Send samme verdi fra `server_tick()` til `ticks_until` for alle fristene. Når en frist har gått ut, blir resultatet null. Tidspunktet alene kan ikke forutsi når en mob dukker opp eller en belønning blir delt ut.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+For spawneren er standardverdiene for `target_cooldown_length` og `required_player_range` henholdsvis 36 000 tikk og 14 blokker (1–128). For hvelvet er `activation_range` og `deactivation_range` som standard 4 og 4,5 blokker. Bruk `decode(state, bytes)` med tilhørende `BlockData` og hele den lagrede taggen fra samme tikk, opptil 1 MiB. Ulike typer gir `bad_argument`. Ugyldige tidsangivelser eller rekkevidder gir `bad_layout`.
+
+### Innstillinger for spawnere {#spawner-settings}
+
+Bruk `calcite.spawners` til å redigere et øyeblikksbilde. `SpawnerSettings.read` leser en vanlig mobspawner. `decode(bytes)` forventer hele den lagrede taggen med ID-en `minecraft:mob_spawner`. En forsinkelse på `-1` ber om en ny trekning. Med spillerrekkevidde `0` aktiveres ikke spawneren. En negativ verdi slår av avstandssjekken.
+
+`TrialSettings.read` holder `normal` og `ominous` adskilt. `TrialConfig.Named` beholder registernøkkelen. `TrialConfig.Inline` inneholder reglene for spawning og vektede belønninger. `targets(additional_players)` runder ned etter at spillerne utover den første er tatt med. Eksemplet forbereder bare en endring når den illevarslende varianten er angitt direkte.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Ved lesing sjekkes felttypene, slik at du kan rette uvanlige lagrede verdier. `patch()` sjekker og returnerer bare feltene som avviker fra den opprinnelige avlesningen. Uten endringer får du en tom sammensatt tagg. En endret liste erstatter hele listen og beholder ekstra felt i oppføringene du tar med videre.
+
+Bruk `block_entity_nbt_merge` i samme tilbakekall på blokken du leste. Da legges endringen i kø. Du trenger både `world_write` og `console`. Serveren sjekker blokken og bruker sine egne lagringsregler. Les blokken på nytt etter hver fletting før du endrer den igjen.
+
+På begge typer spawnere beholder du mobben som allerede er valgt, når du endrer `potentials`. En fletting kan ikke slette nøkler. Hvis du ville mistet regler, utstyr eller andre data ved å erstatte `next_spawn` på en vanlig mobspawner, gir `patch()` feilen `bad_argument`. Erstatt `potentials` og sett `delay = -1` for å få en ny trekning ved aktivering. `SpawnPotential.of` sjekker skrivemåten til ID-en uten å slå opp mobben. For en trial spawner kan du bare lese nedkjølingstiden og spillerrekkevidden.
 
 ## Gjenopprette endringer {#restoring-changes}
 

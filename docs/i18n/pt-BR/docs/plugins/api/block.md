@@ -393,11 +393,11 @@ Resultado: `bytes`. 48 bytes por caixa: X, Y e Z do canto menor e depois do maio
 
 ## block_fluid_current
 
-Calcula a corrente do fluido deste estado com as quatro colunas vizinhas como estão agora.
+Calcula em que direção o fluido de um estado corre em um lugar, a partir dos blocos já aplicados nas quatro colunas vizinhas. Um bloco colocado antes na mesma chamada não conta. O resultado é uma direção e não diz nada sobre a força do empurrão. Retorna `bad_argument` para estado ou altura inválidos, `out_of_region` ao cruzar o limite de uma região, `not_found` se um chunk vizinho não estiver carregado ou estiver sendo descarregado, e `wrong_phase` na chamada de um provedor ou em uma verificação de permissão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 497 | 1.119 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

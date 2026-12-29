@@ -393,11 +393,11 @@ Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i
 
 ## block_fluid_current
 
-Oblicza prąd płynu dla tego stanu na podstawie czterech sąsiednich kolumn.
+Oblicza, w którą stronę płynie płyn danego stanu w danym miejscu, na podstawie zastosowanych bloków w czterech sąsiednich kolumnach. Blok ustawiony wcześniej w tym samym wywołaniu się nie liczy. Wynik jest kierunkiem i nie mówi nic o sile popychania. Zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 497 | 1.119 | region, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

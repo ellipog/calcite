@@ -393,11 +393,11 @@ Ergebnis: `bytes`. 48 Byte pro Quader. Auf X, Y und Z der Ecke mit den kleinsten
 
 ## block_fluid_current
 
-Berechnet die Strömung der Flüssigkeit dieses Zustands anhand der vier benachbarten Säulen.
+Berechnet, in welche Richtung die Flüssigkeit eines Zustands an einer Stelle fließt, anhand der übernommenen Blöcke in den vier benachbarten Säulen. Ein zuvor im selben Aufruf gesetzter Block zählt nicht. Das Ergebnis ist eine Richtung und sagt nichts über die Stärke des Schubs aus. Gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | keine | `core` | versionsunabhängig |
+| 497 | 1.119 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

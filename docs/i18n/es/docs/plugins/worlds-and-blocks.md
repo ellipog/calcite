@@ -243,6 +243,23 @@ Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/typ
 | `block_entity_nbt_merge(world, pos, nbt)` | Combina NBT con el de una entidad de bloque, como hace `/data merge block`, y la envía a los clientes. | `out_of_region`. `not_found` donde no hay ninguna entidad de bloque. `bad_layout` para unos bytes que no son una sola etiqueta NBT, `bad_argument` para una que no es un compuesto. `denied` sin `console` para los bloques cuyos datos vanilla solo deja cambiar a los operadores: bloques de comandos, atriles, carteles, carteles colgantes, spawners y spawners de desafío. `budget_exceeded` al pasar de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Establece la tabla de botín aún sin generar y la semilla de un contenedor cargado de esta región, como `/data merge block`. Requiere `world_write`. Llámala después de `block_set` para preparar un contenedor recién colocado en la misma llamada. Cero usa la fuente aleatoria normal. | `bad_argument` si el ID no es válido o el bloque no admite una tabla de botín. |
 
+### Estandartes colocados {#placed-banners}
+
+`placed_banner_layers` lee en orden la lista de `BannerLayer` de un estandarte colocado en el suelo o en una pared. Un estandarte sin dibujos devuelve una lista vacía. `set_placed_banner_layers` requiere `world_write` y solo sustituye los diseños. Pasa `[]` para borrarlos. Se conservan el nombre, el color de fondo y la orientación.
+
+Antes de poner `block_entity_nbt_merge` en la cola, el SDK comprueba la lista completa si contiene capas. Usa el códec de objetos para validar también los diseños con nombre de los paquetes de datos. El inventario no cambia. El estandarte completo debe caber en el límite de lectura de 1 MiB. En una llamada de región sigues leyendo las capas anteriores hasta que termina correctamente. Otra sustitución puede sobrescribir la tuya. Un estandarte colocado con `block_set` se puede pintar a partir de la siguiente llamada. Si no hay entidad de bloque, obtienes `not_found`; si es de otro tipo, `bad_argument`. Si otro estandarte ocupa su lugar antes de la escritura, recibe los patrones.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Datos y caras de los bloques {#block-data-and-faces}
 
 `BlockFace.relative` cuenta pasos en la cuadrícula y devuelve `none` si una coordenada se sale del rango. Solo las seis caras del bloque tienen un eje (`axis()`) y un identificador (`id()`). Este ejemplo llena de agua la escalera de roble situada sobre un bloque y conserva su forma y orientación.
@@ -264,6 +281,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Con `BlockData.parse`, el servidor completa los valores predeterminados. `matches` solo comprueba las propiedades indicadas en el patrón. `merge` aplica solo esas propiedades y requiere un patrón leído con el analizador para el mismo tipo de bloque. `text(true)` omite los valores predeterminados que no especificaste. Un bloque leído del mundo, editado, combinado o transformado deja de ser un patrón: solo coincide con su estado exacto y `merge` lo rechaza. `transform` usa `blocks_transform` en un solo estado. Solo `place` modifica el mundo y, como `block_set`, requiere `world_write`.
 
+## Faros {#beacons}
+
+`Beacon.read` toma una sola instantánea en la región actual o en el servidor con `whole_world`. El menú y el pago quedan intactos. `tier` es el último nivel medido de la pirámide, de 0 a 4. Un faro recién cargado empieza en cero. Si se bloquea el haz, puede conservar el nivel anterior. `primary` y `secondary` contienen los valores de `BeaconPower` elegidos, aunque la pirámide haya perdido niveles. Si falta la entidad de bloque se obtiene `not_found` y si es de otro tipo, `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` muestra qué efectos otorgaría un pulso. No indica si el haz está libre ni quién recibió un efecto. Con nivel cero o sin efecto primario, la lista está vacía. Solo se usa la segunda elección en el nivel cuatro. Repetir el efecto primario sube su `amplifier` de 0 a 1. Un efecto secundario distinto aparece después del primario. Cada efecto dura `ticks` ticks de juego. `Beacon.decode(bytes)` lee un solo compuesto guardado de tipo `minecraft:beacon` de hasta 1 MiB. Los poderes ausentes o no admitidos dan `none`. Si falta `Levels`, se usa cero. Un nivel con formato o valor incorrecto da `bad_layout`.
+
 ## Cómo es un bloque {#what-a-block-is-like}
 
 Estas dicen cómo es un estado de bloque dondequiera que se coloque, tanto para los bloques de vanilla como para los de los plugins. Llegaron con la API 1.39, no necesitan ningún mundo ni ninguna capacidad y funcionan en todos los ámbitos una vez cargados los plugins. Solo una llamada de almacenamiento, las operaciones `init` y `shutdown` de un proveedor de generación del mundo y los manejadores de los [eventos de registro de acciones](events.md#blocks-items-and-inventories) reciben `wrong_phase`.
@@ -272,7 +309,6 @@ Estas dicen cómo es un estado de bloque dondequiera que se coloque, tanto para 
 | --- | --- | --- |
 | `block_info(state)` | Un [`BlockInfo`](api/types.md#blockinfo): el bloque, su dureza y su resistencia a explosiones, la luz que emite y la que quita, su fluido y su entidad de bloque, cómo arde, sus caras firmes, qué le hace un pistón, el objeto que lo coloca, cuánto resbala, su color en un mapa y bits `BLOCK_FLAG_` como sólido, reemplazable, que cae o que necesita herramienta. | `bad_argument` para un número que no es un estado. `wrong_phase` durante la carga. |
 | `block_shape(state, kind)` | Las cajas de su colisión, con `BLOCK_SHAPE_KIND_COLLISION`, o del contorno al que apunta un jugador, con `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes cada una, y ninguna para una forma vacía. | Lo mismo, y `bad_argument` para otro tipo de forma. |
-| `block_fluid_current(world, pos, state)` | Calcula la corriente del fluido de este estado con las cuatro columnas vecinas actuales. Un vector unitario o cero si el bloque está seco o el fluido está quieto. Pasa el resultado de `block_get` para conocer la corriente actual. Solo cuentan los vecinos cuyos cambios ya se aplicaron. Un borde puede desviar la corriente y una pared puede dirigir hacia abajo el agua que cae. | `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite, `not_found` si falta un chunk. No disponible en `mob_ai`. |
 
 `calcite.blocks` lee las respuestas por ti. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` y `sturdy(info, face)` reciben un `BlockInfo`. `collision(ctx, state)` y `outline(ctx, state)` dan una lista de `ShapeBox`, y `top(boxes)`, hasta qué altura llegan.
 
@@ -316,6 +352,32 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Corriente de un fluido {#fluid-current}
+
+Desde la API 1.119, `block_fluid_current(world, pos, state)` da la dirección en la que fluye un fluido en un lugar, que es hacia donde empuja a las entidades. Es un vector de longitud 1, o cero si el bloque está seco o el fluido está quieto, y no dice nada de la fuerza del empuje. Pasa el resultado de `block_get` para la corriente actual, u otro estado para probarlo. Un borde puede desviar la corriente y una pared puede dirigir hacia abajo el agua que cae.
+
+Solo cuentan los vecinos cuyos cambios ya se aplicaron. En el ámbito del servidor, `block_get` muestra un bloque que la llamada acaba de poner, pero la corriente sigue siendo la de antes.
+
+Devuelve `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite de una región, `not_found` si un chunk vecino no está cargado o se está descargando, y `wrong_phase` en la llamada de un proveedor o en una comprobación de permisos.
+
+## Hogueras {#campfires}
+
+`Campfire.read` lee una sola vez una hoguera normal o de almas en la región actual o en el servidor con `whole_world`. El códec de objetos comprueba cada pila. Usa `slots` para consultar las cuatro posiciones o `slot(index)` para validar un índice de 0 a 3. Una posición vacía tiene `item == none` y puede conservar los ticks de `elapsed` y `total`. Editar un `ItemEdit` de la instantánea deja el bloque intacto.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` acepta un solo compuesto guardado de tipo `minecraft:campfire` de hasta 1 MiB. `Items` puede faltar o tener huecos. Cada pila requiere un `Slot` distinto de tipo byte entre 0 y 3. Los valores que falten en `CookingTimes` o `CookingTotalTimes` empiezan en cero. Solo cuentan los cuatro primeros enteros de cada arreglo. Otro tipo de entidad de bloque produce `bad_argument`. Los errores de formato en posiciones o tiempos producen `bad_layout`. Se propagan los errores del bloque y de los objetos.
+
 ## Cuándo se fijan los bloques {#when-blocks-are-set}
 
 Las escrituras de una llamada no se fijan mientras corre. El host comprueba cada una cuando la llamada la hace y la guarda con la llamada. Solo una llamada que tiene éxito fija sus bloques: una que devuelve un error, falla o se queda sin tiempo no fija ninguno, mientras que una llamada anterior en el mismo paso sigue fijando los suyos.
@@ -325,6 +387,53 @@ Los bloques se fijan cuando termina el paso que hizo la llamada. Un paso es un c
 Los manejadores de `tick_end` forman un paso aparte después de procesar los mundos y las conexiones. Las escrituras en cola se aplican juntas al terminar el manejador global.
 
 Así que ni la llamada ni los manejadores que vienen después en el mismo paso leen sus escrituras: `block_get` justo después de `block_set` da el estado anterior. El host no puede mostrar una escritura antes de fijarla, porque lo que deja `setBlock` puede diferir del estado pedido. La arena fijada en el aire cae, una antorcha sin nada debajo salta, y el `onPlace` de un bloque puede cambiarlo. Fijar los bloques solo después de que la llamada tenga éxito también significa que una llamada que falla a medias deja el mundo como estaba.
+
+## Spawners de desafío y bóvedas {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` y `Vault.read` leen cada uno un bloque cargado y su entidad de bloque guardada en la región actual o en el servidor con `whole_world`. El bloque aporta `phase` y `ominous`. Las instantáneas solo contienen estos valores, los tiempos y los alcances. Se omiten las listas de jugadores y las recompensas.
+
+`cooldown_ends_at`, `next_mob_spawns_at` y `state_updating_resumes_at` de la bóveda son ticks absolutos de juego. Cero indica que no hay plazo. Pasa el mismo valor de `server_tick()` a `ticks_until` para todos los plazos. Si el plazo ya venció, devuelve cero. La fecha por sí sola no permite predecir una aparición ni una recompensa.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+En el spawner, `target_cooldown_length` vale 36 000 ticks y `required_player_range` 14 bloques (1–128) de forma predeterminada. En la bóveda, `activation_range` y `deactivation_range` valen 4 y 4,5 bloques. Para `decode(state, bytes)` usa los `BlockData` correspondientes y la etiqueta guardada completa del mismo tick, de hasta 1 MiB. Si los tipos no coinciden se obtiene `bad_argument`. Los tiempos o alcances no válidos dan `bad_layout`.
+
+### Ajustes del spawner {#spawner-settings}
+
+Usa `calcite.spawners` para editar una instantánea. `SpawnerSettings.read` lee un spawner de criaturas. `decode(bytes)` espera la etiqueta guardada completa con el ID `minecraft:mob_spawner`. Un retraso de `-1` solicita un nuevo sorteo. Un alcance de jugador de `0` impide la activación y un valor negativo omite la comprobación de distancia.
+
+`TrialSettings.read` mantiene separados `normal` y `ominous`. `TrialConfig.Named` conserva la clave del registro. `TrialConfig.Inline` contiene las reglas de aparición y las recompensas con sus pesos. `targets(additional_players)` redondea hacia abajo después de contar a los jugadores que se suman al primero. El ejemplo prepara un cambio solo para la configuración ominosa incluida directamente.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Al leer se comprueban los tipos de los campos para que puedas corregir valores guardados inusuales. `patch()` valida y devuelve solo los campos que difieren de la lectura original. Si nada cambió, devuelve una etiqueta compuesta vacía. Una lista modificada sustituye a la lista completa y conserva los campos adicionales de las entradas que mantengas.
+
+Llama a `block_entity_nbt_merge` en la misma función de retorno y sobre el bloque que leíste. Así pones el cambio en cola. Necesitas tanto `world_write` como `console`. El servidor comprueba el bloque y aplica sus propias reglas de guardado. Vuelve a leer el bloque después de cada combinación antes de editarlo de nuevo.
+
+En ambos tipos de spawner, cambiar `potentials` conserva la criatura ya elegida. La combinación no puede borrar claves. Si al sustituir `next_spawn` en un spawner de criaturas se perderían reglas, equipamiento u otros datos, `patch()` devuelve `bad_argument`. Sustituye `potentials` y establece `delay = -1` para que se haga otro sorteo al activarse. `SpawnPotential.of` valida la sintaxis del ID sin buscar la criatura. En los spawners de desafío, el tiempo de recarga y el alcance de detección de jugadores son de solo lectura.
 
 ## Restaurar cambios {#restoring-changes}
 

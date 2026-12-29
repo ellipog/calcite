@@ -243,6 +243,23 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
 
+### Platzierte Banner {#placed-banners}
+
+`placed_banner_layers` liest die `BannerLayer` eines stehenden oder an der Wand hängenden Banners der Reihe nach. Bei einem einfarbigen Banner ist die Liste leer. `set_placed_banner_layers` erfordert `world_write` und ersetzt nur die Muster. Mit `[]` entfernst du sie. Name, Grundfarbe und Ausrichtung bleiben erhalten.
+
+Vor dem Einreihen von `block_entity_nbt_merge` prüft das SDK die gesamte nicht leere Liste mit dem Gegenstands-Codec, einschließlich benannter Muster aus Datenpaketen. Das Inventar bleibt unverändert. Das gesamte Banner muss weiterhin in das Leselimit von 1 MiB passen. In einem Regionsaufruf liest du bis zu dessen erfolgreichem Abschluss noch die alten Muster. Eine spätere Ersetzung kann deine Änderung überschreiben. Ein mit `block_set` gesetztes Banner lässt sich ab dem nächsten Aufruf bemalen. Ohne Blockentität an der Stelle erhältst du `not_found`, bei einer anderen Art `bad_argument`. Steht vor dem Schreiben dort ein anderes Banner, bekommt dieses die Muster.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blockdaten und Seiten {#block-data-and-faces}
 
 `BlockFace.relative` zählt Schritte im Blockraster und liefert bei einem Koordinatenüberlauf `none`. Nur die sechs Seiten eines Blocks haben eine Achse (`axis()`) und eine ID (`id()`). Dieses Beispiel füllt die Eichentreppe über einem Block mit Wasser. Form und Ausrichtung bleiben erhalten.
@@ -264,6 +281,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Bei `BlockData.parse` ergänzt der Server die Standardwerte. `matches` prüft nur die im Muster angegebenen Eigenschaften. `merge` übernimmt genau diese Eigenschaften und verlangt ein eingelesenes Muster für denselben Blocktyp. `text(true)` lässt die nicht angegebenen Standardwerte weg. Ein gelesener, geänderter, zusammengeführter oder transformierter Block gilt nicht mehr als Muster: Er passt nur auf genau seinen Zustand, und `merge` lehnt ihn ab. `transform` wendet `blocks_transform` auf einen einzelnen Zustand an. Nur `place` ändert die Welt und benötigt dafür wie `block_set` die Berechtigung `world_write`.
 
+## Leuchtfeuer {#beacons}
+
+`Beacon.read` liest den Zustand einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Menü und Zahlung bleiben unverändert. `tier` ist die zuletzt ermittelte Stufe der Pyramide von 0 bis 4. Ein frisch geladenes Leuchtfeuer beginnt bei null. Bei einem verdeckten Strahl kann die vorige Stufe erhalten bleiben. `primary` und `secondary` enthalten die ausgewählten `BeaconPower`-Werte, auch wenn die Pyramide inzwischen kleiner ist. Fehlt die Blockentität, ergibt das `not_found`. Ein anderer Typ ergibt `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` zeigt die Effekte, die ein Impuls verleihen würde. Ob der Strahl frei ist oder wer einen Effekt erhalten hat, lässt sich daraus nicht ablesen. Stufe null oder ein fehlender Primäreffekt ergibt eine leere Liste. Nur auf Stufe vier zählt die zweite Wahl. Wählt man den Primäreffekt erneut, steigt sein `amplifier` von 0 auf 1. Ein anderer Sekundäreffekt folgt auf den Primäreffekt. Jeder Effekt hält `ticks` Spielticks an. `Beacon.decode(bytes)` liest einen gespeicherten NBT-Verbund vom Typ `minecraft:beacon` bis 1 MiB. Fehlende oder unbekannte Kräfte ergeben `none`. Fehlt `Levels`, gilt null. Ein ungültiger Stufenwert ergibt `bad_layout`.
+
 ## Eigenschaften eines Blocks {#what-a-block-is-like}
 
 Die folgenden Aufrufe beschreiben einen Blockzustand unabhängig davon, wo er platziert ist. Das gilt für Vanilla-Blöcke und für Blöcke von Plugins. Es gibt sie seit API 1.39. Sie brauchen weder eine Welt noch eine Berechtigung und funktionieren in jedem Bereich, sobald die Plugins geladen sind. Nur Speicheraufrufe, `init` und `shutdown` eines Providers für die Weltgenerierung und die Handler der [Ereignisse zur Aktionsprotokollierung](events.md#blocks-items-and-inventories) erhalten `wrong_phase`.
@@ -272,7 +309,6 @@ Die folgenden Aufrufe beschreiben einen Blockzustand unabhängig davon, wo er pl
 | --- | --- | --- |
 | `block_info(state)` | Ein [`BlockInfo`](api/types.md#blockinfo) mit dem Block, seiner Härte und seinem Explosionswiderstand, dem abgegebenen und dem geschluckten Licht, seiner Flüssigkeit und Blockentität, seiner Brennbarkeit, seinen tragfähigen Seiten, der Wirkung eines Kolbens, dem Gegenstand zum Platzieren, seiner Rutschigkeit, seiner Farbe auf Karten und `BLOCK_FLAG_`-Bits, etwa für feste, ersetzbare oder fallende Blöcke und solche, die ein Werkzeug erfordern. | `bad_argument` für eine Zahl, die kein Zustand ist. `wrong_phase` während des Ladens. |
 | `block_shape(state, kind)` | Die Quader seiner Kollisionsform bei `BLOCK_SHAPE_KIND_COLLISION` oder des Umrisses, auf den ein Spieler zielt, bei `BLOCK_SHAPE_KIND_OUTLINE`. Jeder Quader belegt 48 Byte. Bei einer leeren Form gibt es keine. | Wie bei `block_info`, außerdem `bad_argument` für eine andere Art. |
-| `block_fluid_current(world, pos, state)` | Berechnet die Strömung der Flüssigkeit dieses Zustands anhand der vier benachbarten Säulen. Ein Einheitsvektor oder null bei einem trockenen Block oder ruhender Flüssigkeit. Übergib das Ergebnis von `block_get` für die Strömung an dieser Stelle. Nur bereits übernommene Nachbarblöcke zählen. Eine Kante kann die Strömung seitwärts lenken und eine Wand fallendes Wasser nach unten. | `bad_argument` bei ungültigem Zustand oder ungültiger Höhe, `out_of_region` an einer Regionsgrenze, `not_found` bei fehlendem Chunk. In `mob_ai` nicht verfügbar. |
 
 `calcite.blocks` wertet die Ergebnisse für dich aus. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` und `sturdy(info, face)` nehmen ein `BlockInfo` entgegen. `collision(ctx, state)` und `outline(ctx, state)` liefern eine Liste von `ShapeBox`-Werten und `top(boxes)` die Höhe, bis zu der sie reichen.
 
@@ -316,6 +352,32 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### Strömung einer Flüssigkeit {#fluid-current}
+
+Seit API 1.119 gibt `block_fluid_current(world, pos, state)` an, in welche Richtung eine Flüssigkeit an einer Stelle fließt und Entitäten dort schiebt. Das Ergebnis ist ein Vektor der Länge 1 oder null bei einem trockenen Block oder ruhender Flüssigkeit. Es sagt nichts über die Stärke des Schubs aus. Übergib das Ergebnis von `block_get` für die jetzige Strömung oder einen anderen Zustand, um ihn auszuprobieren. Eine Kante kann die Strömung seitwärts lenken und eine Wand fallendes Wasser nach unten.
+
+Nur bereits übernommene Nachbarblöcke zählen. Im Server-Bereich zeigt `block_get` einen Block, den der Aufruf gerade gesetzt hat. Die Strömung ist aber noch die von vorher.
+
+Die Funktion gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
+
+## Lagerfeuer {#campfires}
+
+`Campfire.read` liest ein Lagerfeuer oder Seelenlagerfeuer einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Der Gegenstandscodec prüft jeden Stapel. `slots` liefert alle vier Plätze, `slot(index)` prüft den Index von 0 bis 3. Auf einem leeren Platz gilt `item == none`, doch `elapsed` und `total` können noch Tickwerte enthalten. Änderungen an einem `ItemEdit` der Momentaufnahme lassen den Block unverändert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` akzeptiert einen gespeicherten NBT-Verbund vom Typ `minecraft:campfire` bis 1 MiB. `Items` darf fehlen oder Lücken haben. Jeder Stapel braucht einen eigenen `Slot` als Byte von 0 bis 3. Fehlende Werte in `CookingTimes` oder `CookingTotalTimes` beginnen bei null. Nur die ersten vier Ganzzahlen jedes Arrays zählen. Ein anderer Blockentitätstyp ergibt `bad_argument`, fehlerhafte Plätze oder Zeitangaben ergeben `bad_layout`. Fehler beim Lesen des Blocks oder Prüfen der Gegenstände werden weitergegeben.
+
 ## Wann der Server Blöcke setzt {#when-blocks-are-set}
 
 Während eines Aufrufs prüft der Host jeden Schreibzugriff sofort und merkt ihn für diesen Aufruf vor. Er setzt die Blöcke erst, wenn der Aufruf erfolgreich war. Gibt der Aufruf einen Fehler zurück, tritt ein Laufzeitfehler auf oder läuft die Zeit ab, entfällt der gesamte Schreibvorgang dieses Aufrufs. Änderungen aus einem früheren erfolgreichen Aufruf im selben Schritt bleiben erhalten.
@@ -325,6 +387,53 @@ Der Server setzt die Blöcke am Ende des Schritts, der den Aufruf ausgelöst hat
 Die Handler für `tick_end` bilden einen eigenen Schritt, nachdem die Welten und Verbindungen ihren Tick abgeschlossen haben. Der Server übernimmt alle vorgemerkten Schreibzugriffe zusammen, sobald der globale Handler fertig ist.
 
 Weder der Aufruf selbst noch nachfolgende Handler im selben Schritt können seine Änderungen schon lesen. `block_get` direkt nach `block_set` liefert also den alten Zustand. Erst nach dem Setzen steht fest, welchen Zustand `setBlock` tatsächlich hinterlässt. Sand fällt, wenn du ihn in der Luft platzierst, eine Fackel ohne Halt löst sich und ein Block kann sich durch seinen eigenen `onPlace`-Callback verändern. Da der Server die Blöcke erst nach erfolgreichem Abschluss setzt, bleibt die Welt auch dann unverändert, wenn der Aufruf mittendrin scheitert.
+
+## Prüfungs-Spawner und Tresore {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` und `Vault.read` lesen jeweils einen geladenen Block und seine gespeicherte Blockentität in der aktuellen Region oder auf dem Server mit `whole_world`. Der Block liefert `phase` und `ominous`. Die Momentaufnahmen enthalten nur diese Werte, Zeitangaben und Reichweiten. Spielerlisten und Belohnungen bleiben außen vor.
+
+`cooldown_ends_at`, `next_mob_spawns_at` und `state_updating_resumes_at` beim Tresor sind absolute Spielticks. Null bedeutet, dass kein Zeitpunkt gesetzt ist. Übergib für alle Fristen denselben Wert von `server_tick()` an `ticks_until`. Ist eine Frist abgelaufen, kommt null zurück. Aus dem Zeitpunkt allein lässt sich kein Spawn und keine Belohnung vorhersagen.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Beim Spawner beträgt `target_cooldown_length` standardmäßig 36.000 Ticks und `required_player_range` 14 Blöcke (1–128). Beim Tresor gelten für `activation_range` und `deactivation_range` standardmäßig 4 und 4,5 Blöcke. Verwende für `decode(state, bytes)` passende `BlockData` und den vollständigen gespeicherten Tag aus demselben Tick bis 1 MiB. Unterschiedliche Typen ergeben `bad_argument`, ungültige Zeiten oder Reichweiten `bad_layout`.
+
+### Spawner-Einstellungen {#spawner-settings}
+
+Mit `calcite.spawners` bearbeitest du eine Momentaufnahme. `SpawnerSettings.read` liest einen gewöhnlichen Kreaturen-Spawner. `decode(bytes)` erwartet den vollständigen gespeicherten Tag mit der ID `minecraft:mob_spawner`. Eine Verzögerung von `-1` fordert eine neue Ziehung an. Bei einer Spielerreichweite von `0` bleibt der Spawner inaktiv. Negative Werte schalten die Entfernungsprüfung ab.
+
+`TrialSettings.read` hält `normal` und `ominous` getrennt. `TrialConfig.Named` behält den Registrierungsschlüssel bei. `TrialConfig.Inline` enthält Spawn-Regeln und gewichtete Belohnungen. `targets(additional_players)` zählt die zusätzlichen Spieler nach dem ersten hinzu und rundet erst dann ab. Das Beispiel bereitet die Änderung nur für eine direkt angegebene ominöse Konfiguration vor.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Beim Lesen werden die Feldtypen geprüft, damit du auch ungewöhnliche gespeicherte Werte korrigieren kannst. `patch()` prüft und liefert nur Felder, die vom ursprünglich gelesenen Stand abweichen. Ohne Änderungen erhältst du einen leeren Verbund-Tag. Eine geänderte Liste ersetzt die gesamte Liste. Zusätzliche Felder übernommener Einträge bleiben erhalten.
+
+Rufe `block_entity_nbt_merge` im selben Callback für den gelesenen Block auf. Damit reihst du die Änderung ein. Dafür brauchst du `world_write` und `console`. Der Server prüft den Block und wendet seine eigenen Speicherregeln an. Lies den Block nach jedem Zusammenführen erneut, bevor du ihn weiter bearbeitest.
+
+Bei beiden Spawner-Arten bleibt die bereits ausgewählte Kreatur erhalten, wenn du `potentials` änderst. Beim Zusammenführen lassen sich keine Schlüssel löschen. Würden beim Ersetzen von `next_spawn` eines gewöhnlichen Spawners Regeln, Ausrüstung oder andere Daten verloren gehen, liefert `patch()` den Fehler `bad_argument`. Ersetze stattdessen `potentials` und setze `delay = -1`, damit bei der Aktivierung neu gezogen wird. `SpawnPotential.of` prüft die Schreibweise der ID, ohne die Kreatur nachzuschlagen. Bei Prüfungs-Spawnern kannst du die Abklingzeit und die Spielerreichweite nur lesen.
 
 ## Änderungen rückgängig machen {#restoring-changes}
 

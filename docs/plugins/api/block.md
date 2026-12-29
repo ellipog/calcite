@@ -393,11 +393,11 @@ Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greates
 
 ## block_fluid_current
 
-Calculates the current for this state's fluid with the four neighboring columns as they stand.
+Calculates which way a state's fluid flows at a place, from the committed blocks in the four columns beside it. A block set earlier in the same call doesn't count. The result is a direction and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | none | `core` | version-resilient |
+| 497 | 1.119 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

@@ -1,0 +1,158 @@
+/// The criteria of `enter_block`, read once for the packs loaded: a criterion that names its block, a
+/// tag, a list, a block's state or no block at all is awarded in the blocks it holds of and in no
+/// other; those a player has are left out; several awarded at once are in the player's own order,
+/// as they start, after a revoke and once so many are done that their order changes; and `/reload`
+/// has a criterion's new block, and a tag's new blocks, looked at from then on.
+module test.enter_block_plans
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, is_file, make_dir_all, remove_dir_all, remove_file, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"enter block plans","min_format":129,"max_format":129}}"#
+
+// The advancements, each with what its criterion asks and the digit its reward adds to `got`.
+const ADVANCEMENTS: [(str, str, i32); 13] = [
+    ("r1", #"{"blocks":"minecraft:water"}"#, 1),
+    ("r2", #"{"blocks":"minecraft:water"}"#, 2),
+    ("r3", #"{"blocks":"minecraft:water"}"#, 3),
+    ("r4", #"{"blocks":"minecraft:water"}"#, 4),
+    ("r5", #"{"blocks":"minecraft:water"}"#, 5),
+    ("r6", #"{"blocks":"minecraft:water"}"#, 6),
+    ("an", #"{"blocks":"minecraft:water"}"#, 7),
+    ("c0", #"{"blocks":"minecraft:water"}"#, 8),
+    ("tag", ##"{"blocks":"#t:some"}"##, 5),
+    ("list", #"{"blocks":["minecraft:cobweb","minecraft:sweet_berry_bush"]}"#, 6),
+    ("state", #"{"blocks":"minecraft:sweet_berry_bush","state":{"age":"0"}}"#, 7),
+    ("any", #"{"state":{"age":"1"}}"#, 8),
+    ("pick", #"{"blocks":"minecraft:cobweb"}"#, 9),
+]
+
+fn put(dir: String, name: String, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+fn advancement(conditions: str, name: str) -> String {
+    return "\{\"criteria\":\{\"go\":\{\"trigger\":\"minecraft:enter_block\",\"conditions\":{conditions}\}\},\"requirements\":[[\"go\"]],\"rewards\":\{\"function\":\"t:{name}\"\}\}"
+}
+
+// The digits added while the player stands in `block`, from none.
+fn entered(rig: mut Rig, block: str) -> String {
+    rig.console(String("scoreboard players set A got 0"))
+    rig.console("setblock 0 -60 0 {block}")
+    rig.tick_n(3)
+    rig.console(String("setblock 0 -60 0 minecraft:air"))
+    rig.tick()
+    let said = answer(mut rig, String("scoreboard players get A got"))
+    let at = said.find(" has ") ?? panic(said)
+    let rest = said[at + 5..].copy()
+    return rest[..rest.find(" ") ?? panic(said)].copy()
+}
+
+fn revoke(rig: mut Rig, names: List<str>) {
+    for name in names {
+        let said = answer(mut rig, "advancement revoke A only t:{name}")
+        assert(said.contains("Revoked"), said)
+    }
+}
+
+fn same(got: String, want: str, what: str) {
+    println("{what}: {got}")
+    assert(got == want, "{what}: {got}, want {want}")
+}
+
+pub fn main() {
+    let packs = join(variable("TMPDIR") ?? temp_dir()!, "calcite-enter-block-plans-packs")
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    let root = join(packs.copy(), "on")
+    put(root.copy(), String("pack.mcmeta"), String(MCMETA))
+    let advancements = join(root.copy(), "data/t/advancement")
+    let functions = join(root.copy(), "data/t/function")
+    let tags = join(root.copy(), "data/t/tags/block")
+    for (name, conditions, digit) in ADVANCEMENTS {
+        put(advancements.copy(), "{name}.json", advancement(conditions, name))
+        put(functions.copy(), "{name}.mcfunction", "scoreboard players operation @s got *= #ten got\nscoreboard players add @s got {digit}\n")
+    }
+    put(tags.copy(), String("some.json"), String(#"{"values":["minecraft:cobweb"]}"#))
+
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("enter-block-plans"), String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("enterblock"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("enterblock"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console(String("reload"))
+    rig.tick()
+    rig.console(String("scoreboard objectives add got dummy"))
+    rig.console(String("scoreboard players set #ten got 10"))
+    rig.console(String("fill -1 -61 -1 1 -58 1 minecraft:stone hollow"))
+    rig.console(String("tp A 0.5 -60 0.5 0 0"))
+    rig.accept_pending(0)
+    rig.tick_n(2)
+
+    // Each in the blocks it holds of alone, once.
+    same(entered(mut rig, "minecraft:tripwire"), "0", "a block no criterion holds of")
+    same(entered(mut rig, "minecraft:sweet_berry_bush[age=0]"), "67", "a list and a state")
+    same(entered(mut rig, "minecraft:sweet_berry_bush[age=1]"), "8", "a state of any block")
+    same(entered(mut rig, "minecraft:water"), "78462351", "eight in water")
+    same(entered(mut rig, "minecraft:water"), "0", "eight in water again")
+
+    // After a revoke the player's criteria are their own, in the order they were listened for again.
+    revoke(mut rig, ["c0", "an", "r6", "r5", "r4", "r3", "r2", "r1"])
+    same(entered(mut rig, "minecraft:water"), "87462351", "eight in water after a revoke")
+
+    // With every boat's recipe known, so few criteria are left as the player's advancements are read
+    // again that their order is another.
+    revoke(mut rig, ["r1", "r2", "r3", "r4", "r5", "r6", "an", "c0"])
+    rig.console(String("recipe give A *"))
+    rig.console(String("advancement grant A from minecraft:recipes/root"))
+    rig.console(String("reload"))
+    rig.tick()
+    same(entered(mut rig, "minecraft:water"), "34567812", "eight in water with few criteria left")
+
+    // `/reload`: another block for `pick`, another for the tag.
+    same(entered(mut rig, "minecraft:cobweb"), "59", "a tag and a block")
+    revoke(mut rig, ["pick", "tag"])
+    put(advancements.copy(), String("pick.json"), advancement(#"{"blocks":"minecraft:tripwire"}"#, "pick"))
+    put(tags, String("some.json"), String(#"{"values":["minecraft:light"]}"#))
+    rig.console(String("reload"))
+    rig.tick()
+    same(entered(mut rig, "minecraft:cobweb"), "0", "the old block after a reload")
+    same(entered(mut rig, "minecraft:tripwire"), "9", "the new block after a reload")
+    same(entered(mut rig, "minecraft:light"), "5", "the tag's new block after a reload")
+
+    // Alone among the criteria, so nothing else has the block looked at: a tag, a list and a state of
+    // any block.
+    for (kept, block, digit) in [("tag", "minecraft:light", "5"), ("list", "minecraft:cobweb", "6"), ("any", "minecraft:sweet_berry_bush[age=1]", "8")] {
+        for (name, conditions, _) in ADVANCEMENTS {
+            let file = join(advancements.copy(), "{name}.json")
+            if name == kept {
+                put(advancements.copy(), "{name}.json", advancement(conditions, name))
+            } else if is_file(file.copy()) {
+                remove_file(file)!
+            }
+        }
+        rig.console(String("reload"))
+        rig.tick()
+        rig.console("advancement revoke A only t:{kept}")
+        rig.console(String("reload"))
+        rig.tick()
+        same(entered(mut rig, block), digit, kept)
+    }
+
+    stopped(mut rig)
+    remove_dir_all(packs)!
+    println("ok")
+}

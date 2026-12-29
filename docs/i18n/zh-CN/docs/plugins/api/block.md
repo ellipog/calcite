@@ -393,11 +393,11 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 ## block_fluid_current
 
-根据周围四列方块的当前状态，计算此方块状态中流体的流向。
+根据周围四列中已生效的方块，计算某个状态的流体在该处流向哪边。同一次调用中先前放置的方块不计入。结果只是方向，不表示推力的大小。状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 497 | 1.119 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);

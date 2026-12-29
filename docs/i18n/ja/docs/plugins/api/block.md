@@ -393,11 +393,11 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 ## block_fluid_current
 
-隣接する 4 列の現在の状態から、このブロック状態の流体の流れを計算します。
+隣接する 4 列の反映済みのブロックから、ある状態の流体がその場所でどちらへ流れるかを計算します。同じ呼び出しで先に置いたブロックは含みません。結果は向きだけで、押す強さは分かりません。状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.95 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 497 | 1.119 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
