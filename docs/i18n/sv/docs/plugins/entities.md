@@ -129,7 +129,7 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 }
 ```
 
-Det sista argumentet till `DisplayEdit.apply` anger en ny fördröjning i tick innan interpoleringen börjar. Servern skickar den till alla som ser entiteten men sparar den inte. `teleport_duration` tar 0 till 59 tick. `Brightness` anger blockljus och himmelsljus från 0 till 15 vardera. En sammanslagning kan behålla inställningen men inte ta bort den. Redigeraren avvisar negativa mått och varaktigheter, transformationer med icke-ändliga värden och rotationskvaternioner med längden noll.
+Det sista argumentet till `DisplayEdit.apply` anger en ny fördröjning i tick innan interpoleringen börjar. Servern skickar den till alla som ser entiteten men sparar den inte. `teleport_duration` tar 0 till 59 tick. `Brightness` anger blockljus och himmelsljus från 0 till 15 vardera. `clear_brightness` tar bort inställningen, så att världen lyser upp entiteten igen. Redigeraren avvisar negativa mått och varaktigheter, transformationer med icke-ändliga värden och rotationskvaternioner med längden noll.
 
 Använd `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` för en `ItemEdit`. Senare ändringar kan byta `item_display` och behålla stapeln. Att slå samman föremålskomponenter ersätter inte säkert hela stapeln. För en blockvisning anger du ett uppslaget `BlockData`.
 

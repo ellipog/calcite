@@ -129,7 +129,7 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 }
 ```
 
-O último argumento de `DisplayEdit.apply` define um novo atraso em ticks para o início da interpolação. O servidor o envia aos observadores e o omite ao salvar. `teleport_duration` aceita de 0 a 59 ticks. `Brightness` define a luz de bloco e a do céu, cada uma de 0 a 15. A mesclagem pode manter esse ajuste, mas não removê-lo. O editor rejeita dimensões e durações negativas, transformações com valores não finitos e quatérnios de rotação de comprimento zero.
+O último argumento de `DisplayEdit.apply` define um novo atraso em ticks para o início da interpolação. O servidor o envia aos observadores e o omite ao salvar. `teleport_duration` aceita de 0 a 59 ticks. `Brightness` define a luz de bloco e a do céu, cada uma de 0 a 15. `clear_brightness` remove esse ajuste, e a entidade volta a usar a luz do mundo. O editor rejeita dimensões e durações negativas, transformações com valores não finitos e quatérnios de rotação de comprimento zero.
 
 Use `DisplayEdit.spawn` com `DisplayKind.Item(some(stack))` para um `ItemEdit`. Depois você pode alterar `item_display` e manter a pilha. Mesclar componentes de itens não garante a substituição da pilha inteira. Para exibir um bloco, forneça um `BlockData` resolvido.
 

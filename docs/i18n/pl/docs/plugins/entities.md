@@ -108,11 +108,11 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
 
-## Encje wyświetlające i interaktywne {#displays-and-interactions}
+## Byty wyświetlające i interaktywne {#displays-and-interactions}
 
-`calcite.displays` zmienia zapisywane encje dla wszystkich graczy, którzy je widzą. Użyj `RegionCtx` lub `ServerCtx` z `whole_world`. Tworzenie i zmiany wymagają `world_write` i wchodzą w życie z końcem kroku. Dla obiektu widocznego tylko dla jednego gracza użyj obiektu wirtualnego.
+`calcite.displays` zmienia zapisywane byty dla wszystkich graczy, którzy je widzą. Użyj `RegionCtx` lub `ServerCtx` z `whole_world`. Tworzenie i zmiany wymagają `world_write` i wchodzą w życie z końcem kroku. Dla obiektu widocznego tylko dla jednego gracza użyj obiektu wirtualnego.
 
-`DisplayState.read` zwraca przekształcenie, oświetlenie i zawartość. Szerokość i wysokość encji wyświetlającej decydują o tym, kiedy klient pomija jej rysowanie. W encji interaktywnej zmieniają pole trafienia. `Interaction.read` zwraca też ostatni atak i ostatnie użycie, o ile je zapisano, każde z UUID gracza i numerem taktu gry.
+`DisplayState.read` zwraca przekształcenie, oświetlenie i zawartość. Szerokość i wysokość bytu wyświetlającego decydują o tym, kiedy klient pomija jej rysowanie. W bycie interaktywnym zmieniają pole trafienia. `Interaction.read` zwraca też ostatni atak i ostatnie użycie, o ile je zapisano, każde z UUID gracza i numerem taktu gry.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}
@@ -129,7 +129,7 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 }
 ```
 
-Ostatni argument `DisplayEdit.apply` wyznacza nowe opóźnienie rozpoczęcia interpolacji w taktach. Serwer wysyła je do obserwatorów i pomija przy zapisie. `teleport_duration` przyjmuje od 0 do 59 taktów. `Brightness` ustawia światło bloków i nieba, każde od 0 do 15. Scalanie może zachować ustawienie, ale nie może go usunąć. Edytor odrzuca ujemne wymiary i czasy trwania, przekształcenia z wartościami nieskończonymi lub NaN oraz kwaterniony obrotu o zerowej długości.
+Ostatni argument `DisplayEdit.apply` wyznacza nowe opóźnienie rozpoczęcia interpolacji w taktach. Serwer wysyła je do obserwatorów i pomija przy zapisie. `teleport_duration` przyjmuje od 0 do 59 taktów. `Brightness` ustawia światło bloków i nieba, każde od 0 do 15. `clear_brightness` usuwa to ustawienie i przywraca oświetlenie świata. Edytor odrzuca ujemne wymiary i czasy trwania, przekształcenia z wartościami nieskończonymi lub NaN oraz kwaterniony obrotu o zerowej długości.
 
 Dla `ItemEdit` użyj `DisplayEdit.spawn` z `DisplayKind.Item(some(stack))`. Potem możesz zmienić `item_display` i zachować stos. Scalanie komponentów przedmiotu nie gwarantuje zastąpienia całego stosu. Aby wyświetlić blok, podaj ustalony stan `BlockData`.
 

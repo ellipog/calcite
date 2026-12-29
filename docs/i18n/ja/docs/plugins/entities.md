@@ -129,7 +129,7 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 }
 ```
 
-`DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。マージ時は既存の設定を維持できますが、解除はできません。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
+`DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。`clear_brightness` を使うとこの設定を解除し、ワールドの明るさに戻せます。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
 
 `ItemEdit` を使うには `DisplayEdit.spawn` に `DisplayKind.Item(some(stack))` を渡します。後からスタックを保持したまま `item_display` を変更できます。アイテムのコンポーネントをマージしてもスタック全体を確実に置き換えることはできません。ブロックを表示するには解決済みの `BlockData` を渡します。
 
