@@ -125,7 +125,7 @@ Busca un nombre en un registro sincronizado de paquetes de datos. Si se omite el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.89 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

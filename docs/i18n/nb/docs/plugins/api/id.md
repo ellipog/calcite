@@ -125,7 +125,7 @@ Slår opp ett navn i et synkronisert datapakkeregister. Mangler navnerommet elle
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.89 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

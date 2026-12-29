@@ -34,8 +34,9 @@ pub struct LampItem {
 | Attribut | Registrerar |
 | --- | --- |
 | `@block(id, template:)` | Ett block som beter sig som `template` (standard `minecraft:stone`). Varje fält är en av dess egenskaper: en `bool` har värdena `false` och `true`, ett heltal värdena i `@range(min, max)`, som ryms i dess typ och inte räknar från en `i32` förbi 2 147 483 647, och en `String` värdena i `@values("a", "b")`, skrivna med gemena bokstäver, siffror och `_`. Varje fälts standardvärde är en literal, och standardvärdena är dess standardtillstånd. Ett block har högst 65 536 tillstånd. |
-| `@item(id, base:)` | Ett föremål vars definitionsnycklar är dess fält med sina standardvärden: `max_stack` (`i32`), `components` (en `String` med SNBT för ett compound, som `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` och `crafting_remainder` (`String`), `creative`, `swings` och `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (en `List<String>` med literaler), `reloadable` och `retired` (`bool`). `base` kan vara argumentet i stället för ett fält. Ett fält med ett annat namn eller en annan typ, eller ett värde som servern nekar, som en `max_stack` utanför 1 till 99 eller en `block` eller `base` som inte är ett id, får bygget att misslyckas. |
+| `@item(id, base:)` | Ett föremål vars definitionsnycklar är dess fält med sina standardvärden: `max_stack` (`i32`), `components` (en `String` med SNBT för ett compound, som `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` och `crafting_remainder` (`String`), `can_fit_inside_container` (`bool`), `creative`, `swings` och `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (en `List<String>` med literaler), `reloadable` och `retired` (`bool`). `base` kan vara argumentet i stället för ett fält. Ett fält med ett annat namn eller en annan typ, eller ett värde som servern nekar, som en `max_stack` utanför 1 till 99 eller en `block` eller `base` som inte är ett id, får bygget att misslyckas. |
 | `@entity(id)` | En entitetstyp, på samma sätt, med `template` och `display` (`String`), `width`, `height` och `eye_height` (`f32`), `category` (`String`), `tracking_range` och `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` och `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (en `String` med SNBT för en lista med 3 tal), `mob` (en `String` med SNBT för en compound), `data` (en `String` med SNBT för en lista med plats-compounds) och `callbacks` (`List<String>`). Servern kontrollerar en `data`-plats `codec`, och att dess `default` passar den, när den laddar pluginen. |
+| `@fluid(id)` | En vätska vars definition är fälten med standardvärden: `block` och `bucket` (`String`), `tick_rate`, `spread` och `slope_distance` (`i32`), `source_conversion` (`bool`), `turns_lava` (`List<String>`), `physics` (`String`: `none`, `water` eller `lava`), `fall_distance` (`f32`) och `translation_key` (`String`, nyckeln som klienten översätter till namnet, som standard blockets). Definitioner för `REGISTRY_FLUID` tar samma nycklar. |
 
 Nycklar som ett fält inte kan ge, som ett blocks `resistance` eller dess redstonesignal i vissa tillstånd, går genom `registry_register` och `block_states_register` i en egen del. Samma lampa, lika sprängtålig som sten och med en redstonesignal på 15 när den lyser:
 
@@ -126,16 +127,40 @@ Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anrop
 
 Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens. Ett insticksprograms egen händelse ger `unsupported`.
 
+## Taggfiler {#tag-files}
+
+Använd `calcite.tag_files` för att skriva en tagg i ett datapaket. Spara JSON-innehållet från `tools_file` på sökvägen som funktionen returnerar, `data/garden/tags/item/tools.json`. Ange `TagEntry.id` utan inledande `#`. Använd `tag: true` för att ta med en annan tagg i samma register och `required: false` för att hoppa över en referens som saknas.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` och `TagFile.json` bevarar ordningen och upprepade referenser i en enskild fil. Utelämnar du namnrymden används `minecraft`. Servern kombinerar paketen i ordning, expanderar nästlade taggar och behåller den första förekomsten av varje post. Använd `replace: true` för att ta bort bidrag från tidigare paket och `live_tag` för att läsa de aktuella medlemmarna.
+
 ## Vad som kan registreras {#what-can-be-registered}
 
 | Register | Definitionsnycklar |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template`, vanilla-blocket vars beteende det har (standard `minecraft:stone`); `shown`, vanilla-tillståndet som vanilla-klienter får se i dess ställe, som `minecraft:oak_slab[type=top]`; `hardness`, `resistance`, `sound`; `light` och `opacity`, 0 till 15; `collision` och `outline`, listor med lådor `[x0, y0, z0, x1, y1, z1]` i sextondelar av ett block; `support`, också lådor, formen som gäller för det som står på det eller hänger från det (standard kollisionens); `ignite` och `burn`, 0 till 255, hur troligt det är att eld bredvid antänder det och bränner upp det (standard mallens); `weak`, `strong` och `conductor`, dess redstonesignal; `analog`, om en komparator läser det (standard mallens); `loot_table`, vad det släpper (standard den med dess eget id, `<namespace>:blocks/<path>`, om pluginens eller en världs datapaket har den, och annars mallens; `minecraft:empty` för ingenting), och `tool`, om det bara släpper något för rätt verktyg; `push`, vad en kolv gör med det: `push_pull`, `push`, `popped`, `immoveable` eller `ignore_entity`; `bounce`, hur mycket av ett fall det ger tillbaka, 0 till 1; `replaceable`, `random_ticks`; `solid`, om det hindrar rörelse, så att regn stannar på det och mobbar räknar det som toppen av en kolumn (standard om det har en `collision`); `suffocates`, om någon med huvudet i det kvävs, `burns`, om lava sätter eld på det, och `map_color`, numret på dess färg på kartor (standard mallens för var och en); `skylight`, om himlens ljus faller helt igenom det, `occludes`, `shape_occludes` och `occlusion`, sidorna det täcker som bitar i riktningarnas ordning, som är hur det döljer ljus och sina grannar (standard mallens); `fluid`, vätskan i det, och `fluid_level`, 0 för en källa, 1 till 7 allt mindre och 8 för fallande; `air`; `fall_damage`, andelen av ett fall på det som är kvar att skada, 0 till 1; `landing_particles`, om det som landar på det rör upp dess damm (standard true); `friction`, hur halt det är; `passes_power`, om det för vidare kraften runt sig där det är en `conductor` (standard true); `wire`, sidorna som redstonetråd ansluter till det från, 1 skiftat med riktningen från tråden till det (0 ner, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster) och 64 för tråd ett block högre eller lägre; `pathfindable`, om mobbar hittar vägar genom det; `picked`, föremålet som det plockas som; `absorbs`, de typer av kastade föremål, som `minecraft:egg`, som försvinner när de träffar det utan att något annat händer; `no_flow`, axeln, `x` eller `z`, som en vätska ovanför det inte rinner längs, eller tre steg från -1 till 1 till blocket vars `no_flow` det tar; `plain_rail`, om det är en räls som bara gör det alla rälsar gör, vad dess mall än gör därutöver; `door`, om det är en `wooden` dörr, en `iron` dörr eller en `trapdoor` för mobbar, vindladdningar och stegar, som går efter dess `open`, `half`, `facing` och `powered` och låter dess plugin öppna det, dess återanrop `open`; `collision_for`, ett compound med dess kollision för en `player`, ett `item` och en `minecart` där den är en annan för dem; `scaffold`, om dess kollision bara gäller det som är ovanför det och inte är på väg ner, som byggnadsställningars, där smygande klättrar ner; `counts_as`, nyckeln i dess blockentitets sparade data till blocktillståndet (`{id, properties}`) som det räknas som i sitt ställe för hur halt, hårt, högljutt och explosionståligt det är, vad som gräver det, hur det dämpar ett fall, vad bossar förstör och om det stärker ett förtrollningsbord; `turned`, `left_right` och `front_back`, [vad dess tillstånd blir](#blocks-that-turn) när en struktur vrider eller speglar dem; `own_shape`, om pluginen ger enskilda block egna lådor med `live_block_boxes` (standard false), som bara är deras kontur där `collision` är tom; `weathers`, blocket som det vittrar till slumpmässigt, som koppar gör, `age`, hur vittrat det är, 0 till 3, och `waxed`, blocket som en vaxkaka gör det till; `block_entity`, och `has_block_entity`, false för tillstånd utan den; `container`, om trattar, utmatare och tillverkare lägger stackar i det och tar ut dem, som dess plugins liveinstans svarar på `container_read`; `item`, föremålet som det är, som en spelare som plockar det får och som dubblar en platta av det (standard det första egna föremålet vars `block` det är; utan ett har det inget); och dess tillstånd. |
-| `REGISTRY_ITEM` | `max_stack`, 1 till 99 (standard 64); `components`, datakomponenterna som varje stack har om den inte säger annat; `block`, blocket som det placerar där dess plugin inte själv tar användningen, enligt reglerna för det blockets `template`: en platta dubblas, trappor vrids, en mur ansluter och en dörr får sin övre halva; `base`, vanilla-föremålet som vanilla-klienter får se i dess ställe; `creative`, om en kreativ spelare kan skapa det (standard true); `use_duration`, hur många tickar en användning av det varar, minst 1 (standard det som dess komponenter säger); `crafting_remainder`, föremålet som ett av det lämnar kvar vid tillverkning, bryggning eller som bränsle; `swings`, false där armen på spelaren som håller det är stilla; `breaks_blocks`, false där en spelare inte bryter något block med det i huvudhanden; `callbacks`, en lista med `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` och `dispense`. |
+| `REGISTRY_ITEM` | `max_stack`, 1 till 99 (standard 64); `components`, datakomponenterna som varje stack har om den inte säger annat; `block`, blocket som det placerar där dess plugin inte själv tar användningen, enligt reglerna för det blockets `template`: en platta dubblas, trappor vrids, en mur ansluter och en dörr får sin övre halva; `base`, vanilla-föremålet som vanilla-klienter får se i dess ställe; `creative`, om en kreativ spelare kan skapa det (standard true); `use_duration`, hur många tickar en användning av det varar, minst 1 (standard det som dess komponenter säger); `crafting_remainder`, föremålet som ett av det lämnar kvar vid tillverkning, bryggning eller som bränsle; `can_fit_inside_container`, om det får läggas i ett behållarföremål som en shulker-låda, standard false när dess block är en shulker-låda och true annars; `swings`, false där armen på spelaren som håller det är stilla; `breaks_blocks`, false där en spelare inte bryter något block med det i huvudhanden; `callbacks`, en lista med `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` och `dispense`. |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`; `predicate`, ett föremålspredikat som följer med det, för kommandon och paket: `id`, dess namn i `minecraft:data_component_predicate_type`, `field`, fältet i kodekens post som det jämför med värdet det får, och `default`, det fältets värde för en stack utan komponenten. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, blocken som den kan finnas vid; `ticks`; `sync`, om ändringar skickas till chunkens spelare. |
 | `REGISTRY_ENTITY_TYPE` | `mob`, som [gör den till en mobb](entities.md#mobs); `template`, vanilla-typen som visas för klienter utan den egna typen; `width` och `height`, var och en ändlig och 0 eller mer (0 gånger 0 som vanillas `marker`), och `eye_height`; `category`; `tracking_range` i chunkar och `update_interval` i tickar; `fire_immune`, `summonable`; `sync_velocity`, om dess rörelse skickas när den ändras (standard true); `no_gravity`; `no_physics`, om den går genom block när dess plugin flyttar den; `held`, `[x, y, z]`, var det som den rider på håller den, från dess fötter; `saved`, om den sparas med sin chunk, även det som rider på den (standard true); `solo_rider`, om en spelare som är ensam på den tar med den när de lämnar, som från en häst, i stället för att lämna den i dess chunk (standard true); `attached`, om den hänger på ett block som en tavla gör: en kolv, en shulker eller något annat som flyttar eller knuffar den anropar dess `hurt` med `minecraft:generic_kill` i stället för att flytta den, och en explosion som lämnar block i fred eller kommer från något i vatten når den inte (standard false); `pickable`, om pilar och andra projektiler, fiskekrokar och spjut träffar den, efter dess box, och anropar dess `hurt` när de gör skada (standard false); `ignore_rider_moves`, om det som klienten för en spelare som rider på den säger om var den är inte har någon verkan, för ett fordon som varje klient flyttar själv medan pluginen bestämmer var det är: utan den loggas en position mer än ett block bort och den rätta skickas tillbaka. Med den räknas en annan position än serverns bara som att spelaren gör något, för tidsgränsen för inaktivitet (standard false); `pick_item`, föremålet som en spelare får som plockar den med mittenknappen på musen; `data`, dess egna synkade dataplatser. |
-| `REGISTRY_FLUID` | `block`, dess vätskeblock, vars egenskap `level` säger hur mycket det är av den, 0 för en källa, 1 till 7 allt mindre och 8 för fallande (utan den rinner den inte); `bucket`, dess hink, som spelare och dispensrar tömmer och fyller; `tick_rate`, tickarna mellan dess steg (standard 5); `spread`, hur långt den rinner på plan mark, 1 till 8 (standard 4; av avstånden från 4 till 6 har vanillas regler inget, så de blir 3; vattnets är 7); `slope_distance`, hur långt den letar efter en väg ner, 1 till 8 (standard 4); `source_conversion`, om två källor gör en tredje (standard true); `turns_lava`, två blocktillstånd, som `minecraft:oak_log[axis=x]`, som en lavakälla och rinnande lava bredvid den blir; `physics`, hur det som är i den rör sig: `none`, som i luft (standard), `water`, så att det simmar, flyter och drunknar som i vatten, eller `lava`, så att det bromsas som i grund lava och inte brinner, och föremål sjunker; och `fall_distance`, andelen av ett fall som är kvar efter varje rörelse i den, 0 till 1 (standard 0 för `water`, 0.5 för `lava`, 1 för `none`). En annan vätska rinner bara in på dess plats om dess block är i blocktaggen `minecraft:washed_away_by_fluids`, som vatten och lava är, vilket pluginens datapaket lägger till. Det finns plats för 29 vätskor, alla pluginers tillsammans. |
+| `REGISTRY_FLUID` | `block`, dess vätskeblock, vars egenskap `level` säger hur mycket det är av den, 0 för en källa, 1 till 7 allt mindre och 8 för fallande (utan den rinner den inte); `bucket`, dess hink, som spelare och dispensrar tömmer och fyller; `tick_rate`, tickarna mellan dess steg (standard 5); `spread`, hur långt den rinner på plan mark, 1 till 8 (standard 4; av avstånden från 4 till 6 har vanillas regler inget, så de blir 3; vattnets är 7); `slope_distance`, hur långt den letar efter en väg ner, 1 till 8 (standard 4); `source_conversion`, om två källor gör en tredje (standard true); `turns_lava`, två blocktillstånd, som `minecraft:oak_log[axis=x]`, som en lavakälla och rinnande lava bredvid den blir; `physics`, hur det som är i den rör sig: `none`, som i luft (standard), `water`, så att det simmar, flyter och drunknar som i vatten, eller `lava`, så att det bromsas som i grund lava och inte brinner, och föremål sjunker; `translation_key`, nyckeln som klienten översätter till namnet (standard blockets, `block.<namespace>.<path>`); och `fall_distance`, andelen av ett fall som är kvar efter varje rörelse i den, 0 till 1 (standard 0 för `water`, 0.5 för `lava`, 1 för `none`). En annan vätska rinner bara in på dess plats om dess block är i blocktaggen `minecraft:washed_away_by_fluids`, som vatten och lava är, vilket pluginens datapaket lägger till. Det finns plats för 29 vätskor, alla pluginers tillsammans. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
 | `REGISTRY_SOUND_EVENT` | `range`, det fasta avståndet som det hörs på. |
@@ -356,6 +381,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` är ett positivt antal tick. `SoundSettings.push_sound_cooldown` anges i sekunder. Använd `DamageAmount` för fast kontaktskada, likformig fördelning, begränsad normalfördelning eller trapetsfördelning. `location_based_effects` bevarar JSON för varje effekt och dess valfria villkor. Servern kontrollerar innehållet och registerreferenserna när paketet läses in.
 
+## Skadetyper {#damage-types}
+
+Använd `calcite.damage_types` för att skapa ett datapaket. Spara JSON-innehållet från `frost_file` på sökvägen som funktionen returnerar, `data/bells/damage_type/frost.json`. När servern har läst in paketet kan du skicka `bells:frost` till `live_entity_hurt`. Fältet `message_id` är suffixet i översättningsnyckeln för dödsmeddelandet.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` läser JSON och `DamageType.live` läser den valda filen i datapaketet. Ingen av funktionerna ändrar registret. `exhaustion` måste kunna uttryckas som ett ändligt `f32`-värde. `DamageType.json` utelämnar `effects` och `death_message_type` när de har standardvärdena `hurt` och `default`. Taggar för skadetyper hör hemma i separata filer.
+
 ## Klienter {#clients}
 
 Biomer, dimensionstyper, förtrollningar och skadetyper är synkroniserade register: servern skickar dem till varje klient när den konfigureras, och egna poster läggs till i det som skickas.
@@ -493,6 +546,10 @@ impl Part for Recipes {
 
 Varje typ börjar med `minecraft:`. I tillverkningstyperna lämnar `"player_only": true` receptet åt spelare: tillverkarblock hoppar över det. För att låta ett recept bero på vem som tillverkar det kontrollerar du i [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredienser utanför tillverkningsrutnätet är vanilla-föremål. Ett resultat kan vara ett av pluginens egna föremål om det redan är registrerat och har en `base`.
 
+Använd `GridIngredient` och `IngredientPart` från `calcite.ingredients` för ett värde i `key` i ett format recept eller en post i `ingredients`. Anropa `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med ett `RegistrySet` som innehåller minst ett uttryckligen angivet föremål. Luft och taggar ger `bad_argument`. Receptläsaren har inte tillgång till föremålstaggar vid registreringen.
+
+Med `Json` från `std.json` kräver `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok med namnet Notes. Du kan också kontrollera `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` och `PotionDurationScale`. Ange varje villkor högst en gång. Det gällande värdet för varje angiven komponent måste stämma, även när det är ett standardvärde. Ytterligare komponenter är tillåtna. `recipe_register` kontrollerar hela receptet.
+
 Ett recept med samma namn i ett datapaket har företräde. Som standard måste en plugin ange samma recept när den laddas om.
 
 Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`. Behåll namnet för att ändra ett recept, välj ett nytt namn för att lägga till ett recept eller utelämna receptet för att ta bort det. Vid en lyckad omladdning behålls pluginernas ordning och servern uppdaterar receptböckerna och förhandsvisningarna i öppna tillverkningsfönster. Om servern nekar omladdningen gäller de gamla recepten fortfarande.
@@ -525,6 +582,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 Med `live` läser `JukeboxSong.live` och `Instrument.live` filen från det valda paket med högst prioritet som innehåller den. Om filen saknas får du `not_found`. Använd `JukeboxSong.read` eller `Instrument.read` för JSON du redan har. På en `ItemEdit` anger `set_song` låtens nyckel och `song_of` läser den nyckel som gäller. `InstrumentRef.set` och `InstrumentRef.read` stöder även ett `Instrument<Tag>` som definieras direkt i föremålet. Referenserna kontrolleras när du bygger föremålet.
+
+## Ljuduppsättningar för block {#block-sound-sets}
+
+Ett `BlockSoundSet` kan ange olika ljud när man förstör, går på, placerar, slår på eller landar på ett block. Varje ljud är valfritt och kan vara ett `SoundEvent` som anges med namn eller definieras direkt. Både `volume` (0,00001 till 10) och `pitch` (0,00001 till 2) har standardvärdet 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Med `live` läser `BlockSoundSet.live` filen med högst prioritet för en nyckel. Om filen saknas returneras `not_found`. Använd `BlockSoundSet.read` för JSON som du redan har. Spara resultatet från exemplet som `data/minecraft/block_sound_set/amethyst_block.json` i ett datapaket. Ändringar i definitionen påverkar inte den värld som körs. En sökning med filnyckeln visar inte vilken ljuduppsättning ett blocktillstånd använder.
 
 ## I ett datapaket {#in-a-data-pack}
 
