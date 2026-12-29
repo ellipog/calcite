@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
 
+使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为直接列出物品的非空 `RegistrySet`。注册时配方读取器无法访问物品标签，因此空气和标签都会返回 `bad_argument`。
+
+使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
+
 数据包中的同名配方优先。默认情况下，插件重载时必须声明与之前相同的配方。
 
 设置 `plugin-reload-registry-policy=reconfigure` 后，请在 `on_load` 中声明完整的配方列表。要修改配方，请保留原名。要新增配方，请使用新名称。要删除配方，请省略该配方。重载成功后，插件顺序保持不变，服务器会更新配方书和已打开的合成界面中的结果预览。如果服务器拒绝重载，原有配方会继续生效。
@@ -506,6 +510,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 具备 `live` 权限时，`JukeboxSong.live` 和 `Instrument.live` 会在包含该文件的已选数据包中，读取优先级最高的那个包里的文件。如果文件不存在，则返回 `not_found`。已有 JSON 可以用 `JukeboxSong.read` 或 `Instrument.read` 读取。在 `ItemEdit` 上，`set_song` 接受曲目键，`song_of` 读取实际生效的键。`InstrumentRef.set` 和 `InstrumentRef.read` 还支持直接在物品中定义的 `Instrument<Tag>`。构建物品时会检查引用。
+
+## 方块音效集 {#block-sound-sets}
+
+`BlockSoundSet` 可分别指定破坏方块、在方块上行走、放置方块、敲击方块和落在方块上时的音效。每个音效均可省略，也可以按名称引用或内联定义 `SoundEvent`。`volume`（0.00001 到 10）与 `pitch`（0.00001 到 2）的默认值均为 1。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+拥有 `live` 权限时，`BlockSoundSet.live` 会读取指定键对应的最高优先级文件。如果文件不存在，则返回 `not_found`。已有的 JSON 可以用 `BlockSoundSet.read` 读取。请将此示例的输出保存到数据包中的 `data/minecraft/block_sound_set/amethyst_block.json`。编辑定义不会改变运行中的世界。按键查找文件无法确定某个方块状态使用的音效集。
 
 ## 在数据包中 {#in-a-data-pack}
 

@@ -368,6 +368,7 @@ Una entidad está a punto de llegar a un mundo, sea cual sea su origen. Cancelar
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | El motivo por el que aparece la entidad. |
+| `parent` | [`handle:entity`](README.md#handles) | no | Presente al duplicarse un shulker: el shulker original, que ya se ha teletransportado. Cancelar impide la aparición del duplicado y deja al original en su destino. Es posible que versiones posteriores lo incluyan en otras apariciones, así que comprueba el tipo de la entidad. Opcional. |
 
 ## entity_remove
 
@@ -1659,13 +1660,47 @@ Solo la instancia del plugin que llamó a `player_teleport_request` recibe el re
 | `yaw` | `f32` | no | El giro horizontal final en grados. Opcional. |
 | `pitch` | `f32` | no | La inclinación final en grados. Opcional. |
 
+## phantom_spawn
+
+El generador de fantasmas por insomnio ha encontrado un sitio para un grupo. Consulta una vez por miembro antes de crear el grupo. Cancelar omite un miembro. Cada fantasma creado sigue pasando por entity_spawn.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador cuya falta de descanso provocó la aparición del grupo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque propuesto para todo el grupo. |
+| `index` | `i32` | no | La posición del miembro en el grupo original, a partir de cero. |
+| `count` | `i32` | no | El número de fantasmas elegido al azar antes de las cancelaciones. |
+| `abort_group` | `bool` | sí | Ponlo en true y cancela para omitir el resto del grupo de este jugador. Por defecto vale false. Los demás jugadores conservan su turno. |
+
+## entity_effect_tick
+
+Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción. El tiempo sigue corriendo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El jugador, la criatura o el soporte para armaduras afectado. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto de estado activo. |
+| `duration` | `i32` | no | Ticks restantes antes de esta acción, o -1 si el efecto es infinito. |
+| `amplifier` | `i32` | no | El nivel del efecto menos uno. |
+| `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
+| `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
 ## player_change_server
 
 Un jugador va a ser enviado a otro servidor de la red mediante `player_change_server`. Cancelar hace que se quede aquí. No se dispara cuando la red devuelve a un jugador a su servidor de entrada, por ejemplo tras una expulsión.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 105 | 1.90 | region | sí | `core` |
+| 107 | 1.96 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 90u
-#define CALCITE_V1_ABI_VERSION 0x1005au
-#define CALCITE_V1_FN_COUNT 484u
+#define CALCITE_V1_ABI_MINOR 96u
+#define CALCITE_V1_ABI_VERSION 0x10060u
+#define CALCITE_V1_FN_COUNT 487u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -811,7 +811,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_FISHING_HOOK_STATE 102u
 #define CALCITE_V1_EVENT_ENTITY_LAND 103u
 #define CALCITE_V1_EVENT_PLAYER_TELEPORT_RESULT 104u
-#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 105u
+#define CALCITE_V1_EVENT_PHANTOM_SPAWN 105u
+#define CALCITE_V1_EVENT_ENTITY_EFFECT_TICK 106u
+#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 107u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2513,6 +2515,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
     int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
     int32_t (*player_teleport_request)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+    int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
+    int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*network_servers)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
     int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -4643,10 +4648,11 @@ CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint
 CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
- * `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and
- * `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter
- * looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each
- * priority, with a filter or without: a second time returns `conflict`. (ID 439)
+ * `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`,
+ * `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For
+ * both projectile events the filter looks at the projectile, not at what it hits. A plugin can
+ * subscribe to an event once at each priority, with a filter or without: a second time returns
+ * `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
@@ -4888,8 +4894,25 @@ CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(ui
  * with 8 trips waiting for this player or 256 on the server, all plugins counted. (ID 479)
  */
 CALCITE_V1_IMPORT("player_teleport_request") int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+/* Returns the item one ingredient normally leaves in the crafting grid. One of it is left, with
+ * its default components. `not_found` for no remainder or an unavailable one. `bad_handle` for an
+ * invalid or retired item or a different registry. `wrong_phase` during load or before the item
+ * registries are ready. (ID 480)
+ */
+CALCITE_V1_IMPORT("item_crafting_remainder") int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+/* Previews one craft in recipe order without changing an inventory. Returns `not_found` for no
+ * result or `pending` if an earlier recipe still needs its owner's answer. No callback is made.
+ * It's a craft in a player's grid or a crafting table, not in a crafter. (ID 481)
+ */
+CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+/* Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An
+ * empty chunk can be ready too. This check never loads the chunk or starts a read. It stays false
+ * for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again
+ * while it stays loaded, so check and search in the same call. (ID 482)
+ */
+CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 /* The servers of the network this server is in, itself among them, in the order `network.toml` has
- * them. Empty for a server that isn't in a network. (ID 480)
+ * them. Empty for a server that isn't in a network. (ID 483)
  */
 CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Sends a player to another server of the network, on the connection they have. The send is
@@ -4897,7 +4920,7 @@ CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t
  * and a cancel drops the send. The player plays on here until the other server has a place for
  * them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that
  * isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or
- * `player_change_server` handler. (ID 481)
+ * `player_change_server` handler. (ID 484)
  */
 CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
 /* Sets the dialog this plugin shows from the pause screen, for players who join from now on, or
@@ -4906,13 +4929,13 @@ CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_serve
  * other plugins, one button leads to them all. Set it in `server_started`, before anyone can join,
  * and again after a live reload, which takes it away. Returns `bad_argument` for a dialog vanilla
  * can't read, and `wrong_phase` while the server starts, before the world has its registries. (ID
- * 482)
+ * 485)
  */
 CALCITE_V1_IMPORT("pause_dialog_set") int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
 /* Shows a player a dialog the way vanilla has them, in place of any they have open. The plugin
  * hears nothing of what they click: the buttons do what the dialog says, such as run a command as
  * the player. For answers, use a `dialog` of `virtual_create`. Returns `bad_argument` for a dialog
- * vanilla can't read. (ID 483)
+ * vanilla can't read. (ID 486)
  */
 CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
 

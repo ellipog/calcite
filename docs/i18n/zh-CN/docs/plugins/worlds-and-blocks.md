@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 使用 `BlockData.parse` 时，服务器会补全默认值。`matches` 只检查模式中明确写出的属性。`merge` 要求使用从文本解析出的同种方块的模式，并且只应用明确写出的属性。`text(true)` 会省略未指定的默认值。从世界读取、编辑、合并或变换后的方块不再是模式：它只匹配完全相同的状态，`merge` 也会拒绝它。`transform` 对单个状态调用 `blocks_transform`。只有 `place` 会更改世界，它和 `block_set` 一样需要 `world_write` 权限。
 
+## 信标 {#beacons}
+
+`Beacon.read` 在当前区域内读取一次状态快照。通过服务器上下文读取时需要 `whole_world`。读取不会改变菜单或支付物品。`tier` 是上次测得的金字塔层数，取值为 0 到 4。刚加载时层数为 0。光束被遮挡后，原来的层数可能保留。即使金字塔后来变矮，`primary` 和 `secondary` 仍保留所选的 `BeaconPower` 值。缺少方块实体时返回 `not_found`，类型不符时返回 `bad_argument`。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` 显示信标发出脉冲时会提供的效果。它无法判断光束是否畅通，也无法确定谁获得了效果。层数为零或未选择主效果时返回空列表。只有四层时才会使用第二个选择。重复选择主效果会使 `amplifier` 从 0 升至 1。不同的次要效果排在主效果之后。每种效果持续 `ticks` 个游戏刻。`Beacon.decode(bytes)` 读取单个已保存的 `minecraft:beacon` 复合标签，大小上限为 1 MiB。缺少或不受支持的能力对应 `none`。缺少 `Levels` 时按零处理，层数无效时返回 `bad_layout`。
+
 ## 方块的性质 {#what-a-block-is-like}
 
 以下调用返回某个方块状态本身的性质，与放置位置无关，原版方块和插件自己的方块都适用。它们随 API 1.39 加入，不需要世界，也不需要任何能力，插件加载完成后可在所有作用域中使用。只有存储调用、世界生成提供者的 `init` 和 `shutdown`，以及[操作记录事件](events.md#blocks-items-and-inventories)的处理函数会返回 `wrong_phase`。
@@ -314,6 +334,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+## 营火 {#campfires}
+
+`Campfire.read` 在当前区域内一次读取普通营火或灵魂营火的数据。通过服务器上下文读取时需要 `whole_world`。物品编解码器会检查每个物品堆。用 `slots` 查看全部四个位置，或用 `slot(index)` 检查索引是否在 0 到 3 之间。空位的 `item == none`，但 `elapsed` 和 `total` 仍可能保留游戏刻数。编辑快照中的 `ItemEdit` 不会改变方块。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` 接受单个已保存的 `minecraft:campfire` 复合标签，大小上限为 1 MiB。`Items` 可以省略，也可以只列出有物品的位置。每个物品堆的 `Slot` 必须是 0 到 3 之间互不重复的字节值。`CookingTimes` 和 `CookingTotalTimes` 中缺失的值按零计算，每个数组只取前四个整数。其他类型的方块实体会返回 `bad_argument`，位置或时间格式错误会返回 `bad_layout`。方块和物品的错误会原样返回。
 
 ## 方块何时被设置 {#when-blocks-are-set}
 

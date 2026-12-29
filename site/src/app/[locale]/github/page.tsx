@@ -1,17 +1,22 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
+import { GithubLive } from '@/components/site/github-live';
 import { HourGrid } from '@/components/site/hour-grid';
 import { ModelShare } from '@/components/site/model-share';
 import { Band, PageHead, SectionHead, Stats } from '@/components/site/parts';
 import { SpeedChart } from '@/components/site/speed-chart';
 import { cn } from '@/lib/cn';
-import { githubNumbers, modelBands, modelName, type GithubNumbers } from '@/lib/github';
+import { modelBands, modelName, type GithubNumbers } from '@/lib/github';
+import { githubNumbers } from '@/lib/github-live';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, type Locale } from '@/lib/i18n/config';
 import { getGithubDict, GITHUB } from '@/lib/i18n/github';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
 import { SITE } from '@/lib/site';
+
+// Next may hand out a cached page once more after a change, so none is cached.
+export const dynamic = 'force-dynamic';
 
 type Props = { params: Promise<{ locale: string }> };
 
@@ -32,16 +37,17 @@ export default async function Github({ params }: Props) {
 	const { locale } = await params;
 	if (!isLocale(locale)) notFound();
 	const g = getGithubDict(locale);
-	const numbers = await githubNumbers();
+	const now = await githubNumbers();
 	return (
 		<>
 			<JsonLd things={[trail([[g.title, GITHUB]], locale)]} />
-			<PageHead title={g.title} lead={<p>{numbers ? tpl(g.lead, { date: date(INTL_LOCALE[locale], numbers.updated) }) : g.away}</p>}>
+			<PageHead title={g.title} lead={<p>{now ? g.lead : g.away}</p>}>
 				<a href={SITE.github} className="mt-10 inline-flex items-center gap-2 rule px-4 py-3 font-mono text-[14px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid]">
 					{g.open} <span aria-hidden>↗</span>
 				</a>
 			</PageHead>
-			{numbers && <Numbers numbers={numbers} locale={locale} />}
+			<GithubLive version={now?.version ?? ''} />
+			{now && <Numbers numbers={now.numbers} locale={locale} />}
 		</>
 	);
 }
@@ -51,6 +57,7 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 	const intl = INTL_LOCALE[locale];
 	const n0 = (v: number) => Math.round(v).toLocaleString(intl);
 	const short = (d: string) => date(intl, d, { day: 'numeric', month: 'short' });
+	const dayName = (d: string) => (d === numbers.today ? g.today : short(d));
 	const unit = (v: number, u: 'minute' | 'hour') => v.toLocaleString(intl, { style: 'unit', unit: u, unitDisplay: 'short' });
 	const time = (m: number) => (m < 60 ? unit(m, 'minute') : m % 60 === 0 ? unit(m / 60, 'hour') : `${unit(Math.floor(m / 60), 'hour')} ${unit(m % 60, 'minute')}`);
 	const percent = (v: number) => v.toLocaleString(intl, { style: 'percent', maximumFractionDigits: 0 });
@@ -81,7 +88,7 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 				<SectionHead split title={g.models.title} lead={<p>{g.models.lead}</p>} />
 				<ModelShare
 					names={names}
-					days={modelDays.map((d, i) => ({ label: short(d.day), shares: shares[i] }))}
+					days={modelDays.map((d, i) => ({ label: dayName(d.day), shares: shares[i] }))}
 					percent={percents}
 					label={`${g.models.title}, ${date(intl, modelDays[modelDays.length - 1].day)}: ${names.map((n, k) => `${n} ${percents[percents.length - 1][k]}`).join(', ')}`}
 				/>
@@ -91,10 +98,10 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 				<SectionHead title={g.days.title} />
 				<ol className="flex h-[280px] items-end gap-[3px] pb-7 sm:gap-1.5">
 					{numbers.days.map((d, i, all) => (
-						<li key={d.day} title={`${short(d.day)}: ${n0(d.merged)}`} className="group relative flex h-full min-w-0 flex-1 flex-col items-center justify-end">
+						<li key={d.day} title={`${dayName(d.day)}: ${n0(d.merged)}`} className="group relative flex h-full min-w-0 flex-1 flex-col items-center justify-end">
 							<span className="mb-1.5 font-mono text-[11px] leading-none max-md:sr-only">{n0(d.merged)}</span>
-							<i aria-hidden className="block w-full shrink-0 border border-ink tint-50 group-hover:bg-ink" style={{ height: `${(d.merged / most) * 88}%` }} />
-							<span className={cn('absolute top-full right-0 pt-2 font-mono text-[11px] leading-none whitespace-nowrap', (all.length - 1 - i) % 7 !== 0 && 'sr-only')}>{short(d.day)}</span>
+							<i aria-hidden className={cn('block w-full shrink-0 border border-ink group-hover:bg-ink', d.day === numbers.today ? 'border-dashed tint-12' : 'tint-50')} style={{ height: `${(d.merged / most) * 88}%` }} />
+							<span className={cn('absolute top-full right-0 pt-2 font-mono text-[11px] leading-none whitespace-nowrap', (all.length - 1 - i) % 7 !== 0 && 'sr-only')}>{dayName(d.day)}</span>
 						</li>
 					))}
 				</ol>
@@ -104,7 +111,7 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 				<SectionHead split title={g.speed.title} lead={<p>{g.speed.lead}</p>} />
 				<div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_260px]">
 					<SpeedChart
-						days={numbers.speed.map((d) => ({ label: short(d.day), merge: d.merge, ci: d.ci }))}
+						days={numbers.speed.map((d) => ({ label: dayName(d.day), merge: d.merge, ci: d.ci }))}
 						merge={g.speed.merge}
 						ci={g.speed.ci}
 						label={`${g.speed.title}: ${g.speed.ci} ${time(ci.minutes)}, ${g.speed.merge} ${time(numbers.week.minutes)}`}
@@ -137,7 +144,7 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 
 			<Band id="contributors">
 				<SectionHead
-					title={g.contributors.title}
+					title={`${g.contributors.title} (${n0(numbers.people.length)})`}
 					more={
 						<a href={`${SITE.blob}CONTRIBUTING.md`} className="link">
 							{g.contributors.how}

@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 Każdy typ zaczyna się od `minecraft:`. W recepturach wytwarzania ustawienie `"player_only": true` ogranicza użycie receptury do graczy. Wytwarzacze ją pomijają. Jeśli dostępność receptury ma zależeć od tego, kto wytwarza przedmiot, sprawdź to podczas obsługi [`"craft_item"`](events.md#blocks-items-and-inventories). Poza siatką wytwarzania składnikami są przedmioty z podstawowej gry. Wynikiem może być własny przedmiot wtyczki, jeśli został już zarejestrowany i ma pole `base`.
 
+Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub jednego wpisu `ingredients` służą `GridIngredient` i `IngredientPart` z `calcite.ingredients`. Wywołaj `.json()` na `GridIngredient.Item("flint")` lub `GridIngredient.Choices(set)` z niepustym zbiorem `RegistrySet` jawnie wskazanych przedmiotów. Powietrze i tagi powodują błąd `bad_argument`. Podczas rejestracji czytnik receptur nie ma dostępu do tagów przedmiotów.
+
+Z użyciem `Json` z `std.json` wyrażenie `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` wymaga książki o nazwie Notes. Można też sprawdzać `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` i `PotionDurationScale`. Każdy warunek podaj najwyżej raz. Wartość każdego wskazanego komponentu musi się zgadzać, także gdy wynika z ustawień domyślnych. Dodatkowe komponenty są dozwolone. `recipe_register` sprawdza całą recepturę.
+
 Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Domyślnie podczas przeładowania wtyczka musi zadeklarować te same receptury.
 
 Przy ustawieniu `plugin-reload-registry-policy=reconfigure` zadeklaruj pełną listę w `on_load`. Zachowaj nazwę, aby zmienić recepturę, nadaj nową nazwę, aby dodać recepturę, lub pomiń recepturę, aby ją usunąć. Po udanym przeładowaniu kolejność wtyczek pozostaje bez zmian, a serwer aktualizuje książki receptur i podgląd wyników w otwartych oknach wytwarzania. Jeśli serwer odrzuci przeładowanie, nadal obowiązują dotychczasowe receptury.
@@ -506,6 +510,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 Z uprawnieniem `live` funkcje `JukeboxSong.live` i `Instrument.live` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Gdy pliku brakuje, zwracają `not_found`. Do odczytu gotowego JSON użyj `JukeboxSong.read` lub `Instrument.read`. Dla `ItemEdit` funkcja `set_song` przyjmuje klucz utworu, a `song_of` odczytuje obowiązujący klucz. `InstrumentRef.set` i `InstrumentRef.read` obsługują też `Instrument<Tag>` zdefiniowany bezpośrednio w przedmiocie. Odwołania są sprawdzane podczas tworzenia przedmiotu.
+
+## Zestawy dźwięków bloków {#block-sound-sets}
+
+`BlockSoundSet` pozwala osobno określić dźwięki niszczenia, stąpania, stawiania, uderzania i lądowania na bloku. Każdy dźwięk jest opcjonalny. Możesz podać nazwę zdarzenia `SoundEvent` lub zdefiniować je bezpośrednio. Wartością domyślną zarówno `volume` (od 0,00001 do 10), jak i `pitch` (od 0,00001 do 2) jest 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Z uprawnieniem `live` metoda `BlockSoundSet.live` odczytuje plik o najwyższym priorytecie dla danego klucza. Jeśli pliku brakuje, zwraca `not_found`. Do odczytu gotowego JSON użyj `BlockSoundSet.read`. Zapisz wynik przykładu w paczce danych jako `data/minecraft/block_sound_set/amethyst_block.json`. Edycja definicji nie zmienia działającego świata. Wyszukanie pliku po kluczu nie wskazuje, którego zestawu używa dany stan bloku.
 
 ## W paczce danych {#in-a-data-pack}
 

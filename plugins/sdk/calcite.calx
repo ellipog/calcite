@@ -14,15 +14,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 90
+pub const ABI_MINOR: u32 = 96
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x1005a
+pub const ABI_VERSION: u32 = 0x10060
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 484
+pub const FN_COUNT: u32 = 487
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 106
+pub const EVENT_COUNT: u32 = 108
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -1632,8 +1632,9 @@ pub const LIVE_SLOT_HEAD: u32 = 5
 pub const LIVE_SLOT_BODY: u32 = 6
 /// `LiveSlot.saddle`: Its saddle.
 pub const LIVE_SLOT_SADDLE: u32 = 7
-/// `LiveSlot.item`: The stack an item entity is, or the first `item` in the `data` of one of the
-/// plugin's types.
+/// `LiveSlot.item`: A dropped item, the item in a display or frame, the pickup stack of an arrow or
+/// trident, the stack of a small or large fireball, or the first `item` field of a plugin type.
+/// Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`.
 pub const LIVE_SLOT_ITEM: u32 = 8
 /// `LiveActKind.use_item_on`: Uses the block at the position, then the stack on it, as a right
 /// click does.
@@ -2092,10 +2093,17 @@ pub const EVENT_ENTITY_LAND: u32 = 103
 /// The `player_teleport_result` event. The result of `player_teleport_request`, sent only to the
 /// plugin load that asked. Requires `world_write`. Only a completed move includes its destination.
 pub const EVENT_PLAYER_TELEPORT_RESULT: u32 = 104
+/// The `phantom_spawn` event. The insomnia spawner has found a place for a group. It asks once per
+/// member before making the group. Cancel to skip one member. The usual entity_spawn still follows
+/// for each phantom made.
+pub const EVENT_PHANTOM_SPAWN: u32 = 105
+/// The `entity_effect_tick` event. An active effect is about to act. Cancelling skips just this
+/// action. Its timer still advances.
+pub const EVENT_ENTITY_EFFECT_TICK: u32 = 106
 /// The `player_change_server` event. A player is about to be sent to another server of the network
 /// by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network
 /// sends back to its entry, such as after a kick.
-pub const EVENT_PLAYER_CHANGE_SERVER: u32 = 105
+pub const EVENT_PLAYER_CHANGE_SERVER: u32 = 107
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -11199,6 +11207,32 @@ fn do_player_teleport_request(token: u64, player: Player, to: Location) -> i64 !
     return out
 }
 
+fn do_item_crafting_remainder(token: u64, item: RegistryEntry) -> RegistryEntry ! AbiError {
+    var out: u64 = 0
+    let status = abi.item_crafting_remainder(token, item.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return RegistryEntry { raw: out }
+}
+
+fn do_live_craft_preview(token: u64, world: World, width: u32, height: u32, grid: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_craft_preview(token, world.raw, width, height, grid, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_chunk_entities_loaded(token: u64, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+    let status = abi.chunk_entities_loaded(token, world.raw, chunk_x, chunk_z)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status != 0
+}
+
 fn do_network_servers(token: u64) -> List<u8> ! AbiError {
     var out: List<u8> = []
     let status = abi.network_servers(token, mut out)
@@ -13004,6 +13038,22 @@ impl RegionCtx {
         return try do_player_teleport_request(self.token, player, to)
     }
 
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
+    }
+
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
+    }
+
     /// The servers of the network this server is in, itself among them, in the order `network.toml`
     /// has them. Empty for a server that isn't in a network.
     pub fn network_servers(self) -> List<u8> ! AbiError {
@@ -14377,10 +14427,11 @@ impl GlobalCtx {
 
     /// Subscribes the plugin to an event for the entities a filter takes, so its handler isn't
     /// called for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
-    /// `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and
-    /// `portal_use`, and returns `bad_argument` for other events. For both projectile events the
-    /// filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once
-    /// at each priority, with a filter or without: a second time returns `conflict`.
+    /// `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`,
+    /// `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For
+    /// both projectile events the filter looks at the projectile, not at what it hits. A plugin can
+    /// subscribe to an event once at each priority, with a filter or without: a second time returns
+    /// `conflict`.
     pub fn event_subscribe_filtered(self, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
         return try do_event_subscribe_filtered(self.token, event, priority, filter)
     }
@@ -14449,6 +14500,22 @@ impl GlobalCtx {
     /// plugins load, the list has only what has been registered so far.
     pub fn permission_list(self, in_namespaces: bool, after: String, limit: u32) -> List<u8> ! AbiError {
         return try do_permission_list(self.token, in_namespaces, after, limit)
+    }
+
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
+    }
+
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
     }
 
     /// The servers of the network this server is in, itself among them, in the order `network.toml`
@@ -14754,6 +14821,14 @@ impl WorldgenCtx {
     /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
     pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
         return try do_game_event_info(self.token, event)
+    }
+
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
     }
 }
 
@@ -15495,6 +15570,14 @@ impl NetCtx {
     pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
         return try do_game_event_info(self.token, event)
     }
+
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
+    }
 }
 
 impl StorageCtx {
@@ -15715,6 +15798,14 @@ impl StorageCtx {
     /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
     pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
         return try do_game_event_info(self.token, event)
+    }
+
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
     }
 }
 
@@ -17658,6 +17749,22 @@ impl ServerCtx {
     /// counted.
     pub fn player_teleport_request(self, player: Player, to: Location) -> i64 ! AbiError {
         return try do_player_teleport_request(self.token, player, to)
+    }
+
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
+    }
+
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
     }
 
     /// The servers of the network this server is in, itself among them, in the order `network.toml`
@@ -20545,6 +20652,29 @@ impl LiveCtx {
     /// counted.
     pub fn player_teleport_request(self, player: Player, to: Location) -> i64 ! AbiError {
         return try do_player_teleport_request(self.token, player, to)
+    }
+
+    /// Returns the item one ingredient normally leaves in the crafting grid. One of it is left,
+    /// with its default components. `not_found` for no remainder or an unavailable one.
+    /// `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during
+    /// load or before the item registries are ready.
+    pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
+        return try do_item_crafting_remainder(self.token, item)
+    }
+
+    /// Previews one craft in recipe order without changing an inventory. Returns `not_found` for no
+    /// result or `pending` if an earlier recipe still needs its owner's answer. No callback is
+    /// made. It's a craft in a player's grid or a crafting table, not in a crafter.
+    pub fn live_craft_preview(self, world: World, width: u32, height: u32, grid: List<u8>) -> List<u8> ! AbiError {
+        return try do_live_craft_preview(self.token, world, width, height, grid)
+    }
+
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
     }
 
     /// The servers of the network this server is in, itself among them, in the order `network.toml`

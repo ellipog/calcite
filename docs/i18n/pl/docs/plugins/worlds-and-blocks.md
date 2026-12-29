@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Przy `BlockData.parse` serwer uzupełnia wartości domyślne. `matches` sprawdza tylko właściwości podane we wzorcu. `merge` stosuje tylko te właściwości i wymaga wzorca odczytanego z tekstu dla tego samego typu bloku. `text(true)` pomija niepodane wartości domyślne. Blok odczytany ze świata, zmieniony, scalony lub przekształcony nie jest już wzorcem: pasuje tylko do dokładnie swojego stanu, a `merge` go odrzuca. `transform` wywołuje `blocks_transform` dla jednego stanu. Tylko `place` zmienia świat i podobnie jak `block_set` wymaga `world_write`.
 
+## Magiczne latarnie {#beacons}
+
+`Beacon.read` pobiera jedną migawkę w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Menu i płatność pozostają bez zmian. `tier` to ostatnio zmierzony poziom piramidy od 0 do 4. Tuż po wczytaniu latarni wynosi zero. Po zablokowaniu wiązki może się utrzymać poprzedni poziom. `primary` i `secondary` przechowują wybrane wartości `BeaconPower`, nawet jeśli piramida od tego czasu zmalała. Brak encji bloku daje `not_found`, a inny jej typ daje `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` pokazuje efekty, które nadałby impuls. Nie określa, czy wiązka ma wolną drogę ani kto otrzymał efekt. Poziom zero lub brak głównego efektu daje pustą listę. Drugi wybór liczy się tylko na poziomie czwartym. Powtórzenie głównego efektu zwiększa `amplifier` z 0 do 1. Inny efekt dodatkowy pojawia się po głównym. Każdy efekt trwa `ticks` ticków gry. `Beacon.decode(bytes)` odczytuje jeden zapisany tag złożony `minecraft:beacon` o rozmiarze do 1 MiB. Brakujące lub nieobsługiwane moce dają `none`. Brak `Levels` oznacza zero. Nieprawidłowy poziom daje `bad_layout`.
+
 ## Właściwości bloku {#what-a-block-is-like}
 
 Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się znajduje. Dotyczy to zarówno bloków z wersji Vanilla, jak i bloków wtyczek. Funkcje są dostępne od wersji 1.39 API, nie wymagają świata ani dodatkowych uprawnień i działają w każdym zakresie po załadowaniu wtyczek. Zwracają `wrong_phase` tylko w wywołaniu zapisu świata, w `init` i `shutdown` dostawcy generowania świata oraz podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories).
@@ -314,6 +334,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+## Ogniska {#campfires}
+
+`Campfire.read` odczytuje zwykłe ognisko lub ognisko dusz jeden raz w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Kodek przedmiotów sprawdza każdy stos. Użyj `slots`, aby przejrzeć cztery miejsca, lub `slot(index)`, aby sprawdzić indeks od 0 do 3. Dla pustego miejsca `item == none`, ale `elapsed` i `total` mogą nadal zawierać liczbę ticków. Zmiany w `ItemEdit` w tej migawce pozostawiają blok bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` przyjmuje jeden zapisany tag złożony `minecraft:campfire` o rozmiarze do 1 MiB. Pole `Items` można pominąć lub zapisać tylko zajęte miejsca. Każdy stos wymaga innej wartości `Slot` typu bajt od 0 do 3. Brakujące wartości `CookingTimes` i `CookingTotalTimes` zaczynają od zera. Liczą się tylko cztery pierwsze liczby całkowite w każdej tablicy. Inny typ encji bloku zwraca `bad_argument`. Nieprawidłowy format miejsca lub czasu zwraca `bad_layout`. Błędy bloku i przedmiotów są przekazywane dalej.
 
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 

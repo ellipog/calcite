@@ -2650,3 +2650,24 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | A mão que segura a vara, 0 para a principal ou 1 para a secundária. |
 
 Retorna a quantidade. O custo em pontos de durabilidade.
+
+## live_craft_preview
+
+Simula uma fabricação na ordem das receitas sem alterar inventários. Retorna `not_found` se não houver resultado ou `pending` se uma receita anterior ainda aguardar a resposta do plugin responsável. Não executa callbacks. É uma fabricação na grade de um jogador ou em uma bancada de trabalho, não em um fabricador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo cujos mapas a receita de um mapa lê. |
+| `width` | `u32` | A largura da grade, de 1 a 16. |
+| `height` | `u32` | Sua altura, de 1 a 16. |
+| `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
+
+Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.

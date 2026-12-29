@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Med `BlockData.parse` fyller serveren inn standardverdiene. `matches` sjekker bare egenskapene som står i mønsteret. `merge` bruker bare disse egenskapene og krever et mønster lest fra tekst for samme blokktype. `text(true)` utelater standardverdier du ikke oppga. En blokk som er lest fra verdenen, endret, slått sammen eller transformert, er ikke lenger et mønster: Den passer bare med nøyaktig sin egen tilstand, og `merge` avviser den. `transform` bruker `blocks_transform` på én tilstand. Bare `place` endrer verdenen og krever `world_write` på samme måte som `block_set`.
 
+## Beacon {#beacons}
+
+`Beacon.read` tar ett øyeblikksbilde i gjeldende region eller på serveren med `whole_world`. Menyen og betalingen er uendret. `tier` er det sist målte nivået på pyramiden, fra 0 til 4. En nylig innlastet beacon starter på null. Hvis strålen blir blokkert, kan forrige nivå bli stående. `primary` og `secondary` inneholder de valgte `BeaconPower`-verdiene selv om pyramiden siden har blitt mindre. En manglende blokkenhet gir `not_found` og en annen type gir `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` viser hvilke effekter en puls ville gitt. Funksjonen sier ingenting om strålen har fri vei eller hvem som fikk en effekt. Nivå null eller manglende hovedeffekt gir en tom liste. Bare på nivå fire teller det andre valget. Gjentas hovedeffekten, øker `amplifier` fra 0 til 1. En annen tilleggseffekt følger etter hovedeffekten. Hver effekt varer i `ticks` spilltikk. `Beacon.decode(bytes)` leser én lagret sammensatt NBT-tagg av typen `minecraft:beacon` på opptil 1 MiB. Manglende eller ukjente krefter gir `none`. Mangler `Levels`, brukes null. Et ugyldig nivå gir `bad_layout`.
+
 ## Hvordan en blokk er {#what-a-block-is-like}
 
 Disse forteller hvordan en blokktilstand er uansett hvor den plasseres, både for vanilla-blokker og for plugins egne. De kom med API 1.39, trenger verken verden eller kapabilitet og virker i alle scopes når pluginene er lastet inn. Bare et lagringskall, `init` og `shutdown` hos en leverandør for verdensgenerering og handlerne for [hendelsene med handlingsoppføringer](events.md#blocks-items-and-inventories) får `wrong_phase`.
@@ -314,6 +334,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+## Bål {#campfires}
+
+`Campfire.read` leser et vanlig bål eller et sjelebål én gang i den gjeldende regionen eller på serveren med `whole_world`. Kodeken for gjenstander sjekker hver stabel. Bruk `slots` for å se alle fire plassene eller `slot(index)` for å sjekke en indeks fra 0 til 3. En tom plass har `item == none`, men kan fortsatt ha tikkverdier i `elapsed` og `total`. Endringer i en `ItemEdit` i øyeblikksbildet lar blokken stå urørt.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` tar imot én lagret sammensatt NBT-tagg av typen `minecraft:campfire` på opptil 1 MiB. `Items` kan mangle eller ha hull. Hver stabel må ha en egen `Slot` som byte fra 0 til 3. Manglende verdier i `CookingTimes` eller `CookingTotalTimes` starter på null. Bare de fire første heltallene i hver tabell teller. En annen type blokkenhet gir `bad_argument`. Feil format på plasser eller tider gir `bad_layout`. Feil fra blokken og gjenstandene sendes videre.
 
 ## Når blokker endres {#when-blocks-are-set}
 

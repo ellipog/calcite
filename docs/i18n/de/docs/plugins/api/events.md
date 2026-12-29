@@ -368,6 +368,7 @@ Eine Entität kommt gleich in eine Welt, unabhängig vom Auslöser. Ein Abbruch 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
+| `parent` | [`handle:entity`](README.md#handles) | nein | Bei der Verdopplung eines Shulkers gesetzt: der ursprüngliche Shulker, der sich bereits teleportiert hat. Ein Abbruch verhindert das Duplikat und lässt den Shulker am Ziel. Spätere Versionen können es auch bei anderen Entitäten setzen, prüfe daher den Typ der Entität. Optional. |
 
 ## entity_remove
 
@@ -1659,13 +1660,47 @@ Das Ergebnis von `player_teleport_request` erhält nur die Plugin-Instanz, die d
 | `yaw` | `f32` | nein | Der endgültige Gierwinkel in Grad. Optional. |
 | `pitch` | `f32` | nein | Der endgültige Nickwinkel in Grad. Optional. |
 
+## phantom_spawn
+
+Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor dem Erzeugen der Gruppe fragt er für jedes Mitglied einmal nach. Ein Abbruch überspringt ein Mitglied. Für jedes erzeugte Phantom folgt wie gewohnt entity_spawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, dessen Schlafmangel die Gruppe ausgelöst hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der vorgesehene Block für die ganze Gruppe. |
+| `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
+| `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
+| `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |
+
+## entity_effect_tick
+
+Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspringt nur diese Wirkung. Die Zeit läuft weiter.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der betroffene Spieler, die Kreatur oder der Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der aktive Statuseffekt. |
+| `duration` | `i32` | nein | Verbleibende Ticks vor dieser Wirkung, bei unbegrenzter Dauer -1. |
+| `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
+| `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
+| `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |
+
 ## player_change_server
 
 Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzwerks wechseln. Bei einem Abbruch bleibt er hier. Das Ereignis wird nicht ausgelöst, wenn das Netzwerk einen Spieler auf den Einstiegsserver zurückschickt, etwa nach einem Kick.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 105 | 1.90 | region | ja | `core` |
+| 107 | 1.96 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

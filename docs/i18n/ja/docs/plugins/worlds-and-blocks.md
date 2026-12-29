@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 `BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。ワールドから読み取ったブロックや、編集、`merge`、変換をしたブロックはパターンとして扱われません。完全に同じ状態にだけ一致し、`merge` には渡せません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
 
+## ビーコン {#beacons}
+
+`Beacon.read` は現在のリージョンで状態を 1 回読み取ります。サーバーからは `whole_world` が必要です。メニューや支払いには影響しません。`tier` は最後に測定した土台の段数で、0 から 4 までです。読み込み直後は 0 です。光線を遮ると以前の段数が残ることがあります。土台の段数が減っても、`primary` と `secondary` は選択した `BeaconPower` を保持します。ブロックエンティティがなければ `not_found`、別の種類なら `bad_argument` を返します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` はパルスが発生した場合の効果を示します。光線が通っているか、誰が効果を受けたかは分かりません。段数が 0 の場合や主効果がない場合は空のリストを返します。2 つ目の選択が有効なのは 4 段のときだけです。主効果を重ねて選ぶと `amplifier` が 0 から 1 になります。別の副効果があれば主効果の後に続きます。各効果の持続時間は `ticks` ゲームティックです。`Beacon.decode(bytes)` は保存済みの `minecraft:beacon` 複合タグ 1 個を最大 1 MiB まで読み取ります。指定がない効果や未対応の効果は `none` です。`Levels` がなければ 0 とし、段数が不正な場合は `bad_layout` を返します。
+
 ## ブロックの性質 {#what-a-block-is-like}
 
 次の呼び出しは、置かれた場所に関係なく、ブロックステートがどのようなものかを返します。バニラのブロックにもプラグイン独自のブロックにも使えます。API 1.39 で加わりました。ワールドもケイパビリティも不要で、プラグインのロードが終わればどのスコープでも使えます。ストレージ呼び出し、ワールド生成プロバイダーの `init` と `shutdown`、[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーでだけ `wrong_phase` になります。
@@ -314,6 +334,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+## 焚き火 {#campfires}
+
+`Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
 
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 

@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 Cada tipo começa com `minecraft:`. Nos tipos de crafting, `"player_only": true` deixa a receita só para os jogadores: as bancadas automáticas a ignoram. Para uma receita depender de quem a fabrica, verifique em [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredientes fora da grade de criação são itens do vanilla. Um resultado pode ser um dos itens do próprio plugin, se ele já estiver registrado e tiver uma `base`.
 
+Use `GridIngredient` e `IngredientPart` de `calcite.ingredients` para um valor de `key` em receitas com formato definido ou uma entrada de `ingredients`. Chame `.json()` em `GridIngredient.Item("flint")` ou em `GridIngredient.Choices(set)` com um `RegistrySet` que contenha pelo menos um item explícito. Ar e tags resultam em `bad_argument`. O leitor de receitas não tem acesso às tags de itens durante o registro.
+
+Com `Json` de `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` exige um livro com o nome Notes. Também é possível verificar `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` e `PotionDurationScale`. Informe cada componente no máximo uma vez. O valor efetivo de cada componente indicado precisa coincidir, inclusive quando vem do padrão. Componentes extras são permitidos. `recipe_register` verifica a receita completa.
+
 Uma receita de data pack com o mesmo nome prevalece. Por padrão, o plugin deve declarar as mesmas receitas ao ser recarregado.
 
 Com `plugin-reload-registry-policy=reconfigure`, declare a lista completa em `on_load`. Mantenha o nome para alterar uma receita, use um nome novo para adicionar outra ou omita a receita para removê-la. Se a recarga for bem-sucedida, o servidor mantém a ordem dos plugins e atualiza os livros de receitas e as prévias de fabricação nas telas abertas. Se o servidor recusar a recarga, as receitas anteriores continuam valendo.
@@ -506,6 +510,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 Com `live`, `JukeboxSong.live` e `Instrument.live` leem o arquivo do pacote selecionado de maior prioridade que o contém. Se o arquivo não existir, retornam `not_found`. Use `JukeboxSong.read` ou `Instrument.read` se já tiver o JSON. Em um `ItemEdit`, `set_song` recebe a chave da música e `song_of` lê a chave em vigor. `InstrumentRef.set` e `InstrumentRef.read` também aceitam um `Instrument<Tag>` definido no próprio item. As referências são verificadas ao criar o item.
+
+## Conjuntos de sons dos blocos {#block-sound-sets}
+
+Um `BlockSoundSet` pode definir sons diferentes para quebrar, pisar, colocar, bater e aterrissar em um bloco. Cada som é opcional e aceita um `SoundEvent` por nome ou definido diretamente. Tanto `volume` (de 0,00001 a 10) quanto `pitch` (de 0,00001 a 2) têm valor padrão 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Com `live`, `BlockSoundSet.live` lê o arquivo de maior prioridade para uma chave. Se o arquivo estiver ausente, retorna `not_found`. Use `BlockSoundSet.read` para o JSON que você já tem. Salve o resultado deste exemplo como `data/minecraft/block_sound_set/amethyst_block.json` em um data pack. Editar a definição não altera o mundo em execução. Consultar o arquivo pela chave não indica qual conjunto um estado de bloco usa.
 
 ## Em um data pack {#in-a-data-pack}
 

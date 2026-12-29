@@ -1487,7 +1487,7 @@ Przenosi gracza na inny serwer sieci w ramach istniejącego połączenia. Zlecen
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.90 | region, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 484 | 1.96 | region, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

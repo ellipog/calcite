@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+
+`std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
@@ -506,6 +510,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 `live` があれば、`JukeboxSong.live` と `Instrument.live` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `Instrument.read` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
+
+## ブロックのサウンドセット {#block-sound-sets}
+
+`BlockSoundSet` では、ブロックの破壊、歩行、設置、打撃、着地の音を個別に指定できます。いずれも省略可能で、`SoundEvent` を名前で参照するか、その場で定義します。`volume`（0.00001～10）と `pitch`（0.00001～2）の既定値はどちらも 1 です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+`live` 権限があると、`BlockSoundSet.live` は指定したキーに対して最も優先度の高いファイルを読みます。ファイルがなければ `not_found` を返します。手元の JSON には `BlockSoundSet.read` を使います。この例の出力はデータパックの `data/minecraft/block_sound_set/amethyst_block.json` に保存します。定義を編集しても実行中のワールドは変わりません。キーでファイルを取得するだけでは、ブロックの状態がどのセットを使用するかは分かりません。
 
 ## データパックの中 {#in-a-data-pack}
 
