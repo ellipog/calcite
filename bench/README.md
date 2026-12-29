@@ -314,6 +314,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
 | [`villager_gossip_bench.calx`](../src/rig/villager_gossip_bench.calx) | Server ticks in a 200-villager trading hall where each villager holds 0, 1, or 20 gossip entries |
+| [`poi_query_bench.calx`](../src/rig/poi_query_bench.calx) | `Pois.in_range` spatial queries (radius 48 and 128) across an 81-chunk village area |
 | [`spawn_terrain_bench.calx`](../src/rig/spawn_terrain_bench.calx) | Server ticks with parallel natural spawning active and two hoppers transferring an item inside a chunk holding 0, 256, or 1,024 full chests |
 | [`data_get_bench.calx`](../src/rig/data_get_bench.calx) | `/data get` inside datapack functions across 200 villagers (`Pos[0]` scaled, `Pos`, whole entity) and 200-entry command storage |
 | [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
