@@ -121,7 +121,7 @@ Resultado: [`layout:GameEventInfo`](types.md#gameeventinfo). Alcance y frecuenci
 
 ## effect_info
 
-Consulta la definición del efecto y su modificador de atributo para la intensidad indicada.
+Consulta la definición del efecto y los modificadores de atributos para la intensidad indicada. Una entrada desconocida devuelve `bad_handle`. Un amplificador fuera del intervalo de 0 a 255 devuelve `bad_argument`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -136,23 +136,23 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | Una entrada de `mob_effect` integrada o registrada por un plugin. |
 | `amplifier` | `i32` | Amplificador de 0 a 255, con el primer nivel en 0. |
 
-Resultado: `bytes`. Un compuesto NBT. Solo los efectos integrados tienen datos de partículas, sonido o modificadores. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+Resultado: `bytes`. Un compuesto NBT con `id` y `category` (cadenas), `color` (int), `instant` (byte) y la lista `modifiers`. Cada modificador es un compuesto con `id`, `attribute` y `operation` (cadenas) y `amount` (double). Si no hay modificadores, la lista está vacía. Los efectos integrados también pueden tener `particle` (cadena) con `tinted` (byte) y `sound` (cadena). Las versiones posteriores pueden añadir claves.
 
-## potion_recipe
+## potion_effects
 
-Consulta en orden los efectos de una poción base. Una entrada sin receta integrada devuelve `unsupported`.
+Consulta en orden los efectos de una poción base. Una entrada desconocida devuelve `bad_handle`. Un nombre registrado sin definición integrada devuelve `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
 | 488 | 1.103 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `potion` | [`handle:registry_entry`](README.md#handles) | Una entrada de `potion`. |
-| `scale` | `f32` | Multiplicador de duración finito y no negativo. Usa 1 para conservar la duración original. |
+| `scale` | `f32` | Multiplicador de duración. Usa 1 para mantener la duración original. Un valor negativo, NaN o infinito devuelve `bad_argument`. Con 0, cada duración positiva se reduce a un tick. |
 
-Resultado: `bytes`. Una lista NBT, vacía en bases como el agua. [{`id` (string), `ticks`, `amplifier` (int)}].
+Resultado: `bytes`. Un compuesto NBT con la lista `effects`, vacía para el agua. Cada efecto tiene un `id`. Si falta `duration`, en ticks y con -1 para que no termine, o `amplifier`, vale 0. Si falta `ambient`, es false, `show_particles` es true y `show_icon` es igual que `show_particles`. `amplifier` es un byte que se lee sin signo, de 0 a 255. Las versiones posteriores pueden añadir claves.

@@ -110,7 +110,7 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 ## 效果和药水 {#effects-and-potions}
 
-可在任意作用域使用 `calcite.status_effects`。`EffectType.read(ctx, speed, 1)` (`effect_info`) 返回速度 II 的颜色、类别和移动速度修饰符。`recipe(ctx, potion, 0.5f32)` (`potion_recipe`) 返回时长减半的各项效果。这些调用使用注册表句柄，不会施加效果，也不包括瓶中的自定义效果。
+可在任意作用域使用 `calcite.status_effects`。`EffectType.read(ctx, speed, 1)` (`effect_info`) 返回速度 II 的颜色和类别。`modifiers` 列表给出移动速度的变化量。`potion_effects(ctx, potion, 0.5f32)` 返回持续时间减半的 `List<ItemEffect>`，时长向下取整，最短为 1 刻。用 `effect(ctx, dose)` 可以读取对应强度下的效果定义。这些调用使用注册表句柄，不会施加效果，也不包括瓶中的自定义效果。
 
 ## 标签文件 {#tag-files}
 

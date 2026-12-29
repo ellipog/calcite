@@ -110,7 +110,7 @@ Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker
 
 ## Effekter og drikker {#effects-and-potions}
 
-Bruk `calcite.status_effects` i alle virkeområder. `EffectType.read(ctx, speed, 1)` (`effect_info`) gir fargen, kategorien og endringen i bevegelsesfart for Hurtighet II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) gir effektene med halv varighet. Kallene bruker registerhåndtak. De legger ikke på effekter og tar ikke med egendefinerte effekter fra flasken.
+Bruk `calcite.status_effects` i alle virkeområder. `EffectType.read(ctx, speed, 1)` (`effect_info`) gir fargen og kategorien for Hurtighet II. Listen `modifiers` viser hvor mye bevegelsesfarten endres. `potion_effects(ctx, potion, 0.5f32)` gir en `List<ItemEffect>` med halvert varighet, rundet ned til hele ticks med ett tick som minimum. Bruk `effect(ctx, dose)` for å lese definisjonen med den styrken dosen har. Kallene bruker registerhåndtak. De legger ikke på effekter og tar ikke med egendefinerte effekter fra flasken.
 
 ## Taggfiler {#tag-files}
 

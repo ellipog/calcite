@@ -110,7 +110,7 @@ The range tells the server which chunk sections to search. Each listener also ch
 
 ## Effects and potions
 
-Use `calcite.status_effects` in any scope. `EffectType.read(ctx, speed, 1)` (`effect_info`) gives Speed II’s color, category and movement speed modifier. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) gives the doses at half duration. These calls use registry handles. They do not apply effects or include a bottle’s custom doses.
+Use `calcite.status_effects` in any scope. `EffectType.read(ctx, speed, 1)` (`effect_info`) gives the color and category of Speed II. Its `modifiers` list tells you how much it changes movement speed. `potion_effects(ctx, potion, 0.5f32)` returns a `List<ItemEffect>` with durations halved and rounded down to at least one tick. Read a dose’s definition at its own strength with `effect(ctx, dose)`. These calls use registry handles. They do not apply effects or include a bottle’s custom doses.
 
 ## Tag files
 

@@ -2539,7 +2539,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
     int32_t (*effect_info)(void* host, uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*potion_recipe)(void* host, uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*potion_effects)(void* host, uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4959,12 +4959,14 @@ CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t c
  * 486)
  */
 CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
-/* Read an effect’s definition and the attribute modifier at the requested strength. (ID 487) */
-CALCITE_V1_IMPORT("effect_info") int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
-/* Read a base potion’s doses in order. An entry without a built-in recipe returns `unsupported`.
- * (ID 488)
+/* Read the effect definition and its attribute modifiers at the given strength. An unknown entry
+ * returns `bad_handle`. An amplifier outside 0 to 255 returns `bad_argument`. (ID 487)
  */
-CALCITE_V1_IMPORT("potion_recipe") int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("effect_info") int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+/* Read the effects of a base potion in order. An unknown entry returns `bad_handle`. A registered
+ * name with no built-in definition returns `unsupported`. (ID 488)
+ */
+CALCITE_V1_IMPORT("potion_effects") int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

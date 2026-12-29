@@ -110,7 +110,7 @@ El alcance determina en qué secciones de chunk busca el servidor. Cada receptor
 
 ## Efectos y pociones {#effects-and-potions}
 
-Usa `calcite.status_effects` en cualquier ámbito. `EffectType.read(ctx, speed, 1)` (`effect_info`) devuelve el color, la categoría y el modificador de velocidad de movimiento de Velocidad II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) devuelve los efectos con la mitad de duración. Las llamadas usan identificadores del registro. No aplican efectos ni incluyen los efectos personalizados del frasco.
+Usa `calcite.status_effects` en cualquier ámbito. `EffectType.read(ctx, speed, 1)` (`effect_info`) devuelve el color y la categoría de Velocidad II. La lista `modifiers` indica cuánto cambia la velocidad de movimiento. `potion_effects(ctx, potion, 0.5f32)` devuelve una `List<ItemEffect>` con las duraciones reducidas a la mitad y redondeadas hacia abajo, con un mínimo de un tick. Usa `effect(ctx, dose)` para consultar la definición del efecto con la intensidad de esa dosis. Las llamadas usan identificadores del registro. No aplican efectos ni incluyen los efectos personalizados del frasco.
 
 ## Archivos de etiquetas {#tag-files}
 

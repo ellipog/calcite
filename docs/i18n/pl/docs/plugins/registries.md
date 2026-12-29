@@ -110,7 +110,7 @@ Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca spraw
 
 ## Efekty i mikstury {#effects-and-potions}
 
-`calcite.status_effects` działa w każdym zakresie. `EffectType.read(ctx, speed, 1)` (`effect_info`) zwraca kolor, kategorię i modyfikator prędkości ruchu dla Szybkości II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) zwraca efekty o połowę krótsze. Wywołania używają uchwytów rejestru. Nie nakładają efektów i pomijają niestandardowe efekty w butelce.
+`calcite.status_effects` działa w każdym zakresie. `EffectType.read(ctx, speed, 1)` (`effect_info`) zwraca kolor i kategorię efektu Szybkość II. Lista `modifiers` wskazuje, o ile zmienia się prędkość ruchu. `potion_effects(ctx, potion, 0.5f32)` zwraca `List<ItemEffect>` z czasem trwania skróconym o połowę i zaokrąglonym w dół do pełnych ticków, ale nie krótszym niż jeden tick. Użyj `effect(ctx, dose)`, aby odczytać definicję efektu o sile danej dawki. Wywołania używają uchwytów rejestru. Nie nakładają efektów i pomijają niestandardowe efekty w butelce.
 
 ## Pliki tagów {#tag-files}
 

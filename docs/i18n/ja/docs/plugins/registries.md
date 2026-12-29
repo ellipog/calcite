@@ -110,7 +110,7 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 ## 効果とポーション {#effects-and-potions}
 
-`calcite.status_effects` はどのスコープでも使えます。`EffectType.read(ctx, speed, 1)` (`effect_info`) で移動速度上昇 II の色、分類、移動速度の修飾子が得られます。`recipe(ctx, potion, 0.5f32)` (`potion_recipe`) は持続時間を半分にした各効果を返します。どちらもレジストリのハンドルを使い、効果を付与せず、瓶に追加された独自の効果を含みません。
+`calcite.status_effects` はどのスコープでも使えます。`EffectType.read(ctx, speed, 1)` (`effect_info`) で移動速度上昇 II の色と分類が得られます。`modifiers` のリストで移動速度の変化量を確認できます。`potion_effects(ctx, potion, 0.5f32)` は持続時間を半分にした `List<ItemEffect>` を返します。端数は切り捨て、最短は 1 ティックです。`effect(ctx, dose)` でその強さに応じた効果の定義を読み取れます。どちらもレジストリのハンドルを使い、効果を付与せず、瓶に追加された独自の効果を含みません。
 
 ## タグファイル {#tag-files}
 

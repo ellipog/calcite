@@ -121,7 +121,7 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 ## effect_info
 
-读取效果定义和指定强度下的属性修饰符。
+读取效果定义及指定强度下的属性修饰符。未知条目返回 `bad_handle`。增幅等级超出 0 到 255 的范围时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -136,23 +136,23 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | 内置或插件注册的 `mob_effect` 条目。 |
 | `amplifier` | `i32` | 从零开始的增幅等级，范围为 0 到 255。 |
 
-结果： `bytes`. NBT 复合标签。只有内置效果才包含粒子、声音或修饰符数据。 `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+结果： `bytes`. NBT 复合标签，包含 `id` 和 `category`（字符串）、`color`（int）、`instant`（byte）以及 `modifiers` 列表。每个修饰符都是复合标签，包含 `id`、`attribute`、`operation`（字符串）和 `amount`（double）。没有修饰符时列表为空。内置效果还可能包含成对出现的 `particle`（字符串）和 `tinted`（byte），以及 `sound`（字符串）。后续版本可能会增加新键。
 
-## potion_recipe
+## potion_effects
 
-按顺序读取基础药水的效果。没有内置配方的条目返回 `unsupported`。
+按顺序读取基础药水的效果。未知条目返回 `bad_handle`。已注册的名称没有内置定义时返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 488 | 1.103 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `potion` | [`handle:registry_entry`](README.md#handles) | `potion` 条目。 |
-| `scale` | `f32` | 非负有限的持续时间倍数。使用 1 保持原始时长。 |
+| `scale` | `f32` | 持续时间倍率。设为 1 时保持原时长。负数、NaN 或无穷大将返回 `bad_argument`。设为 0 时，所有大于 0 的持续时间都会变为 1 刻。 |
 
-结果： `bytes`. NBT 列表。水等基础药水的列表为空。 [{`id` (string), `ticks`, `amplifier` (int)}].
+结果： `bytes`. 包含 `effects` 列表的 NBT 复合标签。水的效果列表为空。每个效果都有 `id`。`duration`（单位为刻，-1 表示永久）或 `amplifier` 缺失时为 0，`ambient` 缺失时为 false，`show_particles` 缺失时为 true，`show_icon` 缺失时与 `show_particles` 相同。`amplifier` 是一个字节，应按无符号数读取，范围为 0 到 255。后续版本可能会增加新键。

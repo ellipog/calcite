@@ -121,7 +121,7 @@ Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and 
 
 ## effect_info
 
-Read an effect’s definition and the attribute modifier at the requested strength.
+Read the effect definition and its attribute modifiers at the given strength. An unknown entry returns `bad_handle`. An amplifier outside 0 to 255 returns `bad_argument`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -136,23 +136,23 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | A `mob_effect` entry, built in or registered by a plugin. |
 | `amplifier` | `i32` | Zero-based amplifier, 0 to 255. |
 
-Result: `bytes`. An NBT compound. Only built-in effects have particle, sound or modifier data. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+Result: `bytes`. An NBT compound with `id` and `category` (strings), `color` (int), `instant` (byte) and a list of compounds in `modifiers`. Each modifier has `id`, `attribute` and `operation` (strings) and `amount` (double). With no modifiers the list is empty. Built-in effects can also have `particle` (string) with `tinted` (byte) and `sound` (string). Later versions can add keys.
 
-## potion_recipe
+## potion_effects
 
-Read a base potion’s doses in order. An entry without a built-in recipe returns `unsupported`.
+Read the effects of a base potion in order. An unknown entry returns `bad_handle`. A registered name with no built-in definition returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 488 | 1.103 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `potion` | [`handle:registry_entry`](README.md#handles) | A `potion` entry. |
-| `scale` | `f32` | A finite, nonnegative duration multiplier. Use 1 for the original durations. |
+| `scale` | `f32` | Duration multiplier. Use 1 for the original durations. A negative value, NaN or infinity returns `bad_argument`. At 0 every positive duration becomes one tick. |
 
-Result: `bytes`. An NBT list, empty for a base like water. [{`id` (string), `ticks`, `amplifier` (int)}].
+Result: `bytes`. An NBT compound with an `effects` list, empty for water. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Later versions can add keys.
