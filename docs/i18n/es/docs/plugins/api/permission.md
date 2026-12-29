@@ -85,3 +85,23 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quién lo tiene cuando ningún plugin lo registró. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## permission_list
+
+Enumera los permisos registrados por los complementos, incluso antes de que se consulten por primera vez. Primero aparecen los nodos explícitos y luego los espacios de nombres, cada grupo ordenado por nombre. Un nombre registrado de ambas formas aparece dos veces. Lee todas las páginas en un mismo callback. La función no comprueba los permisos de ningún jugador ni consulta a ningún proveedor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Empieza con false. Para la página siguiente, indica si la última fila era un espacio de nombres. |
+| `after` | `str` | Empieza con una cadena vacía. Para la página siguiente, pasa el último nombre recibido. La lectura comienza después de ese nombre. Si la cadena no está vacía, debe ser un nodo de permiso válido. |
+| `limit` | `u32` | Número máximo de filas que se devuelven, de 1 a 128. Si el límite o el nombre no son válidos, la función devuelve `bad_argument`. |
+
+Resultado: `bytes`. Dos valores `u32` en orden little-endian indican el total de ambos tipos y el número de filas de esta página. Cada fila contiene un byte para el tipo (0 para un nodo, 1 para un espacio de nombres), un byte para el valor declarado de `PermissionDefault` y dos valores `u16` en orden little-endian con las longitudes en bytes del nombre y del ID del complemento que lo registró. A continuación aparecen las dos cadenas UTF-8 en ese orden. Una página vacía indica el fin de la lista.

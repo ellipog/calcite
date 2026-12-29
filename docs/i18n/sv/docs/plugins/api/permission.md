@@ -85,3 +85,23 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Vem som har den när inget plugin har registrerat den. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## permission_list
+
+Listar alla behörigheter som registrerats av pluginer, även innan någon har kontrollerat dem. Först kommer uttryckligen registrerade noder och sedan namnrymder, båda grupperna i namnordning. Ett namn som registrerats som både nod och namnrymd visas två gånger. Läs alla sidor i samma återanrop. Funktionen kontrollerar inga spelares behörigheter och frågar ingen behörighetsleverantör.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Börja med false. För nästa sida anger du om den sista raden var en namnrymd. |
+| `after` | `str` | Börja med en tom sträng. För nästa sida anger du det senast returnerade namnet. Läsningen fortsätter efter det namnet. Ett namn som inte är tomt måste vara en giltig behörighetsnod. |
+| `limit` | `u32` | Högsta antal rader att returnera, från 1 till 128. En ogiltig gräns eller ett ogiltigt namn ger `bad_argument`. |
+
+Resultat: `bytes`. Två `u32`-värden i little-endian-format anger det sammanlagda antalet poster av båda typerna och antalet rader på den här sidan. Varje rad innehåller en byte för typen (0 för en nod, 1 för en namnrymd), en byte för det deklarerade värdet på `PermissionDefault` och två `u16`-värden i little-endian-format som anger längderna i byte på namnet och id:t för pluginen som registrerade det. Därefter följer de två UTF-8-strängarna i samma ordning. En tom sida markerar slutet på listan.

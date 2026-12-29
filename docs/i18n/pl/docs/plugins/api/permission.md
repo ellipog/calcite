@@ -85,3 +85,23 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Kto ma to uprawnienie, jeśli żadna wtyczka nie zarejestrowała węzła. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## permission_list
+
+Wyświetla uprawnienia zarejestrowane przez wtyczki, nawet jeśli nikt ich jeszcze nie sprawdzał. Najpierw zwraca jawnie zarejestrowane węzły, a potem przestrzenie nazw. Obie grupy są uporządkowane według nazw. Nazwa zarejestrowana w obu grupach występuje dwa razy. Odczytaj wszystkie strony w jednym wywołaniu funkcji zwrotnej. Funkcja nie sprawdza uprawnień graczy ani nie odpytuje dostawcy uprawnień.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Na początku podaj false. Aby pobrać następną stronę, wskaż, czy ostatni wiersz zawierał przestrzeń nazw. |
+| `after` | `str` | Na początku podaj pusty ciąg znaków. Aby pobrać następną stronę, przekaż ostatnią zwróconą nazwę. Odczyt rozpocznie się tuż po niej. Niepusta nazwa musi być prawidłowym węzłem uprawnienia. |
+| `limit` | `u32` | Maksymalna liczba zwracanych wierszy, od 1 do 128. Nieprawidłowy limit lub nazwa powoduje zwrócenie `bad_argument`. |
+
+Wynik: `bytes`. Dwie wartości `u32` w formacie little-endian określają łączną liczbę wpisów obu rodzajów oraz liczbę wierszy na tej stronie. Każdy wiersz zawiera bajt rodzaju (0 dla węzła, 1 dla przestrzeni nazw), bajt zadeklarowanej wartości `PermissionDefault` oraz dwie wartości `u16` w formacie little-endian określające długości w bajtach nazwy i identyfikatora wtyczki, która ją zarejestrowała. Następnie podane są oba ciągi znaków UTF-8 w tej kolejności. Pusta strona oznacza koniec listy.

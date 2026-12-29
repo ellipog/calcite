@@ -85,3 +85,23 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Hvem som har den når ingen plugin har registrert den. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## permission_list
+
+Lister opp tillatelsene som pluginene har registrert, også før noen har sjekket dem. Først kommer eksplisitt registrerte noder, så navnerom, begge deler sortert etter navn. Et navn som er registrert som begge deler, vises to ganger. Les alle sidene i samme callback. Funksjonen sjekker ingen spillertillatelser og spør ingen tilgangsleverandør.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Begynn med false. For neste side angir du om den siste raden var et navnerom. |
+| `after` | `str` | Begynn med en tom streng. For neste side oppgir du det siste navnet du fikk. Lesingen fortsetter etter det navnet. Et navn som ikke er tomt, må være en gyldig tillatelsesnode. |
+| `limit` | `u32` | Maksimalt antall rader som skal returneres, fra 1 til 128. En ugyldig grense eller et ugyldig navn gir `bad_argument`. |
+
+Resultat: `bytes`. To `u32`-verdier i little-endian-format angir det samlede antallet for begge typene og antall rader på denne siden. Hver rad inneholder én byte for typen (0 for en node, 1 for et navnerom), én byte for den oppgitte verdien av `PermissionDefault` og to `u16`-verdier i little-endian-format som angir lengden i byte på navnet og ID-en til pluginen som registrerte det. Deretter følger de to UTF-8-strengene i samme rekkefølge. En tom side markerer slutten på listen.

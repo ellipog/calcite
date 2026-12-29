@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 73u
-#define CALCITE_V1_ABI_VERSION 0x10049u
-#define CALCITE_V1_FN_COUNT 457u
+#define CALCITE_V1_ABI_MINOR 74u
+#define CALCITE_V1_ABI_VERSION 0x1004au
+#define CALCITE_V1_FN_COUNT 458u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2445,6 +2445,7 @@ typedef struct CalciteHostV1 {
     int32_t (*task_queued)(void* host, uint64_t ctx, uint64_t task, uint32_t* out);
     int32_t (*task_pending)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*task_cancel_all)(void* host, uint64_t ctx, uint32_t* out);
+    int32_t (*permission_list)(void* host, uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4708,6 +4709,11 @@ CALCITE_V1_IMPORT("task_pending") int32_t calcite_v1_task_pending(uint64_t ctx, 
  * The current callback continues. A failed call discards the cancellations. (ID 456)
  */
 CALCITE_V1_IMPORT("task_cancel_all") int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+/* Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes
+ * come first, then namespaces, each in name order. A name registered as both appears twice. Read
+ * all pages in one callback. This never checks a player or asks a provider. (ID 457)
+ */
+CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
