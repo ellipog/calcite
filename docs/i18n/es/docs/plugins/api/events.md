@@ -1694,3 +1694,18 @@ Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción
 | `amplifier` | `i32` | no | El nivel del efecto menos uno. |
 | `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
 | `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
+## entity_construct
+
+Un patrón completo está a punto de convertirse en un gólem o un wither. Al cancelar, el patrón queda intacto.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad propuesta. Lee su instantánea durante esta llamada. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo que contiene el patrón. |
+| `blocks` | `list:block_pos` | no | Posiciones del patrón en orden de eliminación, incluidos los espacios que deben ser aire. |
+| `states` | `nbt` | no | Matriz de enteros con los identificadores de estado de bloque en tiempo de ejecución, en el orden de `blocks`. |

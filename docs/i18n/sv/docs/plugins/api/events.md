@@ -1694,3 +1694,18 @@ En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången ö
 | `amplifier` | `i32` | nej | Effektens nivå minus ett. |
 | `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
 | `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## entity_construct
+
+Ett färdigt mönster håller på att bli en golem eller en wither. Avbryt för att lämna mönstret orört.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den föreslagna entiteten. Läs ögonblicksbilden under anropet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen som innehåller mönstret. |
+| `blocks` | `list:block_pos` | nej | Positionerna i mönstret i den ordning de rensas, inklusive platser som måste vara luft. |
+| `states` | `nbt` | nej | En heltalsvektor med körtids-ID:n för blocktillstånden i samma ordning som `blocks`. |

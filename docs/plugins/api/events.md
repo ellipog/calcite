@@ -1694,3 +1694,18 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `amplifier` | `i32` | no | The effect level minus one. |
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
+
+## entity_construct
+
+An intact pattern is about to become a golem or a wither. Cancelling leaves the pattern in place.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The proposed entity. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world containing the pattern. |
+| `blocks` | `list:block_pos` | no | Matched positions in clearing order, including required air. |
+| `states` | `nbt` | no | Int array of runtime block state IDs in the same order as `blocks`. |

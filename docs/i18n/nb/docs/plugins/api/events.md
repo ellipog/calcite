@@ -1694,3 +1694,18 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `amplifier` | `i32` | nei | Effektnivået minus én. |
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
+
+## entity_construct
+
+Et ferdig mønster er i ferd med å bli til en golem eller en wither. Avbryt for å la mønsteret stå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Den foreslåtte entiteten. Les øyeblikksbildet i dette kallet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verden som inneholder mønsteret. |
+| `blocks` | `list:block_pos` | nei | Posisjonene i mønsteret i fjerningsrekkefølge, inkludert steder som må være luft. |
+| `states` | `nbt` | nei | En heltallstabell med kjøretids-ID-er for blokktilstander i samme rekkefølge som `blocks`. |

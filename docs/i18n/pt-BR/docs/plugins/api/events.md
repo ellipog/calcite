@@ -1694,3 +1694,18 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `amplifier` | `i32` | não | O nível do efeito menos um. |
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
+
+## entity_construct
+
+Um padrão completo está prestes a se transformar em um golem ou Wither. Cancelar mantém o padrão intacto.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade proposta. Leia seu estado durante esta chamada. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo que contém o padrão. |
+| `blocks` | `list:block_pos` | não | Posições do padrão na ordem de remoção, incluindo os espaços que precisam ser ar. |
+| `states` | `nbt` | não | Vetor de inteiros com os IDs de estado de bloco em tempo de execução, na ordem de `blocks`. |

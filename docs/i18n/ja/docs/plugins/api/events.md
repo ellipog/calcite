@@ -1694,3 +1694,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
 | `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |
+
+## entity_construct
+
+完成したブロックの配置からゴーレムまたはウィザーが出現する直前です。キャンセルすると配置はそのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 出現予定のエンティティ。この呼び出し中にスナップショットを読み取れます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 配置のあるワールド。 |
+| `blocks` | `list:block_pos` | いいえ | 一致した位置を消去順に並べたもの。空気である必要のある位置も含みます。 |
+| `states` | `nbt` | いいえ | ブロック状態のランタイム ID の整数配列。順序は `blocks` と同じです。 |
