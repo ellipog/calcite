@@ -3872,4 +3872,12 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
     return t->live_hook_retrieve(t->host, ctx, hook, hand);
 }
 
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 479u || (size_t)t->struct_size < offsetof(CalciteHostV1, synced_entry_name) + sizeof(t->synced_entry_name) || t->synced_entry_name == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->synced_entry_name(t->host, ctx, registry_ptr, registry_len, name_ptr, name_len, out_ptr, out_cap);
+}
+
 #endif

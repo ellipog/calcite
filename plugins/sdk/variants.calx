@@ -2,10 +2,13 @@
 /// provide assets and selectors. The server resolves keys when loading the pack.
 module variants
 
-import calcite.{AbiError, LiveCtx}
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, LiveCtx, RegionCtx, RegistryEntry, STATUS_BAD_LAYOUT}
+import kit.{one_tag, str_required, to_bytes}
 import pack_entries.{bad_entry, json_field, json_optional, json_whole, pack_path, pack_value, resource_key}
 import sounds.{SoundEvent}
 import std.json.{Json}
+import std.nbt.{Tag}
 
 pub enum Animal {
     Cat
@@ -361,5 +364,72 @@ impl SoundVariant {
 
     pub fn live(ctx: LiveCtx, animal: Animal, id: String) -> SoundVariant ! AbiError {
         return try SoundVariant.read(animal, try pack_value(ctx, try animal.sound_folder(), id))
+    }
+}
+
+// Numeric variants and plugin entity types have their own formats.
+fn animal_of(ctx: RegionCtx, entity: Entity) -> Animal ! AbiError {
+    let snapshot = try ctx.entity_snapshot(entity)
+    return match try ctx.id_name(RegistryEntry { raw: snapshot.kind }) {
+        "minecraft:cat" => Animal.Cat,
+        "minecraft:chicken" => Animal.Chicken,
+        "minecraft:cow" => Animal.Cow,
+        "minecraft:frog" => Animal.Frog,
+        "minecraft:pig" => Animal.Pig,
+        "minecraft:wolf" => Animal.Wolf,
+        "minecraft:zombie_nautilus" => Animal.ZombieNautilus,
+        _ => fail bad_entry(),
+    }
+}
+
+/// The names a living animal saves. Frogs and zombie nautiluses have only a skin.
+pub struct AnimalVariants {
+    pub animal: Animal
+    pub skin: String
+    pub sound: String?
+}
+
+impl AnimalVariants {
+    /// Reads an existing animal in a region or with `whole_world`. The host reads its full NBT.
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> AnimalVariants ! AbiError {
+        let region = ctx.blocks_ctx()
+        let animal = try animal_of(region, entity)
+        let malformed = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(data) = try one_tag(try region.entity_nbt_read(entity)) else fail malformed
+        let ok(skin) = str_required(data, ["variant"]) else fail malformed
+        let name = try region.synced_entry_name(String(animal.skin_folder()), skin)
+        var sound: String? = none
+        if let ok(folder) = animal.sound_folder() {
+            let ok(voice) = str_required(data, ["sound_variant"]) else fail malformed
+            sound = some(try region.synced_entry_name(String(folder), voice))
+        }
+        return AnimalVariants { animal: animal, skin: name, sound: sound }
+    }
+}
+
+/// Select one or both variants by name. Omitted fields keep their current values.
+pub struct VariantEdit {
+    pub skin: String? = none
+    pub sound: String? = none
+}
+
+impl VariantEdit {
+    /// Checks each name against the animal's synchronized registries before queuing a single
+    /// `world_write` merge. Read the animal in a later callback to see what took effect.
+    pub fn apply<C: BlockCtx>(self, ctx: C, entity: Entity) ! AbiError {
+        if self.skin == none and self.sound == none { fail bad_entry() }
+        let region = ctx.blocks_ctx()
+        let animal = try animal_of(region, entity)
+        var patch = LinkedMap<String, Tag>()
+        if let skin = self.skin {
+            let name = try region.synced_entry_name(String(animal.skin_folder()), skin)
+            patch.insert("variant", Tag.String(name))
+        }
+        if let sound = self.sound {
+            let folder = try animal.sound_folder()
+            let voice = try region.synced_entry_name(String(folder), sound)
+            patch.insert("sound_variant", Tag.String(voice))
+        }
+        try region.entity_nbt_merge(entity, to_bytes(Tag.Compound(patch)))
     }
 }

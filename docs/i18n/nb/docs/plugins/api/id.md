@@ -118,3 +118,22 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | En oppføring i registeret for spillhendelser. |
 
 Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Hendelsens rekkevidde og frekvens.
+
+## synced_entry_name
+
+Slår opp ett navn i et synkronisert datapakkeregister. Mangler navnerommet eller er det tomt, brukes `minecraft`. Gir `wrong_phase` mens programtillegget lastes eller før registrene er bundet, `bad_argument` ved ugyldig eller for lang ID og `not_found` ved en ukjent oppføring eller et register utenfor denne gruppen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Det synkroniserte registeret, for eksempel `minecraft:cat_variant`. |
+| `name` | `str` | Oppføringen som skal slås opp, for eksempel `black`. |
+
+Resultat: `str`. Hele ID-en, for eksempel `minecraft:black`.

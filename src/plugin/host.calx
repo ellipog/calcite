@@ -93,6 +93,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.pending_enchantments.{INACTIVE}
 import plugin.legacy_items.{keep_in_field, keep_levels, older_event, older_stack}
+import registry.registry.{Registry}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
@@ -1031,7 +1032,7 @@ pub const MAX_TRANSFER_HOST: usize = 32767
 // a VarInt count but no smaller limit. IDs are ASCII, including the namespace.
 const MAX_POST_EFFECTS: usize = 1024
 
-fn post_effect_id(text: String) -> Identifier ! i32 {
+fn bounded_id(text: String) -> Identifier ! i32 {
     if text.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
     let ok(id) = Identifier.parse(text) else fail STATUS_BAD_ARGUMENT
     if id.namespace.len() + 1 + id.path.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
@@ -1070,7 +1071,7 @@ fn read_post_effects(bytes: List<u8>) -> PostEffects ! i32 {
     var seen = Set<String>()
     for row in rows {
         let Tag.Str(text) = row else fail STATUS_BAD_ARGUMENT
-        let id = try post_effect_id(text)
+        let id = try bounded_id(text)
         let key = id.to_string()
         if seen.contains(key) { continue }
         seen.insert(key)
@@ -1457,6 +1458,68 @@ fn kick_checks_player_kind_even_for_the_current_connection() {
     assert(host.net_kick_target(AbiHandle.make(HANDLE_PLAYER, 7, 3)) == STATUS_OK)
     assert(host.net_kick_target(AbiHandle.make(HANDLE_PLAYER, 7, 2)) == STATUS_STALE_HANDLE)
     assert(host.net_kick_target(con) == STATUS_BAD_HANDLE)
+}
+
+@test
+fn synced_entry_names_follow_the_bound_tables() {
+    var native = HostBox.new(String("names-test"), 0, 0)
+    var result = String()
+    let early = native.begin(SCOPE_GLOBAL, false, [])
+    var unbound = native.wasm_host()
+    assert(unbound.synced_entry_name(early, "cat_variant", "black", mut result) == STATUS_WRONG_PHASE)
+    native.end()
+    for (present, absent) in [("pets:night", "pets:mist"), ("pets:mist", "pets:night")] {
+        var cats = Registry.new(Identifier.parse("cat_variant")!, true)
+        cats.add(Identifier.parse("black")!, none)
+        cats.add(Identifier.parse(String(present))!, none)
+        var other = Registry.new(Identifier.parse("painting_variant")!, true)
+        other.add(Identifier.parse("sunset")!, none)
+        other.bind_network_tail([String("pets:canvas")])!
+        other.bind_plugin_entries([String("pets:tag_only")])
+        var items = Registry.new(Identifier.parse("item")!, false)
+        items.add(Identifier.parse("stone")!, none)
+        var structures = Registry.new(Identifier.parse("worldgen/structure")!, false)
+        structures.add(Identifier.parse("fortress")!, none)
+        let regs = Shared(Registries { builtin: [items], synced: [cats, other], world: [structures] })
+        var bindings = Bindings.empty(some(regs))
+        bindings.before_packs = true
+        _ = native.attach(bindings)
+        let before = native.begin(SCOPE_GLOBAL, false, [])
+        var waiting = native.wasm_host()
+        assert(waiting.synced_entry_name(before, "cat_variant", "black", mut result) == STATUS_WRONG_PHASE)
+        native.end()
+        bindings.before_packs = false
+        _ = native.attach(bindings)
+        let loading = native.begin(SCOPE_GLOBAL, true, [])
+        var during = native.wasm_host()
+        assert(during.synced_entry_name(loading, "cat_variant", "black", mut result) == STATUS_WRONG_PHASE)
+        native.end()
+        _ = native.attach(bindings)
+        let ctx = native.begin(SCOPE_GLOBAL, false, [])
+        var host = native.wasm_host()
+        for (registry, entry) in [("cat_variant", "black"), ("minecraft:cat_variant", ":black"), (":cat_variant", "minecraft:black")] {
+            result = String()
+            assert(host.synced_entry_name(ctx, String(registry), String(entry), mut result) == STATUS_OK and result == "minecraft:black")
+        }
+        result = String()
+        assert(host.synced_entry_name(ctx, "cat_variant", String(present), mut result) == STATUS_OK and result == String(present))
+        result = String()
+        assert(host.synced_entry_name(ctx, "painting_variant", "sunset", mut result) == STATUS_OK and result == "minecraft:sunset")
+        result = String()
+        assert(host.synced_entry_name(ctx, "painting_variant", "pets:canvas", mut result) == STATUS_OK and result == "pets:canvas")
+        result = String()
+        assert(host.synced_entry_name(ctx, "painting_variant", "pets:tag_only", mut result) == STATUS_NOT_FOUND)
+        assert(host.synced_entry_name(ctx, "cat_variant", String(absent), mut result) == STATUS_NOT_FOUND)
+        for (registry, entry) in [("cat_variant", "sunset"), ("item", "stone"), ("worldgen/structure", "fortress"), ("missing", "black")] {
+            assert(host.synced_entry_name(ctx, String(registry), String(entry), mut result) == STATUS_NOT_FOUND)
+        }
+        for bad in [String(), String("pets:"), String("X"), String("#black"), "a".repeat(usize.wrap(MAX_STRING)), "a".repeat(usize.wrap(MAX_STRING) + 1)] {
+            assert(host.synced_entry_name(ctx, bad, "black", mut result) == STATUS_BAD_ARGUMENT)
+            assert(host.synced_entry_name(ctx, "cat_variant", bad, mut result) == STATUS_BAD_ARGUMENT)
+        }
+        assert(result.is_empty())
+        native.end()
+    }
 }
 
 @test
@@ -7490,7 +7553,7 @@ impl HostV1 for CoreHost {
     fn player_change_post_effect(mut self, ctx: CtxToken, player: AbiHandle, effect: String, add: bool, out: mut bool) -> i32 {
         let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
         if p.departing { return STATUS_STALE_HANDLE }
-        let id = match post_effect_id(effect) { ok(v) => v, err(e) => return e }
+        let id = match bounded_id(effect) { ok(v) => v, err(e) => return e }
         if post_effect_bytes(p.post_effects) == none { return STATUS_BUDGET_EXCEEDED }
         var next = p.post_effects.copy()
         out = next.change(id, add)
@@ -9663,6 +9726,24 @@ impl HostV1 for CoreHost {
         out.push_str(name)
         return STATUS_OK
     }
+    // Only names that take part in synchronized registry data. Resolve against this call's
+    // binding, never a file on disk, a per-client mapping or a previous registry snapshot.
+    fn synced_entry_name(mut self, ctx: CtxToken, registry: String, name: String, out: mut String) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let kind = match bounded_id(registry) { ok(v) => v, err(e) => return e }
+        let key = match bounded_id(name) { ok(v) => v, err(e) => return e }
+        if kind.path.is_empty() or key.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let view: Shared<Registries>? = if let b = s.value.bindings { if b.before_packs { none } else { b.vanilla.copy() } } else { none }
+        unsafe { _ = s.into_ptr() }
+        let regs = view else return STATUS_WRONG_PHASE
+        let at = regs.value.find(kind.to_string()) else return STATUS_NOT_FOUND
+        if not regs.value.synced[at].synced { return STATUS_NOT_FOUND }
+        if regs.value.synced[at].network_id(key) == none { return STATUS_NOT_FOUND }
+        out.push_str(key.to_string())
+        return STATUS_OK
+    }
+
     fn game_event_info(mut self, ctx: CtxToken, event: AbiHandle, out: mut GameEventInfo) -> i32 {
         let (registry, id) = entry_of(event) else return STATUS_BAD_HANDLE
         if registry != REGISTRY_GAME_EVENT { return STATUS_BAD_HANDLE }

@@ -101,6 +101,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Elegir variantes de animales {#choosing-animal-variants}
+
+Una vez cargado el plugin, `ctx.synced_entry_name("cat_variant", "black")` devuelve `minecraft:black` si la entrada está activa. La consulta usa el registro sincronizado vinculado a la llamada. Tener un archivo en disco no basta para activar una entrada. Un nombre que falta o un registro ajeno a este conjunto devuelve `not_found`.
+
+Usa `calcite.variants` en una región o con `whole_world` para elegir [variantes registradas](live-instance.md#animal-variants) de un gato, una gallina, una vaca, una rana, un cerdo, un lobo o un nautilo zombi existente. `AnimalVariants.read` lee todo el NBT de la entidad. `VariantEdit` comprueba cada valor de `skin` y `sound` según la especie antes de poner en cola una única modificación con `world_write`. Las ranas y los nautilos zombis solo admiten la apariencia.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Los campos omitidos conservan su valor. Si la llamada tiene éxito, el cambio queda en cola. Vuelve a leer el animal en una llamada posterior para confirmar el resultado.
+
 ## Eventos de juego {#game-events}
 
 En cualquier ámbito, usa `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obtener el identificador de un paso. Pásalo a `ctx.game_event_info` para leer su alcance (`range`) de 16 bloques y su frecuencia (`frequency`) de 1. La consulta no requiere permisos adicionales. Un plugin en vivo puede enviar el evento con `live_game_event`.

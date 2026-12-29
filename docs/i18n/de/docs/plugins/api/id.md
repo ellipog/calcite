@@ -118,3 +118,22 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | Ein Eintrag der Registry für Spielereignisse. |
 
 Ergebnis: [`layout:GameEventInfo`](types.md#gameeventinfo). Reichweite und Frequenz des Ereignisses.
+
+## synced_entry_name
+
+Schlägt einen Namen in einer synchronisierten Datenpaket-Registry nach. Ein fehlender oder leerer Namensraum steht für `minecraft`. Liefert `wrong_phase` beim Laden des Plugins oder vor dem Binden der Registrys, `bad_argument` bei einer ungültigen oder zu langen ID und `not_found` bei einem unbekannten Eintrag oder einer Registry außerhalb dieser Gruppe.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `registry` | `str` | Die synchronisierte Registry, etwa `minecraft:cat_variant`. |
+| `name` | `str` | Der gesuchte Eintrag, etwa `black`. |
+
+Ergebnis: `str`. Die vollständige ID, etwa `minecraft:black`.
