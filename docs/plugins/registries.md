@@ -89,7 +89,7 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 A `calcite.registry_sets.RegistrySet` holds entries from one registry, in the order you added them. `add` and `add_entry` return false for a duplicate. `names` gives a snapshot. `entries` resolves the names for the current call.
 
-Use `from_nbt` and `to_nbt` for predicates that take one name, a list of names or a tag like `#minecraft:logs`. A tag stays a tag. `contains` checks the current packs through `id_in_tag`. It can fail during load or for an unknown tag. For a tag, `names` gives `none` and `entries` gives `unsupported`.
+Use `from_nbt` and `to_nbt` for predicates that take one name, a list of names or a tag like `#minecraft:logs`. A tag stays a tag. `contains` checks the current packs through `id_in_tag`. It can fail during load or for an unknown tag. For a tag, `names` gives `none` and `entries` gives `unsupported`. `entries` gives `not_found` if a reload took away one of its names. `contains` still works for the others. In a [live instance](live-instance.md), `live_tag` lists what a tag holds. In a `"feature"` callback only block tags can be tested, and a tag that doesn't exist holds nothing.
 
 ```calx
 import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}

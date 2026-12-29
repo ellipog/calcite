@@ -89,7 +89,7 @@ Estas llamadas solo funcionan en la instancia global mientras se carga el plugin
 
 Un `calcite.registry_sets.RegistrySet` guarda entradas de un registro en el orden en que las añadiste. `add` y `add_entry` devuelven false si la entrada ya existe. `names` da una copia de los nombres. `entries` los resuelve para la llamada actual.
 
-Usa `from_nbt` y `to_nbt` para predicados que aceptan un nombre, una lista de nombres o una etiqueta como `#minecraft:logs`. La etiqueta se conserva. `contains` consulta los paquetes actuales con `id_in_tag`. Puede fallar durante la carga o si la etiqueta es desconocida. Para una etiqueta, `names` devuelve `none` y `entries` devuelve `unsupported`.
+Usa `from_nbt` y `to_nbt` para predicados que aceptan un nombre, una lista de nombres o una etiqueta como `#minecraft:logs`. La etiqueta se conserva. `contains` consulta los paquetes actuales con `id_in_tag`. Puede fallar durante la carga o si la etiqueta es desconocida. Para una etiqueta, `names` devuelve `none` y `entries` devuelve `unsupported`. `entries` da `not_found` si una recarga quitó uno de los nombres. `contains` sigue funcionando con los demás. En una [instancia live](live-instance.md), `live_tag` enumera el contenido de una etiqueta. En una llamada `"feature"` solo se pueden comprobar etiquetas de bloques, y una etiqueta que no existe no contiene nada.
 
 ```calx
 import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}

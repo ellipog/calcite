@@ -89,7 +89,7 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 
 Ett `calcite.registry_sets.RegistrySet` sparar poster från ett register i den ordning du lade till dem. `add` och `add_entry` ger false för dubbletter. `names` ger en ögonblicksbild. `entries` slår upp namnen för det aktuella anropet.
 
-Använd `from_nbt` och `to_nbt` för predikat som tar ett namn, en lista med namn eller en tagg som `#minecraft:logs`. Taggen bevaras. `contains` kontrollerar de aktuella paketen med `id_in_tag`. Det kan misslyckas under inläsning eller om taggen är okänd. För taggar ger `names` värdet `none` och `entries` ger `unsupported`.
+Använd `from_nbt` och `to_nbt` för predikat som tar ett namn, en lista med namn eller en tagg som `#minecraft:logs`. Taggen bevaras. `contains` kontrollerar de aktuella paketen med `id_in_tag`. Det kan misslyckas under inläsning eller om taggen är okänd. För taggar ger `names` värdet `none` och `entries` ger `unsupported`. `entries` ger `not_found` om en omladdning har tagit bort ett av namnen. `contains` fungerar fortfarande för de andra. I en [liveinstans](live-instance.md) listar `live_tag` vad en tagg innehåller. I ett `"feature"`-anrop kan bara blocktaggar kontrolleras, och en tagg som inte finns innehåller ingenting.
 
 ```calx
 import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}

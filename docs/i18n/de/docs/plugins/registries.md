@@ -89,7 +89,7 @@ Das Compound `properties` enthält unter `properties` die Wertelisten aller Eige
 
 Ein `calcite.registry_sets.RegistrySet` enthält Einträge einer Registry in der Reihenfolge, in der du sie hinzugefügt hast. `add` und `add_entry` geben bei Duplikaten false zurück. `names` gibt eine Momentaufnahme, `entries` löst die Namen für den aktuellen Aufruf auf.
 
-Verwende `from_nbt` und `to_nbt` für Prädikate, die einen Namen, eine Namensliste oder ein Tag wie `#minecraft:logs` erwarten. Ein Tag bleibt ein Tag. `contains` prüft mit `id_in_tag` die aktuellen Pakete. Beim Laden oder bei einem unbekannten Tag kann die Prüfung fehlschlagen. Bei Tags liefert `names` den Wert `none` und `entries` den Fehler `unsupported`.
+Verwende `from_nbt` und `to_nbt` für Prädikate, die einen Namen, eine Namensliste oder ein Tag wie `#minecraft:logs` erwarten. Ein Tag bleibt ein Tag. `contains` prüft mit `id_in_tag` die aktuellen Pakete. Beim Laden oder bei einem unbekannten Tag kann die Prüfung fehlschlagen. Bei Tags liefert `names` den Wert `none` und `entries` den Fehler `unsupported`. `entries` ergibt `not_found`, wenn ein Neuladen einen der Namen entfernt hat. `contains` funktioniert für die übrigen weiterhin. In einer [Live-Instanz](live-instance.md) listet `live_tag` den Inhalt eines Tags auf. In einem `"feature"`-Callback lassen sich nur Block-Tags prüfen, und ein nicht vorhandenes Tag enthält nichts.
 
 ```calx
 import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}

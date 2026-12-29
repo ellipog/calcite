@@ -89,7 +89,7 @@ Funkcja `id_resolve` wyszukuje po nazwie zarówno wpisy dodane przez wtyczki, ja
 
 `calcite.registry_sets.RegistrySet` przechowuje wpisy jednego rejestru w kolejności dodawania. Dla duplikatu `add` i `add_entry` zwracają false. `names` daje kopię listy nazw, a `entries` wyszukuje je dla bieżącego wywołania.
 
-Używaj `from_nbt` i `to_nbt` do predykatów, które przyjmują nazwę, listę nazw lub tag taki jak `#minecraft:logs`. Tag pozostaje tagiem. `contains` sprawdza aktualne paczki przez `id_in_tag`. Sprawdzenie może się nie udać podczas ładowania lub dla nieznanego tagu. Dla tagu `names` zwraca `none`, a `entries` zwraca `unsupported`.
+Używaj `from_nbt` i `to_nbt` do predykatów, które przyjmują nazwę, listę nazw lub tag taki jak `#minecraft:logs`. Tag pozostaje tagiem. `contains` sprawdza aktualne paczki przez `id_in_tag`. Sprawdzenie może się nie udać podczas ładowania lub dla nieznanego tagu. Dla tagu `names` zwraca `none`, a `entries` zwraca `unsupported`. `entries` daje `not_found`, jeśli przeładowanie usunęło jedną z nazw. `contains` nadal działa dla pozostałych. W [instancji live](live-instance.md) `live_tag` podaje zawartość tagu. W wywołaniu `"feature"` można sprawdzać tylko tagi bloków, a nieistniejący tag jest pusty.
 
 ```calx
 import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
