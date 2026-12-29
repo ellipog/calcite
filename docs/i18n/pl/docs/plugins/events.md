@@ -264,9 +264,11 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_level_change"` | Nie | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | Tak | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | Nie | `player` |
-| `"player_swing"` | Nie | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | Tak | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | Tak | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nie | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` Klient zażądał zamachu główną ręką. Po anulowaniu inni gracze go nie widzą. Siła ataku nadal się zeruje.
 
 Dla gracza przeniesionego podczas restartu na gorąco serwer wywołuje `"hot_restart_adopt"` zamiast `"player_join"`. Nigdy nie wywołuje obu zdarzeń. Pole `how` wskazuje, czy gracz pozostał w grze, ponownie przeszedł konfigurację czy wrócił po przeniesieniu na inny serwer. Serwer nikomu nie ogłasza dołączenia gracza, więc zdarzenie nie zawiera komunikatu.
 

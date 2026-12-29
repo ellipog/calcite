@@ -264,9 +264,11 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_level_change"` | Nein | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | Ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | Nein | `player` |
-| `"player_swing"` | Nein | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | Ja | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | Ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nein | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` Der Client hat einen Schwung mit der Haupthand angefordert. Bei einem Abbruch sehen andere Spieler ihn nicht. Die Angriffsstärke wird trotzdem zurückgesetzt.
 
 Übernimmt der Server einen Spieler bei einem Hot-Restart, erhält das Plugin `"hot_restart_adopt"` anstelle von `"player_join"`, nie beides. `how` gibt an, ob der Spieler im Spiel blieb, die Konfiguration erneut durchlief oder nach einem Transfer zurückkehrte. Da der Server keinen Beitritt ankündigt, gibt es keine Nachricht.
 

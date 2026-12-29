@@ -264,9 +264,11 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_advancement_awarded"` | não | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | não | `player` |
-| `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | sim | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sim | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | não | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` O cliente pediu uma animação da mão principal. Ao cancelar, os outros jogadores não a veem. A força do ataque é reiniciada mesmo assim.
 
 Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar de `"player_join"`, nunca os dois. `how` diz se ele continuou jogando, passou de novo pela configuração ou saiu por uma transferência e voltou. Ninguém é avisado de que ele entrou, então não há mensagem.
 

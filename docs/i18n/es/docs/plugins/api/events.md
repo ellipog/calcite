@@ -804,11 +804,11 @@ Un jugador murió, después de que desaparecieran los objetos con maldición de 
 
 ## player_swing
 
-El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquete no indica la mano; se usa la principal.
+El cliente pidió una animación de la mano principal. Al cancelarla, los demás jugadores no la ven. La fuerza del ataque se reinicia igualmente.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

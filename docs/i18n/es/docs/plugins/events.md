@@ -264,9 +264,11 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sí | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | no | `player` |
-| `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | sí | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sí | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | no | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` El cliente pidió una animación de la mano principal. Al cancelarla, los demás jugadores no la ven. La fuerza del ataque se reinicia igualmente.
 
 Un jugador que un reinicio en caliente trajo consigo recibe `"hot_restart_adopt"` en lugar de `"player_join"`, nunca los dos. `how` dice si se quedó jugando, si pasó otra vez por la configuración o si se fue con una transferencia y volvió. A nadie se le avisa de que entró, así que no hay mensaje.
 

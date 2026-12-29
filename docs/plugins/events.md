@@ -264,9 +264,11 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | no | `player` |
-| `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | yes | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | yes | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | no | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` The client requested a main-hand swing. Cancelling hides it from other players. Attack strength still resets.
 
 A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"player_join"`, never both. `how` says whether they were kept in play, sent through configuration again, or sent away by a transfer and came back. Nobody is told they joined, so there's no message.
 

@@ -264,9 +264,11 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_advancement_awarded"` | いいえ | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | いいえ | `player` |
-| `"player_swing"` | いいえ | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | はい | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | はい | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | いいえ | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` クライアントがメインハンドを振るよう要求しました。キャンセルすると他のプレイヤーには見えません。攻撃の強さはリセットされます。
 
 ホットリスタートで引き継がれたプレイヤーには、`"player_join"` の代わりに `"hot_restart_adopt"` が発火し、両方が発火することはありません。`how` は、プレイしたまま引き継がれたのか、もう一度コンフィギュレーションを通ったのか、トランスファーで一度離れて戻ってきたのかを示します。参加したことは誰にも知らされないので、メッセージはありません。
 

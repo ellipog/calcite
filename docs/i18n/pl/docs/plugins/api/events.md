@@ -804,11 +804,11 @@ Gracz zginął. Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znik
 
 ## player_swing
 
-Klient zgłosił zamach ręką. Zdarzenie występuje przed obsługą zamachu przez serwer. Pakiet nie określa ręki, więc serwer używa ręki głównej.
+Klient zażądał zamachu główną ręką. Po anulowaniu inni gracze go nie widzą. Siła ataku nadal się zeruje.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nie | `core` |
+| 54 | 1.1 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

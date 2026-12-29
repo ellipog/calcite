@@ -264,9 +264,11 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_advancement_awarded"` | nej | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | nej | `player` |
-| `"player_swing"` | nej | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | ja | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | nej | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
+
+`"player_swing"` Klienten bad om en sving med huvudhanden. Om du avbryter den ser andra spelare den inte. Attackstyrkan nollställs ändå.
 
 En spelare som en hot restart förde vidare får `"hot_restart_adopt"` i stället för `"player_join"`, aldrig båda. `how` anger om hen hölls kvar i spelet, skickades genom konfigurationen igen, eller skickades bort med en överföring och kom tillbaka. Ingen får veta att hen anslöt, så det finns inget meddelande.
 

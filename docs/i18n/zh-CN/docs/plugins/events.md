@@ -264,9 +264,11 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_advancement_awarded"` | 否 | `player`、`advancement`、`criterion` |
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | 否 | `player` |
-| `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
+| `"player_swing"` | 是 | `player`、`hand`、`item`?、`sneaking` |
 | `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
 | `"virtual_interact"` | 否 | `player`、`object`、`action`、`hand`?、`hit`?、`secondary`? |
+
+`"player_swing"` 客户端请求挥动主手。取消后，其他玩家看不到挥手动画。攻击强度仍会重置。
 
 热重启接管过来的玩家会收到 `"hot_restart_adopt"` 而不是 `"player_join"`，两者不会同时出现。`how` 表示他们是留在游戏中、重新经过配置，还是经由转移离开后又回来。不会通知任何人他们加入了，因此没有消息。
 

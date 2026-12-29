@@ -7,7 +7,7 @@ import server.link.{Link}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ResourcePackAction, ServerboundResourcePack}
 import protocol.configuration.{ServerboundSelectKnownPacks}
-import protocol.play.{ClientboundSetHeldSlot, ServerboundClientTickEnd, ServerboundPlayerInput, ServerboundPunch, ServerboundSetCarriedItem}
+import protocol.play.{ClientboundSetHeldSlot, ClientboundSwingAnimation, ServerboundClientTickEnd, ServerboundPlayerInput, ServerboundPunch, ServerboundSetCarriedItem}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import std.env.{variable}
@@ -25,7 +25,7 @@ import calcite.{AbiError, BlockPos, Entity, HAND_MAIN, LOG_LEVEL_INFO, NetCtx, R
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, str_required, to_bytes}
 
-@plugin(id: "input_events", api: "1.76")
+@plugin(id: "input_events", api: "1.94")
 pub struct InputEvents {
     client_tick: ClientTick
     swing: Swing
@@ -49,6 +49,7 @@ pub fn swing(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player")!
     let holding = e.fields.contains(String("item"))
     let sneaking = e.get<bool>("sneaking")!
+    if sneaking { try Event.cancel(ctx, true) }
     try ctx.log(LOG_LEVEL_INFO, "swing {try ctx.player_name(player)} {holding} {sneaking}")
 }
 
@@ -110,6 +111,40 @@ fn expected_actions() -> List<String> {
     ]
 }
 
+fn shown(rig: Rig, viewer: usize, entity: i32) -> i32 {
+    var count = 0
+    for (pid, body) in rig.clients[viewer].play_bytes! {
+        if pid != ClientboundSwingAnimation.id(State.Play) { continue }
+        var reader = Reader.new(body.copy())
+        let animation = ClientboundSwingAnimation.read(mut reader)!
+        if animation.entity_id == entity and animation.hand == 0 { count += 1 }
+    }
+    return count
+}
+
+fn visibility(rig: mut Rig, steve: usize, subscribed: bool) {
+    let alex = rig.join(String("Alex"))
+    rig.console("tp Alex 1.5 -60 0.5")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    let id = rig.clients[steve].id
+    assert(rig.clients[alex].seen.contains(id))
+    for sneaking in [false, true, false] {
+        rig.clients[alex].play_bytes = some([])
+        rig.clients[steve].play_bytes = some([])
+        rig.send(steve, packet(ServerboundPlayerInput { flags: if sneaking { 32u8 } else { 0u8 } }, State.Play))
+        rig.send(steve, packet(ServerboundPunch {}, State.Play))
+        rig.tick_n(10)
+        let count = shown(rig, alex, id)
+        assert(count == (if sneaking and subscribed { 0 } else { 1 }), "swings {count}, sneaking {sneaking}, subscribed {subscribed}")
+        assert(shown(rig, steve, id) == 0)
+        let lines = notices(mut rig)
+        assert(lines == (if subscribed { ["swing Steve false {sneaking}"] } else { [] }), "{lines}")
+    }
+}
+
 fn exercise(dir: String, runtime: String, step: String) {
     let replay = step != "record"
     let subscribed = step != "unsubscribed"
@@ -134,6 +169,7 @@ fn exercise(dir: String, runtime: String, step: String) {
         let d = mut server.driver.value else panic("missing replay host")
         let actions = input_lines(mut d.host).filter(|s| s.starts_with("client tick ") or s.starts_with("swing ") or s.starts_with("slot "))
         var wanted = expected_actions()
+        for sneaking in [false, true, false] { wanted.push("swing Steve false {sneaking}") }
         wanted.push("client tick Steve")
         assert(actions == wanted, "replayed player input {actions}")
         d.host.shutdown()
@@ -193,6 +229,7 @@ fn exercise(dir: String, runtime: String, step: String) {
     rig.tick_n(30)
     let lands = notices(mut rig)
     assert(if subscribed { lands.len() == 2 and lands.contains("land 0 -60 2 false") and lands.contains("land 1 -60 2 true") } else { lands.is_empty() }, "{lands}")
+    visibility(mut rig, steve, subscribed)
     // A rider's movement goes through the vehicle, even with no plugins.
     rig.console("summon minecraft:pig 3.5 -60 3.5 \{NoAI:1b\}")
     let mounted = answer(mut rig, "ride Steve mount @e[type=pig,limit=1]")
@@ -224,7 +261,7 @@ pub fn input_events(prebuilt_root: String?, publish_root: String?) {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), ID, String(GUEST), "\"events\"", runtime == "wasm", "1.76"))
+            assert(build_plugin(dir.copy(), ID, String(GUEST), "\"events\"", runtime == "wasm", "1.94"))
         }
         if let root = publish_root {
             let fixture = join(root.copy(), "input-events")
