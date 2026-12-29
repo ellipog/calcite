@@ -420,7 +420,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 ## player_entity
 
-返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用也接受该句柄，但 `entity_remove` 和 `entity_nbt_merge` 除外，它们对玩家返回 `denied`。
+返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用也接受该句柄，但 `entity_remove`、`entity_nbt_merge` 和 `entity_nbt_remove` 除外，它们对玩家返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1440,3 +1440,62 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
 
 结果： `bytes`. 所有值均为小端序：头部大小为 `u32`（目前为 32），视距为 `i32`，世界句柄为 `u64`，随后中心 X、中心 Z 和宽度各为 `i32`，再加 4 个零字节。头部之后每个区块占一位，从每个字节的最低位开始，并补齐到 8 字节：按 X 分行，行内按 Z 排列，均从中心减去宽度的一半（向下取整）开始。置位表示区块已发送。宽度为 0 表示还没有视图。以后的版本可能加长头部，因此请跳过头部所写的字节数。可用 `SentChunks.read` 读取。
+
+## player_spin_attack
+
+调用成功后让玩家开始或结束旋转攻击。三叉戟的推进、抬升和音效由其他操作处理。玩家是旁观者或正在骑乘时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内存活的玩家。 |
+| `ticks` | `i32` | 持续的游戏刻数，1 到 1200，或用 0 结束当前的旋转。 |
+| `damage` | `f32` | 应用冷却与其他修正前的基础伤害，须为非负有限数。 |
+| `item` | `bytes` | 作为独立武器的 NBT 物品堆。空手旋转时传入空字节序列。 |
+
+成功时返回 0。
+
+## player_teleport_request
+
+请求在目标区块就绪后传送玩家。需要订阅 `player_teleport_result`。即使目标在同一区域，也要等到同步点。未订阅或不在自己的调用中时返回 `wrong_phase`，该玩家已有 8 个请求或整个服务器（所有插件合计）已有 256 个请求待处理时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 绝对目标位置。 |
+
+结果： `i64`. 正数请求编号。此时尚未确认到达。
+
+## player_reconfigure
+
+请求让一名正在游戏中的玩家重新进入配置阶段。还需要 `modded_clients`。在下一个服务器刻的同步点，每名玩家只处理第一个请求。注册表同步后，仅执行本插件选定的任务。在该任务的网络回调中调用 `config_task_finish` 以恢复游戏或拒绝客户端。成功仅表示请求已排队。玩家忙碌时返回 `conflict`；客户端经过协议转换或网关以及录制期间返回 `unsupported`；任务属于其他插件时返回 `denied`；玩家已死亡或已在配置中时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `task` | [`handle:config_task`](README.md#handles) | 由本插件注册的配置任务。 |
+
+成功时返回 0。

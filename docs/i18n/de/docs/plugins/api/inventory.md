@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | Ein unbenannter NBT-Compound mit höchstens 262144 Bytes einschließlich before und after. Die Liste changes nennt 1 bis 41 verschiedene Slots. Jeder Eintrag hat einen Int namens slot und die optionalen Stapel before und after. Fehlt ein Stapel, ist der Slot leer. Die optionale Liste give fügt nach dem Ersetzen 1 bis 36 Stapel hinzu. Ein Befehl kann nur give senden. |
 
 Gibt bei Erfolg 0 zurück.
+
+## item_crafting_remainder
+
+Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Der Eintrag der Zutat im Gegenstandsregister. |
+
+Ergebnis: [`handle:registry_entry`](README.md#handles). Der Registereintrag des verbleibenden Gegenstands.

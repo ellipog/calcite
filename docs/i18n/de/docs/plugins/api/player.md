@@ -420,7 +420,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_entity
 
-Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove` und `entity_nbt_merge` geben für Spieler `denied` zurück.
+Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove`, `entity_nbt_merge` und `entity_nbt_remove` geben für Spieler `denied` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1440,3 +1440,62 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
 
 Ergebnis: `bytes`. Alle Werte in Little Endian: die Größe des Kopfs als `u32` (derzeit 32), die Sichtweite als `i32`, das Welt-Handle als `u64`, dann Mitte X, Mitte Z und Breite als `i32` und 4 Nullbytes. Nach dem Kopf folgt ein Bit pro Chunk, das niedrigste Bit jedes Bytes zuerst, auf 8 Bytes aufgefüllt: zeilenweise nach X und innerhalb einer Zeile nach Z, jeweils ab der Mitte minus der halben, abgerundeten Breite. Ein gesetztes Bit steht für einen gesendeten Chunk. Breite 0 heißt, dass es noch keine Ansicht gibt. Eine spätere Version kann den Kopf verlängern, also so viele Bytes überspringen, wie er angibt. `SentChunks.read` liest das.
+
+## player_spin_attack
+
+Startet nach erfolgreichem Aufruf den Drehangriff eines Spielers oder beendet ihn. Schub, Anheben und Klang eines Dreizacks sind davon unabhängig. Gibt bei Zuschauern und reitenden Spielern `denied` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ein lebender Spieler in dieser Region. |
+| `ticks` | `i32` | Dauer in Ticks, 1 bis 1200, oder 0, um den laufenden Drehangriff zu beenden. |
+| `damage` | `f32` | Endlicher, nicht negativer Grundschaden vor Abklingzeit und weiteren Modifikatoren. |
+| `item` | `bytes` | Ein NBT-Stapel als separate Waffe oder leere Bytes für einen unbewaffneten Angriff. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_teleport_request
+
+Fordert eine Teleportation an, sobald die Zielchunks bereit sind. Erfordert ein Abonnement von `player_teleport_result`. Auch innerhalb einer Region wartet die Anfrage auf die Barriere. Außerhalb des eigenen Aufrufs oder ohne Abonnement gilt `wrong_phase`, bei 8 wartenden Reisen dieses Spielers oder 256 auf dem Server (alle Plugins zusammen) `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `to` | [`layout:Location`](types.md#location) | Das absolute Ziel. |
+
+Ergebnis: `i64`. Eine positive Anfragenummer. Die Ankunft steht noch aus.
+
+## player_reconfigure
+
+Fordert für einen Spieler im Spiel eine erneute Konfiguration an. Erfordert zusätzlich `modded_clients`. An der nächsten Tick-Barriere zählt die erste Anfrage pro Spieler. Nach dem Registry-Abgleich läuft nur die ausgewählte Aufgabe dieses Plugins. Mit `config_task_finish` im Netzwerk-Callback der Aufgabe lässt du den Spieler weiterspielen oder weist den Client ab. Erfolg bedeutet, dass die Anfrage eingereiht wurde. Liefert `conflict` bei einem beschäftigten Spieler, `unsupported` bei einem übersetzten oder über ein Gateway verbundenen Client und während einer Aufzeichnung, `denied` bei der Aufgabe eines anderen Plugins und `wrong_phase` bei einem Spieler, der tot ist oder schon konfiguriert wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `task` | [`handle:config_task`](README.md#handles) | Eine von diesem Plugin registrierte Konfigurationsaufgabe. |
+
+Gibt bei Erfolg 0 zurück.

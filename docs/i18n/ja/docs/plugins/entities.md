@@ -47,6 +47,28 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
 
+## ドロップしたアイテム {#dropped-items}
+
+リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。ホッパーは所有者も待ち時間も無視し、モブは所有者を無視します。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` は `world_write` を使って 1 件の変更をキューに入れます。省略したフィールドの値は変わりません。`clear_owner` と `clear_thrower` で UUID を消せます。同じ呼び出しの中で出現させたアイテムはまだ変更できないため、出現時の NBT にフィールドを入れてください。読み取り時にはエンティティの NBT 全体を取得し、変更時にはスタックを読み込み直すため、毎ティックの実行は避けてください。
+
+`health` はドロップしたアイテムの残り体力を 1 から 32767 の範囲で設定します。スタックの耐久値は変わりません。
+
+`age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。
@@ -62,6 +84,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_teleport(entity, to)` | 同じリージョンのエンティティをテレポートします。リージョンをまたぐプレイヤーの移動はバリアで処理します。 | ワールドの外の位置、または有限でない角度は `bad_argument`。ワールドについては `bad_handle` または `stale_handle`。`"player_teleport"` ハンドラーの中では `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 速度を設定します。単位は 1 ティックあたりのブロック数です。 | 有限でない軸、または正負どちらかの向きに 10 を超える軸は `bad_argument`。`out_of_region`。 |
 | `entity_swing(entity, hand, kind, duration, to_self)` | 攻撃力をリセットせずに腕振りを予約する。メインハンドは 0、オフハンドは 1。動作なしは 0、振り下ろしは 1、突きは 2。時間はティック単位。`to_self` で本人にも送る。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は、腕を振らずに呼び出しが成功する。腕振りは途中で終了できないため、長い腕振りはその時間の半分の間、ほかの腕振りを隠す。 | 生物以外、未知の手や動作、負の時間は `bad_argument`。`out_of_region`。 |
+| `projectile_hit_entity(projectile, target, use_point, at)` | 飛び道具を別のエンティティに当てるよう要求します。`projectile_hit` の前に、両方のエンティティとチャンク、リージョン、保護を再確認します。取り消すとその相手を通り抜けます。飛行中でも当たらない組み合わせでは何も起こりません。アイテムやマーカー、持ち主が傷つけられないプレイヤー、ブロックに刺さった矢、すでにダメージを与えたトライデントなどです。指定した点は着弾のゲームイベントの位置だけを決めます。飛び道具の移動や飛行の進行はありません。 | 飛び道具以外、自分自身への命中、無効な座標には `bad_argument`。ワールドが違う場合や指定点がリージョン外なら `out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | `/damage` と同じように、サーバーのルールに従ってダメージを与えます。`source` はダメージタイプで、`attacker` はこのリージョンのモブ、いなければヌルハンドルです。どのプレイヤーの功績にもなりませんが、プレイヤーが直近 100 ティック以内に傷つけたモブは、そのプレイヤーのキルとして数えられます。 | 負または有限でない量、ダメージタイプでない `source`、または攻撃者がプレイヤーか、飼い主のいる手なずけられた動物の場合は `bad_argument`。`out_of_region`。 |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | ダメージやノックバックを与えずに被弾の演出をキューに入れます。表示先は呼び出しごとに 1 人、または `none` で追跡中の全プレイヤーです。プレイヤーは自分自身を追跡しないため、本人にも見せるには `to_self` を有効にします。`yaw` は攻撃が来た方向で、正面を 0 度とする時計回りの角度です。本人の視点の傾きだけに使われ、ほかのプレイヤーにはどの角度でも同じ演出が見えます。 | 対象が生物でないか、角度が有限でなければ `bad_argument`。表示先が退出済みか死亡中なら `stale_handle`。対象または表示先がリージョン外なら `out_of_region`。 |
 | `entity_heal(entity, amount)` | 最大体力まで回復します。 | 負または有限でない量は `bad_argument`。`out_of_region`。 |
@@ -69,6 +92,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_remove_effect(entity, effect)` | ステータス効果を取り除きます。 | ステータス効果でないものは `bad_argument`。`out_of_region`。 |
 | `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `out_of_region`。1 MiB を超えると `budget_exceeded`。 |
 | `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。 | プレイヤーは `denied`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。`out_of_region`。1 MiB を超えると `budget_exceeded`。 |
+| `entity_nbt_remove(entity, name)` | 変更を適用するときにフィールドを 1 つ削除します。たとえば `CustomName` で名前を外せます。ドットも名前の一部です。フィールドがない場合は何もしません。次回の保存時に既定値が書き込まれることがあります。落ちているアイテムの `Item` を削除すると、そのアイテムは消えます。 | プレイヤーまたは `id`、`UUID`、`Pos` には `denied`。名前が空または 65535 バイトを超える場合は `bad_argument`。`out_of_region`。 |
 
 変更の呼び出しは、パーミッションチェックなど、エンティティを変更できない呼び出しの中では `wrong_phase` も返します。`"mob_ai"` の呼び出しの中では、すでに存在するエンティティを変更する呼び出しは、行動しているモブに対してだけ使えます（[モブの AI](providers.md#mob-ai)）。
 
@@ -169,6 +193,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 モブは、次に思考するときに命令へ一度だけ従います。モブ自身のゴールや Brain は動き続け、そのあとで経路やターゲットを変えることがあるため、続けさせるには命令を出し直します。種類ごとに最後の命令だけが有効です。[`"mob_ai"` プロバイダー](providers.md#mob-ai)がその種類を置き換えるかラップしている場合は、`act` の命令が、ここで出した同じ種類の命令より優先されます。
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
+
+## 防具立て {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` は、腕と脚のゼロ以外の既定値を含む6か所の回転と、`small`、`arms`、`base_plate`、`visible`、`marker` の各フラグを返します。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。変更には `world_write` が必要です。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+角度は度単位の有限値で指定します。指定した部位では3軸すべての角度が設定され、省略した軸はゼロになります。他の部位と装備は変わりません。新しい防具立てを作るには `edit.spawn(ctx, world, at)` を使い、後の呼び出しで読み取りや編集を行います。1回転分は取り除かれるため、405 は 45 として読み取られます。
+
+`state.locked(slot, lock)` は手または防具のスロットに明示的なロックがあるかを調べます。`Disabled` はアイテムの装備先を選ぶ際にそのスロットを除外します。`Add` は空きスロットへの装備を防ぎ、`RemoveOrReplace` は装備済みのアイテムを保護します。腕の非表示とマーカー設定もプレイヤーの操作に影響します。コマンドでは引き続き装備を変更できます。ディスペンサーが確認するのは `Disabled` だけです。`Disabled` では利き手のアイテムを保護できないため、その場合は `RemoveOrReplace` を使います。ロックの解除には `set_lock` に `false` を渡します。すべてのロックは1つの数値に保存されるため、変更は1回の編集にまとめます。同じコールバック内の2回目の編集は元のロックを基準にするため、1回目のロックの変更を取り消してしまいます。
 
 ## カスタムのエンティティタイプ {#custom-entity-types}
 

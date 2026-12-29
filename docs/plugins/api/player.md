@@ -420,7 +420,7 @@ Returns 0 on success.
 
 ## player_entity
 
-Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove` and `entity_nbt_merge`, which return `denied` for a player.
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`, `entity_nbt_merge` and `entity_nbt_remove`, which return `denied` for a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1440,3 +1440,62 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | The player in this region. |
 
 Result: `bytes`. All values are little-endian: the header's size as a `u32` (now 32), the view distance as an `i32`, the world handle as a `u64`, then the center X, the center Z and the width as `i32` values and 4 zero bytes. After the header comes one bit per chunk, the lowest bit of each byte first, padded to 8 bytes: rows by X and within a row by Z, each from the center minus half the width, rounded down. A set bit is a sent chunk. A width of 0 means there is no view yet. A later version may make the header longer, so skip as many bytes as it says. `SentChunks.read` reads this.
+
+## player_spin_attack
+
+Starts a player's spin attack after a successful call, or ends it. A trident's push, lift and sound are separate. Returns `denied` for a spectator or a riding player.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A living player in this region. |
+| `ticks` | `i32` | Duration in ticks, 1 to 1200, or 0 to end the current spin. |
+| `damage` | `f32` | Finite, nonnegative base damage before cooldown and other modifiers. |
+| `item` | `bytes` | An NBT stack to use as a separate weapon, or empty bytes for an unarmed spin. |
+
+Returns 0 on success.
+
+## player_teleport_request
+
+Ask to teleport a player once the destination chunks are ready. Requires a `player_teleport_result` subscription. The request waits at the barrier even within one region. Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded` with 8 trips waiting for this player or 256 on the server, all plugins counted.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `to` | [`layout:Location`](types.md#location) | The absolute destination. |
+
+Result: `i64`. A positive request number. It says nothing about arrival yet.
+
+## player_reconfigure
+
+Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a player who is dead or already configuring.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `task` | [`handle:config_task`](README.md#handles) | A configuration task registered by this plugin. |
+
+Returns 0 on success.

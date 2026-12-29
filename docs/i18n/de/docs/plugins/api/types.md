@@ -541,6 +541,22 @@ Grund für die Bewegung eines Spielers. `player_move_block` meldet derzeit nur `
 | `vehicle` | 2 | Ein Fahrzeug, in dem der Spieler mitfährt. |
 | `pushed` | 3 | Durch eine Entität, einen Kolben oder Wasser verschoben. |
 
+### TeleportRelative
+
+Welche Teile der Teleportation zu Beginn des Ereignisses relativ sind. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `x` | 1 | Die Bewegung bezieht sich auf die aktuelle X-Koordinate des Spielers. |
+| `y` | 2 | Die Bewegung bezieht sich auf die aktuelle Y-Koordinate des Spielers. |
+| `z` | 4 | Die Bewegung bezieht sich auf die aktuelle Z-Koordinate des Spielers. |
+| `yaw` | 8 | Die Drehung bezieht sich auf den aktuellen Gierwinkel des Spielers. |
+| `pitch` | 16 | Die Neigung bezieht sich auf den aktuellen Nickwinkel des Spielers. |
+| `velocity_x` | 32 | Die Geschwindigkeit entlang der X-Achse beibehalten. |
+| `velocity_y` | 64 | Die Geschwindigkeit entlang der Y-Achse beibehalten. |
+| `velocity_z` | 128 | Die Geschwindigkeit entlang der Z-Achse beibehalten. |
+| `rotate_velocity` | 256 | Den Geschwindigkeitsvektor vor der Übernahme entsprechend der Änderung von Gier- und Nickwinkel drehen. |
+
 ### TeleportCause
 
 Grund für eine Teleportation außerhalb des Respawns.
@@ -996,7 +1012,7 @@ Wo sich ein Stapel an einer Entität befindet.
 | `head` | 5 | Kopf. |
 | `body` | 6 | Körper, etwa für eine Pferderüstung. |
 | `saddle` | 7 | Sattel. |
-| `item` | 8 | Der Stapel einer Gegenstandsentität oder der erste Eintrag `item` in `data` eines vom Plugin definierten Typs. |
+| `item` | 8 | Ein fallengelassener Gegenstand, der Gegenstand einer Anzeige oder eines Rahmens, der aufhebbare Stapel eines Pfeils oder Dreizacks, der Stapel eines kleinen oder großen Feuerballs oder das erste `item`-Feld eines Plugin-Typs. Vor 1.93 nur der fallengelassene Gegenstand und der Plugin-Typ: die anderen ergaben `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1079,43 @@ Was der Spieler mit dem Gegenstand vorhat.
 | --- | --- | --- |
 | `load` | 0 | Eine Armbrust laden. |
 | `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
+
+### FishingHookState
+
+Was der Angelhaken gerade tut.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `flying` | 0 | Der Haken fliegt. |
+| `hooked` | 1 | Der Haken hängt an einer Entität. |
+| `bobbing` | 2 | Der Haken schwimmt im Wasser. |
+
+### LiveRaidStatus
+
+Wie es um den Überfall eines Angreifers steht.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `none` | 0 | In keinem Überfall. |
+| `ongoing` | 1 | Noch im Gange. |
+| `victory` | 2 | Die Spieler haben gewonnen. |
+| `loss` | 3 | Die Angreifer haben gewonnen. |
+| `stopped` | 4 | Abgebrochen. |
+
+### QuitCause
+
+Warum ein Spieler den Server verlassen hat.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `disconnected` | 0 | Die Gegenseite hat die Verbindung geschlossen oder der genaue Grund ist unbekannt. |
+| `kicked` | 1 | Ein Rauswurf, eine Sperre oder der Entzug der Zugangsberechtigung beendete die Sitzung. |
+| `timed_out` | 2 | Die Frist für das Lesen oder die Antwort auf ein Keep-alive lief ab. |
+| `fault` | 3 | Das Lesen, Verarbeiten oder Kodieren eines Pakets ist fehlgeschlagen. |
+| `server` | 4 | Der Server beendete die Sitzung aus einem anderen Grund, etwa wegen zu vieler Nachrichten. |
+| `transferred` | 5 | Das Gateway gab den Spieler für den Wechsel auf einen anderen Server frei. |
+| `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
+| `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
 
 ## Layouts {#layouts}
 
@@ -1871,13 +1924,16 @@ Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 
 | `range` | `i32` | 0 | Radius in Blöcken, in dem der Server Abschnitte mit Empfängern sucht. Jeder Empfänger prüft zusätzlich seine eigene Reichweite. |
 | `frequency` | `i32` | 4 | Schwingungsfrequenz von 1 bis 15, oder 0 für ein Ereignis ohne Schwingungsfrequenz. |
 
-### ItemInfo
+### LiveRaider
 
-Die Metadaten eines Gegenstands, die seine Standardkomponenten nicht tragen: was er platziert, was er übrig lässt und ob er in Behältergegenstände passt. 24 Byte, ausgerichtet auf 8.
+Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausgerichtet auf 8.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |
-| `block` | `u64` | 0 | Das `registry_entry`-Handle des Blocks, den er platziert, oder 0 für keinen. |
-| `crafting_remainder` | `u64` | 8 | Das `registry_entry`-Handle des Gegenstands, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder 0 für keinen. |
-| `can_fit_inside_container` | `u32` | 16 | 1, wenn er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, sonst 0. |
-| `reserved` | `u32` | 20 | Null. |
+| `world` | `u64` | 0 | Handle der Welt, in der die Überfall-ID gilt. |
+| `raid` | `i32` | 8 | ID des Überfalls. Erst `raid_status` prüfen, da auch null eine gültige ID ist. |
+| `wave` | `i32` | 12 | Die Welle, der sich der Angreifer angeschlossen hat, sonst null. |
+| `raid_status` | `u32` | 16 | Ein `LiveRaidStatus`. `none`, wenn kein Überfall diesen Angreifer mitzählt. |
+| `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
+| `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
+| `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |

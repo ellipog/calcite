@@ -107,6 +107,30 @@ In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get
 
 The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
 
+## Tag files
+
+Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` and `TagFile.json` preserve the order and repeated references in one file. A missing namespace becomes `minecraft`. The server combines the packs in order, expands nested tags and keeps the first occurrence of each entry. Use `replace: true` to discard earlier layers. Read the current members with `live_tag`.
+
 ## What can be registered
 
 | Registry | Definition keys |
@@ -337,6 +361,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` is a positive number of ticks. `SoundSettings.push_sound_cooldown` is in seconds. Use `DamageAmount` for constant, uniform, clamped normal or trapezoidal contact damage. `location_based_effects` keeps the JSON for each effect and its optional condition. The server checks their contents and registry references when the pack loads.
 
+## Damage types
+
+Use `calcite.damage_types` to prepare a data pack. Save the JSON from `frost_file` at the returned path, `data/bells/damage_type/frost.json`. After the server loads the pack, pass `bells:frost` to `live_entity_hurt`. The `message_id` is the suffix of a death message translation key.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` takes JSON and `DamageType.live` reads the selected pack file. Neither changes the registry. `exhaustion` must fit a finite `f32`. `DamageType.json` omits `effects` and `death_message_type` when they have their defaults, `hurt` and `default`. Damage type tags belong in separate files.
+
 ## Clients
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.
@@ -474,6 +526,10 @@ impl Part for Recipes {
 
 Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
 
+Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of explicit items. Air and tags give `bad_argument`. The registration reader has no item tags.
+
+With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
+
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
@@ -506,6 +562,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 `JukeboxSong.live` and `Instrument.live` read the highest-priority selected pack's file with `live`. A missing file returns `not_found`. Use `JukeboxSong.read` or `Instrument.read` for JSON you already have. On an `ItemEdit`, `set_song` takes a song key and `song_of` reads the effective key. `InstrumentRef.set` and `InstrumentRef.read` also support an inline `Instrument<Tag>`. Build the item to check its references.
+
+## Block sound sets
+
+A `BlockSoundSet` can specify separate sounds for breaking, stepping, placing, hitting and landing. Each is optional and accepts a named or inline `SoundEvent`. Both `volume` (0.00001 to 10) and `pitch` (0.00001 to 2) default to 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+With `live`, `BlockSoundSet.live` reads the highest-priority file for a key. A missing file returns `not_found`. Use `BlockSoundSet.read` for JSON you already have. Save this example’s output as `data/minecraft/block_sound_set/amethyst_block.json` in a data pack. Editing the definition leaves the running world unchanged. Looking up a file by key does not tell you which set a block state uses.
 
 ## In a data pack
 

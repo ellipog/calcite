@@ -451,3 +451,43 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
 
 成功时返回 0。
+
+## projectile_hit_entity
+
+让弹射物命中实体的请求进入队列。即使请求成功，仍可在 `projectile_hit` 中取消命中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 箭、投掷物、鱼钩、火球或其他飞行中的弹射物。 |
+| `target` | [`handle:entity`](README.md#handles) | 同一世界中的另一个实体。 |
+| `use_point` | `bool` | 落地游戏事件使用 `at`。否则使用处理命中时弹射物的位置。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 世界范围内的有限坐标。`use_point` 为假时忽略。 |
+
+成功时返回 0。
+
+## entity_nbt_remove
+
+在应用更改时删除一个顶层 NBT 字段。字段不存在时不做任何操作。对于玩家以及 `id`、`UUID` 和 `Pos`，返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 此区域中的实体。 |
+| `name` | `str` | 按字面匹配的字段名，长度为 1 到 65535 字节。 |
+
+成功时返回 0。

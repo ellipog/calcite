@@ -451,3 +451,43 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
 
 W razie powodzenia zwraca 0.
+
+## projectile_hit_entity
+
+Dodaje do kolejki trafienie pociskiem w byt. Nawet po przyjęciu żądania można anulować trafienie w `projectile_hit`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Strzała, rzucony przedmiot, haczyk, kula ognia lub inny pocisk w locie. |
+| `target` | [`handle:entity`](README.md#handles) | Inny byt w tym samym świecie. |
+| `use_point` | `bool` | Używa `at` dla zdarzenia gry przy lądowaniu. W przeciwnym razie używa położenia pocisku w chwili obsługi trafienia. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Punkt o skończonych współrzędnych w świecie. Ignorowany, gdy `use_point` jest fałszywe. |
+
+W razie powodzenia zwraca 0.
+
+## entity_nbt_remove
+
+Usuwa jedno pole NBT najwyższego poziomu podczas wprowadzania zmiany. Brak pola niczego nie zmienia. Dla gracza oraz dla `id`, `UUID` i `Pos` zwraca `denied`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+| `name` | `str` | Dosłowna nazwa pola o długości od 1 do 65535 bajtów. |
+
+W razie powodzenia zwraca 0.

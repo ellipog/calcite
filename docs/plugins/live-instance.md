@@ -329,6 +329,8 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | --- | --- |
 | `live_entities`, `live_entity` | The entities in a box, by `LIVE_ENTITIES_*` kinds, or one, as a `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Find one by UUID, or by the network ID a client's packet names. |
+| `live_player_hook`, `live_hook_pull` | Find the player's hook, then pull on the line without reeling in. A pull with nothing hooked returns false. |
+| `live_hook_retrieve` | Reel in that cast with the rod in hand 0 or 1. This handles the catch and returns the durability cost. Apply any wear yourself. It can never cast another line. It plays no sound. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
@@ -338,7 +340,8 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
 | `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
-| `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Check `raid_status` before using the raid ID. Leave one raid before joining another. Pass false to `live_raider_leave` to keep a raid nearby from taking the raider back. A protection rule at the raider or the raid center can refuse the change. |
+| `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` reads or replaces the whole stack, including its components. A frame or a small or large fireball takes one item. Clearing a fireball restores a fire charge. Clearing the pickup stack of an arrow or trident restores its default. An item display keeps its other settings. This slot never opens a vehicle inventory. Before 1.93 it reached only dropped items and plugin types. Others give `bad_argument`, and so do other thrown items. A trident in flight keeps the loyalty and glint it was thrown with. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
@@ -381,6 +384,25 @@ Of other plugins' events, only `"entity_damage"` and `"entity_heal"` fire during
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 
+### Player statistics
+
+`StatisticKind.Mined` counts blocks. `Crafted`, `Used`, `Broken`, `PickedUp` and `Dropped` count items. `Killed` and `KilledBy` count entity types. `from_entry` checks the registry even when a block and an item share a name.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+Use `named` with a short or namespaced ID. For built-in counters use a name only, as in `StatisticKind.Custom.named("jump")`. The server checks the name on each read or award. An unknown name gives `not_found`. A known statistic starts at zero.
+
+`award` adds one by default. A zero or negative amount gives `bad_argument`. The server caps the count at `2147483647` and updates matching scoreboard objectives as usual.
+
 ## Containers and stacks
 
 A stack is its item's runtime ID as a little-endian `u32`, the count as a little-endian `i32`, then its components as nameless NBT where it has any. No bytes are an empty stack. An item's runtime ID is the low 32 bits of the handle that `id_resolve(REGISTRY_ITEM, ...)` gives.
@@ -391,8 +413,9 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_container_side`, `live_container_may` | The slots a side reaches, and whether a stack may go in or out. |
 | `live_storage_read`, `live_storage_move` | Another plugin's resource storage behind a side, as Fabric's Transfer API's `Storage<T>` reads it: item, fluid or energy views, and inserting or extracting up to an amount, or only finding how much would move. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | A stack as packets write it, read from a packet, or read from a recipe's JSON. |
-| `live_item`, `live_item_info`, `live_burn_time` | An item's default components, its block placement, crafting remainder and container eligibility, and how long it burns. |
+| `live_item`, `live_item_info`, `live_burn_time` | An item's default components, the block it places and whether it goes in container items, and how long it burns. |
 | `live_craft` | What a crafting grid makes. |
+| `live_craft_preview` | Pass a flat list of live stacks in row order to `calcite.crafting.preview(ctx, world, width, height, grid)`. It returns `recipe`, `result`, the `matrix` after one craft and `overflow` for items that did not fit, each with its `slot`. It moves nothing and runs no player events. It's a craft in a player's grid or a crafting table: a crafter ejects everything a recipe returns, and never makes a recipe marked `player_only`. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
 
 For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack may go into that has room for it: that's one call for all slots in place of a `container_may` for each, and all a hopper over a full container makes. Another plugin's live instance reaches it too only if the definition also has `container_shared: 1b`; without that key its calls give `not_found` and its instance isn't asked, while hoppers still work.
@@ -413,12 +436,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep.
+Simulating doesn't check other plugins' guards, so ask `guarded` before you take anything out. If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep. For energy, `calcite.energy` does this: `move(ctx, from, to, most)` gives the `amount` that arrived and how much is `unconfirmed`, which is what neither end answers for. It puts energy back only where it's sure the target didn't store it.
 
 ## Menus
 
@@ -466,7 +490,26 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
+From API 1.97 on, a vibration from `live_particles` can follow a moving entity. Set `destination` to `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` with its UUID, and give `arrival_in_ticks` a positive integer. It goes to the target's feet. Set `y_offset` in the destination for a point above them, such as 1.62 for a standing player's eyes. The target must be in this world. Only players tracking it and the target player can see the particle, even with `far` or `only`.
+
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
+
+### Block effects
+
+A `BlockCue` uses `live_level_event` to show an effect without changing the world. Its `BlockData` can differ from the block at `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+This shows breaking particles to players less than 64 blocks away in the same world, except `player`. Omit `silent` to include the sound. Omit `some(player)` to include everyone nearby. Send `BlockCue.brush_complete(state)` and `BlockCue.bone_meal()` the same way. Both have a sound too. Bone meal's particles depend on the block the client has at `pos`: it must be water or a block that bone meal works on. The packet can represent `pos.y` from -2048 to 2047.
 
 ### Marks on maps
 
@@ -539,6 +582,7 @@ These don't work, and have a live function instead:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` and other calls on a region's entities | `wrong_phase` or `unsupported` | `live_entity_spawn` and the others |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 A command that `command_run_console` runs comes after the call as well, so its effect can't be read in the same call.
 
@@ -615,7 +659,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
 - **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
-- **`live_craft` for a recipe of the plugin's own code.** A live call can't be made within another, so `live_craft` doesn't ask `craft`, and finds none of the recipes whose `recipe_serializer` has `crafting`. A plugin that crafts by itself has to try those too. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
+- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
 - **A debug build in use.** See [limits](#limits).
 
 ## Testing

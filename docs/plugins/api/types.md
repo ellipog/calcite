@@ -541,6 +541,22 @@ Why a player moved. `player_move_block` only reports `walk` today.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportRelative
+
+Which parts of a teleport are relative when the event starts. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `x` | 1 | Move relative to the player's current X coordinate. |
+| `y` | 2 | Move relative to the player's current Y coordinate. |
+| `z` | 4 | Move relative to the player's current Z coordinate. |
+| `yaw` | 8 | Turn relative to the player's current yaw. |
+| `pitch` | 16 | Turn relative to the player's current pitch. |
+| `velocity_x` | 32 | Carry over velocity along X. |
+| `velocity_y` | 64 | Carry over velocity along Y. |
+| `velocity_z` | 128 | Carry over velocity along Z. |
+| `rotate_velocity` | 256 | Rotate the velocity with the change in yaw and pitch before carrying it over. |
+
 ### TeleportCause
 
 Why a player is being teleported outside respawn.
@@ -996,7 +1012,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
+| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1079,43 @@ What the player is about to do with the item.
 | --- | --- | --- |
 | `load` | 0 | Load a crossbow. |
 | `launch` | 1 | Fire a volley or launch a single projectile. |
+
+### FishingHookState
+
+What a fishing hook is doing.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `flying` | 0 | The hook is flying. |
+| `hooked` | 1 | The hook is attached to an entity. |
+| `bobbing` | 2 | The hook is bobbing. |
+
+### LiveRaidStatus
+
+What has become of a raider's raid.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | In no raid. |
+| `ongoing` | 1 | Still going. |
+| `victory` | 2 | The players won. |
+| `loss` | 3 | The raiders won. |
+| `stopped` | 4 | Called off. |
+
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
 
 ## Layouts
 
@@ -1871,13 +1924,16 @@ How the server notifies listeners of a built-in game event. 8 bytes, aligned to 
 | `range` | `i32` | 0 | The radius in blocks used to find sections with listeners. Each listener also checks its own range. |
 | `frequency` | `i32` | 4 | The vibration frequency, 1 through 15, or 0 for an event with no vibration frequency. |
 
-### ItemInfo
+### LiveRaider
 
-An item's metadata that its default components don't carry: what it places, what it leaves behind and whether it fits inside container items. 24 bytes, aligned to 8.
+A raider's membership in its world's raids. 32 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
-| `block` | `u64` | 0 | The `registry_entry` handle of the block it places, or 0 for none. |
-| `crafting_remainder` | `u64` | 8 | The `registry_entry` handle of the item it leaves behind in crafting, brewing or as fuel, or 0 for none. |
-| `can_fit_inside_container` | `u32` | 16 | 1 where putting it inside a container item such as a shulker box is allowed, else 0. |
-| `reserved` | `u32` | 20 | Zero. |
+| `world` | `u64` | 0 | The world handle in which the raid ID is meaningful. |
+| `raid` | `i32` | 8 | The raid ID. Check `raid_status` first since zero can be an ID. |
+| `wave` | `i32` | 12 | The wave the raider joined, or zero outside a raid. |
+| `raid_status` | `u32` | 16 | A `LiveRaidStatus`. It's `none` if no raid counts this raider. |
+| `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
+| `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
+| `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |

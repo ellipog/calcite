@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. |
+| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. Från API 1.97 kan `destination` för en vibration också vara en entitet. En äldre server nekar det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `speed` | `f32` | Deras hastighet. |
@@ -2539,13 +2539,146 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 
 Returnerar 1 för ja och 0 för nej.
 
-## live_item_info
+## live_raider
 
-Läser ett föremåls blockplacering, hantverksrest och behållarduglighet, både för vanilla- och plugin-föremål. `block` är blocket det placerar, eller inget; `crafting_remainder` är föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller inget; och `can_fit_inside_container` säger om det får läggas i ett behållarföremål som en shulker-låda, `Item.canFitInsideContainerItems`. För ett plugin-föremål gäller dess definitionsnyckel `can_fit_inside_container` när den är satt, annars false när dess block är en shulker-låda och true annars. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan föremålskoderna eller världsfakta inte är redo.
+Läser vilken räd en inläst angripare deltar i. En väntande ändring kan ge `conflict`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 471 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En häxa, en illager eller en ödeläggare. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriparens värld och deltagande i räden.
+
+## live_raider_join
+
+Sätter en angripare i den sista vågen i en räd, som spelet gör när det rekryterar. Den blir aldrig vågens ledare. Ger false om räden redan räknar med den. Ger `not_found` om räden inte finns, eller om angriparens eller rädmittens chunk inte är helt inläst. Ger `conflict` om en skyddsregel nekar, en annan räd räknar med angriparen, räden är över, inte är aktiv eller inte är den närmaste inom 96 block, spelregeln `raids` är avstängd, angriparen är i en annan värld, inte får rekryteras eller har varit inaktiv i över 2 400 ticks, eller en region håller på med den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `world` | [`handle:world`](README.md#handles) | Den värld där både angriparen och räden finns. |
+| `raid` | `i32` | Rädens id. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_raider_leave
+
+Tar en angripare ur sin räd utan att någon får äran för det. Ger false om ingen räd räknade med den. Ger `not_found` om dess chunk inte är helt inläst, och `conflict` om en skyddsregel vid angriparen eller rädens mitt nekar eller en region håller på med den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `may_rejoin` | `bool` | Om den får rekryteras igen. Med true kan en räd i närheten ta tillbaka den inom en sekund. Gäller även en angripare utanför en räd. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_player_hook
+
+Hittar spelarens fiskekrok i den här världen. Ger `not_found` om spelaren inte har kastat ut linan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Fiskaren. |
+
+Resultat: [`handle:entity`](README.md#handles). Kroken från det här kastet.
+
+## live_hook_pull
+
+Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom. En lina som är längre än sin största längd ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_retrieve
+
+Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`. En lina som är längre än sin största längd slutar utan fångst och ger 0.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+| `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
+
+Returnerar antalet. Kostnaden i hållbarhetspoäng.
+
+## live_craft_preview
+
+Förhandsvisar en tillverkning i receptordning utan att ändra något inventarium. Ger `not_found` om inget tillverkas eller `pending` om ett tidigare recept väntar på svar från sin plugin. Inget återanrop körs. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord, inte i en tillverkare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen vars kartor ett kartrecept läser. |
+| `width` | `u32` | Hur brett rutnätet är, 1 till 16. |
+| `height` | `u32` | Hur högt det är, 1 till 16. |
+| `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
+
+Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_item_info
+
+Läser det som ett föremåls standardkomponenter inte säger, både för vanilla och plugins: blocket det placerar och om det kan ligga i behållarföremål. En shulkerlåda kan inte det, och inte heller ett pluginföremål vars definition säger det med `can_fit_inside_container` eller vars block har en shulkerlåda som `template`. `item_crafting_remainder` ger det som lämnas kvar vid tillverkning. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -2555,4 +2688,4 @@ int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr,
 | --- | --- | --- |
 | `item` | `u32` | Föremålets körtids-ID. |
 
-Resultat: [`layout:ItemInfo`](types.md#iteminfo). Vad det placerar, lämnar kvar och ryms i.
+Resultat: `bytes`. En namnlös binär NBT-compound: `block` (Long), `registry_entry`-handtaget för blocket det placerar, utelämnat när det inte placerar något, och `can_fit_inside_container` (Byte, 0 eller 1), om det kan ligga i en shulkerlåda eller ett knyte. Senare versioner kan lägga till nycklar.

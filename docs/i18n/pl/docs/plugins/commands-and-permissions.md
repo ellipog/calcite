@@ -187,4 +187,6 @@ Każdy region przechowuje wyniki w pamięci podręcznej do końca ticka. Ponowne
 
 Gdy pasuje kilka reguł, pierwszeństwo ma decyzja dostawcy uprawnień, następnie ustawienie przypisane bezpośrednio do węzła, a na końcu ustawienie dla najdłuższego pasującego prefiksu.
 
+Aby znaleźć deklarację dla `homes.edit`, zaimportuj `PermissionLookup` z `calcite.permissions` i zacznij od `var lookup = try PermissionLookup.new("homes.edit")`. Nieprawidłowe nazwy, w tym nazwy zawierające wielkie litery, powodują błąd `bad_argument`. W obrębie tego samego wywołania zwrotnego wywołaj `lookup.add(page)` dla każdej strony zarejestrowanych wpisów. Po ostatniej stronie `lookup.found()` zwraca pasujący wpis lub `none`. Przestrzeń nazw obejmuje tylko nazwy, w których po prefiksie występuje kropka. Zadeklarowana wartość domyślna może się różnić od rzeczywistych uprawnień gracza. Do sprawdzania dostępu używaj `permission_check`.
+
 Szczegóły znajdziesz w dokumentacji API w sekcjach [Polecenia](api/command.md) i [Uprawnienia](api/permission.md).

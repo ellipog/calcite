@@ -83,6 +83,7 @@ Um jogador saiu.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de saída. Se omitida, nenhuma é enviada. Opcional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | não | Por que esta sessão terminou. Desde a versão 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Um jogador está prestes a se teletransportar.
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | não | Os sinalizadores originais de valores relativos. As coordenadas em `to` são sempre absolutas. |
 
 ## player_change_world
 
@@ -368,6 +370,7 @@ Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
+| `parent` | [`handle:entity`](README.md#handles) | não | Presente quando um shulker se duplica: o shulker original, que já se teleportou. Cancelar impede a criação da cópia e mantém o original no destino. Versões futuras podem incluí-lo em outros surgimentos, então confira o tipo da entidade. Opcional. |
 
 ## entity_remove
 
@@ -1609,3 +1612,86 @@ Chamado no máximo uma vez por tick para cada jogador que não seja espectador, 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador, inclusive no modo criativo. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo do jogador. |
 | `radius` | `i32` | sim | O raio em chunks, inicialmente 8. Aceita inteiros de 0 a 8. Zero não contribui com nenhum chunk. Um grupo só pode começar em um chunk válido cuja distância horizontal até o centro em blocos seja menor que 16 vezes o raio. |
+
+## fishing_hook_state
+
+Um anzol está prestes a mudar de estado. Não é possível cancelar a mudança. Lançar ou remover o anzol não gera esse aviso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O estado atual. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O próximo estado. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## entity_land
+
+Um jogador ou entidade viva caiu sobre um bloco. Cancelar impede a reação do bloco à queda e o dano.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que pousou. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco sob a entidade. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |
+| `distance` | `f64` | sim | A distância da queda em blocos, finita e não negativa. |
+
+## player_teleport_result
+
+Só a instância do plugin que chamou `player_teleport_request` recebe o resultado. Exige `world_write`. O destino só aparece se o movimento foi concluído.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número retornado pela chamada. |
+| `reason` | `str` | não | `moved` em caso de sucesso, `unavailable` se o jogador saiu, está morto ou renascendo, ou se faltar o mundo, `unloaded` se faltarem chunks ou `denied` se o movimento foi recusado. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo após a viagem. Opcional. |
+| `position` | `vec3` | não | A posição dos pés após redirecionamentos. Opcional. |
+| `yaw` | `f32` | não | O ângulo horizontal final em graus. Opcional. |
+| `pitch` | `f32` | não | A inclinação final em graus. Opcional. |
+
+## phantom_spawn
+
+O gerador de fantasmas por insônia encontrou um lugar para um grupo. Antes de criar o grupo, consulta cada membro uma vez. Cancelar pula um membro. Cada fantasma criado ainda dispara entity_spawn.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador cuja falta de sono provocou o surgimento do grupo. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco proposto para todo o grupo. |
+| `index` | `i32` | não | A posição do membro no grupo original, a partir de zero. |
+| `count` | `i32` | não | O número de fantasmas sorteado antes dos cancelamentos. |
+| `abort_group` | `bool` | sim | Defina como true e cancele para pular o restante do grupo desse jogador. O padrão é false. Os outros jogadores mantêm sua vez. |
+
+## entity_effect_tick
+
+Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A contagem do tempo continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O jogador, a criatura ou o suporte de armaduras afetado. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito de estado ativo. |
+| `duration` | `i32` | não | Ticks restantes antes desta ação, ou -1 para um efeito infinito. |
+| `amplifier` | `i32` | não | O nível do efeito menos um. |
+| `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
+| `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |

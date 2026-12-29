@@ -187,4 +187,6 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 
 Når flere av disse gjelder, har svaret fra tillatelsesleverandøren forrang. Deretter kommer registreringen av selve noden, og så det lengste prefikset.
 
+For å finne deklarasjonen for `homes.edit` importerer du `PermissionLookup` fra `calcite.permissions` og starter med `var lookup = try PermissionLookup.new("homes.edit")`. Ugyldige navn, blant annet navn med store bokstaver, gir `bad_argument`. Kall `lookup.add(page)` for hver side med registreringer i samme tilbakekall. Etter siste side gir `lookup.found()` den tilhørende registreringen eller `none`. Et navnerom gjelder bare for navn der prefikset følges av et punktum. Den oppgitte standardverdien kan avvike fra spillerens faktiske tillatelse. Bruk `permission_check` for å avgjøre om spilleren har tilgang.
+
 Se referansen for [kommandoer](api/command.md) og [tillatelser](api/permission.md).

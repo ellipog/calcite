@@ -187,4 +187,6 @@ impl Part for KitCommand {
 
 同时适用多个时，权限提供者的答复优先，其次是节点自己的注册，最后是最长的前缀。
 
+要查找 `homes.edit` 的声明，请从 `calcite.permissions` 导入 `PermissionLookup`，然后用 `var lookup = try PermissionLookup.new("homes.edit")` 开始查找。无效名称（例如含有大写字母的名称）会导致 `bad_argument` 错误。在同一次回调中，对每一页注册记录调用 `lookup.add(page)`。处理完最后一页后，`lookup.found()` 会返回匹配的注册记录，若没有匹配项则返回 `none`。命名空间只适用于前缀后紧跟句点的名称。声明的默认值可能与玩家的实际权限不同。请使用 `permission_check` 判断玩家能否访问。
+
 参考文档（英文）：[command](../../../../../docs/plugins/api/command.md)、[permission](../../../../../docs/plugins/api/permission.md)。

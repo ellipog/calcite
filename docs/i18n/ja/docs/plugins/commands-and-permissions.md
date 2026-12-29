@@ -187,4 +187,6 @@ impl Part for KitCommand {
 
 複数が当てはまる場合は、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
 
+`homes.edit` の宣言を調べるには、`calcite.permissions` から `PermissionLookup` をインポートし、`var lookup = try PermissionLookup.new("homes.edit")` で検索を始めます。大文字を含む名前など、無効な名前では `bad_argument` になります。同じコールバック内で登録情報の各ページに対して `lookup.add(page)` を呼びます。最後のページまで処理すると、`lookup.found()` は該当する登録情報を返し、見つからなければ `none` を返します。名前空間は、接頭辞の直後にドットがある名前にだけ適用されます。宣言された既定値とプレイヤーの実際の権限は異なる場合があります。アクセスの判定には `permission_check` を使ってください。
+
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。

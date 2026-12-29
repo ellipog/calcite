@@ -457,6 +457,8 @@ Provider 8, Operation 0 (`roll`), läuft, nachdem der Server eine registrierte B
 
 Die ursprüngliche Vanilla-Auswahl steht bereits vor dem Aufruf fest und ändert sich durch die Registrierung nicht. Reiche den Aufruf einmal mit der ursprünglichen Eingabe weiter. Mit `provider_call_next` erreichst du die nächste Schicht oder Vanilla. Mit `provider_call_vanilla` erhältst du die bereits ausgewürfelten Gegenstandsstapel.
 
+Nach `import calcite.loot_roll.{LootRoll}` verwendest du `try LootRoll.read(op, input)` in einem `@override`-Handler oder `try LootRoll.from_input(input)` für den gesamten Puffer aus `invocation_input`. In der Momentaufnahme sind das gespeicherte Werkzeug `tool` und jede Entitätsrolle optional. So kann `attacking_player` fehlen, und auch das zugehörige Profil `player` ist optional. Unbekannte Felder werden ignoriert. Eine falsche Operation, fehlerhafte Felder oder zusätzliche Bytes am Ende führen zu `bad_layout`. Reiche die ursprünglichen Bytes unverändert weiter.
+
 Die Eingabe beginnt mit der Operations-ID als `u32` in Little-Endian-Reihenfolge. Darauf folgt ein unbenanntes NBT-Compound. Nicht vorhandene Felder entfallen.
 
 | Feld | Typ | Bedeutung |
@@ -493,5 +495,25 @@ Die Registrierung von Vanilla-Tabellen unter `blocks/`, `chests/`, `barrels/`, `
 Provider 10, Operation 0 (`offers`), läuft nur, wenn der Server neue Angebote auswählt. Registriere `minecraft:villager` oder `minecraft:wandering_trader`. Die Wrapper laufen nach absteigender Priorität und bei Gleichstand in Ladereihenfolge. Anschließend folgt der vorrangige Ersatz. Reiche die ursprüngliche Eingabe einmal weiter. Mit `provider_call_next` erreichst du die nächste Schicht oder Vanilla. Mit `provider_call_vanilla` erhältst du dieselben Vanilla-Angebote ohne erneute Ziehung.
 
 Nach der Operations-ID als `u32` in Little-Endian-Reihenfolge folgt ein unbenannt übertragenes NBT-Compound mit den Zeichenketten `trader` und `profession` sowie dem Ganzzahlfeld `level`. Fahrende Händler verwenden `minecraft:none` und Stufe 1. Gib eine unbenannte NBT-Liste mit den gespeicherten Angebots-Compounds zurück. Sie enthalten `buy`, `sell`, optional `buyB` sowie die gespeicherten Felder für Preis, Vorrat und Erfahrungspunkte. Eine leere Liste unterdrückt diese Angebote. Bei einem Fehler oder einer ungültigen Liste verwendet der Server die Vanilla-Angebote. Der Server verwaltet weiterhin Nachschub, Preise, Zahlungen und Erfahrungspunkte.
+
+Übergebe in einem `@override` die Werte `op` und `input` an `TradeDraw.read`. Für einen direkten Aufruf erwartet `TradeDraw.from_input` die Daten einschließlich der Operations-ID. Diese Funktion ergänzt die Antwort von `call_next` für einen Bibliothekar der Stufe 2 um ein Buch.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
 
 Weitere Informationen findest du in der Referenz zu [Provider-Funktionen](api/provider.md) und [Providern](api/providers.md).
