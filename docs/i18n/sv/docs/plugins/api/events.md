@@ -1676,3 +1676,18 @@ Servern har hittat en plats för en grupp fantomer på grund av sömnbrist. Den 
 | `index` | `i32` | nej | Medlemmens plats i den ursprungliga gruppen, räknat från noll. |
 | `count` | `i32` | nej | Antalet fantomer som lottades fram före eventuella avbrott. |
 | `abort_group` | `bool` | ja | Sätt till true och avbryt för att hoppa över resten av den här spelarens grupp. Standardvärdet är false. Övriga spelare får fortfarande sin tur. |
+
+## player_block_contact
+
+En spelare vidrör ett block som kan påverka spelaren. Avbryt för att hoppa över just det blockets reaktion på den kontakten. Samma block kan fråga igen vid nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som spelaren vidrörde. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning. |

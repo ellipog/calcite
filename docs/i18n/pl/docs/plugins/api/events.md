@@ -1676,3 +1676,18 @@ Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utw
 | `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
 | `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
 | `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |
+
+## player_block_contact
+
+Gracz dotyka bloku, który może na niego zadziałać. Anulowanie pomija tylko reakcję tego bloku na ten kontakt. Ten sam blok może zapytać ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok dotknięty przez gracza. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |

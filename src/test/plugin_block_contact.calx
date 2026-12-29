@@ -1,0 +1,143 @@
+/// Refuse fire at one foot and keep the other foot's burn. Check the actual
+/// contact state, repeat visits, other effects and spectator movement.
+module test.plugin_block_contact
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, World}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "hazard", api: "1.95")
+pub struct Hazard {
+    guard: Guard
+    seen: Seen
+}
+
+@on("player_block_contact")
+pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player")!
+    let pos = e.get<BlockPos>("pos")!
+    let state = e.get<u32>("state")!
+    let world = World { raw: e.get<u64>("world")! }
+    assert((try ctx.player_location(player)).world == world.raw)
+    assert((try ctx.block_get(world, pos)) == state)
+    var edit = e.copy()
+    let err(failure) = edit.set(ctx, "pos", pos) else fail AbiError { code: -1 }
+    assert(failure.code == STATUS_DENIED)
+    if pos.x == 0 { try Event.cancel(ctx, true) }
+}
+
+@on("player_block_contact", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos")!
+    let name = try ctx.block_state_name(e.get<u32>("state")!)
+    let refused = try ctx.event_cancelled()
+    let err(failure) = Event.cancel(ctx, not refused) else fail AbiError { code: -1 }
+    assert(failure.code == STATUS_DENIED)
+    let kind = if name.starts_with("minecraft:fire") { String("fire") } else { name }
+    try ctx.log(LOG_LEVEL_INFO, "{pos.x} {kind} {refused}")
+}
+"#
+
+fn heard(rig: mut Rig) -> String {
+    let d = mut rig.server.driver.value else panic("no plugin")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out.join(", ")
+}
+
+fn health(rig: mut Rig) -> f64 {
+    let report = answer(mut rig, "data get entity Alex Health")
+    let at = report.find(": ") else panic(report)
+    var value = report[at + 2..]
+    if value.ends_with("f") { value = value[..value.len() - 1] }
+    return f64.parse(value) ?? panic(report)
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("fill -1 -61 -1 2 -61 1 minecraft:netherrack")
+    // An integer x would be centered on the second block.
+    rig.console("tp Alex 1.0 -60 0.5")
+    rig.accept_pending(alex)
+    assert(rig.clients[alex].at == (1.0, -60.0, 0.5), "{rig.clients[alex].at}")
+    rig.tick_n(3)
+    _ = heard(mut rig)
+    let before = health(mut rig)
+    rig.console("setblock 0 -60 0 minecraft:fire")
+    for _ in 0..3 {
+        rig.tick()
+        let got = heard(mut rig)
+        assert(got == "0 fire true", "refused fire: [{got}]")
+        assert(health(mut rig) == before)
+    }
+    rig.console("setblock 1 -60 0 minecraft:fire")
+    rig.tick()
+    let both = heard(mut rig)
+    assert(both == "0 fire true, 1 fire false", both)
+    assert(health(mut rig) == before - 1.0)
+    rig.console("setblock 1 -60 0 minecraft:air")
+    rig.console("setblock 0 -60 0 minecraft:cobweb")
+    rig.tick()
+    let web = heard(mut rig)
+    assert(web == "0 minecraft:cobweb true", web)
+    rig.console("gamemode spectator Alex")
+    rig.tick_n(2)
+    assert(heard(mut rig).is_empty())
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_CONTACT_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["hazard"], join(dir.copy(), "world"), exists("{dir}/plugins/hazard.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_BLOCK_CONTACT_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["hazard"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/hazard.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_BLOCK_CONTACT_FIXTURES")
+    let publish = "CALCITE_BUILD_BLOCK_CONTACT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["hazard"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "hazard", String(CODE), "\"events\"", runtime == "wasm", "1.95"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_block_contact", "CALCITE_BLOCK_CONTACT_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_block_contact", "CALCITE_BLOCK_CONTACT_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} block contacts and 1 and 4 worker replay")
+    }
+    println("ok")
+}

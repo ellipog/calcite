@@ -1676,3 +1676,18 @@ Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor 
 | `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
 | `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
 | `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |
+
+## player_block_contact
+
+Ein Spieler berührt einen Block, der auf ihn wirken kann. Ein Abbruch unterdrückt nur die Reaktion dieses Blocks bei dieser Berührung. Im nächsten Tick kann derselbe Block das Ereignis erneut auslösen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der berührte Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |

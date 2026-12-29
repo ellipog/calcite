@@ -1676,3 +1676,18 @@ O gerador de fantasmas por insônia encontrou um lugar para um grupo. Antes de c
 | `index` | `i32` | não | A posição do membro no grupo original, a partir de zero. |
 | `count` | `i32` | não | O número de fantasmas sorteado antes dos cancelamentos. |
 | `abort_group` | `bool` | sim | Defina como true e cancele para pular o restante do grupo desse jogador. O padrão é false. Os outros jogadores mantêm sua vez. |
+
+## player_block_contact
+
+Um jogador toca um bloco que pode afetá-lo. Cancelar ignora apenas a reação desse bloco a esse contato. O mesmo bloco pode perguntar de novo no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco tocado pelo jogador. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |

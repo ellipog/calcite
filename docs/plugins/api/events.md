@@ -1676,3 +1676,18 @@ The insomnia spawner has found a place for a group. It asks once per member befo
 | `index` | `i32` | no | The member's position in the original group, starting at zero. |
 | `count` | `i32` | no | How many phantoms the spawner rolled, before cancellations. |
 | `abort_group` | `bool` | yes | Set true and cancel to skip the rest of this player's group. Defaults to false. Other players still get their turns. |
+
+## player_block_contact
+
+A player touches a block that can affect them. Cancel to skip just this block's reaction for this contact. The same block can ask again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the player touched. |
+| `state` | `u32` | no | The block state's runtime ID. |

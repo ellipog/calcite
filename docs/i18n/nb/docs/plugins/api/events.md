@@ -1676,3 +1676,18 @@ Spilleren har gått lenge uten søvn. Spawneren har funnet et sted for en gruppe
 | `index` | `i32` | nei | Plassen i den opprinnelige gruppen, regnet fra null. |
 | `count` | `i32` | nei | Antall fantomer som ble trukket før eventuelle avbrudd. |
 | `abort_group` | `bool` | ja | Sett til true og avbryt for å hoppe over resten av denne spillerens gruppe. Standardverdien er false. De andre spillerne får fortsatt sin tur. |
+
+## player_block_contact
+
+En spiller berører en blokk som kan påvirke spilleren. Avbryt for å hoppe over bare denne blokkens reaksjon på denne kontakten. Samme blokk kan spørre igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken spilleren berørte. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
