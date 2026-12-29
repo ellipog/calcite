@@ -68,6 +68,8 @@ const LAMPS: [(i32, i32); 5] = [(2, 2), (20, 5), (-10, 25), (1030, 1030), (1036,
 
 const TICKER: str = #"
 import calcite.block_instances.{BlockIdentity}
+import calcite.persistent_data.{PersistentData}
+import calcite.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE}
 import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, CooldownOut, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, Location, NetCtx, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3, World}
 import calcite.attrs.{block, entity, on, override, plugin}
 import calcite.kit.{Event, Part, matches_target}
@@ -105,6 +107,9 @@ impl Part for Counter {
         let chest = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "chest_counter", nbt("\{blocks:['ticker:chest_counter'],ticks:1b\}"))
         targets.insert(String("chest_counter"), chest.raw)
         _ = try ctx.registry_register(REGISTRY_BLOCK, "chest_counter", nbt("\{template:'minecraft:chest',block_entity:'ticker:chest_counter'\}"))
+        let memory = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "memory", nbt("\{blocks:['ticker:memory'],ticks:1b,sync:0b\}"))
+        targets.insert(String("memory"), memory.raw)
+        _ = try ctx.registry_register(REGISTRY_BLOCK, "memory", nbt("\{template:'minecraft:chest',block_entity:'ticker:memory'\}"))
         _ = try ctx.config_task_register(String("counter"))
     }
 
@@ -118,6 +123,7 @@ impl Part for Counter {
         if kind != CALL_KIND_CALLBACK { return none }
         let name = if matches_target(token, String("counter"), target) { "counter" }
             else if matches_target(token, String("chest_counter"), target) { "chest_counter" }
+        else if matches_target(token, String("memory"), target) { "memory" }
             else { return none }
         if data.len() != 4 + BLOCK_TICK_CALL_SIZE or u32_le(data, 0) != BLOCK_CALLBACK_TICK { return some(-1) }
         return match count(RegionCtx { token: token }, BlockTickCall.read(data, 4), name) {
@@ -134,9 +140,104 @@ fn configure_counter(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiErr
         var mapping = List<u8>()
         put_u32_le(mut mapping, u32.wrap(id.raw))
         put_u32_le(mut mapping, 100)
+        let memory = try ctx.id_resolve(REGISTRY_BLOCK_ENTITY_TYPE, String("ticker:memory"))
+        put_u32_le(mut mapping, u32.wrap(memory.raw))
+        put_u32_le(mut mapping, 101)
         try ctx.registry_remap(current, REGISTRY_BLOCK_ENTITY_TYPE, mapping)
     }
     try ctx.config_task_finish(current, task, true, [])
+}
+
+fn records(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, size: usize) ! AbiError {
+    if previous == 0 {
+        let err(fresh) = stamp.load_data(ctx, serial) else panic("read a placement before initialization committed")
+        assert(fresh.code == STATUS_CONFLICT)
+        return
+    }
+    if stamp.pos.x == 7 {
+        try damaged(ctx, stamp, serial, previous, size)
+        return
+    }
+    var data = try stamp.load_data(ctx, serial)
+    if previous == 1 {
+        assert(data.is_empty() and not (try stamp.save_data(ctx, serial, data)))
+        let foreign = BlockIdentity { world: stamp.world, pos: stamp.pos, kind: "other:memory" }
+        let err(owner) = foreign.load_data(ctx, serial) else panic("read another plugin's data")
+        assert(owner.code == STATUS_BAD_ARGUMENT)
+        let wrong = BlockIdentity { world: stamp.world, pos: stamp.pos, kind: "ticker:counter" }
+        let err(kind) = wrong.load_data(ctx, serial) else panic("wrong kind")
+        assert(kind.code == STATUS_CONFLICT)
+        let err(changed) = stamp.save_data(ctx, serial + 1, data) else panic("wrong serial")
+        assert(changed.code == STATUS_CONFLICT)
+        let stale = BlockIdentity { world: World { raw: stamp.world.raw ^ (1u64 << 32) }, pos: stamp.pos, kind: stamp.kind.copy() }
+        let err(gone) = stale.load_data(ctx, serial) else panic("stale world")
+        assert(gone.code == STATUS_STALE_HANDLE)
+        let air = BlockIdentity { world: stamp.world, pos: BlockPos { x: 5, y: 120, z: 12 }, kind: stamp.kind.copy() }
+        let err(missing) = air.load_data(ctx, serial) else panic("read a missing block entity")
+        assert(missing.code == STATUS_NOT_FOUND)
+        var settings = PersistentData.new()
+        try settings.set("value", 21i32)
+        try settings.set_string("remove", "first")
+        try data.set("settings", settings)
+        let history: List<i16> = [1i16, 2i16]
+        try data.set("history", history)
+        assert(try stamp.save_data(ctx, serial, data))
+        assert((try stamp.load_data(ctx, serial)).is_empty())
+    } else if previous == 2 {
+        assert(not (try stamp.save_data(ctx, serial, data)))
+        let values = try data.get<List<i16>>("history") else panic("missing list")
+        assert(values == [1i16, 2i16])
+        var settings = try data.get<PersistentData>("settings") else panic("missing settings")
+        try settings.remove("remove")
+        try data.set("settings", settings)
+        try data.remove("history")
+        assert(try stamp.save_data(ctx, serial, data))
+    } else if previous == 3 {
+        let settings = try data.get<PersistentData>("settings") else panic("lost settings")
+        assert(not (try data.has("history")) and not (try settings.has("remove")))
+        assert((try settings.get_or("value", 0i32)) == 21)
+        data.clear()
+        assert(try stamp.save_data(ctx, serial, data))
+    } else if previous == 4 {
+        assert(data.is_empty() and not (try stamp.save_data(ctx, serial, data)))
+        try data.set_tag("bytes", Tag.ByteArray([-1, 0, 1]))
+        assert(try stamp.save_data(ctx, serial, data))
+    } else if previous == 5 {
+        assert((try data.tag("bytes")) == some(Tag.ByteArray([-1, 0, 1])))
+    }
+}
+
+// Deliberately malformed records on the second block, then the largest
+// readable tile. Fail the last callback after it queued a replacement.
+fn damaged(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, size: usize) ! AbiError {
+    if previous == 1 {
+        try ctx.block_entity_nbt_merge(stamp.world, stamp.pos, nbt("\{'ticker:block_data_v1':[B;10b,0b,0b]\}"))
+    } else if previous == 2 or previous == 3 {
+        let err(read) = stamp.load_data(ctx, serial) else panic("accepted damaged data")
+        let err(write) = stamp.save_data(ctx, serial, PersistentData.new()) else panic("overwrote damaged data")
+        assert(read.code == STATUS_BAD_LAYOUT and write.code == STATUS_BAD_LAYOUT)
+        let next = if previous == 2 { "1" } else { "[B;10b,0b]" }
+        try ctx.block_entity_nbt_merge(stamp.world, stamp.pos, nbt("\{'ticker:block_data_v1':{next}\}"))
+    } else if previous == 4 {
+        var data = PersistentData.new()
+        try data.set_tag("pad", Tag.ByteArray([]))
+        // The previous byte array already holds the two-byte empty compound.
+        let room = 1048576usize - size + 2 - (try data.bytes()).len()
+        try data.set_tag("pad", Tag.ByteArray([0i8; room + 1]))
+        let err(large) = stamp.save_data(ctx, serial, data) else panic("oversized block")
+        assert(large.code == STATUS_BUDGET_EXCEEDED)
+        try data.set_tag("pad", Tag.ByteArray([0i8; room]))
+        assert(try stamp.save_data(ctx, serial, data))
+    } else if previous == 5 {
+        assert(size == 1048576)
+        assert(try stamp.save_data(ctx, serial, PersistentData.new()))
+    } else if previous == 6 {
+        var data = try stamp.load_data(ctx, serial)
+        assert(data.is_empty())
+        try data.set("discarded", true)
+        assert(try stamp.save_data(ctx, serial, data))
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
 }
 
 fn count(ctx: RegionCtx, call: BlockTickCall, name: str) ! AbiError {
@@ -147,8 +248,8 @@ fn count(ctx: RegionCtx, call: BlockTickCall, name: str) ! AbiError {
     let Tag.Compound(saved) = decode_any(bytes, mut at)! else fail AbiError { code: -1 }
     assert(saved["id"] == Tag.String("ticker:{name}") and saved["x"] == Tag.Int(pos.x))
     let previous = if let Tag.Int(n) = saved.find(String("count")) { n } else { 0 }
-    if name == "counter" {
-        let stamp = BlockIdentity { world: world, pos: pos, kind: "ticker:counter" }
+    if name == "counter" or name == "memory" {
+        let stamp = BlockIdentity { world: world, pos: pos, kind: "ticker:{name}" }
         let serial = 1000i64 + i64(pos.x)
         let found = try stamp.read(ctx)
         if previous == 0 {
@@ -160,6 +261,7 @@ fn count(ctx: RegionCtx, call: BlockTickCall, name: str) ! AbiError {
                 if let ok = stamp.initialize(ctx, serial + 1) { fail AbiError { code: -1 } }
             }
         }
+        if name == "memory" and previous <= 6 { try records(ctx, stamp, serial, previous, bytes.len()) }
     }
     try ctx.log(LOG_LEVEL_INFO, "{name} {pos.x} {previous}")
     try ctx.block_entity_nbt_merge(world, pos, nbt("\{count:{previous + 1}\}"))
@@ -379,6 +481,7 @@ struct States {
     namesake: u32
     pad: u32
     counter: u32
+    memory: u32
 }
 
 fn state_of(host: PluginHost, name: str) -> u32 {
@@ -482,7 +585,7 @@ fn wisps(server: Network) -> List<i32> {
     return out
 }
 
-fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest_state: u32) {
+fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest_state: u32, memory: u32) {
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world-counter-sync"), true)
     server.install_plugins(host)
@@ -502,10 +605,12 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
     rig.tick_n(5)
     set(mut rig, 9, -60, 9, state)
     set(mut rig, 10, -60, 9, chest_state)
+    set(mut rig, 5, -60, 12, memory)
     rig.tick_n(5)
     var merged = false
     let pos = BlockPos { x: 9, y: -60, z: 9 }
     for update in rig.clients[mapped].block_entities {
+        check(update.pos != (BlockPos { x: 5, y: -60, z: 12 }), String("synced a private record"))
         if update.pos != pos { continue }
         check(update.kind == 100, "mapped client received type {update.kind}")
         let Tag.Compound(fields) = update.tag else panic("counter update wasn't a compound")
@@ -516,6 +621,7 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
     let chest_kind = block_entity_ids().get("minecraft:chest")!
     var chest_update = false
     for update in rig.clients[plain].block_entities {
+        check(update.pos != (BlockPos { x: 5, y: -60, z: 12 }), String("sent a private record as a chest"))
         check(update.pos != pos, String("unmapped client received a counter update"))
         if update.pos == (BlockPos { x: 10, y: -60, z: 9 }) {
             check(update.kind == chest_kind, "vanilla client received chest type {update.kind}")
@@ -537,6 +643,7 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
         for info in chunk.chunk.block_entities {
             if info.y != -60 { continue }
             check(info.packed_xz != 0x99, String("unmapped client received a counter in its chunk"))
+            check(info.packed_xz != 0x5c, String("private record in chunk"))
             if info.packed_xz != 0xa9 { continue }
             check(info.kind == chest_kind, "vanilla chunk received chest type {info.kind}")
             let Tag.Compound(fields) = info.data! else panic("chest chunk data wasn't a compound")
@@ -549,9 +656,19 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
     check(late_log.faults.is_empty(), late_log.shown())
     set(mut rig, 9, -60, 9, 0)
     set(mut rig, 9, -60, 9, state)
+    set(mut rig, 5, -60, 12, 0)
+    set(mut rig, 5, -60, 12, memory)
     rig.tick_n(2)
     let reset = said(mut rig)
     check(reset.faults.is_empty() and reset.starting("counter ") == [String("counter 9 0"), String("counter 9 1")], "replaced counter kept its identity: {reset.shown()}")
+    check(reset.starting("memory ") == [String("memory 5 0"), String("memory 5 1")], "the new block inherited a record: {reset.shown()}")
+    set(mut rig, 7, -60, 12, memory)
+    rig.tick_n(7)
+    let fault = said(mut rig)
+    check(fault.faults.len() == 1 and fault.faults[0].kind == FaultKind.Failed, "record checks: {fault.shown()}")
+    let kept = answer(mut rig, "execute if data block 7 -60 12 \{count:6,'ticker:block_data_v1':[B;10b,0b]\}")
+    check(kept.contains("Test passed"), "a failed call left its replacement: {kept}")
+    set(mut rig, 7, -60, 12, 0)
     stopped(mut rig)
 }
 
@@ -865,6 +982,7 @@ fn lamp_world(v: Vanilla, dir: String, host: own PluginHost, s: States) -> Strin
     }
     set(mut rig, 9, -60, 9, s.counter)
     set(mut rig, 8, -60, 9, s.counter)
+    set(mut rig, 5, -60, 12, s.memory)
     rig.tick_n(5)
     let made = said(mut rig)
     check(made.starting("place").len() == 5 and made.faults.is_empty(), "the lamps: {made.shown()}")
@@ -1019,13 +1137,13 @@ fn exercise(dir: String, runtime: String) {
         let attacked = without_plugin(v.copy(), join(dir.copy(), "without-plugin-attacked"), true)
         check(control == attacked, "without a plugin, attack or damage changed the next entity ID or seed: {control} vs {attacked}")
     }
-    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp"), pad: state_of(host, "ticker:pad"), counter: state_of(host, "ticker:counter") }
+    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp"), pad: state_of(host, "ticker:pad"), counter: state_of(host, "ticker:counter"), memory: state_of(host, "ticker:memory") }
     live(v.copy(), dir.copy(), host, s)
 
     var sync_host = host_for(dir.copy(), String("counter-sync"), wasm, 5000, false, false)
     sync_host.bind_registries(v.registries.copy())
     let chest_state = state_of(sync_host, "ticker:chest_counter")
-    counter_sync(v.copy(), dir.copy(), sync_host, s.counter, chest_state)
+    counter_sync(v.copy(), dir.copy(), sync_host, s.counter, chest_state, s.memory)
 
     var shower = host_for(dir.copy(), String("pad"), wasm, 5000, false, false)
     shower.bind_registries(v.registries.copy())
@@ -1037,6 +1155,7 @@ fn exercise(dir: String, runtime: String) {
     var recorder = host_for(dir.copy(), String("recorded"), wasm, 5000, true, false)
     recorder.bind_registries(v.registries.copy())
     let (lines, log) = recorded(v.copy(), dir.copy(), recorder, world)
+    check(lines.contains(String("memory 5 5")), String("saved record was not checked on reopen"))
     var counts = List<String>()
     for line in lines {
         if line.starts_with("counter ") { counts.push(line.copy()) }

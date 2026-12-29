@@ -120,6 +120,25 @@ Bruk stier som `craft/rank` med små ASCII-bokstaver, sifre, `_`, `-`, `.` eller
 
 `copy_to(mut target, false)` beholder eksisterende verdier. Send inn `true` for å overskrive verdier med samme nøkkel. `bytes()` koder én navnløs NBT-sammensetning med relative stier. `read_bytes(bytes)` erstatter innholdet, og `read_bytes(bytes, false)` slår sammen dataene og bruker de innleste verdiene ved konflikt. Grensen er 64 nøstede beholdere og 2 MiB for både kodede data og beregnet minnebruk. Hvis importen mislykkes, er innholdet uendret.
 
+### Data på en egen blokkenhet {#data-on-a-custom-block-entity}
+
+Bruk `BlockIdentity` med en type som programtillegget ditt har registrert. Kall `initialize` med et nytt positivt serienummer når blokken plasseres. I et senere regionkall sjekker `load_data(ctx, serial)` typen, verdenen, posisjonen og serienummeret. Du får en tom `PersistentData` hvis det ikke er lagret noen post ennå.
+
+`save_data` gir `false` når bytene er uendret. En endring krever `world_write` og legger utskifting av hele posten i kø. Bruk `remove` eller `clear` før du lagrer. Hvis du tømmer alt, lagres en tom post. Hele blokkenheten må få plass i 1 MiB. Serienummeret sjekkes når skrivingen legges i kø. Hvis en ny blokk av samme type kommer på plass i mellomtiden, kan den få endringen.
+
+Synkronisering er på som standard. Registrer typen med `sync:0b` for å holde posten utenfor vanlige klientoppdateringer. Kommandoer og sikkerhetskopier kan kopiere dataene. Oppbevar hemmeligheter og kontroller eierskap separat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Datakall {#data-calls}
 
 Disse virker i en region og i den globale instansen og krever `persistence`.

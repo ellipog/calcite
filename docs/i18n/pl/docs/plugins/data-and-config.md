@@ -120,6 +120,25 @@ Używaj ścieżek takich jak `craft/rank`, złożonych z małych liter ASCII, cy
 
 `copy_to(mut target, false)` zachowuje istniejące wartości. Przekaż `true`, aby nadpisać wartości o tych samych kluczach. `bytes()` koduje pojedynczy bezimienny znacznik złożony NBT ze ścieżkami względnymi. `read_bytes(bytes)` zastępuje zawartość, a `read_bytes(bytes, false)` scala dane, zachowując w razie konfliktu wczytane wartości. Limit to 64 zagnieżdżone kontenery i po 2 MiB dla zakodowanych danych oraz rozliczanej pamięci. Nieudany import pozostawia zawartość bez zmian.
 
+### Dane własnej encji bloku {#data-on-a-custom-block-entity}
+
+Użyj `BlockIdentity` dla typu zarejestrowanego przez twoją wtyczkę. Przy stawianiu bloku wywołaj `initialize` z nowym dodatnim numerem seryjnym. W kolejnym wywołaniu regionu `load_data(ctx, serial)` sprawdza typ, świat, pozycję i numer seryjny. Jeśli nie ma jeszcze rekordu, zwraca pusty obiekt `PersistentData`.
+
+`save_data` zwraca `false`, jeśli bajty się nie zmieniły. Zmiana wymaga `world_write` i dodaje do kolejki zastąpienie całego rekordu. Przed zapisem użyj `remove` lub `clear`. Wyczyszczenie wszystkich danych pozostawia pusty rekord. Cała encja bloku musi zmieścić się w 1 MiB. SDK sprawdza numer seryjny w chwili dodania zapisu do kolejki. Jeśli w międzyczasie pojawi się tam inny blok tego samego typu, może otrzymać tę zmianę.
+
+Synchronizacja jest domyślnie włączona. Zarejestruj typ z `sync:0b`, aby pominąć rekord w zwykłych aktualizacjach wysyłanych do klienta. Polecenia i kopie zapasowe mogą powielać dane. Poufne informacje przechowuj oddzielnie i niezależnie sprawdzaj własność.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Dostęp do danych {#data-calls}
 
 Poniższe funkcje działają w regionie i w instancji globalnej. Wymagają uprawnienia `persistence`.

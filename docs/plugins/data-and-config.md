@@ -120,6 +120,25 @@ Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` 
 
 `copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
 
+### Data on a custom block entity
+
+Use `BlockIdentity` with a type your plugin registered. Call `initialize` with a fresh positive serial on placement. In a later region callback, `load_data(ctx, serial)` checks the type, world, position and serial. It returns an empty `PersistentData` if the placement has no record yet.
+
+`save_data` returns `false` for unchanged bytes. A change needs `world_write` and queues a replacement. Use `remove` or `clear` before saving. Clearing stores an empty record. The entire block entity must fit in 1 MiB. The serial is checked when you queue the write. If another block of the same type takes its place before the write runs, that block can receive the record.
+
+Sync is on by default. Register the type with `sync:0b` to keep the record out of ordinary client updates. Commands and backups can copy the data. Keep secrets and ownership checks separate.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Data calls
 
 These work in a region and the global instance, and need `persistence`.

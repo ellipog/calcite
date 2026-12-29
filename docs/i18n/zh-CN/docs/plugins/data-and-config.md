@@ -120,6 +120,25 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 `copy_to(mut target, false)` 会保留已有值。传入 `true` 可覆盖同名键的值。`bytes()` 将数据编码为一个使用相对路径的无名 NBT 复合标签。`read_bytes(bytes)` 替换原有内容，`read_bytes(bytes, false)` 则合并数据，遇到同名键时采用读入的值。容器最多嵌套 64 层，编码后的大小和计入的内存用量各不得超过 2 MiB。导入失败时原有内容保持不变。
 
+### 自定义方块实体的数据 {#data-on-a-custom-block-entity}
+
+将 `BlockIdentity` 用于插件自己注册的类型。放置方块时，用一个新的正整数序列号调用 `initialize`。在后续的区域回调中，`load_data(ctx, serial)` 会检查类型、世界、位置和序列号。如果尚无记录，则返回空的 `PersistentData`。
+
+如果字节未变，`save_data` 会返回 `false`。修改需要 `world_write` 权限，并会将替换整条记录的操作加入队列。保存前可用 `remove` 或 `clear` 删除数据。清空后会保存一条空记录。整个方块实体的大小不能超过 1 MiB。序列号在写入操作入队时检查。如果在实际写入前换成另一个同类型方块，该方块可能会收到这次修改。
+
+同步默认开启。注册类型时指定 `sync:0b`，即可让常规客户端更新不包含该记录。命令和备份都可以复制数据。请单独保存机密信息并独立验证所有权。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## 数据调用 {#data-calls}
 
 这些调用在区域和全局实例中可用，需要 `persistence`。

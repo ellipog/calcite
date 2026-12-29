@@ -120,6 +120,25 @@ Använd sökvägar som `craft/rank` med små ASCII-bokstäver, siffror, `_`, `-`
 
 `copy_to(mut target, false)` behåller befintliga värden. Skicka in `true` för att skriva över värden med samma nyckel. `bytes()` kodar en namnlös sammansatt NBT-tagg med relativa sökvägar. `read_bytes(bytes)` ersätter innehållet och `read_bytes(bytes, false)` slår ihop data och väljer de inlästa värdena vid konflikter. Gränsen är 64 nästlade behållare och 2 MiB för både kodade data och beräknad minnesanvändning. Om importen misslyckas förblir innehållet oförändrat.
 
+### Data på en egen blockentitet {#data-on-a-custom-block-entity}
+
+Använd `BlockIdentity` med en typ som ditt tillägg har registrerat. Anropa `initialize` med ett nytt positivt serienummer när blocket placeras. Vid ett senare regionanrop kontrollerar `load_data(ctx, serial)` typen, världen, positionen och serienumret. Om ingen post har sparats än får du ett tomt `PersistentData`.
+
+`save_data` ger `false` när byten är oförändrade. En ändring kräver `world_write` och köar en ersättning av hela posten. Använd `remove` eller `clear` innan du sparar. När du rensar allt sparas en tom post. Hela blockentiteten måste rymmas inom 1 MiB. Serienumret kontrolleras när skrivningen köas. Ett annat block av samma typ som placeras där under tiden kan få ändringen.
+
+Synkronisering är aktiverad som standard. Registrera typen med `sync:0b` för att utelämna posten från vanliga klientuppdateringar. Kommandon och säkerhetskopior kan kopiera data. Förvara hemligheter och kontrollera ägarskap separat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Dataanrop {#data-calls}
 
 Dessa fungerar i en region och i den globala instansen, och kräver `persistence`.

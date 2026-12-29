@@ -120,6 +120,25 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 `copy_to(mut target, false)` は既存の値を保持します。同じキーの値を上書きするには `true` を渡します。`bytes()` は相対パスを持つ無名の NBT 複合タグを 1 つエンコードします。`read_bytes(bytes)` は内容を置き換え、`read_bytes(bytes, false)` は同じキーの場合に読み込んだ値を優先してマージします。コンテナの入れ子は 64 段までで、エンコード後のサイズと計上されるメモリの上限はそれぞれ 2 MiB です。読み込みに失敗しても内容は変わりません。
 
+### 独自のブロックエンティティのデータ {#data-on-a-custom-block-entity}
+
+プラグインが登録した型に `BlockIdentity` を使います。設置時に、新しい正のシリアル番号を渡して `initialize` を呼び出します。次回以降のリージョンコールバックで `load_data(ctx, serial)` が型、ワールド、位置、シリアル番号を確認します。まだレコードがなければ空の `PersistentData` を返します。
+
+保存するバイト列が同じなら `save_data` は `false` を返します。変更には `world_write` が必要です。レコード全体の置き換えがキューに入ります。削除するには保存前に `remove` または `clear` を使います。すべて消すと空のレコードが保存されます。ブロックエンティティ全体の上限は 1 MiB です。シリアル番号の確認は書き込みをキューに入れた時点で行うため、適用前に同じ型の別のブロックに置き換わると、そのブロックに変更が反映されることがあります。
+
+同期は既定で有効です。通常のクライアント更新にレコードを含めない場合は、型の登録時に `sync:0b` を指定します。コマンドやバックアップでデータをコピーできます。機密情報は別に保管し、所有権は個別に確認してください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## データの呼び出し {#data-calls}
 
 これらはリージョンとグローバルインスタンスで使え、`persistence` が必要です。

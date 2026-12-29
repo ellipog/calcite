@@ -120,6 +120,25 @@ Use caminhos como `craft/rank` com letras ASCII minúsculas, dígitos, `_`, `-`,
 
 `copy_to(mut target, false)` mantém os valores existentes. Passe `true` para sobrescrever as chaves em comum. `bytes()` codifica um único composto NBT sem nome com caminhos relativos. `read_bytes(bytes)` substitui o conteúdo e `read_bytes(bytes, false)` mescla os dados, dando preferência aos valores recebidos em caso de conflito. O limite é de 64 contêineres aninhados e 2 MiB tanto para os dados codificados quanto para a memória contabilizada. Se a importação falhar, o conteúdo ficará intacto.
 
+### Dados de uma entidade de bloco personalizada {#data-on-a-custom-block-entity}
+
+Use `BlockIdentity` com um tipo registrado pelo seu plugin. Ao colocar o bloco, chame `initialize` com um novo número de série positivo. Em uma chamada de região posterior, `load_data(ctx, serial)` verifica o tipo, o mundo, a posição e o número de série. Se ainda não houver registro, retorna um `PersistentData` vazio.
+
+`save_data` retorna `false` se os bytes permanecerem iguais. Uma mudança exige `world_write` e coloca na fila a substituição do registro inteiro. Use `remove` ou `clear` antes de salvar. Ao limpar tudo, um registro vazio é salvo. A entidade de bloco inteira deve caber em 1 MiB. O número de série é verificado ao colocar a gravação na fila. Se outro bloco do mesmo tipo ocupar o lugar antes da aplicação, ele poderá receber a mudança.
+
+A sincronização vem ativada por padrão. Registre o tipo com `sync:0b` para excluir o registro das atualizações normais enviadas ao cliente. Comandos e backups podem copiar os dados. Guarde segredos e verifique a propriedade separadamente.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Chamadas de dados {#data-calls}
 
 Estas funcionam em uma região e na instância global, e exigem `persistence`.

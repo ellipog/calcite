@@ -120,6 +120,25 @@ Verwende Pfade wie `craft/rank` mit ASCII-Kleinbuchstaben, Ziffern, `_`, `-`, `.
 
 `copy_to(mut target, false)` behält vorhandene Werte bei. Mit `true` werden übereinstimmende Schlüssel überschrieben. `bytes()` kodiert ein einzelnes unbenanntes NBT-Compound mit relativen Pfaden. `read_bytes(bytes)` ersetzt den Inhalt. `read_bytes(bytes, false)` führt die Daten zusammen und übernimmt bei Konflikten die eingelesenen Werte. Die Grenzen liegen bei 64 verschachtelten Containern und jeweils 2 MiB für die Kodierung und den angerechneten Speicher. Bei einem fehlgeschlagenen Import bleibt der Inhalt unverändert.
 
+### Daten einer eigenen Blockentität {#data-on-a-custom-block-entity}
+
+Verwende `BlockIdentity` für einen Typ, den dein Plugin registriert hat. Rufe beim Platzieren `initialize` mit einer neuen positiven Seriennummer auf. In einem späteren Regionsaufruf prüft `load_data(ctx, serial)` Typ, Welt, Position und Seriennummer. Gibt es noch keinen Eintrag, erhältst du ein leeres `PersistentData`.
+
+`save_data` liefert bei unveränderten Bytes `false`. Eine Änderung benötigt `world_write` und reiht den Ersatz des gesamten Eintrags ein. Verwende vor dem Speichern `remove` oder `clear`. Beim Leeren bleibt ein leerer Eintrag gespeichert. Die gesamte Blockentität darf höchstens 1 MiB groß sein. Die Seriennummer wird beim Einreihen geprüft. Ein zwischenzeitlich eingesetzter Block desselben Typs kann die Änderung erhalten.
+
+Die Synchronisierung ist standardmäßig aktiv. Registriere den Typ mit `sync:0b`, damit der Eintrag bei regulären Aktualisierungen an Clients nicht mitgesendet wird. Befehle und Sicherungen können die Daten kopieren. Bewahre Geheimnisse gesondert auf und prüfe den Besitz unabhängig davon.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    return try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Aufrufe für den Datenzugriff {#data-calls}
 
 Diese Aufrufe stehen dir in Regionen und in der globalen Instanz zur Verfügung. Du brauchst dafür `persistence`.
