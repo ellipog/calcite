@@ -316,7 +316,7 @@ Com `agent-tools=true`, agentes de IA como Claude Code e Codex podem usar o serv
 O nível é `look`, `play` ou `full`. Cada um também tem as ferramentas dos anteriores, e `play` ainda não tem nenhuma própria.
 
 - **`look`** mostra como está o servidor e quem está online, os tempos de tick, a memória e quanto cada plugin custa, o log e as configurações, e os blocos, as entidades e um mapa de uma área. Não muda nada.
-- **`full`** executa comandos como o console, muda configurações e roda ticks. Dê esse nível só a um agente a quem você confiaria o console. Os operadores ficam sabendo o que os comandos dele fazem. Ele não pode usar `/agents`.
+- **`full`** executa comandos como o console, muda configurações e roda ticks. Dê esse nível só a um agente a quem você confiaria o console. Os operadores ficam sabendo o que os comandos dele fazem. Ele não pode usar `/agents`. Como pelo RCON, só pode atualizar o Calcite e mudar plugins com `restart-into-from-rcon=true`.
 
 - **Quem pode se conectar:** Só programas deste computador. Para outros, defina em `management-server-host` um endereço que eles alcancem e em `management-server-tls-keystore` o seu certificado. Sem TLS, os agentes não conseguem se conectar por ali.
 - **Com o servidor de gerenciamento ativado:** Os agentes usam o endereço e a porta dele. Defina `management-server-port`, pois 0 escolhe uma nova a cada início.

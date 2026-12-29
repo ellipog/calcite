@@ -316,7 +316,7 @@ Mit `agent-tools=true` können KI-Agenten wie Claude Code und Codex den Server �
 Die Stufe ist `look`, `play` oder `full`. Jede hat auch die Werkzeuge der Stufen davor, und `play` hat noch keine eigenen.
 
 - **`look`** zeigt, wie es dem Server geht und wer online ist, Tickzeiten, Speicher und was jedes Plugin kostet, das Log und die Einstellungen sowie die Blöcke, die Entitäten und eine Karte eines Bereichs. Es ändert nichts.
-- **`full`** führt Befehle wie die Konsole aus, ändert Einstellungen und lässt Ticks laufen. Gib es nur einem Agenten, dem du auch die Konsole anvertrauen würdest. Operatoren erfahren, was seine Befehle tun. `/agents` kann er nicht verwenden.
+- **`full`** führt Befehle wie die Konsole aus, ändert Einstellungen und lässt Ticks laufen. Gib es nur einem Agenten, dem du auch die Konsole anvertrauen würdest. Operatoren erfahren, was seine Befehle tun. `/agents` kann er nicht verwenden. Wie über RCON kann er Calcite nur mit `restart-into-from-rcon=true` aktualisieren und Plugins ändern.
 
 - **Wer sich verbinden kann:** Nur Programme auf diesem Rechner. Für andere setzt du `management-server-host` auf eine Adresse, die sie erreichen, und `management-server-tls-keystore` auf dein Zertifikat. Ohne TLS können sich Agenten dort nicht verbinden.
 - **Bei aktivem Verwaltungsserver:** Agenten nutzen dessen Adresse und Port. Setze `management-server-port`, denn 0 wählt bei jedem Start einen neuen.

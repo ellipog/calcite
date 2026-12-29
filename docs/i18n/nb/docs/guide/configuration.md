@@ -316,7 +316,7 @@ Med `agent-tools=true` kan KI-agenter som Claude Code og Codex bruke serveren ov
 Nivået er `look`, `play` eller `full`. Hvert nivå har også verktøyene til nivåene før, og `play` har ingen egne ennå.
 
 - **`look`** viser hvordan det går med serveren og hvem som er på, ticktider, minne og hva hver plugin koster, loggen og innstillingene, og blokkene, entitetene og et kart over et område. Det endrer ingenting.
-- **`full`** kjører kommandoer slik konsollen gjør, endrer innstillinger og kjører ticks. Gi det bare til en agent du ville latt bruke konsollen. Operatører får vite hva kommandoene gjør. Agenten kan ikke bruke `/agents`.
+- **`full`** kjører kommandoer slik konsollen gjør, endrer innstillinger og kjører ticks. Gi det bare til en agent du ville latt bruke konsollen. Operatører får vite hva kommandoene gjør. Agenten kan ikke bruke `/agents`. Som over RCON kan den bare oppdatere Calcite og endre plugins med `restart-into-from-rcon=true`.
 
 - **Hvem som kan koble til:** Bare programmer på denne maskinen. Skal andre slippe til, setter du `management-server-host` til en adresse de når, og `management-server-tls-keystore` til sertifikatet ditt. Uten TLS kan ikke agenter koble til der.
 - **Når administrasjonsserveren er på:** Agentene bruker adressen og porten dens. Sett `management-server-port`, for 0 velger en ny ved hver oppstart.

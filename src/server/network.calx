@@ -10747,6 +10747,8 @@ struct AgentRun {
     cut: bool = false
     ran: i64 = 0
     failed: i64 = 0
+    // The plugin's command that runs said it failed.
+    refused: bool = false
     result: i32? = none
     ticks: AgentWait? = none
 }
@@ -12942,6 +12944,8 @@ pub struct Network {
     // Whether the agents' thread has heard that the server runs, and their calls still to run.
     agents_told: bool = false
     agent_jobs: Deque<Job> = Deque<Job>()
+    // Whether the console's commands that run now are a plugin's, `console_inputs`.
+    plugin_types: bool = false
     // The agents' calls that ran commands and aren't answered yet, and the names agents ran some under.
     agent_runs: List<AgentRun> = List<AgentRun>()
     agent_names: List<String> = List<String>()
@@ -18269,9 +18273,11 @@ impl Network {
             let input = if line.starts_with("/") { line[1..] } else { line.copy() }
             self.run_console_input(input)
         }
+        self.plugin_types = true
         for line in commands {
             self.run_console_input(line.copy())
         }
+        self.plugin_types = false
         self.flush_effect_writes()
     }
 
@@ -43900,6 +43906,14 @@ impl Network {
                 count = 0
                 self.source_failure(source, message)
             } else { self.success(source, message, false) }
+        }
+        // It ran, but said it failed.
+        if let Output.Agent(n, _) = source.output {
+            if count == 0 and not source.silent {
+                for i in 0..self.agent_runs.len() {
+                    if self.agent_runs[i].number == n { self.agent_runs[i].refused = true }
+                }
+            }
         }
         return count
     }
@@ -114955,7 +114969,7 @@ impl Network {
     // `trackAndStartRunner` and `GameTestRunner.start` (CAL-365): the summary told `source`; the
     // first batch run.
     fn start_test_runner(mut self, source: Source) {
-        self.test_source = some(source)
+        self.test_source = some(self.told_later(source))
         self.tests.stopped = false
         self.run_test_batch(0)
     }
@@ -134963,7 +134977,7 @@ impl Network {
                 }
                 let may_run = is_check or match source.output {
                     Output.Console => true,
-                    Output.Rcon => self.hot.rcon_into,
+                    Output.Rcon | Output.Agent(_, _) => self.hot.rcon_into,
                     _ => true,
                 }
                 if directory and source.level < OWNERS {
@@ -135002,7 +135016,7 @@ impl Network {
                 }
                 let may_run = is_check or match source.output {
                     Output.Console => true,
-                    Output.Rcon => self.hot.rcon_into,
+                    Output.Rcon | Output.Agent(_, _) => self.hot.rcon_into,
                     _ => true,
                 }
                 if not may_run {
@@ -137731,7 +137745,7 @@ impl Network {
             if recording {
                 fail Failure.alone(Component.translatable("commands.perf.alreadyRunning", []))
             }
-            self.perf = some(PerfRun { source: source })
+            self.perf = some(PerfRun { source: self.told_later(source) })
             self.success(source, Component.translatable("commands.perf.started", []), false)
             return 0
         }
@@ -138644,7 +138658,7 @@ impl Network {
             self.diag_profile_owned = true
             due += DIAG_SECONDS * 1000000000
         }
-        self.diag = some(DiagAsk { source: source, owner: self.source_owner(source), full: full, due: due })
+        self.diag = some(DiagAsk { source: self.told_later(source), owner: self.source_owner(source), full: full, due: due })
         let secs: u64? = if self.diag_profile_owned { some(DIAG_SECONDS) } else { none }
         self.success(source, Component.literal(cmd_diag_started(loc, secs)).colored(String("green")), false, replay_check: false)
         return 1
@@ -138872,7 +138886,7 @@ impl Network {
                 _ = self.profiler.sample_cpu()
                 _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, opts)
                 self.plugins_at_profile_start()
-                self.profile_source = some((source, self.source_owner(source)))
+                self.profile_source = some((self.told_later(source), self.source_owner(source)))
                 self.disown_profile()
                 let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
@@ -138970,7 +138984,7 @@ impl Network {
                     thresh_ms = parsed
                 }
                 self.profiler.monitor_threshold_ns = some(thresh_ms * 1000000)
-                self.monitor_source = some((source, self.source_owner(source)))
+                self.monitor_source = some((self.told_later(source), self.source_owner(source)))
                 self.success(source, Component.literal(cmd_profile_monitor_enabled(loc, thresh_ms)).colored(String("green")), false)
                 return 1
             },
@@ -138998,7 +139012,7 @@ impl Network {
         if will_upload {
             let fallback = saved ?? String("debug/profiling/")
             let owner = self.source_owner(source)
-            self.profile_uploads.push((source, owner, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
+            self.profile_uploads.push((self.told_later(source), owner, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
         }
     }
 
@@ -139232,7 +139246,13 @@ impl Network {
             let what = if f.by_name { "name" } else { "id" }
             match f.found {
                 some(p) => self.report_profile(f.source, "commands.fetchprofile.{what}.success", f.shown, profile_tag(p)),
-                none => self.source_failure(f.source, Component.translatable("commands.fetchprofile.{what}.failure", [f.shown.copy()])),
+                none => {
+                    let why = Component.translatable("commands.fetchprofile.{what}.failure", [f.shown.copy()])
+                    if let Output.Agent(_, _) = f.source.output {
+                        self.agent_late(f.source, none)
+                        self.command_failed(f.source, Failure.alone(why))
+                    } else { self.source_failure(f.source, why) }
+                },
             }
         }
         self.fetches = kept
@@ -139519,6 +139539,8 @@ impl Network {
                             self.trace_error(limit)
                             if not forked {
                                 self.command_failed(original, limit)
+                            } else {
+                                self.fork_failed(original, limit)
                             }
                             return
                         }
@@ -139534,6 +139556,7 @@ impl Network {
                             self.command_failed(s, f)
                             return
                         }
+                        self.fork_failed(s, f)
                     },
                 }
             }
@@ -139657,9 +139680,7 @@ impl Network {
             },
         }
         try self.callback(s.callback, failure == none, result)
-        if let Output.Agent(n, _) = s.output {
-            if failure == none and not s.silent { self.agent_ran(n, result) }
-        }
+        if failure == none { self.agent_counts(s, true, some(result)) }
         let forked = modifiers & FORKED != 0
         let at_depth = self.queue_depth
         if let f = failure {
@@ -139686,7 +139707,7 @@ impl Network {
         match run.value {
             Parsed.Function(id, tag, args) => {
                 match self.queue_functions(s, id, tag, args, modifiers, frame) {
-                    ok => {},
+                    ok => self.agent_counts(s, true, none),
                     err(f) => {
                         if f.thrown {
                             fail f
@@ -139703,11 +139724,13 @@ impl Network {
             },
             Parsed.Debug(DebugAction.Function(id, tag)) => {
                 match self.trace_functions(s, id, tag, modifiers, frame) {
-                    ok => {},
+                    ok => self.agent_counts(s, true, none),
                     err(f) => {
                         self.trace_error(f)
                         if modifiers & FORKED == 0 {
                             self.command_failed(s, f)
+                        } else {
+                            self.fork_failed(s, f)
                         }
                         try self.callback(s.callback, false, 0)
                     },
@@ -139715,6 +139738,7 @@ impl Network {
             },
             Parsed.Return(value) => {
                 let returned = value ?? 0
+                self.agent_counts(s, value != none, value)
                 try self.callback(s.callback, value != none, returned)
                 let back = self.frames[frame].back
                 try self.callback(back, value != none, returned)
@@ -139903,6 +139927,7 @@ impl Network {
                     waiting.push(first)
                 },
                 Callback.Signal(s, id, back) => {
+                    self.agent_late(s, some(result))
                     self.success(s, Component.translatable_args(String("commands.function.result"), [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(result))]), true)
                     waiting.push(back)
                 },
@@ -151249,15 +151274,20 @@ impl Network {
             }
             let source = a.source
             match self.located(mut a, got) {
-                ok(distance) => {
-                    if distance == none {
-                        match self.search_locating(a) {
-                            ok(_) => {},
-                            err(f) => self.command_failed(source, f),
-                        }
+                ok(some(distance)) => self.agent_late(source, some(distance)),
+                ok(none) => {
+                    match self.search_locating(a) {
+                        ok(distance) => self.agent_late(source, some(distance)),
+                        err(f) => {
+                            self.agent_late(source, none)
+                            self.command_failed(source, f)
+                        },
                     }
                 },
-                err(f) => self.command_failed(source, f),
+                err(f) => {
+                    self.agent_late(source, none)
+                    self.command_failed(source, f)
+                },
             }
         }
     }
@@ -156168,6 +156198,7 @@ impl Network {
         let by = self.source_name(source)
         var from: usize? = none
         var console = false
+        var told = false
         match source.output {
             Output.Player(slot) => from = some(slot),
             Output.Console => {
@@ -156181,7 +156212,7 @@ impl Network {
                     return
                 }
             },
-            Output.Agent(_, _) => {},
+            Output.Agent(_, _) => told = true,
             Output.Trace => return,
             Output.Block(_, _, _, _) => {
                 if not self.held_tracks(source.output) or not self.world.game_rules.flag("command_block_output") {
@@ -156194,7 +156225,7 @@ impl Network {
                 }
             },
         }
-        let feedback = self.world.game_rules.flag("send_command_feedback")
+        let feedback = told or self.world.game_rules.flag("send_command_feedback")
         if feedback {
             if let held = self.held_admin.take() {
                 var server_line = Component.translatable("chat.type.admin", [by.copy(), Component.literal(notice.render(self.locale))]).colored("gray")
@@ -156218,7 +156249,7 @@ impl Network {
                 self.tell_slot(slot, line)
             }
         }
-        if not console and self.world.game_rules.flag("log_admin_commands") {
+        if not console and (told or self.world.game_rules.flag("log_admin_commands")) {
             var server_line = Component.translatable("chat.type.admin", [by, Component.literal(notice.render(self.locale))]).colored("gray")
             server_line.style.italic = some(true)
             self.tell_server(server_line, true)
@@ -156235,6 +156266,7 @@ impl Network {
         let by = self.source_name(source)
         var from: usize? = none
         var console = false
+        var told = false
         match source.output {
             Output.Player(slot) => from = some(slot),
             Output.Console => {
@@ -156248,8 +156280,8 @@ impl Network {
                     return
                 }
             },
-            // The operators are always told what an agent does.
-            Output.Agent(_, _) => {},
+            // What an agent changes is always told, whatever the game rules, which it can change.
+            Output.Agent(_, _) => told = true,
             Output.Trace => return,
             Output.Block(_, _, _, _) => {
                 if not self.held_tracks(source.output) or not self.world.game_rules.flag("command_block_output") {
@@ -156264,7 +156296,7 @@ impl Network {
         }
         var line = Component.translatable("chat.type.admin", [by, message]).colored("gray")
         line.style.italic = some(true)
-        let feedback = self.world.game_rules.flag("send_command_feedback")
+        let feedback = told or self.world.game_rules.flag("send_command_feedback")
         if feedback {
             if let held = self.held_admin.take() {
                 var more = held
@@ -156284,7 +156316,7 @@ impl Network {
                 self.tell_slot(slot, line.copy(), replay_check: replay_check)
             }
         }
-        if not console and self.world.game_rules.flag("log_admin_commands") {
+        if not console and (told or self.world.game_rules.flag("log_admin_commands")) {
             self.tell_server(line, true, replay_check: replay_check)
         }
     }
@@ -182835,6 +182867,11 @@ impl Network {
         }
         let began = unsafe { Instant.now() }
         while let job = self.agent_jobs.pop_first() {
+            // Its worlds are saved and closed, so a change made now would be lost.
+            if self.halted {
+                if let call = job.agent { self.tell_agents(ToManagement.Answered(call.number, AgentAnswer.Failed(String("The server is stopping, so nothing was done")))) }
+                continue
+            }
             self.rpc_job(job)
             if unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
@@ -182858,10 +182895,15 @@ impl Network {
     fn agent_hears(mut self, number: u64, message: own Component) {
         for i in 0..self.agent_runs.len() {
             if self.agent_runs[i].number != number { continue }
-            let text = message.get_string(self.lang)
-            if self.agent_runs[i].bytes + text.len() > AGENT_HEARD_MAX {
+            if self.agent_runs[i].cut { return }
+            var text = message.get_string(self.lang)
+            let room = AGENT_HEARD_MAX.saturating_sub(self.agent_runs[i].bytes)
+            if text.len() > room {
                 self.agent_runs[i].cut = true
-                return
+                var end = room
+                let bytes = text.to_bytes()
+                while end > 0 and bytes[end] & 0xC0 == 0x80 { end -= 1 }
+                text = text[..end].copy()
             }
             self.agent_runs[i].bytes += text.len() + 1
             self.agent_runs[i].said.push(text)
@@ -182884,13 +182926,40 @@ impl Network {
         if let Output.Agent(n, _) = source.output { self.agent_failed(n, f, failure_context(f)) }
     }
 
-    // A command of the call `number` ran and gave `result`.
-    fn agent_ran(mut self, number: u64, result: i32) {
+    // A command of an agent's, where `source` is one: whether it `succeeded`, and what it gave, none for
+    // a function, whose result comes once it returns one, `agent_late`.
+    fn agent_counts(mut self, source: Source, succeeded: bool, result: i32?) {
+        let Output.Agent(number, _) = source.output else return
+        if source.silent { return }
         for i in 0..self.agent_runs.len() {
             if self.agent_runs[i].number != number { continue }
+            if not succeeded or self.agent_runs[i].refused {
+                self.agent_runs[i].refused = false
+                self.agent_runs[i].failed += 1
+                continue
+            }
             self.agent_runs[i].ran += 1
-            self.agent_runs[i].result = some(result)
+            if result != none { self.agent_runs[i].result = result }
         }
+    }
+
+    // What a command that was counted as succeeded came to later: its result, or none where it failed,
+    // which the caller counts.
+    fn agent_late(mut self, source: Source, result: i32?) {
+        let Output.Agent(number, _) = source.output else return
+        if source.silent { return }
+        for i in 0..self.agent_runs.len() {
+            if self.agent_runs[i].number != number { continue }
+            if result == none { self.agent_runs[i].ran -= 1 }
+            if result != none or self.agent_runs[i].ran == 0 { self.agent_runs[i].result = result }
+        }
+    }
+
+    // Who's told what comes of a command only after it's answered: an agent has had its answer by then,
+    // so the console, whose log it can search.
+    fn told_later(self, source: Source) -> Source {
+        if let Output.Agent(_, _) = source.output { return self.console_source() }
+        return source
     }
 
     // One of the tools of the level `full`, `server.agent_control`: its answer, or none where
@@ -182960,7 +183029,8 @@ impl Network {
         if run.failed == 0 {
             let going = match t.sprint {
                 some(gen) => self.tick_rate.sprinting() and self.tick_rate.sprint_gen == gen,
-                none => self.tick_rate.stepping(),
+                // Someone may have asked for more ticks since.
+                none => self.tick_rate.stepping() and since < i64(t.wanted),
             }
             let threshold = self.pause_when_empty.wrapping_mul(20)
             if going and threshold > 0 and self.nobody_here() and self.empty_ticks >= threshold {
@@ -182984,7 +183054,8 @@ impl Network {
         let loc = self.source_locale(source)
         // Someone has to type it: not an agent, whose `execute` keeps its source, and not a function or a
         // command block, as an agent can make those run it. Some functions have the console's level.
-        let typed = not source.silent and match source.output {
+        // Nor a plugin, as one may run in the console what an agent gives its command.
+        let typed = not source.silent and not self.plugin_types and match source.output {
             Output.Console | Output.Rcon | Output.Player(_) => true,
             _ => false,
         }
