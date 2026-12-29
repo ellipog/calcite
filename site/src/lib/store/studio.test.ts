@@ -90,7 +90,7 @@ import {
 } from './studio';
 import { clock, nextRate, RATES, seekStep } from './player';
 import { STORE_BASE, studioPath } from './config';
-import { CATEGORIES } from './listing';
+import { CATEGORIES, DIRECTORY_LOCALES, editorLocale } from './listing';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -168,6 +168,18 @@ test('draft translations round-trip as optional bundle metadata', () => {
 	assert.match(directoryToml(translated), /translations_file = "assets\/translations\.json"/);
 	assert.doesNotMatch(directoryToml(draft()), /translations_file/);
 	assert.deepEqual(draftOf({ id: translated.id, revision: 1 })?.translations, {});
+});
+
+test('a reader language outside the directory starts the editor in English and never enters the bundle', () => {
+	assert.deepEqual(DIRECTORY_LOCALES, ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de', 'pl']);
+	for (const locale of DIRECTORY_LOCALES) assert.equal(editorLocale(locale), locale);
+	assert.equal(editorLocale('ru'), 'en');
+	const translations = { ru: { name: 'Reader only', description: '# Other' }, ja: { name: ' ' } };
+	const d = draft({ description: '# Default\n', translations });
+	assert.equal(fieldsOf(d).description, d.description);
+	assert.equal(fieldsOf(d).translations, null);
+	assert.doesNotMatch(directoryToml(d), /translations_file/);
+	assert.deepEqual(draftOf({ id: d.id, revision: 1, translations })?.translations, {});
 });
 
 function media(over: Partial<MediaItem>): MediaItem {
@@ -656,7 +668,7 @@ test('a refusal marks the field it names', async () => {
 	assert.deepEqual(refusedField(refusal('original')), { field: 'upstream' });
 	assert.deepEqual(refusedField(refusal('upstream')), { field: 'projectPage' });
 	assert.deepEqual(refusedField(refusal('translations.nb.name')), { field: 'name', locale: 'nb' });
-	for (const field of ['', 'kind', 'revision', 'toString', 'translations', 'translations.nb', 'translations.fr.name', 'translations.nb.tags']) assert.equal(refusedField(refusal(field)), null, field);
+	for (const field of ['', 'kind', 'revision', 'toString', 'translations', 'translations.nb', 'translations.fr.name', 'translations.ru.description', 'translations.nb.tags']) assert.equal(refusedField(refusal(field)), null, field);
 	assert.equal(refusedField(new TypeError('offline')), null);
 	// every field a draft sends has one on the form, but its kind and revision, and translations as a whole
 	const sent = [...new Set([...Object.keys(fieldsOf(draft())), ...Object.keys(fieldsOf(draft({ revision: 1 })))])];

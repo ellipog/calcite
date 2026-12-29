@@ -1,5 +1,6 @@
 import { PHASE_META, type PhaseId } from '@/lib/profile-types';
 import { INTL_LOCALE, type Locale } from './config';
+import { unitsOf } from './profile';
 
 type PhaseLabels = Record<PhaseId, { label: string; short: string }>;
 
@@ -29,6 +30,20 @@ const PHASES_PL: PhaseLabels = {
 	scheduled: { label: 'Zaplanowane zadania', short: 'Zadania' },
 	between: { label: 'Między tickami', short: 'Przerwy' },
 	other: { label: 'Pozostałe', short: 'Inne' },
+};
+
+const PHASES_RU: PhaseLabels = {
+	entities: { label: 'Сущности', short: 'Сущности' },
+	block_entities: { label: 'Сущности блоков', short: 'Сущ. блоков' },
+	chunks: { label: 'Тики чанков', short: 'Чанки' },
+	block_ticks: { label: 'Тики блоков и жидкостей', short: 'Блоки' },
+	block_events: { label: 'События блоков', short: 'События' },
+	functions: { label: 'Функции датапаков', short: 'Функции' },
+	network: { label: 'Сеть и пакеты', short: 'Сеть' },
+	persistence: { label: 'Сохранение и журнал', short: 'Сохранение' },
+	scheduled: { label: 'Запланированные задачи', short: 'Задачи' },
+	between: { label: 'Между тиками', short: 'Между тиками' },
+	other: { label: 'Прочее', short: 'Прочее' },
 };
 
 const PHASES_DE: PhaseLabels = {
@@ -115,7 +130,7 @@ const PHASES_ZH: PhaseLabels = {
 	other: { label: '其他', short: '其他' },
 };
 
-const PHASES: Record<Locale, PhaseLabels> = { en: PHASE_META, zh: PHASES_ZH, ja: PHASES_JA, es: PHASES_ES, pt: PHASES_PT, nb: PHASES_NB, sv: PHASES_SV, de: PHASES_DE, pl: PHASES_PL };
+const PHASES: Record<Locale, PhaseLabels> = { en: PHASE_META, zh: PHASES_ZH, ja: PHASES_JA, es: PHASES_ES, pt: PHASES_PT, nb: PHASES_NB, sv: PHASES_SV, de: PHASES_DE, pl: PHASES_PL, ru: PHASES_RU };
 
 export function profilePhases(locale: Locale): PhaseLabels {
 	return PHASES[locale];
@@ -319,6 +334,72 @@ const PL: ChartText = {
 	inactive: 'Nic tu nie było przetwarzane.',
 	copyTp: 'Kopiuj /tp',
 	copied: 'Skopiowano',
+};
+
+const RU: ChartText = {
+	emptyTimeline: 'В этом профиле нет данных по отдельным тикам.',
+	ticks: 'Тики',
+	mean: 'Среднее',
+	max: 'Максимум',
+	overBudget: 'Сверх лимита',
+	allPhases: 'Все фазы',
+	worstTick: 'Самый долгий тик',
+	resetZoom: 'Сбросить масштаб',
+	timeline: 'График тиков. Всего тиков: {n}. Перемещайтесь стрелками, нажмите Enter для увеличения масштаба и Escape для уменьшения.',
+	overMs: 'дольше {ms} мс',
+	over: 'сверх лимита',
+	save: 'сохранение',
+	tick: 'Тик',
+	tickCount: 'Тиков: {n}',
+	msSlowest: 'мс у самого долгого тика',
+	slowest: 'Максимум',
+	ofBudget: '{pct} от лимита',
+	meanOfThese: 'Среднее для этих тиков',
+	spike: 'скачок',
+	autosave: 'автосохранение',
+	journal: 'журнал',
+	showPhase: 'Показать одну фазу',
+	collapse: 'Свернуть',
+	expand: 'Развернуть',
+	scope: 'Область',
+	find: 'Найти кадр стека',
+	placeholder: 'поиск кадра стека',
+	view: 'Вид',
+	both: 'Оба',
+	flame: 'Диаграмма пламени',
+	tree: 'Дерево',
+	noMatch: 'Подходящих кадров стека нет.',
+	frame: 'кадр',
+	frames: 'кадров',
+	msTick: 'мс за тик',
+	msColumn: 'мс / тик',
+	ofTick: '{pct} времени тика',
+	ownTime: 'Собственное время',
+	none: 'нет',
+	upTo: 'до',
+	ofScope: 'Доля в этой области',
+	callsTick: 'Вызовов за тик',
+	share: 'Доля времени тика',
+	ofParent: 'Доля от родителя',
+	ownMs: 'Своё время, мс',
+	calls: 'Вызовы / тик',
+	emptyMap: 'В этом профиле нет данных о чанках.',
+	dimension: 'Измерение',
+	measure: 'Показатель',
+	tickTime: 'Время тика',
+	entities: 'Сущности',
+	chunk: 'Чанк',
+	blockEntities: 'Сущности блоков',
+	shortBlockEntities: 'Сущ. блоков',
+	map: 'Карта чанков измерения {dim}, X от {minX} до {maxX}, Z от {minZ} до {maxZ}. Перемещайте курсор стрелками.',
+	scale: '1 клетка = 1 чанк, север вверху',
+	outside: 'за пределами карты ещё {n} (см. список)',
+	selected: 'Чанк под курсором',
+	blocks: 'блоки',
+	total: 'Всего',
+	inactive: 'В этом чанке ничего не обновлялось.',
+	copyTp: 'Копировать /tp',
+	copied: 'Скопировано',
 };
 
 const DE: ChartText = {
@@ -717,7 +798,7 @@ const ZH: ChartText = {
 	copied: '已复制',
 };
 
-const LABELS: Record<Locale, ChartText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
+const LABELS: Record<Locale, ChartText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL, ru: RU };
 
 // The charts redraw on every pointer move. Reuse the formatters across frames and tooltip updates.
 function chartFormats(locale: Locale) {
@@ -728,6 +809,7 @@ function chartFormats(locale: Locale) {
 	const percentages = [format(0, 'percent'), format(1, 'percent')];
 	return {
 		label: LABELS[locale],
+		milli: unitsOf(locale).milli,
 		number: (v: number, digits: 0 | 1 | 2 = 0) => numbers[digits](v),
 		percent: (v: number, digits: 0 | 1 = 1) => percentages[digits](v / 100),
 		axis: new Intl.NumberFormat(intl, { maximumFractionDigits: 6, useGrouping: false }).format,

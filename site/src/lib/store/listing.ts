@@ -4,9 +4,16 @@
 // and trend. All of it but the counts is publisher text: the pages render it as text, never as HTML, link https
 // addresses only, and show images only from https or this site.
 
-import { LOCALES, type Locale } from '@/lib/i18n/config';
+import type { Locale } from '@/lib/i18n/config';
 import type { Entry } from './directory';
 import { httpsUrl, imageSrc } from './safe';
+
+/** The directory accepts these languages for listings and featured titles. The site can have more.
+ *  Keep the fallback first, as in directory_featured.TITLE_LANGUAGES. */
+export const DIRECTORY_LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de', 'pl'] as const satisfies readonly Locale[];
+export type DirectoryLocale = (typeof DIRECTORY_LOCALES)[number];
+
+export const editorLocale = (locale: string): DirectoryLocale => DIRECTORY_LOCALES.find((l) => l === locale) ?? DIRECTORY_LOCALES[0];
 
 export const SUMMARY_MAX = 256;
 export const TAGS_MAX = 5;
@@ -137,16 +144,16 @@ export interface Category {
 
 /** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
 export const CATEGORIES: Category[] = [
-	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration', de: 'Verwaltung', pl: 'Administracja' } },
-	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt', de: 'Chat', pl: 'Czat' } },
-	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi', de: 'Wirtschaft', pl: 'Ekonomia' } },
-	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik', de: 'Spielmechanik', pl: 'Rozgrywka' } },
-	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek', de: 'Bibliotheken', pl: 'Biblioteki' } },
-	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel', de: 'Minispiele', pl: 'Minigry' } },
-	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd', de: 'Schutz', pl: 'Ochrona' } },
-	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg', de: 'Werkzeuge', pl: 'Narzędzia' } },
-	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld', de: 'Welt', pl: 'Świat' } },
-	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt', de: 'Sonstiges', pl: 'Inne' } },
+	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration', de: 'Verwaltung', pl: 'Administracja', ru: 'Администрирование' } },
+	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt', de: 'Chat', pl: 'Czat', ru: 'Чат' } },
+	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi', de: 'Wirtschaft', pl: 'Ekonomia', ru: 'Экономика' } },
+	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik', de: 'Spielmechanik', pl: 'Rozgrywka', ru: 'Игровой процесс' } },
+	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek', de: 'Bibliotheken', pl: 'Biblioteki', ru: 'Библиотеки' } },
+	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel', de: 'Minispiele', pl: 'Minigry', ru: 'Мини-игры' } },
+	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd', de: 'Schutz', pl: 'Ochrona', ru: 'Защита' } },
+	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg', de: 'Werkzeuge', pl: 'Narzędzia', ru: 'Утилиты' } },
+	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld', de: 'Welt', pl: 'Świat', ru: 'Мир' } },
+	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt', de: 'Sonstiges', pl: 'Inne', ru: 'Прочее' } },
 ];
 
 type Json = Record<string, unknown>;
@@ -159,7 +166,7 @@ const isCommand = (c: unknown): c is string => typeof c === 'string' && c.starts
 export function translationsOf(value: unknown): Translations {
 	const translations: Translations = {};
 	if (!isObject(value)) return translations;
-	for (const locale of LOCALES) {
+	for (const locale of DIRECTORY_LOCALES) {
 		const fields = value[locale];
 		if (!isObject(fields)) continue;
 		const name = text(fields.name)?.trim();
@@ -214,7 +221,7 @@ export function apiListingOf(v: unknown): ApiListing | null {
 function titleOf(value: unknown): FeaturedTitle | null {
 	const en = isObject(value) && text(value.en);
 	if (!isObject(value) || !en) return null;
-	return { en, ...Object.fromEntries(LOCALES.flatMap((l) => (l !== 'en' && text(value[l]) ? [[l, value[l]]] : []))) };
+	return { en, ...Object.fromEntries(DIRECTORY_LOCALES.flatMap((l) => (l !== 'en' && text(value[l]) ? [[l, value[l]]] : []))) };
 }
 
 /** A shelf from the service, or null when it is malformed. */
@@ -261,6 +268,7 @@ const COMMON = {
 	sv: 'och i på till av en ett som är med för du din ditt dina dig den det de kan inte att när från eller utan varje vid',
 	de: 'der die das und in ein eine einen mit für von zu den dem ist sind auf du dein deine nicht wenn im aus oder ohne jeder bei',
 	pl: 'i w we na z ze do się nie jest są dla przez oraz że od po twój kiedy gdy lub jak to bez każdy a o',
+	ru: 'и в на из к за по во не для что как при если или от это вы все без можно чтобы когда ваш только',
 };
 type Lettered = keyof typeof COMMON;
 const COMMON_WORDS = (Object.keys(COMMON) as Lettered[]).map((l) => [l, new Set(COMMON[l].split(' '))] as const);

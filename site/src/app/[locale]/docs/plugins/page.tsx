@@ -79,6 +79,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 	const tools = getClientDict(locale).tools;
 	const host = readLocalized(API, locale);
 	const drafts = readLocalized(SAMPLES, locale);
+	const samplesPath = localizedPath(SAMPLES, locale);
 	const r = routes(locale);
 	const p7 = phases().phases.find((p) => p.n === 7);
 	const guides = pluginGuides(locale);
@@ -107,7 +108,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 						{getStoreDict(locale).meta.title} →
 					</Link>
 					{first && (
-						<Link href={localePath(locale, `/docs/${first.slug}`)} className="link">
+						<Link href={localePath(locale, `/docs/${first.slug}`)} lang={first.sourcePath === first.path ? 'en' : undefined} className="link">
 							{first.title} →
 						</Link>
 					)}
@@ -135,7 +136,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 				<Lead>{pl.coversLead}</Lead>
 				<ul className="mb-5 grid grid-cols-1 gap-x-8 sm:grid-cols-2">
 					{guides.map((g) => (
-						<li key={g.slug} className="grid content-start gap-1.5 rule-t py-4">
+						<li key={g.slug} lang={g.sourcePath === g.path ? 'en' : undefined} className="grid content-start gap-1.5 rule-t py-4">
 							<Link href={localePath(locale, `/docs/${g.slug}`)} className="link justify-self-start font-display text-[17px] leading-tight font-semibold">
 								{g.title}
 							</Link>
@@ -176,9 +177,11 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 					}))}
 				/>
 
+				<Markdown source={section(drafts, '#web-link', { includeHeading: true })} path={samplesPath} routes={r} sectionLinkAria={aria} />
+
 				<Heading id="settled" aria={aria}>{pl.settledTitle}</Heading>
 				<Lead>{pl.settledLead}</Lead>
-				<Markdown source={draftsBody} path={SAMPLES} routes={r} sectionLinkAria={aria} />
+				<Markdown source={draftsBody} path={samplesPath} routes={r} sectionLinkAria={aria} />
 
 				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-16 flex flex-wrap gap-x-8 gap-y-3 rule-t pt-6">
 					<Link href={localePath(locale, '/docs/host-api')} className="link">

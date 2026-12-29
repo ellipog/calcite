@@ -27,7 +27,7 @@ const tpCommand = (c: { dim: string; x: number; z: number }) => `/execute in ${c
 
 export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; ticks: number }) {
 	const { locale } = useLocale();
-	const { label, number } = profileCharts(locale);
+	const { label, number, milli } = profileCharts(locale);
 	const toast = useToast();
 	const tickDiv = Math.max(1, ticks);
 	const dims = useMemo(() => [...new Set(chunks.map((c) => c.dim))], [chunks]);
@@ -258,7 +258,7 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 												{n && <span className="ml-2 tabular-nums">× {n}</span>}
 											</span>
 											<Meter value={ns} max={active.total_ns} />
-											<span className="w-[9ch] text-right tabular-nums">{msTick(ns)} ms</span>
+											<span className="w-[9ch] text-right tabular-nums">{msTick(ns)} {milli}</span>
 										</div>
 									))}
 								</div>
@@ -313,9 +313,9 @@ export function ChunkHeatmap({ chunks, ticks }: { chunks: ProfileChunkRow[]; tic
 						{label.chunk} {coord(hover.c.x)}, {coord(hover.c.z)}
 					</b>
 					<div className="grid gap-1">
-						<TipRow strong k={label.total} v={`${msTick(hover.c.total_ns)} ms`} />
-						<TipRow k={label.entities} v={`${number(hover.c.entities)} · ${msTick(hover.c.entities_ns)} ms`} />
-						<TipRow k={label.blockEntities} v={`${number(hover.c.block_entities)} · ${msTick(hover.c.be_ns)} ms`} />
+						<TipRow strong k={label.total} v={`${msTick(hover.c.total_ns)} ${milli}`} />
+						<TipRow k={label.entities} v={`${number(hover.c.entities)} · ${msTick(hover.c.entities_ns)} ${milli}`} />
+						<TipRow k={label.blockEntities} v={`${number(hover.c.block_entities)} · ${msTick(hover.c.be_ns)} ${milli}`} />
 					</div>
 				</FloatTip>
 			)}
