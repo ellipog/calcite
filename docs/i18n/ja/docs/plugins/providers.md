@@ -518,6 +518,25 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 保存された補正で最初の支払いを求めるには `offer.adjusted_buy(ctx)` を使います。評判が 10 で村の英雄 I の効果を持つ顧客なら `offer.villager_buy(ctx, 10, some(0))` を使います。効果がなければ最後の引数を省略します。どちらも需要とスタック上限を反映したコピーを返します。2 番目の支払いは変えず、在庫の確認や取引画面の表示も行いません。どちらも取引 1 件を `trade_price` に渡します。
 
-`offer.keep_special_price = true` にすると、顧客が変わったり在庫を補充したりしても `special_price` が維持されます。評判や村の英雄による値引きと割増を無視します。需要によって価格は変動します。需要も無視するには倍率を 0 にします。この設定には API `1.100` を指定してください。古いサーバーで保存するとこのフィールドが失われることがあります。
+`offer.keep_special_price = true` にすると、顧客が変わったり在庫を補充したりしても `special_price` が維持されます。評判や村の英雄による値引きと割増を無視します。需要によって価格は変動します。需要も無視するには倍率を 0 にします。
+
+`keep_special_price` や `trade_price` を使う前に、`ctx.abi_version()` の戻り値が `0x10064`（API `1.100`）以上であることを確認してください。古いサーバーでもメジャーバージョンが同じ `api_version` を受け入れますが、取引を抽選する時点でフラグを破棄します。そのため、次の顧客に切り替わると警告なしに特別価格が変わることがあります。バニラでもこのフラグは無視されます。
+
+リージョン内で価格を調べるには、`weighted()` が返す `i64` をそのまま `villager_buy` に渡します。この例では「村の英雄」の効果がないものとします。噂がない場合やその顧客の記録がない場合は、評判を 0 とします。読み取りエラーは呼び出し元に伝わります。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x10064 { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

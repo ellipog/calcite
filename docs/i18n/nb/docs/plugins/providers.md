@@ -518,6 +518,25 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 Bruk `offer.adjusted_buy(ctx)` for den første kostnaden med den lagrede justeringen eller `offer.villager_buy(ctx, 10, some(0))` for en kunde med omdømme 10 og Landsbyens helt I. Utelat siste argument uten effekt. Begge gir en kopi som tar hensyn til etterspørselen og stabelgrensen. De endrer ikke den andre kostnaden, sjekker ikke lageret og åpner ingen meny. Begge kaller `trade_price` med ett tilbud.
 
-Sett `offer.keep_special_price = true` for å beholde `special_price` ved kundebytte og påfyll. Omdømme og Landsbyens helt gir da verken rabatt eller tillegg. Etterspørselen kan fortsatt endre prisen. Sett multiplikatoren til null for å se bort fra den også. Krev API `1.100` for dette valget. Eldre servere kan miste feltet ved lagring.
+Sett `offer.keep_special_price = true` for å beholde `special_price` ved kundebytte og påfyll. Omdømme og Landsbyens helt gir da verken rabatt eller tillegg. Etterspørselen kan fortsatt endre prisen. Sett multiplikatoren til null for å se bort fra den også.
+
+Før du stoler på `keep_special_price` eller `trade_price`, må du sjekke at `ctx.abi_version()` returnerer minst `0x10064` (API `1.100`). Eldre servere godtar en `api_version` med samme hovedversjon. De forkaster flagget allerede når de trekker tilbudet, slik at neste kunde kan endre spesialprisen uten varsel. Vanilla ignorerer også flagget.
+
+For å beregne en pris i en region sender du `i64`-verdien fra `weighted()` direkte til `villager_buy`. Eksemplet forutsetter at kunden ikke har effekten Landsbyens helt. Hvis det mangler sladder eller en oppføring for kunden, blir omdømmet null. Lesefeil sendes videre.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x10064 { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referanse: [leverandør](api/provider.md), [leverandører](api/providers.md).

@@ -518,6 +518,25 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `offer.adjusted_buy(ctx)` podaje pierwszy koszt z zapisaną korektą, a `offer.villager_buy(ctx, 10, some(0))` liczy go dla klienta z reputacją 10 i efektem Bohater wioski I. Pomiń ostatni argument, jeśli nie ma efektu. Obie metody zwracają kopię z uwzględnieniem popytu i limitu stosu. Nie zmieniają drugiego kosztu, nie sprawdzają zapasów ani nie otwierają menu. Obie metody wywołują `trade_price` dla jednej oferty.
 
-Ustaw `offer.keep_special_price = true`, aby zachować `special_price` przy zmianie klienta i uzupełnianiu zapasów. Reputacja i efekt Bohater wioski nie dadzą wtedy zniżek ani dopłat. Popyt nadal może zmienić cenę. Ustaw mnożnik na zero, aby go też pominąć. Ta opcja wymaga API `1.100`. Starsze serwery mogą pomijać pole przy zapisie.
+Ustaw `offer.keep_special_price = true`, aby zachować `special_price` przy zmianie klienta i uzupełnianiu zapasów. Reputacja i efekt Bohater wioski nie dadzą wtedy zniżek ani dopłat. Popyt nadal może zmienić cenę. Ustaw mnożnik na zero, aby go też pominąć.
+
+Zanim użyjesz `keep_special_price` lub `trade_price`, sprawdź, czy `ctx.abi_version()` zwraca co najmniej `0x10064` (API `1.100`). Starsze serwery akceptują `api_version` z tym samym numerem wersji głównej. Odrzucają flagę już podczas losowania oferty, więc następny klient może zmienić cenę specjalną bez ostrzeżenia. Vanilla również ignoruje tę flagę.
+
+Aby obliczyć cenę w regionie, przekaż wartość `i64` z `weighted()` bezpośrednio do `villager_buy`. Ten przykład zakłada, że klient nie ma efektu Bohater wioski. Jeśli brakuje plotek lub wpisu dla klienta, reputacja wynosi zero. Błędy odczytu są przekazywane dalej.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x10064 { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Szczegóły znajdziesz w dokumentacji [funkcji dostawców](api/provider.md) i [dostawców](api/providers.md).

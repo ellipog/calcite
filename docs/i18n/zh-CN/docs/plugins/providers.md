@@ -518,6 +518,25 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 使用 `offer.adjusted_buy(ctx)` 按保存的调整值计算第一项费用。若顾客声望为 10 且拥有村庄英雄 I 效果，使用 `offer.villager_buy(ctx, 10, some(0))`。无效果时省略最后一个参数。两者都返回已考虑需求和堆叠上限的副本，不改变第二项费用，不检查库存，也不打开交易菜单。这两个方法都将一项交易传给 `trade_price`。
 
-将 `offer.keep_special_price = true` 后，更换顾客或补货时会保留 `special_price`，忽略声望和村庄英雄带来的折扣与加价。需求仍会影响价格。将倍率设为零即可同时忽略需求。该选项需要 API `1.100`。旧版服务器保存时可能会丢弃这个字段。
+将 `offer.keep_special_price = true` 后，更换顾客或补货时会保留 `special_price`，忽略声望和村庄英雄带来的折扣与加价。需求仍会影响价格。将倍率设为零即可同时忽略需求。
+
+使用 `keep_special_price` 或 `trade_price` 前，请检查 `ctx.abi_version()` 的返回值是否至少为 `0x10064`（API `1.100`）。旧版服务器接受主版本号相同的 `api_version`，但在抽取交易时就会丢弃该标志，因此换到下一位顾客时，特殊价格可能会在没有任何提示的情况下发生变化。原版游戏也会忽略该标志。
+
+在区域内查询价格时，将 `weighted()` 返回的 `i64` 值直接传给 `villager_buy`。此例假设顾客没有村庄英雄效果。如果没有流言或找不到该顾客的记录，声望按零计算。读取错误仍会传给调用方。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x10064 { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。
