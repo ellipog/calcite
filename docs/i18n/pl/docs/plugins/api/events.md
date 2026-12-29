@@ -1694,3 +1694,18 @@ Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas 
 | `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
 | `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
 | `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
+
+## service_change
+
+Inna wtyczka zaczęła lub przestała udostępniać usługę. Wymaga `events` i `messaging`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | nie | `services` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | Identyfikator wtyczki udostępniającej usługę. |
+| `name` | `str` | nie | Publiczna nazwa usługi bez przedrostka `live:`. |
+| `version` | `str` | nie | Udostępniana wersja bez metadanych kompilacji. |
+| `reason` | `str` | nie | `export` oznacza rejestrację usługi. Powiadomienia `reload`, `unload`, `faults` i `budget` oznaczają jej wyrejestrowanie. |

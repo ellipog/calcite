@@ -11,7 +11,7 @@ Subskrypcje zdarzeń, modyfikowanie i anulowanie bieżącego zdarzenia oraz zdar
 
 ## event_subscribe
 
-Subskrybuje zdarzenie w imieniu wtyczki. Host przekazuje tylko zdarzenia subskrybowane przez co najmniej jedną wtyczkę, więc nieużywane zdarzenia nie powodują narzutu. Niektóre zdarzenia wymagają dodatkowego uprawnienia oprócz `events`. Bez niego funkcja zwraca `missing_capability`. Uprawnienie `action_audit` jest wymagane dla `block_break_check`, `block_break_committed`, `item_pickup_committed` i `world_restore_result`, `protect_mining` dla `player_break_check` z priorytetem poniżej `observe`, `mine_as_player` dla `player_mined` i `player_break_result`, a `virtual` dla `virtual_menu`. `player_teleport_result` wymaga też `world_write`.
+Subskrybuje zdarzenie w imieniu wtyczki. Host przekazuje tylko zdarzenia subskrybowane przez co najmniej jedną wtyczkę, więc nieużywane zdarzenia nie powodują narzutu. Niektóre zdarzenia wymagają dodatkowego uprawnienia oprócz `events`. Bez niego funkcja zwraca `missing_capability`. Uprawnienie `action_audit` jest wymagane dla `block_break_check`, `block_break_committed`, `item_pickup_committed` i `world_restore_result`, `protect_mining` dla `player_break_check` z priorytetem poniżej `observe`, `mine_as_player` dla `player_mined` i `player_break_result`, a `virtual` dla `virtual_menu`. `player_teleport_result` wymaga też `world_write`. Subskrypcja `service_change` wymaga też uprawnienia `messaging`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

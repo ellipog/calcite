@@ -178,6 +178,10 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 ## 调用服务 {#calling}
 
+在插件加载时查找服务。要跟踪之后的变更，请使用 `@on("service_change")`、`GlobalCtx`、`events` 和 `messaging`。同时匹配 `plugin` 和 `name`。通知说明注册情况，不提供句柄。请按所需的版本条件调用 `service_lookup` 查找当前服务。
+
+使用 `calcite.services` 中的 `ServiceChange.read(e)` 获取提供方、名称、版本和原因。调用 `lookup` 前先用 `matches` 检查。即使在重载时收到移除通知，查询也已经指向新服务。
+
 `service_lookup` 查找服务，`service_call` 调用其中一个函数，类型化调用在底层也是这样做的。下面的商店在玩家运行 `/sell` 时向上面的银行存入 5 枚金币：
 
 ```calx

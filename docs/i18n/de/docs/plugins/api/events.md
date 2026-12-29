@@ -1694,3 +1694,18 @@ Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspr
 | `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
 | `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
 | `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |
+
+## service_change
+
+Ein anderes Plugin hat einen Dienst bereitgestellt oder zurückgezogen. Erfordert `events` und `messaging`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | nein | `services` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins, das den Dienst bereitstellt. |
+| `name` | `str` | nein | Der öffentliche Name des Dienstes ohne das Präfix `live:`. |
+| `version` | `str` | nein | Die exportierte Version ohne Build-Metadaten. |
+| `reason` | `str` | nein | `export` meldet eine Registrierung an. `reload`, `unload`, `faults` oder `budget` melden sie ab. |

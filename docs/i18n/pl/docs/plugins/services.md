@@ -178,6 +178,10 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 ## Wywoływanie usług {#calling}
 
+Wyszukaj usługę podczas ładowania wtyczki. Do śledzenia dalszych zmian użyj `@on("service_change")` z `GlobalCtx`, `events` i `messaging`. Sprawdź zarówno `plugin`, jak i `name`. Powiadomienie opisuje rejestrację i nie przekazuje uchwytu. Aby znaleźć aktualną usługę, wywołaj `service_lookup` z wymaganiami dotyczącymi wersji.
+
+Użyj `ServiceChange.read(e)` z `calcite.services`, aby pobrać dostawcę, nazwę, wersję i przyczynę. Przed wywołaniem `lookup` sprawdź zgodność przez `matches`. Nawet w trakcie wyrejestrowania przy przeładowaniu wyszukiwanie widzi już nową usługę.
+
 Funkcja `service_lookup` wyszukuje usługę, a `service_call` wywołuje jedną z jej funkcji. Z tych samych operacji korzystają wewnętrznie wywołania typowane. Gdy gracz wpisze `/sell`, sklep z poniższego przykładu wpłaci 5 monet do banku z poprzedniego przykładu.
 
 ```calx

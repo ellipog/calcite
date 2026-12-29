@@ -1694,3 +1694,18 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `amplifier` | `i32` | nei | Effektnivået minus én. |
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
+
+## service_change
+
+En annen plugin begynte eller sluttet å eksportere en tjeneste. Krever `events` og `messaging`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | nei | `services` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til pluginen som eksporterer tjenesten. |
+| `name` | `str` | nei | Tjenestens offentlige navn uten prefikset `live:`. |
+| `version` | `str` | nei | Den eksporterte versjonen uten byggmetadata. |
+| `reason` | `str` | nei | `export` legger til en registrering. Varslene `reload`, `unload`, `faults` og `budget` fjerner en registrering. |

@@ -1694,3 +1694,18 @@ Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción
 | `amplifier` | `i32` | no | El nivel del efecto menos uno. |
 | `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
 | `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
+## service_change
+
+Otro plugin empezó o dejó de exportar un servicio. Requiere `events` y `messaging`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | no | `services` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | El ID del plugin que exporta el servicio. |
+| `name` | `str` | no | El nombre público del servicio, sin el prefijo `live:`. |
+| `version` | `str` | no | La versión exportada, sin metadatos de compilación. |
+| `reason` | `str` | no | `export` da de alta un registro. Los avisos `reload`, `unload`, `faults` y `budget` lo dan de baja. |

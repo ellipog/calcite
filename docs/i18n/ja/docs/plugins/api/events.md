@@ -1694,3 +1694,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
 | `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |
+
+## service_change
+
+別のプラグインがサービスの公開を開始または終了しました。`events` と `messaging` が必要です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | いいえ | `services` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | いいえ | サービスを公開するプラグインの ID。 |
+| `name` | `str` | いいえ | 接頭辞 `live:` を除いたサービスの公開名。 |
+| `version` | `str` | いいえ | ビルドメタデータを除いた公開バージョン。 |
+| `reason` | `str` | いいえ | `export` は登録を表し、`reload`、`unload`、`faults`、`budget` は登録解除を表します。 |

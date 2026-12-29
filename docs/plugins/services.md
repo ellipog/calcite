@@ -178,6 +178,10 @@ A call to an exported service arrives as a `service` call: its target is the ser
 
 ## Calling
 
+Look up a service when your plugin loads. To follow later changes, use `@on("service_change")` with `GlobalCtx`, `events` and `messaging`. Match both `plugin` and `name`. The notification describes a registration and gives no handle. Call `service_lookup` with your version requirement to find the current service.
+
+Use `ServiceChange.read(e)` from `calcite.services` to get the provider, name, version and reason. Check `matches` before calling `lookup`. Even during a removal at reload, the lookup sees the replacement.
+
 `service_lookup` finds the service and `service_call` calls one of its functions, as a typed call does underneath. This shop deposits 5 coins in the bank above when a player runs `/sell`:
 
 ```calx

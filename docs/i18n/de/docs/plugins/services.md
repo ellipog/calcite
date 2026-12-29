@@ -178,6 +178,10 @@ Ein exportierter Dienst erhält einen `service`-Aufruf mit dem Handle des Dienst
 
 ## Dienste aufrufen {#calling}
 
+Suche den Dienst beim Laden deines Plugins. Weitere Änderungen meldet `@on("service_change")` mit `GlobalCtx`, `events` und `messaging`. Prüfe sowohl `plugin` als auch `name`. Die Meldung beschreibt eine Registrierung und liefert kein Handle. Rufe `service_lookup` mit deiner Versionsanforderung auf, um den aktuellen Dienst zu finden.
+
+Mit `ServiceChange.read(e)` aus `calcite.services` erhältst du Anbieter, Namen, Version und Grund. Prüfe vor dem Aufruf von `lookup` mit `matches`, ob der Dienst passt. Auch beim Entfernen während des Neuladens findet die Abfrage bereits den Ersatz.
+
 Mit `service_lookup` findest du den Dienst und mit `service_call` rufst du eine seiner Funktionen auf. Typisierte Aufrufe verwenden intern dieselben Funktionen. Das folgende Shop-Plugin zahlt 5 Münzen bei der oben gezeigten Bank ein, wenn ein Spieler `/sell` ausführt.
 
 ```calx

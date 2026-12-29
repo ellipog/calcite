@@ -178,6 +178,10 @@ Una llamada a un servicio exportado llega como una llamada `service`: su objetiv
 
 ## Llamar a un servicio {#calling}
 
+Busca el servicio cuando se cargue tu plugin. Para seguir los cambios usa `@on("service_change")` con `GlobalCtx`, `events` y `messaging`. Comprueba tanto `plugin` como `name`. El aviso describe un registro y no entrega ningún identificador de servicio. Llama a `service_lookup` con tu requisito de versión para buscar el servicio actual.
+
+Usa `ServiceChange.read(e)` de `calcite.services` para obtener el proveedor, el nombre, la versión y el motivo. Comprueba `matches` antes de llamar a `lookup`. Incluso durante la retirada por recarga, la consulta ve el reemplazo.
+
 `service_lookup` encuentra el servicio y `service_call` llama a una de sus funciones, como hace por debajo una llamada tipada. Esta tienda deposita 5 monedas en el banco de arriba cuando un jugador ejecuta `/sell`:
 
 ```calx

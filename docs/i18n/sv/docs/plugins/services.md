@@ -178,6 +178,10 @@ Ett anrop till en exporterad tjänst kommer som ett `service`-anrop: dess mål �
 
 ## Anropa {#calling}
 
+Slå upp tjänsten när ditt plugin laddas. Följ senare ändringar med `@on("service_change")` tillsammans med `GlobalCtx`, `events` och `messaging`. Kontrollera både `plugin` och `name`. Aviseringen beskriver en registrering och ger inget handtag. Anropa `service_lookup` med ditt versionskrav för att hitta den aktuella tjänsten.
+
+Använd `ServiceChange.read(e)` från `calcite.services` för att få leverantör, namn, version och orsak. Kontrollera med `matches` före anropet till `lookup`. Även när den gamla tjänsten tas bort vid omladdning hittar sökningen den nya tjänsten.
+
 `service_lookup` hittar tjänsten och `service_call` anropar en av dess funktioner, som ett typat anrop gör under ytan. Den här butiken sätter in 5 mynt i banken ovan när en spelare kör `/sell`:
 
 ```calx

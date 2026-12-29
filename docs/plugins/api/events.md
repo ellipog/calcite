@@ -1694,3 +1694,18 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `amplifier` | `i32` | no | The effect level minus one. |
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
+
+## service_change
+
+Another plugin started or stopped exporting a service. Requires `events` and `messaging`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | no | `services` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | The exporting plugin's ID. |
+| `name` | `str` | no | The public service name, without the `live:` prefix. |
+| `version` | `str` | no | The exported version, without build metadata. |
+| `reason` | `str` | no | An `export` adds a registration. A `reload`, `unload`, `faults` or `budget` notice retires one. |

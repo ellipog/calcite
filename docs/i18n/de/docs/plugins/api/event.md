@@ -11,7 +11,7 @@ Ereignisabonnements, Änderungen und Abbruch des aktuellen Ereignisses sowie von
 
 ## event_subscribe
 
-Abonniert ein Ereignis für das Plugin. Der Host stellt nur Ereignisse mit mindestens einem Abonnenten zu. Ungenutzte Ereignisse verursachen daher keinen Aufwand. Einige Ereignisse erfordern neben `events` eine weitere Berechtigung und geben sonst `missing_capability` zurück. Erforderlich sind `action_audit` für `block_break_check`, `block_break_committed`, `item_pickup_committed` und `world_restore_result`, `protect_mining` für `player_break_check` bei einer Priorität unter `observe`, `mine_as_player` für `player_mined` und `player_break_result` sowie `virtual` für `virtual_menu`. `player_teleport_result` erfordert auch `world_write`.
+Abonniert ein Ereignis für das Plugin. Der Host stellt nur Ereignisse mit mindestens einem Abonnenten zu. Ungenutzte Ereignisse verursachen daher keinen Aufwand. Einige Ereignisse erfordern neben `events` eine weitere Berechtigung und geben sonst `missing_capability` zurück. Erforderlich sind `action_audit` für `block_break_check`, `block_break_committed`, `item_pickup_committed` und `world_restore_result`, `protect_mining` für `player_break_check` bei einer Priorität unter `observe`, `mine_as_player` für `player_mined` und `player_break_result` sowie `virtual` für `virtual_menu`. `player_teleport_result` erfordert auch `world_write`. Für ein Abonnement von `service_change` ist außerdem `messaging` erforderlich.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

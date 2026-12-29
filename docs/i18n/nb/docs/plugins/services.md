@@ -178,6 +178,10 @@ Et kall til en eksportert tjeneste kommer som et `service`-kall med tjenestens h
 
 ## Kall til tjenester {#calling}
 
+Slå opp tjenesten når pluginen lastes. Følg senere endringer med `@on("service_change")` sammen med `GlobalCtx`, `events` og `messaging`. Sjekk både `plugin` og `name`. Varselet beskriver en registrering og gir ikke noe håndtak. Kall `service_lookup` med versjonskravet ditt for å finne gjeldende tjeneste.
+
+Bruk `ServiceChange.read(e)` fra `calcite.services` for å hente leverandør, navn, versjon og årsak. Sjekk med `matches` før du kaller `lookup`. Selv når den gamle tjenesten fjernes under omlasting, finner oppslaget den nye tjenesten.
+
 `service_lookup` finner tjenesten, og `service_call` kaller en av funksjonene. Typede kall bruker de samme funksjonene internt. Denne butikken setter inn 5 mynter i banken ovenfor når en spiller kjører `/sell`.
 
 ```calx

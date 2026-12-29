@@ -1694,3 +1694,18 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `amplifier` | `i32` | 否 | 效果等级减一。 |
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## service_change
+
+另一个插件开始或停止导出某项服务。需要 `events` 和 `messaging`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.99 | global | 否 | `services` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 导出服务的插件 ID。 |
+| `name` | `str` | 否 | 服务的公开名称，不含 `live:` 前缀。 |
+| `version` | `str` | 否 | 导出的版本号，不含构建元数据。 |
+| `reason` | `str` | 否 | `export` 表示注册服务。`reload`、`unload`、`faults` 或 `budget` 表示注销服务。 |
