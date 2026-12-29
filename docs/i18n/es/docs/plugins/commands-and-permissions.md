@@ -57,7 +57,7 @@ El plugin solicita la capacidad `commands` en `plugin.toml`, que se concede al s
 
 `@command("name")` se pone en una función y la registra como `/name` cuando se carga el plugin. Sus parámetros indican cómo se ejecuta:
 
-- El primero es el contexto. Con `ctx: RegionCtx`, solo lo ejecutan jugadores, en la región en la que están. Con `ctx: GlobalCtx`, se ejecuta en la instancia global, y la consola y RCON pueden ejecutarlo además de los jugadores.
+- El primero es el contexto. Con `ctx: RegionCtx`, solo lo ejecutan jugadores, en la región en la que están. Con `ctx: GlobalCtx`, se ejecuta en la instancia global, y la consola y RCON pueden ejecutarlo además de los jugadores. Con `ctx: ServerCtx`, en un plugin al que se concede `whole_world`, se ejecuta en el ámbito del servidor, y los jugadores, la consola y RCON pueden ejecutarlo.
 - Después, un `src: Source` opcional indica quién lo ejecutó: `Source.Player(p)`, `Source.Console` o `Source.Rcon`. `src.player()` da el jugador, si lo ejecutó un jugador.
 - Los demás son los argumentos del comando, en orden. Un argumento de tipo opcional (`Player?`) o con valor predeterminado se puede omitir, y todos los argumentos que van después también deben ser opcionales.
 - `requires: "node"` indica el nodo de permiso que necesita, y `aliases: "a, b"` registra el mismo comando con otros nombres.
@@ -97,7 +97,7 @@ Un tipo propio del plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` o
 | `need(value, name)` | El valor, o el fallo "missing argument" para uno obligatorio que falta. |
 | `reply(ctx, text, failure)` | Envía `text` al remitente, en rojo cuando `failure` es true. |
 | `suggest(ctx, options)` | Responde a una solicitud de completado. Se envían las primeras 256 opciones, que sustituyen todo el argumento. Para completar una palabra posterior de uno `greedy`, pon como salida un compuesto con `options` y `from`, las unidades UTF-16 anteriores a esa palabra. |
-| `command_spec(path, args, optional_from, permission, scope)` | Construye la especificación que recibe `command_register`. `arg_spec` construye cada argumento. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Construye la especificación que recibe `command_register`; `replace` es opcional y, si es true, toma `/<name>` de vanilla, como la clave de la especificación de abajo. `arg_spec` construye cada argumento. |
 
 Las funciones `arg_` devuelven `none` para un argumento que no se dio, y fallan con un `Text` para uno que no se puede leer como el tipo.
 

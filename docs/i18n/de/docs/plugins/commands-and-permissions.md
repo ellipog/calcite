@@ -57,7 +57,7 @@ Das Plugin fordert in seiner Konfiguration die Berechtigung `commands` an. Dafü
 
 Mit `@command("name")` kennzeichnest du eine Funktion, die beim Laden des Plugins als `/name` registriert wird. Die Parameter legen fest, wie der Befehl ausgeführt wird.
 
-- Der erste Parameter gibt den Kontext an. Mit `ctx: RegionCtx` können nur Spieler den Befehl ausführen, und zwar in ihrer jeweiligen Region. Mit `ctx: GlobalCtx` läuft er in der globalen Instanz und steht auch über die Konsole und RCON zur Verfügung.
+- Der erste Parameter gibt den Kontext an. Mit `ctx: RegionCtx` können nur Spieler den Befehl ausführen, und zwar in ihrer jeweiligen Region. Mit `ctx: GlobalCtx` läuft er in der globalen Instanz und steht auch über die Konsole und RCON zur Verfügung. Mit `ctx: ServerCtx` läuft er bei einem Plugin mit `whole_world` im Server-Scope, und Spieler, Konsole und RCON können ihn ausführen.
 - Danach kannst du mit `src: Source` abfragen, wer den Befehl ausgeführt hat. Mögliche Werte sind `Source.Player(p)`, `Source.Console` und `Source.Rcon`. Kam der Befehl von einem Spieler, liefert `src.player()` diesen Spieler.
 - Die übrigen Parameter entsprechen der Reihe nach den Befehlsargumenten. Ein Argument mit optionalem Typ (`Player?`) oder einem Standardwert kannst du weglassen. Alle nachfolgenden Argumente müssen dann ebenfalls optional sein.
 - Mit `requires: "node"` gibst du den erforderlichen Berechtigungsknoten an. Mit `aliases: "a, b"` registrierst du denselben Befehl unter weiteren Namen.
@@ -97,7 +97,7 @@ Für einen eigenen Argumenttyp implementierst du `Argument`. Mit `READS` legst d
 | `need(value, name)` | Liefert den Wert oder meldet den Fehler „missing argument“, wenn ein Pflichtargument fehlt. |
 | `reply(ctx, text, failure)` | Sendet `text` an den Absender. Ist `failure` wahr, erscheint der Text in Rot. |
 | `suggest(ctx, options)` | Beantwortet eine Anfrage zur Vervollständigung. Der Server sendet die ersten 256 Vorschläge. Jeder ersetzt das gesamte Argument. Um bei einem `greedy`-Argument erst ab einem späteren Wort zu ergänzen, gib ein Compound mit `options` und `from` aus. Letzteres gibt die Anzahl der UTF-16-Codeeinheiten vor diesem Wort an. |
-| `command_spec(path, args, optional_from, permission, scope)` | Erstellt die Spezifikation für `command_register`. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
 
 Die `arg_`-Funktionen geben `none` zurück, wenn ein Argument fehlt. Passt die Eingabe nicht zum Typ, liefern sie einen Fehler vom Typ `Text`.
 
