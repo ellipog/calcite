@@ -3880,4 +3880,12 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
     return t->player_teleport_request(t->host, ctx, player, to_ptr, to_len, out);
 }
 
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 480u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_crafting_remainder) + sizeof(t->item_crafting_remainder) || t->item_crafting_remainder == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_crafting_remainder(t->host, ctx, item, out);
+}
+
 #endif
