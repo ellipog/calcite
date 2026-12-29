@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | Die Aufgabe. |
 
 Gibt bei Erfolg 0 zurück.
+
+## task_current
+
+Gibt die Aufgabe dieses Callbacks zurück. Andere Aufrufe ergeben `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.70 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+Ergebnis: [`handle:task`](README.md#handles). Die laufende Aufgabe.
+
+## task_queued
+
+Prüft, ob die Aufgabe dieses Plugins in diesem Aufruf als ausstehend gilt. Veraltete oder fremde Aufgaben ergeben false.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.70 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | Die zu prüfende Aufgabe. |
+
+Ergebnis: `bool`. Ob eine Ausführung aussteht.
+
+## task_pending
+
+Listet die sichtbaren Aufgaben dieses Plugins samt Änderungen dieses Aufrufs auf. Nur der Callback erhält die mitgegebenen Daten.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.70 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: [`layouts:TaskInfo`](types.md#taskinfo). Ein `TaskInfo` pro ausstehender Aufgabe.
+
+## task_cancel_all
+
+Bricht alle sichtbaren ausstehenden Aufgaben dieses Plugins ab. Der laufende Callback läuft weiter. Schlägt der Aufruf fehl, werden die Abbrüche verworfen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.70 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+Ergebnis: `u32`. Die Anzahl abgebrochener Aufgaben.

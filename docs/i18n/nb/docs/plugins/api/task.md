@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | Oppgaven. |
 
 Returnerer 0 når kallet lykkes.
+
+## task_current
+
+Gir oppgaven som kjører dette tilbakekallet. Andre kall gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: [`handle:task`](README.md#handles). Oppgaven som kjører.
+
+## task_queued
+
+Sjekker om oppgaven til dette programtillegget står i kø slik dette kallet ser den. En utløpt eller fremmed oppgave gir false.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | Oppgaven som skal sjekkes. |
+
+Resultat: `bool`. Om en kjøring venter.
+
+## task_pending
+
+Lister de synlige oppgavene til dette programtillegget med endringene i dette kallet. Bare tilbakekallet får de lagrede dataene.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: [`layouts:TaskInfo`](types.md#taskinfo). Én `TaskInfo` per ventende oppgave.
+
+## task_cancel_all
+
+Avbryter de synlige ventende oppgavene til dette programtillegget. Tilbakekallet som kjører fortsetter. Mislykkes kallet, forkastes avbruddene.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: `u32`. Antall avbrutte oppgaver.

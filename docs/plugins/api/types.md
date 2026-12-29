@@ -1833,6 +1833,18 @@ What a block state is like, the same wherever it's placed. 96 bytes, aligned to 
 | `map_color` | `u32` | 84 | The base color maps show it in, 0 for none, 1 for grass and 12 for water. A map stores this times 4, plus its shade from 0 to 3. |
 | `reserved` | `u32[2]` | 88 | Zero. |
 
+### TaskInfo
+
+One of the calling plugin's pending tasks. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | The task handle. |
+| `delay` | `u32` | 8 | Ticks until due, or 0 if due already. |
+| `period` | `u32` | 12 | Ticks between runs, or 0 for a single run. |
+| `callback` | `u32` | 16 | The callback number. |
+| `owner` | `u32` | 20 | The kind of owner, a `TaskOwner`. |
+
 ### DataFolderStat
 
 What `data_folder_stat` found. 24 bytes, aligned to 8.

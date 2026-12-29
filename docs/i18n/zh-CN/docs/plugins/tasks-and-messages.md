@@ -61,6 +61,8 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 | `task_schedule(owner, key, delay, period, callback, captures)` | 安排一个任务并返回其句柄。`owner` 是一个 `TASK_OWNER_*`，`key` 是其句柄，全局实例为 0。`schedule(ctx, on, delay, period, callback, captures)` 和 `@task` 的 `after` 对其进行了封装。区域或全局实例。 | 所有者未知、捕获数据超过 64 KiB，或插件已有 65,536 个任务时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。玩家在游戏刻开始时不在线、实体不在，或区块句柄已失效时返回 `stale_handle`。 |
 | `task_cancel(task)` | 取消一个任务，包括本游戏刻到期但尚未运行的任务。`cancel_task(ctx, task)` 对其进行了封装。区域或全局实例。 | 句柄不是任务时返回 `bad_handle`。任务已运行过一次、已被取消、失去了所有者或属于其他插件时返回 `stale_handle`。 |
 
+在任务内用 `task_current` 获取其句柄。此时单次任务已经出队。对重复任务，`task_queued` 仍能看到下一次执行，直到任务被取消。`task_pending` 和 `task_cancel_all` 与 `task_cancel` 看到的任务相同，包括本次调用的更改和区域的临时句柄。在同一会话内，玩家可以把任务带到另一个区域。其他区域的更改在同步屏障处生效。批量取消后新安排的任务会保留。
+
 ## 消息 {#messages}
 
 消息发往一个 `To`：`To.Global` 表示插件的全局实例，`To.Player(p)`、`To.Entity(e)` 和 `To.Chunk(c)` 表示消息到达时拥有该玩家、实体或区块的区域。如果届时实体已消失或卸载，发往它的消息会被丢弃；如果区块没有加载，发往它的消息也会被丢弃。发送成功表示消息已被接受，而不是已送达：目标仍可能在消息到达之前消失。

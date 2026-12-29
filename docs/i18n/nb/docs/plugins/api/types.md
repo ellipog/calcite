@@ -1833,6 +1833,18 @@ Hvordan en blokktilstand er, likt uansett hvor den plasseres. 96 byte, justert t
 | `map_color` | `u32` | 84 | Grunnfargen kart viser den i, 0 for ingen, 1 for gress og 12 for vann. Et kart lagrer dette ganger 4, pluss nyansen fra 0 til 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
 
+### TaskInfo
+
+En ventende oppgave fra programtillegget som kaller. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Oppgavens håndtak. |
+| `delay` | `u32` | 8 | Tikk til kjøring, 0 når tiden er inne. |
+| `period` | `u32` | 12 | Tikk mellom kjøringer, 0 for én kjøring. |
+| `callback` | `u32` | 16 | Nummeret til tilbakekallet. |
+| `owner` | `u32` | 20 | Typen eier, en `TaskOwner`. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` fant. 24 byte, justert til 8 byte.

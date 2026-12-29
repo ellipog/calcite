@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | タスク。 |
 
 成功時は 0 を返します。
+
+## task_current
+
+このコールバックを実行中のタスクを返す。他の呼び出しでは `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.70 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+結果: [`handle:task`](README.md#handles). 実行中のタスク。
+
+## task_queued
+
+この呼び出しから見て、このプラグインのタスクが待機中か調べる。無効になったタスクや他のプラグインのタスクには false を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.70 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | 調べるタスク。 |
+
+結果: `bool`. 実行予定があるかどうか。
+
+## task_pending
+
+このプラグインから見えるタスクを、今回の変更を含めて一覧にする。キャプチャしたデータはコールバックだけが受け取る。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.70 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: [`layouts:TaskInfo`](types.md#taskinfo). 待機中のタスクごとに 1 件の `TaskInfo`。
+
+## task_cancel_all
+
+このプラグインから見える待機中のタスクを取り消す。現在のコールバックは続行する。呼び出しが失敗した場合は取り消しを破棄する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.70 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+結果: `u32`. 取り消したタスクの数。

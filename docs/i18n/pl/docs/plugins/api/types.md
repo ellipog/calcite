@@ -1833,6 +1833,18 @@ Właściwości stanu bloku, takie same niezależnie od miejsca, w którym się z
 | `map_color` | `u32` | 84 | Podstawowy kolor bloku na mapach. 0 oznacza brak, 1 trawę, a 12 wodę. Mapa zapisuje tę wartość pomnożoną przez 4 i powiększoną o odcień od 0 do 3. |
 | `reserved` | `u32[2]` | 88 | Zera. |
 
+### TaskInfo
+
+Oczekujące zadanie wywołującej wtyczki. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Uchwyt zadania. |
+| `delay` | `u32` | 8 | Liczba ticków do terminu, 0 gdy termin już nadszedł. |
+| `period` | `u32` | 12 | Liczba ticków między wykonaniami, 0 dla zadania jednorazowego. |
+| `callback` | `u32` | 16 | Numer funkcji zwrotnej. |
+| `owner` | `u32` | 20 | Rodzaj właściciela jako `TaskOwner`. |
+
 ### DataFolderStat
 
 Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.

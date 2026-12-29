@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | The task. |
 
 Returns 0 on success.
+
+## task_current
+
+Returns the task running this callback. Other calls give `not_found`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+Result: [`handle:task`](README.md#handles). The running task.
+
+## task_queued
+
+Checks whether this plugin's task is queued in this call's view. A stale or foreign task gives false.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | The task to check. |
+
+Result: `bool`. Whether a run is pending.
+
+## task_pending
+
+Lists this plugin's visible tasks, including changes in this call. Captures are private to the callback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: [`layouts:TaskInfo`](types.md#taskinfo). One `TaskInfo` per pending task.
+
+## task_cancel_all
+
+Cancels this plugin's visible pending runs. The current callback continues. A failed call discards the cancellations.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+Result: `u32`. How many tasks were canceled.

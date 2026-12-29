@@ -1833,6 +1833,18 @@ Cómo es un estado de bloque, igual dondequiera que se coloque. 96 bytes, con al
 | `map_color` | `u32` | 84 | El color base con el que lo muestran los mapas, 0 si no tiene, 1 para la hierba y 12 para el agua. Un mapa guarda este número por 4, más su tono de 0 a 3. |
 | `reserved` | `u32[2]` | 88 | Cero. |
 
+### TaskInfo
+
+Una tarea pendiente del plugin que hace la llamada. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | El identificador de la tarea. |
+| `delay` | `u32` | 8 | Ticks hasta la ejecución, 0 si ya le toca. |
+| `period` | `u32` | 12 | Ticks entre ejecuciones, 0 si solo se ejecuta una vez. |
+| `callback` | `u32` | 16 | El número de la función de retorno. |
+| `owner` | `u32` | 20 | El tipo de propietario, un `TaskOwner`. |
+
 ### DataFolderStat
 
 Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.

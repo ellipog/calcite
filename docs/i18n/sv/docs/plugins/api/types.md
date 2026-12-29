@@ -1833,6 +1833,18 @@ Hur ett blocktillstånd är, likadant var det än placeras. 96 byte, justerat ti
 | `map_color` | `u32` | 84 | Grundfärgen kartor visar det i, 0 för ingen, 1 för gräs och 12 för vatten. En karta sparar det här talet gånger 4, plus nyansen från 0 till 3. |
 | `reserved` | `u32[2]` | 88 | Noll. |
 
+### TaskInfo
+
+En väntande uppgift för det anropande insticksprogrammet. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Uppgiftens handtag. |
+| `delay` | `u32` | 8 | Tick till körning, 0 om tiden redan är inne. |
+| `period` | `u32` | 12 | Tick mellan körningar, 0 för en engångsuppgift. |
+| `callback` | `u32` | 16 | Numret på återanropet. |
+| `owner` | `u32` | 20 | Typen av ägare, en `TaskOwner`. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` hittade. 24 byte, justerat till 8.

@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | Uppgiften. |
 
 Returnerar 0 vid framgång.
+
+## task_current
+
+Ger uppgiften som kör det här återanropet. Andra anrop ger `not_found`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: [`handle:task`](README.md#handles). Uppgiften som körs.
+
+## task_queued
+
+Kontrollerar om insticksprogrammets uppgift står i kö som det här anropet ser den. En föråldrad uppgift eller en annans uppgift ger false.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | Uppgiften att kontrollera. |
+
+Resultat: `bool`. Om en körning väntar.
+
+## task_pending
+
+Listar insticksprogrammets synliga uppgifter med ändringarna i det här anropet. Bara återanropet får medskickade data.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: [`layouts:TaskInfo`](types.md#taskinfo). En `TaskInfo` per väntande uppgift.
+
+## task_cancel_all
+
+Avbryter insticksprogrammets synliga väntande uppgifter. Pågående återanrop fortsätter. Om anropet misslyckas återställs uppgifterna.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: `u32`. Antalet avbrutna uppgifter.

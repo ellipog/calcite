@@ -504,7 +504,11 @@ fn load(token: u64) -> i32 {
     if not ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "closed")!.is_empty() {
         ctx.log(LOG_LEVEL_INFO, "reopened")!
     }
-    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 0, 1, 1, [])!
+    let probe = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 0, 5, [])!
+    if ctx.task_cancel_all()! != 1 or ctx.task_queued(probe)! { return -3 }
+    let repeat = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 0, 1, 1, [])!
+    let waiting = ctx.task_pending()!
+    if waiting.len() != 1 or waiting[0].task != repeat.raw or waiting[0].period != 1 { return -4 }
     return 0
 }
 
@@ -521,6 +525,9 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if target == 1 {
         let ctx = GlobalCtx { token: token }
         if ctx.server_now_millis()! != 1761696000000 { return -2 }
+        let running = ctx.task_current()!
+        if not ctx.task_queued(running)! { return -5 }
+        if not ctx.task_pending()!.any(|row| row.task == running.raw and row.callback == 1 and row.delay == 1) { return -6 }
         for p in ctx.server_players()! {
             if ctx.server_tick()! == 4002 {
                 ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, 2, [], 0)!
@@ -539,6 +546,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if target == 4 {
         let ctx = GlobalCtx { token: token }
         let handles = ctx.invocation_input()!
+        if ctx.task_queued(ctx.task_current()!)! { return -7 }
         ctx.task_cancel(Task { raw: bytes.u64_le(handles, 0) })!
         ctx.task_cancel(Task { raw: bytes.u64_le(handles, 8) })!
         ctx.log(LOG_LEVEL_INFO, "cancelled queued tasks")!
@@ -548,6 +556,9 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if target == 5 { ctx.log(LOG_LEVEL_INFO, "cancelled task ran")!; return 0 }
     let player = Player { raw: ctx.server_players()![0].player }
     _ = ctx.player_abilities(player)!
+    if kind == CALL_KIND_MESSAGE {
+        if let ok(_) = ctx.task_current() { return -8 }
+    } else if ctx.task_queued(ctx.task_current()!)! { return -9 }
     let text = if kind == CALL_KIND_MESSAGE { "message" } else { "timer" }
     ctx.player_send(player, to_bytes(Tag.String("{text} {ctx.server_tick()!}")), false)!
     return 0
@@ -1908,8 +1919,14 @@ fn exercise(dir: String) {
         let flush = mode == "flush"
         if flush { settings.universe = join(dir.copy(), "flush") }
         if hot {
-            settings.dir = join(settings.dir.copy(), "timers-only")
-            settings.trusted = ["timers"]
+            if mode.starts_with("hot-wasm") {
+                settings.dir = join(settings.dir.copy(), "timers-wasm")
+                settings.universe = join(dir.copy(), "hot-wasm")
+                settings.wasm = some(WasmConfig { allow_download: true })
+            } else {
+                settings.dir = join(settings.dir.copy(), "timers-only")
+                settings.trusted = ["timers"]
+            }
         }
         settings.game_time = 4000
         let root = settings.universe.copy()
@@ -2040,6 +2057,7 @@ pub fn main() {
             let offline = join(plugins.copy(), "offline-wasm")
             build(dir, calx, "offline_records", OFFLINE_RECORDS, offline.copy(), true)
             build(dir, calx, "offline_peer", OFFLINE_PEER, offline, true)
+            build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-wasm"), true)
             build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-wasm-only"), true)
             build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-wasm"), true)
             if os() != "windows" {
@@ -2074,6 +2092,8 @@ pub fn main() {
     modes.push("boot-settle-cli")
     if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
         assert(is_file(join(plugins.copy(), "io-lockstep-wasm/io_lockstep.wasm")), "missing WASM async replay fixture")
+        modes.push("hot-wasm")
+        modes.push("hot-wasm-again")
         modes.push("io-cancel-wasm")
         modes.push("io-lockstep-wasm")
         modes.push("io-cli-wasm")

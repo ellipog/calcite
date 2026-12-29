@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | La tarea. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## task_current
+
+Devuelve la tarea de esta función de retorno. Las demás llamadas dan `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.70 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+Resultado: [`handle:task`](README.md#handles). La tarea en ejecución.
+
+## task_queued
+
+Comprueba si la tarea de este plugin está en cola para esta llamada. Una tarea caducada o ajena da false.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.70 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | La tarea que se comprueba. |
+
+Resultado: `bool`. Si queda una ejecución pendiente.
+
+## task_pending
+
+Enumera las tareas visibles de este plugin con los cambios de esta llamada. Solo la función de retorno recibe los datos capturados.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.70 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: [`layouts:TaskInfo`](types.md#taskinfo). Un `TaskInfo` por tarea pendiente.
+
+## task_cancel_all
+
+Cancela las ejecuciones pendientes visibles de este plugin. La función en curso continúa. Si falla la llamada, se descartan las cancelaciones.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.70 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: `u32`. Cuántas tareas se cancelaron.
