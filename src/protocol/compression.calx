@@ -4,7 +4,7 @@
 module protocol.compression
 
 import protocol.wire.{DecodeError, Reader}
-import std.zlib.{Format, Error, adler32, compress_into, decompress_into}
+import std.zlib.{Format, Error, adler32, decompress_into}
 
 extern "C" {
     fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -13,6 +13,1283 @@ extern "C" {
 
 /// The longest a packet can be before compression, in either direction.
 pub const MAX_UNCOMPRESSED: usize = 8388608
+
+const DYN_MIN: usize = 2048
+const BLOCK_SYMS: usize = 16384
+const HASH_SLOTS: usize = 4096
+
+const REV8: [u8; 256] = [
+    0u8, 128u8, 64u8, 192u8, 32u8, 160u8, 96u8, 224u8, 16u8, 144u8, 80u8, 208u8, 48u8, 176u8, 112u8, 240u8,
+    8u8, 136u8, 72u8, 200u8, 40u8, 168u8, 104u8, 232u8, 24u8, 152u8, 88u8, 216u8, 56u8, 184u8, 120u8, 248u8,
+    4u8, 132u8, 68u8, 196u8, 36u8, 164u8, 100u8, 228u8, 20u8, 148u8, 84u8, 212u8, 52u8, 180u8, 116u8, 244u8,
+    12u8, 140u8, 76u8, 204u8, 44u8, 172u8, 108u8, 236u8, 28u8, 156u8, 92u8, 220u8, 60u8, 188u8, 124u8, 252u8,
+    2u8, 130u8, 66u8, 194u8, 34u8, 162u8, 98u8, 226u8, 18u8, 146u8, 82u8, 210u8, 50u8, 178u8, 114u8, 242u8,
+    10u8, 138u8, 74u8, 202u8, 42u8, 170u8, 106u8, 234u8, 26u8, 154u8, 90u8, 218u8, 58u8, 186u8, 122u8, 250u8,
+    6u8, 134u8, 70u8, 198u8, 38u8, 166u8, 102u8, 230u8, 22u8, 150u8, 86u8, 214u8, 54u8, 182u8, 118u8, 246u8,
+    14u8, 142u8, 78u8, 206u8, 46u8, 174u8, 110u8, 238u8, 30u8, 158u8, 94u8, 222u8, 62u8, 190u8, 126u8, 254u8,
+    1u8, 129u8, 65u8, 193u8, 33u8, 161u8, 97u8, 225u8, 17u8, 145u8, 81u8, 209u8, 49u8, 177u8, 113u8, 241u8,
+    9u8, 137u8, 73u8, 201u8, 41u8, 169u8, 105u8, 233u8, 25u8, 153u8, 89u8, 217u8, 57u8, 185u8, 121u8, 249u8,
+    5u8, 133u8, 69u8, 197u8, 37u8, 165u8, 101u8, 229u8, 21u8, 149u8, 85u8, 213u8, 53u8, 181u8, 117u8, 245u8,
+    13u8, 141u8, 77u8, 205u8, 45u8, 173u8, 109u8, 237u8, 29u8, 157u8, 93u8, 221u8, 61u8, 189u8, 125u8, 253u8,
+    3u8, 131u8, 67u8, 195u8, 35u8, 163u8, 99u8, 227u8, 19u8, 147u8, 83u8, 211u8, 51u8, 179u8, 115u8, 243u8,
+    11u8, 139u8, 75u8, 203u8, 43u8, 171u8, 107u8, 235u8, 27u8, 155u8, 91u8, 219u8, 59u8, 187u8, 123u8, 251u8,
+    7u8, 135u8, 71u8, 199u8, 39u8, 167u8, 103u8, 231u8, 23u8, 151u8, 87u8, 215u8, 55u8, 183u8, 119u8, 247u8,
+    15u8, 143u8, 79u8, 207u8, 47u8, 175u8, 111u8, 239u8, 31u8, 159u8, 95u8, 223u8, 63u8, 191u8, 127u8, 255u8,
+]
+
+const REV5: [u8; 30] = [
+    0u8, 16u8, 8u8, 24u8, 4u8, 20u8, 12u8, 28u8, 2u8, 18u8,
+    10u8, 26u8, 6u8, 22u8, 14u8, 30u8, 1u8, 17u8, 9u8, 25u8,
+    5u8, 21u8, 13u8, 29u8, 3u8, 19u8, 11u8, 27u8, 7u8, 23u8,
+]
+
+const LEN_BASE: [u16; 29] = [
+    3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
+    11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16,
+    35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16,
+    131u16, 163u16, 195u16, 227u16, 258u16,
+]
+
+const LEN_EXTRA: [u8; 29] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8,
+    5u8, 5u8, 5u8, 5u8, 0u8,
+]
+
+const DIST_EXTRA: [u8; 30] = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+    3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8,
+    7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8,
+    11u8, 11u8, 12u8, 12u8, 13u8, 13u8,
+]
+
+const CL_ORDER: [u8; 19] = [
+    16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8,
+    11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8,
+]
+
+const REP_BITS: [u8; 19] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 3u8, 7u8,
+]
+
+const LEN_CODE: [u8; 256] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8,
+    12u8, 12u8, 12u8, 12u8, 13u8, 13u8, 13u8, 13u8, 14u8, 14u8, 14u8, 14u8, 15u8, 15u8, 15u8, 15u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8,
+    18u8, 18u8, 18u8, 18u8, 18u8, 18u8, 18u8, 18u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8,
+    20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8,
+    21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 28u8,
+]
+
+const FIXED_LIT: [u16; 256] = [
+    392u16, 4488u16, 2440u16, 6536u16, 1416u16, 5512u16, 3464u16, 7560u16, 904u16, 5000u16, 2952u16, 7048u16, 1928u16, 6024u16, 3976u16, 8072u16,
+    72u16, 4168u16, 2120u16, 6216u16, 1096u16, 5192u16, 3144u16, 7240u16, 584u16, 4680u16, 2632u16, 6728u16, 1608u16, 5704u16, 3656u16, 7752u16,
+    328u16, 4424u16, 2376u16, 6472u16, 1352u16, 5448u16, 3400u16, 7496u16, 840u16, 4936u16, 2888u16, 6984u16, 1864u16, 5960u16, 3912u16, 8008u16,
+    200u16, 4296u16, 2248u16, 6344u16, 1224u16, 5320u16, 3272u16, 7368u16, 712u16, 4808u16, 2760u16, 6856u16, 1736u16, 5832u16, 3784u16, 7880u16,
+    456u16, 4552u16, 2504u16, 6600u16, 1480u16, 5576u16, 3528u16, 7624u16, 968u16, 5064u16, 3016u16, 7112u16, 1992u16, 6088u16, 4040u16, 8136u16,
+    40u16, 4136u16, 2088u16, 6184u16, 1064u16, 5160u16, 3112u16, 7208u16, 552u16, 4648u16, 2600u16, 6696u16, 1576u16, 5672u16, 3624u16, 7720u16,
+    296u16, 4392u16, 2344u16, 6440u16, 1320u16, 5416u16, 3368u16, 7464u16, 808u16, 4904u16, 2856u16, 6952u16, 1832u16, 5928u16, 3880u16, 7976u16,
+    168u16, 4264u16, 2216u16, 6312u16, 1192u16, 5288u16, 3240u16, 7336u16, 680u16, 4776u16, 2728u16, 6824u16, 1704u16, 5800u16, 3752u16, 7848u16,
+    424u16, 4520u16, 2472u16, 6568u16, 1448u16, 5544u16, 3496u16, 7592u16, 936u16, 5032u16, 2984u16, 7080u16, 1960u16, 6056u16, 4008u16, 8104u16,
+    617u16, 8809u16, 4713u16, 12905u16, 2665u16, 10857u16, 6761u16, 14953u16, 1641u16, 9833u16, 5737u16, 13929u16, 3689u16, 11881u16, 7785u16, 15977u16,
+    361u16, 8553u16, 4457u16, 12649u16, 2409u16, 10601u16, 6505u16, 14697u16, 1385u16, 9577u16, 5481u16, 13673u16, 3433u16, 11625u16, 7529u16, 15721u16,
+    873u16, 9065u16, 4969u16, 13161u16, 2921u16, 11113u16, 7017u16, 15209u16, 1897u16, 10089u16, 5993u16, 14185u16, 3945u16, 12137u16, 8041u16, 16233u16,
+    233u16, 8425u16, 4329u16, 12521u16, 2281u16, 10473u16, 6377u16, 14569u16, 1257u16, 9449u16, 5353u16, 13545u16, 3305u16, 11497u16, 7401u16, 15593u16,
+    745u16, 8937u16, 4841u16, 13033u16, 2793u16, 10985u16, 6889u16, 15081u16, 1769u16, 9961u16, 5865u16, 14057u16, 3817u16, 12009u16, 7913u16, 16105u16,
+    489u16, 8681u16, 4585u16, 12777u16, 2537u16, 10729u16, 6633u16, 14825u16, 1513u16, 9705u16, 5609u16, 13801u16, 3561u16, 11753u16, 7657u16, 15849u16,
+    1001u16, 9193u16, 5097u16, 13289u16, 3049u16, 11241u16, 7145u16, 15337u16, 2025u16, 10217u16, 6121u16, 14313u16, 4073u16, 12265u16, 8169u16, 16361u16,
+]
+
+const FIXED_LEN: [u32; 256] = [
+    2055u32, 1031u32, 3079u32, 519u32, 2567u32, 1543u32, 3591u32, 263u32,
+    2312u32, 6408u32, 1288u32, 5384u32, 3336u32, 7432u32, 776u32, 4872u32,
+    2825u32, 6921u32, 11017u32, 15113u32, 1801u32, 5897u32, 9993u32, 14089u32,
+    3849u32, 7945u32, 12041u32, 16137u32, 137u32, 4233u32, 8329u32, 12425u32,
+    2186u32, 6282u32, 10378u32, 14474u32, 18570u32, 22666u32, 26762u32, 30858u32,
+    1162u32, 5258u32, 9354u32, 13450u32, 17546u32, 21642u32, 25738u32, 29834u32,
+    3210u32, 7306u32, 11402u32, 15498u32, 19594u32, 23690u32, 27786u32, 31882u32,
+    650u32, 4746u32, 8842u32, 12938u32, 17034u32, 21130u32, 25226u32, 29322u32,
+    2699u32, 6795u32, 10891u32, 14987u32, 19083u32, 23179u32, 27275u32, 31371u32,
+    35467u32, 39563u32, 43659u32, 47755u32, 51851u32, 55947u32, 60043u32, 64139u32,
+    1675u32, 5771u32, 9867u32, 13963u32, 18059u32, 22155u32, 26251u32, 30347u32,
+    34443u32, 38539u32, 42635u32, 46731u32, 50827u32, 54923u32, 59019u32, 63115u32,
+    3723u32, 7819u32, 11915u32, 16011u32, 20107u32, 24203u32, 28299u32, 32395u32,
+    36491u32, 40587u32, 44683u32, 48779u32, 52875u32, 56971u32, 61067u32, 65163u32,
+    108u32, 8300u32, 16492u32, 24684u32, 32876u32, 41068u32, 49260u32, 57452u32,
+    65644u32, 73836u32, 82028u32, 90220u32, 98412u32, 106604u32, 114796u32, 122988u32,
+    4205u32, 12397u32, 20589u32, 28781u32, 36973u32, 45165u32, 53357u32, 61549u32,
+    69741u32, 77933u32, 86125u32, 94317u32, 102509u32, 110701u32, 118893u32, 127085u32,
+    135277u32, 143469u32, 151661u32, 159853u32, 168045u32, 176237u32, 184429u32, 192621u32,
+    200813u32, 209005u32, 217197u32, 225389u32, 233581u32, 241773u32, 249965u32, 258157u32,
+    2157u32, 10349u32, 18541u32, 26733u32, 34925u32, 43117u32, 51309u32, 59501u32,
+    67693u32, 75885u32, 84077u32, 92269u32, 100461u32, 108653u32, 116845u32, 125037u32,
+    133229u32, 141421u32, 149613u32, 157805u32, 165997u32, 174189u32, 182381u32, 190573u32,
+    198765u32, 206957u32, 215149u32, 223341u32, 231533u32, 239725u32, 247917u32, 256109u32,
+    6253u32, 14445u32, 22637u32, 30829u32, 39021u32, 47213u32, 55405u32, 63597u32,
+    71789u32, 79981u32, 88173u32, 96365u32, 104557u32, 112749u32, 120941u32, 129133u32,
+    137325u32, 145517u32, 153709u32, 161901u32, 170093u32, 178285u32, 186477u32, 194669u32,
+    202861u32, 211053u32, 219245u32, 227437u32, 235629u32, 243821u32, 252013u32, 260205u32,
+    1133u32, 9325u32, 17517u32, 25709u32, 33901u32, 42093u32, 50285u32, 58477u32,
+    66669u32, 74861u32, 83053u32, 91245u32, 99437u32, 107629u32, 115821u32, 124013u32,
+    132205u32, 140397u32, 148589u32, 156781u32, 164973u32, 173165u32, 181357u32, 189549u32,
+    197741u32, 205933u32, 214125u32, 222317u32, 230509u32, 238701u32, 246893u32, 5224u32,
+]
+
+/// Reusable per-worker state for fast RFC 1951 deflate compression.
+pub struct DeflateScratch {
+    head: List<u32> = List<u32>()
+    base: u32 = 1u32
+    tokens: List<u32> = List<u32>()
+}
+
+impl DeflateScratch {
+    pub fn new() -> DeflateScratch {
+        return DeflateScratch { head: List<u32>(), base: 1u32, tokens: List<u32>() }
+    }
+
+    pub fn reset(mut self) {
+        self.head = List<u32>()
+        self.base = 1u32
+        self.tokens = List<u32>()
+    }
+
+    fn prepare_head(mut self, n: usize) -> u32 {
+        if self.head.len() < HASH_SLOTS {
+            self.head = [0u32; 4096]
+            self.base = 1u32
+            return 1u32
+        }
+        let need = u32.wrap(n) + 2u32
+        if self.base > 0xFFFF0000u32 - need {
+            for i in 0usize..HASH_SLOTS {
+                self.head[i] = 0u32
+            }
+            self.base = 1u32
+        }
+        return self.base
+    }
+
+    fn advance_base(mut self, n: usize) {
+        self.base = self.base.wrapping_add(u32.wrap(n) + 1u32)
+    }
+
+    fn ensure_tokens(mut self) {
+        if self.tokens.len() < BLOCK_SYMS {
+            self.tokens = [0u32; 16384]
+        }
+    }
+}
+
+unsafe fn load_u32_le(p: *const u8) -> u32 {
+    unsafe {
+        return u32(p.read()) | (u32(p.add(1usize).read()) << 8) | (u32(p.add(2usize).read()) << 16) | (u32(p.add(3usize).read()) << 24)
+    }
+}
+
+unsafe fn load_u64_le(p: *const u8) -> u64 {
+    unsafe {
+        let lo = u64(load_u32_le(p))
+        let hi = u64(load_u32_le(p.add(4usize)))
+        return lo | (hi << 32)
+    }
+}
+
+unsafe fn store_u64_le(p: *u8, v: u64) {
+    unsafe {
+        p.write(u8.wrap(v))
+        p.add(1usize).write(u8.wrap(v >> 8))
+        p.add(2usize).write(u8.wrap(v >> 16))
+        p.add(3usize).write(u8.wrap(v >> 24))
+        p.add(4usize).write(u8.wrap(v >> 32))
+        p.add(5usize).write(u8.wrap(v >> 40))
+        p.add(6usize).write(u8.wrap(v >> 48))
+        p.add(7usize).write(u8.wrap(v >> 56))
+    }
+}
+
+unsafe fn extend_match(ip: *const u8, a: usize, b: usize, max_len: usize) -> usize {
+    var mlen = 4usize
+    unsafe {
+        let pa = ip.add(a)
+        let pb = ip.add(b)
+        while mlen + 8usize <= max_len {
+            let x = load_u64_le(pa.add(mlen)) ^ load_u64_le(pb.add(mlen))
+            if x != 0u64 {
+                return mlen + usize.wrap(x.trailing_zeros() >> 3)
+            }
+            mlen += 8usize
+        }
+        if mlen + 4usize <= max_len {
+            let x = load_u32_le(pa.add(mlen)) ^ load_u32_le(pb.add(mlen))
+            if x != 0u32 {
+                return mlen + usize.wrap(x.trailing_zeros() >> 3)
+            }
+            mlen += 4usize
+        }
+        while mlen < max_len and pa.add(mlen).read() == pb.add(mlen).read() {
+            mlen += 1usize
+        }
+    }
+    return mlen
+}
+
+fn dist_code_of(dm: u32) -> u32 {
+    if dm < 4u32 {
+        return dm
+    }
+    let eb = 30u32 - u32.wrap(dm.leading_zeros())
+    return (eb << 1) + (dm >> eb)
+}
+
+fn rev_code(code: u32, len: u32) -> u32 {
+    let r = (u32(REV8[usize(code & 0xFFu32)]) << 8) | u32(REV8[usize(code >> 8)])
+    return r >> (16u32 - len)
+}
+
+/// Emits one or more RFC 1951 stored blocks for `ip[start..start+len]`, returning updated `(bits, nbits, op_off)`.
+unsafe fn emit_stored_blocks(ip: *const u8, start: usize, len: usize, is_final: bool, bits_in: u64, nbits_in: u32, op_base: *u8, op_off_in: usize) -> (u64, u32, usize) {
+    var bits = bits_in
+    var nbits = nbits_in
+    var op_off = op_off_in
+    var pos = start
+    var rem = len
+    unsafe {
+        loop {
+            let chunk = if rem > 65535usize { 65535usize } else { rem }
+            let last = (rem == chunk) and is_final
+            if last {
+                bits = bits | (1u64 << nbits)
+            }
+            nbits += 3u32
+            let fb = usize((nbits + 7u32) >> 3)
+            store_u64_le(op_base.add(op_off), bits)
+            op_off += fb
+            bits = 0u64
+            nbits = 0u32
+
+            let cl = u32.wrap(chunk)
+            let ncl = 0xFFFFu32 - cl
+            let dst = op_base.add(op_off)
+            dst.write(u8.wrap(cl))
+            dst.add(1usize).write(u8.wrap(cl >> 8))
+            dst.add(2usize).write(u8.wrap(ncl))
+            dst.add(3usize).write(u8.wrap(ncl >> 8))
+            if chunk > 0usize {
+                _ = memcpy(dst.add(4usize), ip.add(pos), chunk)
+            }
+            op_off += 4usize + chunk
+            pos += chunk
+            rem -= chunk
+            if rem == 0usize {
+                break
+            }
+        }
+    }
+    return (bits, nbits, op_off)
+}
+
+/// Mode A (`n < DYN_MIN`): single-pass direct-to-64-bit-bitbuf Fixed Huffman + 1-slot `HBITS=10` LZ77 + any-byte RLE.
+unsafe fn deflate_small_fixed(ip: *const u8, n: usize, head_ptr: *u32, base: u32, op_base: *u8, deflate_start: usize) -> usize {
+    if n == 0usize {
+        unsafe {
+            op_base.add(deflate_start).write(0x03u8)
+            op_base.add(deflate_start + 1usize).write(0x00u8)
+        }
+        return deflate_start + 2usize
+    }
+    var bits = 3u64
+    var nbits = 3u32
+    var op_off = deflate_start
+    let o_limit = deflate_start + n + 5usize
+    var pos = 0usize
+    var aborted = false
+
+    unsafe {
+        while pos < n {
+            if op_off >= o_limit {
+                aborted = true
+                break
+            }
+            if pos + 4usize <= n {
+                let cur0 = load_u32_le(ip.add(pos))
+                let b0 = cur0 & 0xFFu32
+                if cur0 == b0 * 0x01010101u32 {
+                    let h = usize((cur0.wrapping_mul(0x1E35A7BDu32)) >> 22)
+                    head_ptr.add(h).write(u32.wrap(pos).wrapping_add(base))
+                    let pat64 = u64(cur0) | (u64(cur0) << 32)
+                    var run_end = pos + 4usize
+                    while run_end + 8usize <= n {
+                        let x = load_u64_le(ip.add(run_end)) ^ pat64
+                        if x != 0u64 {
+                            run_end += usize.wrap(x.trailing_zeros() >> 3)
+                            break
+                        }
+                        run_end += 8usize
+                    }
+                    if run_end + 8usize > n {
+                        while run_end < n and ip.add(run_end).read() == u8.wrap(b0) {
+                            run_end += 1usize
+                        }
+                    }
+                    let cont = pos > 0usize and ip.add(pos - 1usize).read() == u8.wrap(b0)
+                    if not cont {
+                        let fl = u32(FIXED_LIT[usize(b0)])
+                        if nbits >= 48u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(fl >> 5) << nbits)
+                        nbits += fl & 31u32
+                        pos += 1usize
+                    }
+                    var rem = run_end - pos
+                    while rem >= 258usize {
+                        if nbits >= 48u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (0xA3u64 << nbits)
+                        nbits += 13u32
+                        pos += 258usize
+                        rem -= 258usize
+                    }
+                    if rem >= 3usize {
+                        let entry = FIXED_LEN[rem - 3usize]
+                        if nbits >= 32u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(entry >> 5) << nbits)
+                        nbits += (entry & 31u32) + 5u32
+                        pos += rem
+                    }
+                    continue
+                }
+
+                let h = usize((cur0.wrapping_mul(0x1E35A7BDu32)) >> 22)
+                let prev = head_ptr.add(h).read().wrapping_sub(base)
+                head_ptr.add(h).write(u32.wrap(pos).wrapping_add(base))
+                if prev < u32.wrap(pos) {
+                    let cand = usize(prev)
+                    if load_u32_le(ip.add(cand)) == cur0 {
+                        let max_len = if n - pos > 258usize { 258usize } else { n - pos }
+                        let mlen = extend_match(ip, cand, pos, max_len)
+                        let entry = FIXED_LEN[mlen - 3usize]
+                        let lbits = entry & 31u32
+                        let dm = u32.wrap(pos - cand - 1usize)
+                        var d_val = 0u64
+                        var d_nbits = 5u32
+                        if dm < 4u32 {
+                            d_val = u64(REV5[usize(dm)])
+                        } else {
+                            let eb = 30u32 - u32.wrap(dm.leading_zeros())
+                            let dc = (eb << 1) + (dm >> eb)
+                            let extra = dm & ((1u32 << eb) - 1u32)
+                            d_val = u64(REV5[usize(dc)]) | (u64(extra) << 5)
+                            d_nbits = 5u32 + eb
+                        }
+                        if nbits >= 32u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(entry >> 5) << nbits)
+                        nbits += lbits
+                        bits = bits | (d_val << nbits)
+                        nbits += d_nbits
+                        pos += mlen
+                        continue
+                    }
+                }
+            }
+            let b = usize(ip.add(pos).read())
+            let fl = u32(FIXED_LIT[b])
+            if nbits >= 48u32 {
+                store_u64_le(op_base.add(op_off), bits)
+                let adv = nbits >> 3
+                op_off += usize(adv)
+                bits >>= adv << 3
+                nbits = nbits & 7u32
+            }
+            bits = bits | (u64(fl >> 5) << nbits)
+            nbits += fl & 31u32
+            pos += 1usize
+        }
+
+        if not aborted {
+            if nbits >= 48u32 {
+                store_u64_le(op_base.add(op_off), bits)
+                let adv = nbits >> 3
+                op_off += usize(adv)
+                bits >>= adv << 3
+                nbits = nbits & 7u32
+            }
+            // EOB (256) = 7 zero bits
+            nbits += 7u32
+            let fb = usize((nbits + 7u32) >> 3)
+            store_u64_le(op_base.add(op_off), bits)
+            op_off += fb
+            if op_off <= o_limit {
+                return op_off
+            }
+        }
+        let (_, _, end_off) = emit_stored_blocks(ip, 0usize, n, true, 0u64, 0u32, op_base, deflate_start)
+        return end_off
+    }
+}
+
+/// Binary min-heap Huffman code-length builder with exact Kraft length limiting (`limit` in {7, 15}).
+unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens: *u8) {
+    var active: [u16; 286] = [0u16; 286]
+    var heap: [u64; 286] = [0u64; 286]
+    var m = 0usize
+    unsafe {
+        for s in 0usize..n_syms {
+            lens.add(s).write(0u8)
+            let f = freqs.add(s).read()
+            if f > 0u32 {
+                active[m] = u16.wrap(s)
+                heap[m] = (u64(f) << 10) | u64(s)
+                m += 1usize
+            }
+        }
+        if m == 0usize {
+            lens.add(0usize).write(1u8)
+            lens.add(1usize).write(1u8)
+            return
+        }
+        if m == 1usize {
+            let s0 = usize(active[0])
+            let s1 = if s0 == 0usize { 1usize } else { 0usize }
+            lens.add(s0).write(1u8)
+            lens.add(s1).write(1u8)
+            return
+        }
+    }
+
+    // Build min-heap in O(m)
+    var hlen = m
+    var hi = m >> 1
+    while hi > 0usize {
+        hi -= 1usize
+        var cur = hi
+        let v = heap[cur]
+        loop {
+            let left = (cur << 1) + 1usize
+            if left >= hlen { break }
+            let right = left + 1usize
+            var best = left
+            if right < hlen and heap[right] < heap[left] {
+                best = right
+            }
+            if v <= heap[best] { break }
+            heap[cur] = heap[best]
+            cur = best
+        }
+        heap[cur] = v
+    }
+
+    // Merge m - 1 pairs
+    var parent: [u16; 572] = [0u16; 572]
+    var next_id = n_syms
+    for _ in 0usize..(m - 1usize) {
+        // Pop min 1
+        let a = heap[0]
+        hlen -= 1usize
+        let last1 = heap[hlen]
+        var cur = 0usize
+        loop {
+            let left = (cur << 1) + 1usize
+            if left >= hlen { break }
+            let right = left + 1usize
+            var best = left
+            if right < hlen and heap[right] < heap[left] {
+                best = right
+            }
+            if last1 <= heap[best] { break }
+            heap[cur] = heap[best]
+            cur = best
+        }
+        heap[cur] = last1
+
+        // Peek min 2 and replace root with merged node
+        let b = heap[0]
+        let a_id = usize.wrap(a & 1023u64)
+        let b_id = usize.wrap(b & 1023u64)
+        parent[a_id] = u16.wrap(next_id)
+        parent[b_id] = u16.wrap(next_id)
+        let merged = (((a >> 10) + (b >> 10)) << 10) | u64(next_id)
+        next_id += 1usize
+
+        cur = 0usize
+        loop {
+            let left = (cur << 1) + 1usize
+            if left >= hlen { break }
+            let right = left + 1usize
+            var best = left
+            if right < hlen and heap[right] < heap[left] {
+                best = right
+            }
+            if merged <= heap[best] { break }
+            heap[cur] = heap[best]
+            cur = best
+        }
+        heap[cur] = merged
+    }
+
+    // Compute internal node depths top-down
+    var depth: [u16; 572] = [0u16; 572]
+    let root = next_id - 1usize
+    depth[root] = 0u16
+    var nid = root
+    while nid > n_syms {
+        nid -= 1usize
+        depth[nid] = depth[usize(parent[nid])] + 1u16
+    }
+
+    var max_d = 0u32
+    var leaf_d: [u8; 286] = [0u8; 286]
+    for i in 0usize..m {
+        let s = usize(active[i])
+        let d = u32(depth[usize(parent[s])]) + 1u32
+        if d > max_d { max_d = d }
+        leaf_d[i] = u8.wrap(if d > limit { limit } else { d })
+    }
+
+    if max_d <= limit {
+        unsafe {
+            for i in 0usize..m {
+                lens.add(usize(active[i])).write(leaf_d[i])
+            }
+        }
+        return
+    }
+
+    // Length-limited Kraft redistribution
+    var bl_count: [u32; 16] = [0u32; 16]
+    for i in 0usize..m {
+        bl_count[usize(leaf_d[i])] += 1u32
+    }
+    let lim_u = usize(limit)
+    let max_kraft = 1u32 << limit
+    var kraft = 0u32
+    for b in 1usize..=lim_u {
+        kraft += bl_count[b] << (limit - u32.wrap(b))
+    }
+    while kraft > max_kraft {
+        var b = lim_u - 1usize
+        while b >= 1usize {
+            if bl_count[b] > 0u32 {
+                bl_count[b] -= 1u32
+                bl_count[b + 1usize] += 1u32
+                kraft -= 1u32 << (limit - 1u32 - u32.wrap(b))
+                break
+            }
+            b -= 1usize
+        }
+    }
+    while kraft < max_kraft {
+        for b in 1usize..lim_u {
+            let step = 1u32 << (limit - 1u32 - u32.wrap(b))
+            while bl_count[b + 1usize] > 0u32 and step <= max_kraft - kraft {
+                bl_count[b + 1usize] -= 1u32
+                bl_count[b] += 1u32
+                kraft += step
+            }
+        }
+    }
+
+    // Insertion sort active symbols by ascending (freq, sym)
+    unsafe {
+        for i in 1usize..m {
+            let sym = active[i]
+            let f = freqs.add(usize(sym)).read()
+            var j = i
+            while j > 0usize {
+                let prev_sym = active[j - 1usize]
+                let pf = freqs.add(usize(prev_sym)).read()
+                if pf < f or (pf == f and prev_sym < sym) {
+                    break
+                }
+                active[j] = prev_sym
+                j -= 1usize
+            }
+            active[j] = sym
+        }
+        var idx = 0usize
+        var b = lim_u
+        while b >= 1usize {
+            let cnt = usize(bl_count[b])
+            for _ in 0usize..cnt {
+                lens.add(usize(active[idx])).write(u8.wrap(b))
+                idx += 1usize
+            }
+            b -= 1usize
+        }
+    }
+}
+
+/// Builds packed canonical bit-reversed codes `(rev_code << 4) | len` from `lens[0..n_syms]`.
+unsafe fn make_packed_codes(lens: *const u8, n_syms: usize, max_bits: usize, out_packed: *u32) {
+    var bl_count: [u32; 16] = [0u32; 16]
+    unsafe {
+        for i in 0usize..n_syms {
+            let l = usize(lens.add(i).read())
+            bl_count[l] += 1u32
+        }
+    }
+    bl_count[0] = 0u32
+    var next_code: [u32; 16] = [0u32; 16]
+    var code = 0u32
+    for b in 1usize..=max_bits {
+        code = (code + bl_count[b - 1usize]) << 1
+        next_code[b] = code
+    }
+    unsafe {
+        for i in 0usize..n_syms {
+            let l = u32(lens.add(i).read())
+            if l > 0u32 {
+                let c = next_code[usize(l)]
+                next_code[usize(l)] = c + 1u32
+                out_packed.add(i).write((rev_code(c, l) << 4) | l)
+            } else {
+                out_packed.add(i).write(0u32)
+            }
+        }
+    }
+}
+
+/// Mode B (`n >= DYN_MIN`): 2-slot `HBITS=11` associative LZ77 + `rep` + any-byte RLE + fast Dynamic/Fixed/Stored block emitter.
+unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u32, tok_ptr: *u32, op_base: *u8, deflate_start: usize) -> usize {
+    var bits = 0u64
+    var nbits = 0u32
+    var op_off = deflate_start
+    var pos = 0usize
+    var rep = 0usize
+
+    var lfreq: [u32; 286] = [0u32; 286]
+    var dfreq: [u32; 30] = [0u32; 30]
+    var llen: [u8; 286] = [0u8; 286]
+    var dlen: [u8; 30] = [0u8; 30]
+    var clfreq: [u32; 19] = [0u32; 19]
+    var cllen: [u8; 19] = [0u8; 19]
+    var lcode: [u32; 286] = [0u32; 286]
+    var dcode: [u32; 30] = [0u32; 30]
+    var clcode: [u32; 19] = [0u32; 19]
+    var all_lens: [u8; 316] = [0u8; 316]
+    var rle_syms: [u8; 316] = [0u8; 316]
+    var rle_extra: [u8; 316] = [0u8; 316]
+
+    unsafe {
+        while pos < n {
+            let block_start = pos
+            var ntok = 0usize
+            var misses = 0u32
+
+            for i in 0usize..286usize { lfreq[i] = 0u32 }
+            for i in 0usize..30usize { dfreq[i] = 0u32 }
+
+            // Pass 1: LZ77 tokenization into tok_ptr[0..ntok]
+            while pos < n and ntok < BLOCK_SYMS {
+                if pos + 4usize <= n {
+                    let cur0 = load_u32_le(ip.add(pos))
+                    let b0 = cur0 & 0xFFu32
+
+                    // Any-byte RLE fast path (0x00, 0xFF, uniform palette runs)
+                    if cur0 == b0 * 0x01010101u32 {
+                        let bkt = usize((cur0.wrapping_mul(0x1E35A7BDu32)) >> 21) << 1
+                        let s0 = head_ptr.add(bkt).read()
+                        head_ptr.add(bkt).write(u32.wrap(pos).wrapping_add(base))
+                        head_ptr.add(bkt + 1usize).write(s0)
+
+                        let pat64 = u64(cur0) | (u64(cur0) << 32)
+                        var run_end = pos + 4usize
+                        while run_end + 8usize <= n {
+                            let x = load_u64_le(ip.add(run_end)) ^ pat64
+                            if x != 0u64 {
+                                run_end += usize.wrap(x.trailing_zeros() >> 3)
+                                break
+                            }
+                            run_end += 8usize
+                        }
+                        if run_end + 8usize > n {
+                            while run_end < n and ip.add(run_end).read() == u8.wrap(b0) {
+                                run_end += 1usize
+                            }
+                        }
+
+                        let cont = pos > 0usize and ip.add(pos - 1usize).read() == u8.wrap(b0)
+                        if not cont {
+                            tok_ptr.add(ntok).write(b0)
+                            lfreq[usize(b0)] += 1u32
+                            ntok += 1usize
+                            pos += 1usize
+                        }
+                        var rem = run_end - pos
+                        while rem >= 258usize and ntok < BLOCK_SYMS {
+                            tok_ptr.add(ntok).write(0x800000FFu32)
+                            lfreq[285] += 1u32
+                            dfreq[0] += 1u32
+                            ntok += 1usize
+                            pos += 258usize
+                            rem -= 258usize
+                        }
+                        if rem >= 3usize and ntok < BLOCK_SYMS {
+                            let l3 = rem - 3usize
+                            tok_ptr.add(ntok).write(0x80000000u32 | u32.wrap(l3))
+                            lfreq[257usize + usize(LEN_CODE[l3])] += 1u32
+                            dfreq[0] += 1u32
+                            ntok += 1usize
+                            pos += rem
+                        }
+                        rep = 1usize
+                        misses = 0u32
+                        continue
+                    }
+
+                    var best_len = 0usize
+                    var best_dist = 0usize
+
+                    // Repeat-distance check
+                    if rep > 0usize and rep <= pos and rep <= 32768usize {
+                        let rcand = pos - rep
+                        let rv = load_u32_le(ip.add(rcand))
+                        if rv == cur0 {
+                            let max_len = if n - pos > 258usize { 258usize } else { n - pos }
+                            best_len = extend_match(ip, rcand, pos, max_len)
+                            best_dist = rep
+                        }
+                    }
+
+                    let bkt = usize((cur0.wrapping_mul(0x1E35A7BDu32)) >> 21) << 1
+                    let s0 = head_ptr.add(bkt).read()
+                    let s1 = head_ptr.add(bkt + 1usize).read()
+                    head_ptr.add(bkt).write(u32.wrap(pos).wrapping_add(base))
+                    head_ptr.add(bkt + 1usize).write(s0)
+
+                    if best_len < 32usize {
+                        let max_len = if n - pos > 258usize { 258usize } else { n - pos }
+                        let p32 = u32.wrap(pos)
+                        let c0 = s0.wrapping_sub(base)
+                        if c0 < p32 and p32 - c0 <= 32768u32 {
+                            let cand0 = usize(c0)
+                            if load_u32_le(ip.add(cand0)) == cur0 {
+                                let l0 = extend_match(ip, cand0, pos, max_len)
+                                if l0 > best_len {
+                                    best_len = l0
+                                    best_dist = pos - cand0
+                                }
+                            }
+                        }
+                        if best_len < 16usize {
+                            let c1 = s1.wrapping_sub(base)
+                            if c1 < p32 and p32 - c1 <= 32768u32 {
+                                let cand1 = usize(c1)
+                                if load_u32_le(ip.add(cand1)) == cur0 {
+                                    let l1 = extend_match(ip, cand1, pos, max_len)
+                                    if l1 > best_len {
+                                        best_len = l1
+                                        best_dist = pos - cand1
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3-byte repeat-distance fallback if no 4+ match
+                    if best_len == 0usize and rep > 0usize and rep <= pos and rep <= 32768usize {
+                        let rcand = pos - rep
+                        if ((load_u32_le(ip.add(rcand)) ^ cur0) & 0xFFFFFFu32) == 0u32 {
+                            best_len = 3usize
+                            best_dist = rep
+                        }
+                    }
+
+                    if best_len >= 3usize {
+                        let l3 = best_len - 3usize
+                        let dm = u32.wrap(best_dist - 1usize)
+                        tok_ptr.add(ntok).write(0x80000000u32 | (dm << 8) | u32.wrap(l3))
+                        lfreq[257usize + usize(LEN_CODE[l3])] += 1u32
+                        dfreq[usize(dist_code_of(dm))] += 1u32
+                        ntok += 1usize
+                        rep = best_dist
+                        misses = 0u32
+
+                        // Sparse interior hash insert (pos + 1 for short matches, pos + best_len - 2)
+                        if best_len <= 16usize and pos + 5usize <= n {
+                            let v1 = load_u32_le(ip.add(pos + 1usize))
+                            let b1 = usize((v1.wrapping_mul(0x1E35A7BDu32)) >> 21) << 1
+                            let old1 = head_ptr.add(b1).read()
+                            head_ptr.add(b1).write(u32.wrap(pos + 1usize).wrapping_add(base))
+                            head_ptr.add(b1 + 1usize).write(old1)
+                        }
+                        if best_len >= 4usize and pos + best_len + 2usize <= n {
+                            let p2 = pos + best_len - 2usize
+                            let v2 = load_u32_le(ip.add(p2))
+                            let b2 = usize((v2.wrapping_mul(0x1E35A7BDu32)) >> 21) << 1
+                            let old2 = head_ptr.add(b2).read()
+                            head_ptr.add(b2).write(u32.wrap(p2).wrapping_add(base))
+                            head_ptr.add(b2 + 1usize).write(old2)
+                        }
+                        pos += best_len
+                        continue
+                    }
+                }
+
+                // Literal
+                let lit = u32(ip.add(pos).read())
+                tok_ptr.add(ntok).write(lit)
+                lfreq[usize(lit)] += 1u32
+                ntok += 1usize
+                pos += 1usize
+                misses += 1u32
+
+                // Incompressible fast-skip
+                if misses >= 64u32 {
+                    var extra = usize(((misses - 64u32) >> 5))
+                    if extra > 7usize { extra = 7usize }
+                    let avail_pos = if n - pos > 4usize { n - pos - 4usize } else { 0usize }
+                    let avail_tok = BLOCK_SYMS - ntok
+                    if extra > avail_pos { extra = avail_pos }
+                    if extra > avail_tok { extra = avail_tok }
+                    for _ in 0usize..extra {
+                        let lb = u32(ip.add(pos).read())
+                        tok_ptr.add(ntok).write(lb)
+                        lfreq[usize(lb)] += 1u32
+                        ntok += 1usize
+                        pos += 1usize
+                    }
+                }
+            }
+
+            let is_final = pos == n
+            let block_bytes = pos - block_start
+            lfreq[256] = 1u32
+
+            // Compute stored_bits
+            let cur_pad = (8u32 - ((nbits + 3u32) & 7u32)) & 7u32
+            let num_stored = if block_bytes == 0usize { 1usize } else { (block_bytes + 65534usize) / 65535usize }
+            let stored_bits = u64(3u32 + cur_pad + 32u32) + u64(num_stored - 1usize) * 40u64 + u64(block_bytes) * 8u64
+
+            // Compute fix_bits
+            var fix_bits = 3u64
+            for s in 0usize..144usize { fix_bits += u64(lfreq[s]) * 8u64 }
+            for s in 144usize..256usize { fix_bits += u64(lfreq[s]) * 9u64 }
+            fix_bits += 7u64 // EOB
+            for i in 0usize..23usize {
+                let f = lfreq[257usize + i]
+                if f > 0u32 { fix_bits += u64(f) * u64(7u32 + u32(LEN_EXTRA[i])) }
+            }
+            for i in 23usize..29usize {
+                let f = lfreq[257usize + i]
+                if f > 0u32 { fix_bits += u64(f) * u64(8u32 + u32(LEN_EXTRA[i])) }
+            }
+            for d in 0usize..30usize {
+                let f = dfreq[d]
+                if f > 0u32 { fix_bits += u64(f) * u64(5u32 + u32(DIST_EXTRA[d])) }
+            }
+
+            // Build Dynamic Huffman trees
+            build_code_lengths(lfreq.as_ptr(), 286usize, 15u32, llen.as_mut_ptr())
+            build_code_lengths(dfreq.as_ptr(), 30usize, 15u32, dlen.as_mut_ptr())
+
+            var nl = 286usize
+            while nl > 257usize and llen[nl - 1usize] == 0u8 { nl -= 1usize }
+            var nd = 30usize
+            while nd > 1usize and dlen[nd - 1usize] == 0u8 { nd -= 1usize }
+
+            // Concatenate llen[0..nl] || dlen[0..nd] and RLE encode
+            let total_lens = nl + nd
+            for i in 0usize..nl { all_lens[i] = llen[i] }
+            for i in 0usize..nd { all_lens[nl + i] = dlen[i] }
+            for i in 0usize..19usize { clfreq[i] = 0u32 }
+
+            var nrle = 0usize
+            var ri = 0usize
+            while ri < total_lens {
+                let lv = all_lens[ri]
+                if lv == 0u8 {
+                    var run = 1usize
+                    while ri + run < total_lens and all_lens[ri + run] == 0u8 and run < 138usize {
+                        run += 1usize
+                    }
+                    if run >= 11usize {
+                        rle_syms[nrle] = 18u8
+                        rle_extra[nrle] = u8.wrap(run - 11usize)
+                        clfreq[18] += 1u32
+                        nrle += 1usize
+                    } else if run >= 3usize {
+                        rle_syms[nrle] = 17u8
+                        rle_extra[nrle] = u8.wrap(run - 3usize)
+                        clfreq[17] += 1u32
+                        nrle += 1usize
+                    } else {
+                        for _ in 0usize..run {
+                            rle_syms[nrle] = 0u8
+                            rle_extra[nrle] = 0u8
+                            clfreq[0] += 1u32
+                            nrle += 1usize
+                        }
+                    }
+                    ri += run
+                } else {
+                    rle_syms[nrle] = lv
+                    rle_extra[nrle] = 0u8
+                    clfreq[usize(lv)] += 1u32
+                    nrle += 1usize
+                    ri += 1usize
+                    var run = 0usize
+                    while ri + run < total_lens and all_lens[ri + run] == lv {
+                        run += 1usize
+                    }
+                    ri += run
+                    while run >= 3usize {
+                        let c = if run > 6usize { 6usize } else { run }
+                        rle_syms[nrle] = 16u8
+                        rle_extra[nrle] = u8.wrap(c - 3usize)
+                        clfreq[16] += 1u32
+                        nrle += 1usize
+                        run -= c
+                    }
+                    for _ in 0usize..run {
+                        rle_syms[nrle] = lv
+                        rle_extra[nrle] = 0u8
+                        clfreq[usize(lv)] += 1u32
+                        nrle += 1usize
+                    }
+                }
+            }
+
+            build_code_lengths(clfreq.as_ptr(), 19usize, 7u32, cllen.as_mut_ptr())
+            var ncl = 19usize
+            while ncl > 4usize and cllen[usize(CL_ORDER[ncl - 1usize])] == 0u8 {
+                ncl -= 1usize
+            }
+
+            // Compute dyn_bits
+            var dyn_bits = 17u64 + u64(ncl) * 3u64
+            for i in 0usize..19usize {
+                let f = clfreq[i]
+                if f > 0u32 {
+                    dyn_bits += u64(f) * u64(u32(cllen[i]) + u32(REP_BITS[i]))
+                }
+            }
+            for i in 0usize..257usize {
+                let f = lfreq[i]
+                if f > 0u32 { dyn_bits += u64(f) * u64(llen[i]) }
+            }
+            for i in 0usize..29usize {
+                let f = lfreq[257usize + i]
+                if f > 0u32 { dyn_bits += u64(f) * u64(u32(llen[257usize + i]) + u32(LEN_EXTRA[i])) }
+            }
+            for d in 0usize..30usize {
+                let f = dfreq[d]
+                if f > 0u32 { dyn_bits += u64(f) * u64(u32(dlen[d]) + u32(DIST_EXTRA[d])) }
+            }
+
+            // Emit smallest block type
+            if stored_bits <= fix_bits and stored_bits <= dyn_bits {
+                let (b2, nb2, op2) = emit_stored_blocks(ip, block_start, block_bytes, is_final, bits, nbits, op_base, op_off)
+                bits = b2
+                nbits = nb2
+                op_off = op2
+            } else if fix_bits <= dyn_bits {
+                // Emit Fixed block
+                let hdr = (if is_final { 1u64 } else { 0u64 }) | 2u64
+                if nbits >= 48u32 {
+                    store_u64_le(op_base.add(op_off), bits)
+                    let adv = nbits >> 3
+                    op_off += usize(adv)
+                    bits >>= adv << 3
+                    nbits = nbits & 7u32
+                }
+                bits = bits | (hdr << nbits)
+                nbits += 3u32
+
+                for ti in 0usize..ntok {
+                    let tok = tok_ptr.add(ti).read()
+                    if (tok & 0x80000000u32) == 0u32 {
+                        let fl = u32(FIXED_LIT[usize(tok)])
+                        if nbits >= 48u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(fl >> 5) << nbits)
+                        nbits += fl & 31u32
+                    } else {
+                        let l3 = usize(tok & 0xFFu32)
+                        let dm = (tok >> 8) & 0x7FFFu32
+                        let entry = FIXED_LEN[l3]
+                        let lbits = entry & 31u32
+                        var d_val = 0u64
+                        var d_nbits = 5u32
+                        if dm < 4u32 {
+                            d_val = u64(REV5[usize(dm)])
+                        } else {
+                            let eb = 30u32 - u32.wrap(dm.leading_zeros())
+                            let dc = (eb << 1) + (dm >> eb)
+                            let extra = dm & ((1u32 << eb) - 1u32)
+                            d_val = u64(REV5[usize(dc)]) | (u64(extra) << 5)
+                            d_nbits = 5u32 + eb
+                        }
+                        if nbits >= 32u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(entry >> 5) << nbits)
+                        nbits += lbits
+                        bits = bits | (d_val << nbits)
+                        nbits += d_nbits
+                    }
+                }
+                if nbits >= 48u32 {
+                    store_u64_le(op_base.add(op_off), bits)
+                    let adv = nbits >> 3
+                    op_off += usize(adv)
+                    bits >>= adv << 3
+                    nbits = nbits & 7u32
+                }
+                nbits += 7u32 // Fixed EOB = 0 (7 bits)
+            } else {
+                // Emit Dynamic block
+                make_packed_codes(llen.as_ptr(), nl, 15usize, lcode.as_mut_ptr())
+                make_packed_codes(dlen.as_ptr(), nd, 15usize, dcode.as_mut_ptr())
+                make_packed_codes(cllen.as_ptr(), 19usize, 7usize, clcode.as_mut_ptr())
+
+                let hdr = (if is_final { 1u64 } else { 0u64 }) | 4u64 | (u64(nl - 257usize) << 3) | (u64(nd - 1usize) << 8) | (u64(ncl - 4usize) << 13)
+                if nbits >= 40u32 {
+                    store_u64_le(op_base.add(op_off), bits)
+                    let adv = nbits >> 3
+                    op_off += usize(adv)
+                    bits >>= adv << 3
+                    nbits = nbits & 7u32
+                }
+                bits = bits | (hdr << nbits)
+                nbits += 17u32
+
+                for i in 0usize..ncl {
+                    if nbits >= 48u32 {
+                        store_u64_le(op_base.add(op_off), bits)
+                        let adv = nbits >> 3
+                        op_off += usize(adv)
+                        bits >>= adv << 3
+                        nbits = nbits & 7u32
+                    }
+                    bits = bits | (u64(cllen[usize(CL_ORDER[i])]) << nbits)
+                    nbits += 3u32
+                }
+
+                for i in 0usize..nrle {
+                    let sym = usize(rle_syms[i])
+                    let packed = clcode[sym]
+                    let cl_nb = packed & 15u32
+                    let rb = u32(REP_BITS[sym])
+                    if nbits >= 40u32 {
+                        store_u64_le(op_base.add(op_off), bits)
+                        let adv = nbits >> 3
+                        op_off += usize(adv)
+                        bits >>= adv << 3
+                        nbits = nbits & 7u32
+                    }
+                    bits = bits | (u64(packed >> 4) << nbits)
+                    nbits += cl_nb
+                    if rb > 0u32 {
+                        bits = bits | (u64(rle_extra[i]) << nbits)
+                        nbits += rb
+                    }
+                }
+
+                for ti in 0usize..ntok {
+                    let tok = tok_ptr.add(ti).read()
+                    if (tok & 0x80000000u32) == 0u32 {
+                        let p = lcode[usize(tok)]
+                        if nbits >= 48u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(p >> 4) << nbits)
+                        nbits += p & 15u32
+                    } else {
+                        let l3 = usize(tok & 0xFFu32)
+                        let dm = (tok >> 8) & 0x7FFFu32
+                        let lc = usize(LEN_CODE[l3])
+                        let lp = lcode[257usize + lc]
+                        let l_nb = lp & 15u32
+                        let l_eb = u32(LEN_EXTRA[lc])
+                        let l_ex = u64(l3 + 3usize - usize(LEN_BASE[lc]))
+
+                        var dc = dm
+                        var d_eb = 0u32
+                        var d_ex = 0u64
+                        if dm >= 4u32 {
+                            d_eb = 30u32 - u32.wrap(dm.leading_zeros())
+                            dc = (d_eb << 1) + (dm >> d_eb)
+                            d_ex = u64(dm & ((1u32 << d_eb) - 1u32))
+                        }
+                        let dp = dcode[usize(dc)]
+                        let d_nb = dp & 15u32
+
+                        if nbits >= 16u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            let adv = nbits >> 3
+                            op_off += usize(adv)
+                            bits >>= adv << 3
+                            nbits = nbits & 7u32
+                        }
+                        bits = bits | (u64(lp >> 4) << nbits)
+                        nbits += l_nb
+                        if l_eb > 0u32 {
+                            bits = bits | (l_ex << nbits)
+                            nbits += l_eb
+                        }
+                        bits = bits | (u64(dp >> 4) << nbits)
+                        nbits += d_nb
+                        if d_eb > 0u32 {
+                            bits = bits | (d_ex << nbits)
+                            nbits += d_eb
+                        }
+                    }
+                }
+
+                // Dynamic EOB (256)
+                let eob = lcode[256]
+                if nbits >= 48u32 {
+                    store_u64_le(op_base.add(op_off), bits)
+                    let adv = nbits >> 3
+                    op_off += usize(adv)
+                    bits >>= adv << 3
+                    nbits = nbits & 7u32
+                }
+                bits = bits | (u64(eob >> 4) << nbits)
+                nbits += eob & 15u32
+            }
+        }
+
+        // Flush remaining bits at end of stream
+        if nbits > 0u32 {
+            let fb = usize((nbits + 7u32) >> 3)
+            store_u64_le(op_base.add(op_off), bits)
+            op_off += fb
+        }
+    }
+    return op_off
+}
+
+/// Appends a raw RFC 1951 deflate stream for `packet` onto `out` using reusable `state`.
+fn deflate_raw_with_state(packet: List<u8>, out: mut List<u8>, state: mut DeflateScratch) {
+    let n = packet.len()
+    let max_out = n + ((n >> 14) + 2usize) * 5usize + 64usize
+    let start = out.len()
+    out.reserve(max_out)
+    if n < DYN_MIN {
+        let base = state.prepare_head(n)
+        let end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, state.head.as_mut_ptr(), base, out.as_mut_ptr(), start) }
+        state.advance_base(n)
+        unsafe { out.set_len(end_off) }
+        return
+    }
+    let base = state.prepare_head(n)
+    state.ensure_tokens()
+    let end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), base, state.tokens.as_mut_ptr(), out.as_mut_ptr(), start) }
+    state.advance_base(n)
+    unsafe { out.set_len(end_off) }
+}
+
+/// Appends a complete RFC 1950 zlib stream (`0x78 0x9C` header + RFC 1951 deflate + Adler-32 trailer)
+/// for `packet` onto `out`, using reusable `state`.
+pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut DeflateScratch) {
+    let n = packet.len()
+    let max_out = 2usize + n + ((n >> 14) + 2usize) * 5usize + 4usize + 64usize
+    let start = out.len()
+    out.reserve(max_out)
+    unsafe {
+        let op = out.as_mut_ptr()
+        op.add(start).write(0x78u8)
+        op.add(start + 1usize).write(0x9Cu8)
+    }
+    let deflate_start = start + 2usize
+    var end_off = deflate_start
+    if n < DYN_MIN {
+        let base = state.prepare_head(n)
+        end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, state.head.as_mut_ptr(), base, out.as_mut_ptr(), deflate_start) }
+        state.advance_base(n)
+    } else {
+        let base = state.prepare_head(n)
+        state.ensure_tokens()
+        end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), base, state.tokens.as_mut_ptr(), out.as_mut_ptr(), deflate_start) }
+        state.advance_base(n)
+    }
+    let check = adler32(packet)
+    unsafe {
+        let op = out.as_mut_ptr().add(end_off)
+        op.write(u8.wrap(check >> 24))
+        op.add(1usize).write(u8.wrap(check >> 16))
+        op.add(2usize).write(u8.wrap(check >> 8))
+        op.add(3usize).write(u8.wrap(check))
+        out.set_len(end_off + 4usize)
+    }
+}
+
+/// Stateless variant of `deflate_zlib_into` (byte-for-byte identical to `deflate_zlib_into`).
+pub fn deflate_zlib_into_stateless(packet: List<u8>, out: mut List<u8>) {
+    let n = packet.len()
+    if n < DYN_MIN {
+        let max_out = 2usize + n + 5usize + 4usize + 64usize
+        let start = out.len()
+        out.reserve(max_out)
+        unsafe {
+            let op = out.as_mut_ptr()
+            op.add(start).write(0x78u8)
+            op.add(start + 1usize).write(0x9Cu8)
+        }
+        var head: [u32; 1024] = [0u32; 1024]
+        let end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, head.as_mut_ptr(), 1u32, out.as_mut_ptr(), start + 2usize) }
+        let check = adler32(packet)
+        unsafe {
+            let op = out.as_mut_ptr().add(end_off)
+            op.write(u8.wrap(check >> 24))
+            op.add(1usize).write(u8.wrap(check >> 16))
+            op.add(2usize).write(u8.wrap(check >> 8))
+            op.add(3usize).write(u8.wrap(check))
+            out.set_len(end_off + 4usize)
+        }
+        return
+    }
+    var state = DeflateScratch.new()
+    deflate_zlib_into(packet, mut out, mut state)
+}
 
 pub struct DeflatedTail {
     header: (u8, u8)
@@ -23,7 +1300,8 @@ pub struct DeflatedTail {
 
 pub fn deflate_tail(tail: List<u8>) -> DeflatedTail? {
     var raw = List<u8>()
-    compress_into(tail, 0, tail.len(), Format.Raw, 6, mut raw)
+    var state = DeflateScratch.new()
+    deflate_raw_with_state(tail, mut raw, mut state)
     if raw.len() < 6 {
         return none
     }
@@ -93,7 +1371,19 @@ pub fn compress_spliced(prefix: List<u8>, tail: DeflatedTail, threshold: i32) ->
     return some(out)
 }
 
-/// The packet as a compressed frame's body: deflated at level 6, Java's default, unless it's
+fn push_varint_u32(out: mut List<u8>, v: u32) {
+    var u = v
+    loop {
+        if (u & 0xFFFFFF80u32) == 0u32 {
+            out.push(u8.wrap(u))
+            return
+        }
+        out.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        u >>= 7
+    }
+}
+
+/// The packet as a compressed frame's body: deflated with RFC 1950 zlib unless it's
 /// shorter than `threshold`. A packet over `MAX_UNCOMPRESSED` fails with vanilla's message.
 pub fn compress(packet: List<u8>, threshold: i32) -> List<u8> ! String {
     let n = packet.len()
@@ -113,21 +1403,13 @@ pub fn compress(packet: List<u8>, threshold: i32) -> List<u8> ! String {
         return out
     }
     var out = List<u8>()
-    var u = u32.wrap(i32.wrap(n))
-    loop {
-        if (u & 0xFFFFFF80u32) == 0u32 {
-            out.push(u8.wrap(u))
-            break
-        }
-        out.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
-        u >>= 7
-    }
-    compress_into(packet, 0, n, Format.Zlib, 6, mut out)
+    push_varint_u32(mut out, u32.wrap(i32.wrap(n)))
+    deflate_zlib_into_stateless(packet, mut out)
     return out
 }
 
 /// Like `compress`, deflating into `scratch` and returning a right-sized body so cached
-/// compressed packets don't retain `cx_deflate_bound` slack capacity.
+/// compressed packets don't retain worst-case slack capacity.
 pub fn compress_with_scratch(packet: List<u8>, threshold: i32, scratch: mut List<u8>) -> List<u8> ! String {
     let n = packet.len()
     if n > MAX_UNCOMPRESSED {
@@ -146,16 +1428,39 @@ pub fn compress_with_scratch(packet: List<u8>, threshold: i32, scratch: mut List
         return out
     }
     scratch.clear()
-    var u = u32.wrap(i32.wrap(n))
-    loop {
-        if (u & 0xFFFFFF80u32) == 0u32 {
-            scratch.push(u8.wrap(u))
-            break
-        }
-        scratch.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
-        u >>= 7
+    push_varint_u32(mut scratch, u32.wrap(i32.wrap(n)))
+    deflate_zlib_into_stateless(packet, mut scratch)
+    let out_len = scratch.len()
+    var out = List<u8>()
+    out.reserve(out_len)
+    unsafe {
+        _ = memcpy(out.as_mut_ptr(), scratch.as_ptr(), out_len)
+        out.set_len(out_len)
     }
-    compress_into(packet, 0, n, Format.Zlib, 6, mut scratch)
+    return out
+}
+
+/// Like `compress_with_scratch`, reusing `state`'s epoch-stamped hash table and token buffer.
+pub fn compress_with_deflate(packet: List<u8>, threshold: i32, scratch: mut List<u8>, state: mut DeflateScratch) -> List<u8> ! String {
+    let n = packet.len()
+    if n > MAX_UNCOMPRESSED {
+        fail "Packet too big (is {n}, should be less than 8388608)"
+    }
+    if threshold > 0 and n < usize.wrap(threshold) {
+        var out = List<u8>()
+        out.reserve(n + 1usize)
+        out.push(0u8)
+        if n > 0usize {
+            unsafe {
+                _ = memcpy(out.as_mut_ptr().add(1usize), packet.as_ptr(), n)
+                out.set_len(n + 1usize)
+            }
+        }
+        return out
+    }
+    scratch.clear()
+    push_varint_u32(mut scratch, u32.wrap(i32.wrap(n)))
+    deflate_zlib_into(packet, mut scratch, mut state)
     let out_len = scratch.len()
     var out = List<u8>()
     out.reserve(out_len)
@@ -237,4 +1542,90 @@ fn header_problem(data: List<u8>, from: usize, to: usize) -> String {
         }
     }
     return String("invalid deflate data")
+}
+
+@test
+fn fast_deflate_roundtrip_and_determinism() {
+    var scratch = List<u8>()
+    var state = DeflateScratch.new()
+    var rng = 0xDEADBEEFCAFEBABEu64
+
+    // Sizes spanning empty, tiny, threshold boundary, DYN_MIN boundary, stored 65535 boundary, multi-block
+    let sizes: List<usize> = [1, 2, 3, 4, 23, 255, 256, 512, 2047, 2048, 2049, 4096, 65534, 65535, 65536, 70000]
+    let empty: List<u8> = []
+    let e1 = compress(empty, 1)!
+    let e2 = compress_with_scratch(empty, 1, mut scratch)!
+    let e3 = compress_with_deflate(empty, 1, mut scratch, mut state)!
+    assert(e1 == e2 and e2 == e3, "empty determinism failed")
+    assert(decompress(e1, 1)! == empty, "empty roundtrip failed")
+    var ez = List<u8>()
+    deflate_zlib_into(empty, mut ez, mut state)
+    var ez_out = List<u8>()
+    assert(decompress_into(ez, 0, ez.len(), Format.Zlib, 0, mut ez_out)!, "empty zlib inflate failed")
+    assert(ez_out.is_empty(), "empty zlib output not empty")
+    for sz in sizes {
+        // Pattern 1: all zeros
+        let zeros: List<u8> = [0u8; sz]
+        let c1 = compress(zeros, 0)!
+        let c2 = compress_with_scratch(zeros, 0, mut scratch)!
+        let c3 = compress_with_deflate(zeros, 0, mut scratch, mut state)!
+        assert(c1 == c2 and c2 == c3, "zeros determinism failed at {sz}")
+        assert(decompress(c1, 0)! == zeros, "zeros roundtrip failed at {sz}")
+
+        // Pattern 2: all 0xFF
+        let ones: List<u8> = [0xFFu8; sz]
+        let o1 = compress(ones, 0)!
+        let o3 = compress_with_deflate(ones, 0, mut scratch, mut state)!
+        assert(o1 == o3, "ones determinism failed at {sz}")
+        assert(decompress(o1, 0)! == ones, "ones roundtrip failed at {sz}")
+
+        // Pattern 3: PRNG incompressible
+        var rnd = List<u8>()
+        rnd.reserve(sz)
+        for _ in 0usize..sz {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            rnd.push(u8.wrap(rng >> 56))
+        }
+        let r1 = compress(rnd, 0)!
+        let r3 = compress_with_deflate(rnd, 0, mut scratch, mut state)!
+        assert(r1 == r3, "random determinism failed at {sz}")
+        assert(decompress(r1, 0)! == rnd, "random roundtrip failed at {sz}")
+
+        // Pattern 4: structured Minecraft-like mix (runs + repeats + noise)
+        var mix = List<u8>()
+        mix.reserve(sz)
+        for i in 0usize..sz {
+            let b = if (i & 31usize) < 12usize {
+                0u8
+            } else if (i & 63usize) < 20usize {
+                0xFFu8
+            } else if (i & 3usize) == 0usize {
+                u8.wrap((i >> 2) & 15usize)
+            } else {
+                u8.wrap((i * 13usize) & 255usize)
+            }
+            mix.push(b)
+        }
+        let m1 = compress(mix, 0)!
+        let m3 = compress_with_deflate(mix, 0, mut scratch, mut state)!
+        assert(m1 == m3, "mix determinism failed at {sz}")
+        assert(decompress(m1, 0)! == mix, "mix roundtrip failed at {sz}")
+    }
+
+    // Fibonacci-skewed literal frequencies to force max_depth > 15 length-limiting
+    var fib = List<u8>()
+    var fa = 1usize
+    var fb = 1usize
+    for sym in 0usize..22usize {
+        for _ in 0usize..fa {
+            fib.push(u8.wrap(sym))
+        }
+        let next = fa + fb
+        fa = fb
+        fb = next
+    }
+    let f1 = compress(fib, 0)!
+    let f3 = compress_with_deflate(fib, 0, mut scratch, mut state)!
+    assert(f1 == f3, "fibonacci determinism failed")
+    assert(decompress(f1, 0)! == fib, "fibonacci roundtrip failed")
 }

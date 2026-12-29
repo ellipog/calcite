@@ -25,7 +25,7 @@ module server.sending
 import chat.component.{Component}
 import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
-import protocol.compression.{decompress}
+import protocol.compression.{DeflateScratch, decompress}
 import protocol.frame.{MAX_FRAME}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, LightData}
 import protocol.state.{State}
@@ -1225,6 +1225,7 @@ impl SharedChunkDedup {
 struct WorkerScratch {
     enc_buf: List<u8> = List<u8>()
     scratch: List<u8> = List<u8>()
+    deflate: DeflateScratch = DeflateScratch()
     sec_buf: List<u8> = List<u8>()
     hide: HideScratch = HideScratch()
     dedup: SharedChunkDedup? = none
@@ -1243,6 +1244,7 @@ impl WorkerScratch {
     fn reset(mut self) {
         self.enc_buf = List<u8>()
         self.scratch = List<u8>()
+        self.deflate.reset()
         self.sec_buf = List<u8>()
         self.hide = HideScratch()
         self.reveals = List<ChunkReveal>()
@@ -1395,9 +1397,9 @@ fn finish_encoded_frame(encoder: mut Encoder, gated: bool, w: mut Enveloped, enc
     }
 }
 
-fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, scratch: mut List<u8>, problems: mut List<String>) {
+fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, scratch: mut List<u8>, deflate: mut DeflateScratch, problems: mut List<String>) {
     if encoder.is_encrypted() {
-        match encoder.encode_plain_into(packet, mut enc_buf, mut scratch) {
+        match encoder.encode_plain_with_deflate(packet, mut enc_buf, mut scratch, mut deflate) {
             ok => finish_encoded_frame(mut encoder, gated, mut w, mut enc_buf),
             err(message) => problems.push(message),
         }
@@ -1408,7 +1410,7 @@ fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mu
         w.end_frame()
         return
     }
-    match encoder.encode_plain_into(packet, mut w.bytes, mut scratch) {
+    match encoder.encode_plain_with_deflate(packet, mut w.bytes, mut scratch, mut deflate) {
         ok => w.end_frame(),
         err(message) => problems.push(message),
     }
@@ -1433,10 +1435,10 @@ fn encode_cached_body(encoder: mut Encoder, body: List<u8>, threshold: i32, gate
     if threshold == encoder.compression() {
         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
     } else if threshold < 0 {
-        encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+        encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
     } else {
         match decompress(body.copy(), threshold) {
-            ok(packet) => encode_packet_step(mut encoder, packet, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems),
+            ok(packet) => encode_packet_step(mut encoder, packet, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems),
             err(e) => problems.push(e.message),
         }
     }
@@ -1533,13 +1535,13 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
             },
             Step.SharedPacket(body) => {
                 if test and has_marker(body.value) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body.value, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body.value, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
             },
             Step.Raw(bytes) => {
                 flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
@@ -1565,7 +1567,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             },
             Step.Shared { packet, key, version } => {
                 let threshold = encoder.compression()
-                match encoder.body_with_scratch(packet, mut ws.scratch) {
+                match encoder.body_with_deflate(packet, mut ws.scratch, mut ws.deflate) {
                     ok(body) => {
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
                         if threshold >= 0 {
@@ -1588,7 +1590,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
             },
             Step.ChunkRef(pending) => {
                 in_chunk = true
@@ -1597,7 +1599,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
             },
             Step.ChunkViewed { pending, view, kept } => {
                 in_chunk = true
@@ -1614,11 +1616,11 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 let shared = kept else {
-                    encode_packet_step(mut encoder, translated, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                    encode_packet_step(mut encoder, translated, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
                     continue
                 }
                 let (key, version) = shared
-                match encoder.body_with_scratch(translated, mut ws.scratch) {
+                match encoder.body_with_deflate(translated, mut ws.scratch, mut ws.deflate) {
                     ok(body) => {
                         let threshold = encoder.compression()
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
@@ -1641,7 +1643,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     }
                 }
                 let packet = pending_counted(pending, mut ws)
-                match encoder.body_with_scratch(packet, mut ws.scratch) {
+                match encoder.body_with_deflate(packet, mut ws.scratch, mut ws.deflate) {
                     ok(body) => {
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
                         if threshold >= 0 {

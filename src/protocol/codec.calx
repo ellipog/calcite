@@ -8,12 +8,11 @@
 /// for a client.
 module protocol.codec
 
-import protocol.compression.{MAX_UNCOMPRESSED, compress, compress_with_scratch, decompress}
+import protocol.compression.{DeflateScratch, MAX_UNCOMPRESSED, compress, compress_with_deflate, compress_with_scratch, decompress, deflate_zlib_into, deflate_zlib_into_stateless}
 import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.crypto.{Cfb8}
 import std.net.{Net, Conn}
-import std.zlib.{Format, compress_into}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -226,7 +225,33 @@ pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scr
     }
     scratch.clear()
     write_varint_into(mut scratch, i32.wrap(plen))
-    compress_into(packet, 0, plen, Format.Zlib, 6, mut scratch)
+    deflate_zlib_into_stateless(packet, mut scratch)
+    try frame_body_into(scratch, mut out)
+}
+
+pub fn frame_packet_with_deflate(packet: List<u8>, threshold: i32, out: mut List<u8>, scratch: mut List<u8>, state: mut DeflateScratch) ! String {
+    let plen = packet.len()
+    if threshold < 0 {
+        if plen > MAX_FRAME {
+            fail "Packet too large: size {plen} is over 8"
+        }
+        append_framed_raw(mut out, packet, false)
+        return
+    }
+    if plen > MAX_UNCOMPRESSED {
+        fail "Packet too big (is {plen}, should be less than 8388608)"
+    }
+    if threshold > 0 and plen < usize.wrap(threshold) {
+        let flen = plen + 1
+        if flen > MAX_FRAME {
+            fail "Packet too large: size {flen} is over 8"
+        }
+        append_framed_raw(mut out, packet, true)
+        return
+    }
+    scratch.clear()
+    write_varint_into(mut scratch, i32.wrap(plen))
+    deflate_zlib_into(packet, mut scratch, mut state)
     try frame_body_into(scratch, mut out)
 }
 
@@ -321,6 +346,10 @@ impl Encoder {
         try frame_packet_for(packet, self.threshold, mut out, mut scratch)
     }
 
+    pub fn encode_plain_with_deflate(self, packet: List<u8>, out: mut List<u8>, scratch: mut List<u8>, state: mut DeflateScratch) ! String {
+        try frame_packet_with_deflate(packet, self.threshold, mut out, mut scratch, mut state)
+    }
+
     pub fn encrypt_bytes(mut self, bytes: mut List<u8>) {
         if self.encrypted and not bytes.is_empty() {
             self.encrypter.encrypt(mut bytes)
@@ -341,6 +370,14 @@ impl Encoder {
     pub fn body_with_scratch(self, packet: own List<u8>, scratch: mut List<u8>) -> List<u8> ! String {
         if self.threshold >= 0 {
             return try compress_with_scratch(packet, self.threshold, mut scratch)
+        }
+        return packet
+    }
+
+    /// Like `body_with_scratch`, reusing `state`'s epoch-stamped deflate scratch.
+    pub fn body_with_deflate(self, packet: own List<u8>, scratch: mut List<u8>, state: mut DeflateScratch) -> List<u8> ! String {
+        if self.threshold >= 0 {
+            return try compress_with_deflate(packet, self.threshold, mut scratch, mut state)
         }
         return packet
     }
