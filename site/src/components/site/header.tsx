@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { LiveMark } from '@/components/live-mark';
 import { useLocale } from '@/components/locale-provider';
 import { LangMenu, LangSwitcher } from '@/components/site/lang-switcher';
+import { ThemeToggle } from '@/components/theme';
 import { cn } from '@/lib/cn';
 import { stripLocale } from '@/lib/i18n/config';
 import { PLUGIN_STORE, SITE } from '@/lib/site';
@@ -60,6 +61,7 @@ export function SiteHeader() {
 						</a>
 					</div>
 				</nav>{' '}
+				<ThemeToggle label={dict.nav.darkTheme} />{' '}
 				<a href={SITE.discord} aria-label="Discord" title="Discord" className="flex items-center gap-1.5 rule px-2.5 py-2 font-mono text-[13px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid] lg:py-1.5">
 					<svg aria-hidden="true" width="19" height="17" viewBox="0 0 24 24" fill="currentColor">
 						<path fillRule="evenodd" d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52l-.69 1.29a18.5 18.5 0 0 0-5.48 0l-.7-1.29a19.7 19.7 0 0 0-4.89 1.52C.53 9.05-.32 13.58.1 18.11a19.8 19.8 0 0 0 6.08 3.03l1.23-2.02a12 12 0 0 1-1.96-1l.45-.36a14.4 14.4 0 0 0 12.2 0l.45.36a12 12 0 0 1-1.96 1l1.23 2.02a19.8 19.8 0 0 0 6.08-3.03c.5-5.18-.84-9.68-3.58-13.74ZM8 15.33a2.16 2.42 0 1 0 0-4.84 2.16 2.42 0 1 0 0 4.84Zm8 0a2.16 2.42 0 1 0 0-4.84 2.16 2.42 0 1 0 0 4.84Z" />

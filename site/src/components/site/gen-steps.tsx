@@ -11,6 +11,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
+import { live } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { drawSlab, H, D, Slab, Step, type View } from '@/lib/brand/slab';
 import { t } from '@/lib/i18n/client-en';
@@ -123,7 +124,7 @@ export function GenSteps({ steps, overview, className }: { steps: GenStep[]; ove
 			if (!moved) return;
 			drawSlab(world, view, bits, st, pr);
 			// the canvas can round a cell wider or narrower than the layout, so copy what both have
-			const { cols, rows } = view, u = S.u32, w = Math.min(cols, S.cols), h = Math.min(rows, S.rows), ink = 0xffd03818;
+			const { cols, rows } = view, u = S.u32, w = Math.min(cols, S.cols), h = Math.min(rows, S.rows), ink = live().ink32;
 			for (let y = 0; y < h; y++)
 				for (let x = 0; x < w; x++) u[y * S.cols + x] = bits[y * cols + x] ? ink : 0;
 			S.flush();

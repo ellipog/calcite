@@ -5,6 +5,7 @@
 
 import { useEffect, useRef } from 'react';
 import { surface } from '@/lib/dither/canvas';
+import { live } from '@/lib/dither/ink';
 import { iconBits, sceneBits } from '@/lib/store/art';
 import { avatarPattern } from '@/lib/store/creators';
 import { objectPosition, type Image, type Listing } from '@/lib/store/listing';
@@ -27,7 +28,7 @@ export function Crystal({ seed, icon = false, className }: { seed: string; icon?
 			const S = surface(canvas, icon ? (width >= 80 ? 2 : 1) : 2);
 			if (icon) {
 				const n = Math.min(S.cols, S.rows), bits = iconBits(seed, n);
-				for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (bits[y * n + x]) S.set(y * S.cols + x, [24, 56, 208]);
+				for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (bits[y * n + x]) S.set(y * S.cols + x, live().rgb);
 			} else S.bits(sceneBits(seed, S.cols, S.rows));
 			S.flush();
 		};

@@ -5,6 +5,7 @@ import { LocaleProvider } from '@/components/locale-provider';
 import { SiteFooter } from '@/components/site/footer';
 import { LanguagePicker } from '@/components/site/lang-switcher';
 import { SiteHeader } from '@/components/site/header';
+import { ThemeScript } from '@/components/theme';
 import { FocusRing } from '@/components/ui/focus-ring';
 import { MarchWatch } from '@/components/ui/march-watch';
 import { Toaster } from '@/components/ui/overlay';
@@ -40,7 +41,7 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	};
 }
 
-export const viewport: Viewport = { themeColor: '#F8F8F5', colorScheme: 'light' };
+export const viewport: Viewport = { colorScheme: 'light dark' };
 
 export default async function LocaleLayout({ children, params }: { children: React.ReactNode; params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
@@ -48,7 +49,10 @@ export default async function LocaleLayout({ children, params }: { children: Rea
 	const serverDict = getServerDict(locale);
 	const clientDict = getClientDict(locale);
 	return (
-		<html lang={HTML_LANG[locale]} className={`${bricolage.variable} ${dmMono.variable}`}>
+		<html lang={HTML_LANG[locale]} className={`${bricolage.variable} ${dmMono.variable}`} suppressHydrationWarning>
+			<head>
+				<ThemeScript />
+			</head>
 			<body>
 				<LocaleProvider locale={locale} dict={clientDict}>
 					<Toaster>
