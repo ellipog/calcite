@@ -99,7 +99,7 @@ import world.poi.{BEE_HOME_TYPES, LOCATE_RANGE, Occupancy, POI_PROVIDER_READ_FAI
 import world.structure_mobs.{LiveMobs}
 import world.strict_stack.{warning_unmarked}
 import world.be_components.{no_lock}
-import world.portal.{PortalLevel}
+import world.portal.{PortalLevel, replaceable_run}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
@@ -5928,6 +5928,7 @@ pub struct Level {
     recipe_hints: Map<i64, String> = Map<i64, String>()
     // What plugins with a claim on it said of what a block cooks, and till which tick that's good.
     cooking_answers: Map<i64, (Shared<RecipeAnswer>, i64)> = Map<i64, (Shared<RecipeAnswer>, i64)>()
+    cooking_book: Shared<Loot>? = none
     cooking_examples: Map<u32, (String, Tag, i64)> = Map<u32, (String, Tag, i64)>()
     tickers: List<Ticker> = List<Ticker>()
     pending_tickers: List<Ticker> = List<Ticker>()
@@ -16639,7 +16640,7 @@ impl Level {
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.wake_blocked_furnaces()
-        self.cooking_examples.clear()
+        self.clear_cooking()
         self.columns.occludes_masks.clear()
         self.columns.topo_gen += 1u64
         self.void_air_state = env.facts.ids.void_air_state
@@ -16693,7 +16694,7 @@ impl Level {
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.wake_blocked_furnaces()
-        self.cooking_examples.clear()
+        self.clear_cooking()
         self.columns.occludes_masks.clear()
         var env = held.value.copy()
         env.facts = facts.copy()
@@ -19214,6 +19215,7 @@ impl Level {
     /// `give_env` restores it before the next chunk ticks.
     pub fn clear_env(mut self) {
         self.wake_blocked_furnaces()
+        self.clear_cooking()
         self.last_max_stack_limit = 0
         self.weather_config_revision += 1
         self.env = none
@@ -21576,9 +21578,8 @@ impl Level {
         self.last_max_stack_id = String()
         self.last_max_stack_limit = 0
         self.wake_blocked_furnaces()
-        self.cooking_examples.clear()
+        self.clear_cooking()
         self.cooking_answers.clear()
-        self.furnace_cooking_valid.clear()
         self.simple_drop_cache.clear()
         self.simple_drop_ok.clear()
         self.simple_drop_epoch = -1
@@ -21611,9 +21612,15 @@ impl Level {
         return counted
     }
 
+    fn clear_cooking(mut self) {
+        self.cooking_examples.clear()
+        self.furnace_cooking_valid.clear()
+        self.cooking_book = none
+    }
+
     // Reuse a successful canBurn only for the same recipe and identical plain
     // stacks. Read the actual timers every tick, including after /data changes.
-    fn cooking_progress(self, state: u32, pos: BlockPos) -> (i32, i32)? {
+    fn cooking_progress(self, state: u32, pos: BlockPos) -> (i32, i32, i64)? {
         let example = self.cooking_examples.find(state) else return none
         let loot = self.loot else return none
         if loot.value.epoch != example.2 {
@@ -21637,7 +21644,7 @@ impl Level {
         if items != example.1 {
             return none
         }
-        return some((lit, timer))
+        return some((lit, timer, example.2))
     }
 
     // A sleeping loader can be the next read after an oven advances.
@@ -21798,9 +21805,17 @@ impl Level {
     }
 
     fn note_furnace_after_tick(mut self, f: Facts, chunk_k: i64, pos: BlockPos, blocked: bool) {
-        if self.profile_be { return }
         let state = self.own_state(chunk_k, pos.x, pos.y, pos.z) else return
-        if f.state_lit(state) { return }
+        if f.state_lit(state) {
+            // Check the stacks after the ordinary timer writes, before another
+            // furnace facing the same way can replace this state's example.
+            // Any later slot or timer write invalidates the position as usual.
+            if let (_, _, epoch) = self.cooking_progress(state, pos) {
+                self.furnace_cooking_valid.insert(pos.pack(), epoch)
+            }
+            return
+        }
+        if self.profile_be { return }
         {
             let chunk = self.columns.block_entities.find(chunk_k) else return
             let Tag.Compound(tags) = chunk.find(pos) else return
@@ -21847,7 +21862,7 @@ impl Level {
     fn advance_cooking(mut self, state: u32, pos: BlockPos) -> bool {
         // Plugins with a claim on it are asked again as it cooks (D3003).
         if self.asks_work(WorkAsk.RecipeMatch) and self.cooking_said(pos.x, pos.y, pos.z) == none { return false }
-        let (lit, timer) = self.cooking_progress(state, pos) else return false
+        let (lit, timer, epoch) = self.cooking_progress(state, pos) else return false
         let k = pos.chunk().pack()
         // Like keep_block_entity_value, timer progress alone does not dirty the chunk
         // and does not change Items or block state, so sleeping hoppers stay asleep.
@@ -21855,7 +21870,6 @@ impl Level {
         if self.columns.prepare_block_entities(k) {
             self.mark_terrain_dirty(k)
         }
-        let cur_epoch = if let loot = self.loot { some(loot.value.epoch) } else { none }
         var updated = false
         if let chunk = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut chunk.find(pos) {
@@ -21868,9 +21882,7 @@ impl Level {
             return false
         }
         self.mark_terrain_dirty(k)
-        if let ep = cur_epoch {
-            self.furnace_cooking_valid.insert(pos.pack(), ep)
-        }
+        self.furnace_cooking_valid.insert(pos.pack(), epoch)
         return true
     }
 
@@ -22225,6 +22237,8 @@ impl Level {
         }
         // The environment can be replaced between two turns, including
         // across a stop for redstone or drops. Preserve the ticker order.
+        let replaced = if let book = self.cooking_book { not self.cooking_book_is(book) } else { false }
+        if replaced { self.clear_cooking() }
         if not self.blocked_furnaces.is_empty() {
             if self.profile_be or not self.same_cooking_book() { self.wake_blocked_furnaces() }
         }
@@ -23288,15 +23302,12 @@ impl Level {
         self.shapes_revision += 1
         let k = pos.chunk().pack()
         self.own_block_entity(k, pos)
-        if not self.columns.block_entities[k].contains(pos) {
+        // Only progress changes during a push. Keep the saved block state and other tags in place.
+        if let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) {
+            tags.insert("progress", Tag.Float(m.progress_o))
+        } else {
             return
         }
-        var tags = match self.columns.block_entities[k][pos] {
-            Tag.Compound(t) => t.copy(),
-            _ => return,
-        }
-        tags.insert("progress", Tag.Float(m.progress_o))
-        self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
         self.touched(k)
     }
 
@@ -42988,6 +42999,7 @@ impl BlockLevel for Level {
     fn remember_cooking(mut self, state: u32, recipe: String, items: Tag, epoch: i64) {
         let Tag.List(stacks) = items else return
         if ordered_slots(stacks, 3) {
+            if self.cooking_book == none { self.cooking_book = self.loot.copy() }
             self.cooking_examples.insert(state, (recipe.copy(), items.copy(), epoch))
         }
     }
@@ -43006,6 +43018,7 @@ impl BlockLevel for Level {
     fn set_recipe_hint(mut self, x: i32, y: i32, z: i32, id: String) {
         let p = BlockPos { x: x, y: y, z: z }.pack()
         if not self.blocked_furnaces.is_empty() and self.blocked_furnaces.contains(p) { self.wake_idle_ticker(p) }
+        if not self.furnace_cooking_valid.is_empty() { _ = self.furnace_cooking_valid.remove(p) }
         self.recipe_hints.insert(p, id.copy())
     }
 
@@ -49080,6 +49093,24 @@ impl PortalLevel for Level {
             return none
         }
         return some(self.portal_state(x, y, z))
+    }
+
+    fn portal_run(self, f: Facts, x: i32, y: i32, z: i32, min_y: i32, first: u32) -> (i32, i32)? {
+        // The first read has already asked for this chunk. Consecutive hits don't
+        // change its cache slot or tickets. Keep special views on their own state path.
+        let k = pack_chunk(x >> 4, z >> 4)
+        let cached = self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k
+        if self.opened and self.terrain == none and self.region == none and self.post_center == none and not cached and not self.columns.rtick_flat_around and self.in_height(y) {
+            if let i = self.columns.live_idx.get(k) {
+                return replaceable_run(f, y, min_y, first, |at| self.columns.live_chunks[i].world_block(x, at, z))
+            }
+            if let slot = self.columns.slots.find(k) {
+                if let Body.Saved(s) = slot {
+                    return replaceable_run(f, y, min_y, first, |at| s.chunk.value.world_block(x, at, z))
+                }
+            }
+        }
+        return replaceable_run(f, y, min_y, first, |at| self.portal_state(x, at, z))
     }
 }
 

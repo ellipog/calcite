@@ -1,0 +1,98 @@
+/// A portal's search reads whole vertical stretches from the chunk (`Level.portal_run`). Checks that
+/// each finds the same stretch as reading block by block, in a chunk with changed blocks and in one
+/// without, at the level's lowest and highest block, and that it asks the chunk cache for nothing
+/// more than its first read did.
+module test.portal_level_runs
+
+import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.portal.{replaceable_run}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+const LOW: i32 = -64
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") { return Identifier { namespace: name[..c], path: name[c + 1..] } }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: String) -> Registry {
+    var r = Registry.new(full(name), false)
+    for e in builtin_entries(index) { r.add(full(e), none) }
+    return r
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() { builtin.push(registry(i, names[i].copy())) }
+    var biomes = Registry.new(full(String("worldgen/biome")), true)
+    biomes.add(full(String("plains")), some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    level.ground(world.take_chunk() ?? panic("no flat chunk"))
+    level.open(none, context(), none, false)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 { assert(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, [])) }
+    }
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: LOW, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+pub fn main() {
+    let f = Facts.new(registry(5, String("block")), registry(2, String("fluid")), BlockStates.new([1], [1], 1))!
+    var level = flat_level(f)
+    var states = List<u32>()
+    for name in ["stone", "air", "water", "short_grass", "oak_slab"] {
+        states.push(f.default_state(f.block_named(String(name)) ?? panic("no {name}")))
+    }
+    // Two chunks get blocks of every kind, up to the level's highest block. The level may keep one
+    // of them at hand after a tick, which is read another way.
+    var rng = LegacyRandom.new(3)
+    for x in [0, 1, 2, 3, 32, 33] {
+        for y in LOW..320 {
+            if y > 40 and y < 290 { continue }
+            let state = states[usize.wrap(rng.next_int_below(5))]
+            _ = level.set_block(x, y, 5, state, 2 | 16 | 32)
+            assert(level.portal_state(x, y, 5) == state, "{x} {y} was not set")
+        }
+    }
+    var runs = 0
+    // The one at 20 has its flat blocks still.
+    for x in [0, 1, 2, 3, 32, 33, 20] {
+        for from in LOW..320 {
+            for c in [2, 3, 1] { level.preload_asked_chunk(c, 3) }
+            level.clear_pending_chunk_tickets()
+            let first = level.portal_read(x, from, 5) ?? panic("the chunk isn't full")
+            let asked = level.asked_chunks_snapshot()
+            let got = level.portal_run(f, x, from, 5, LOW, first)
+            assert(level.asked_chunks_snapshot() == asked, "{x} {from}: more was asked for")
+            let want = replaceable_run(f, from, LOW, first, |at| level.portal_state(x, at, 5))
+            assert(got == want, "{x} from {from}: {got}, not {want}")
+            if got != none { runs += 1 }
+        }
+    }
+    assert(runs > 500, "only {runs} stretches")
+    println("ok")
+}
