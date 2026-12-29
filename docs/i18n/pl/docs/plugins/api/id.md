@@ -107,7 +107,7 @@ Odczytuje zasięg i częstotliwość wibracji wbudowanego zdarzenia gry. Zdarzen
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.74 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);

@@ -107,7 +107,7 @@ Liest die Reichweite und die Schwingungsfrequenz eines eingebauten Spielereignis
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.74 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);

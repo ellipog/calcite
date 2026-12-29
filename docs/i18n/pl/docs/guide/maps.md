@@ -22,7 +22,7 @@ Wpisz `vanilla` zamiast `PLUGIN`, aby użyć wbudowanego generatora gry. Jeśli 
 ```
 
 ```text
-Drew 1024 chunks of minecraft:overworld, from -256, -256 to 255, 255, into vanilla-blocks.png (512 × 512 pixels)
+Narysowano 1024 chunki z wymiaru minecraft:overworld od -256, -256 do 255, 255. Zapisano w pliku vanilla-blocks.png (512 × 512 px)
 ```
 
 ## Mapa zapisanego świata {#draw-a-saved-world}
@@ -109,8 +109,8 @@ Generator z wersji vanilla i paczki danych takie jak Terralith kształtują tere
 ![Wartości końcowej funkcji gęstości na tym samym przekroju. Brąz oznacza grunt, a niebieski powietrze](../../../../guide/images/density.png)
 
 ```text
-Drew a slice of minecraft:overworld/final_density, from -256, 0 to 255, 0 and height -64 to 160, into vanilla-density-slice.png (512 × 225 pixels)
-Its values go from -0.45833334 to 0.43309215: blue below 0, brown above 0, and white at 0
+Narysowano przekrój funkcji minecraft:overworld/final_density od -256, 0 do 255, 0 na wysokościach od -64 do 160. Zapisano w pliku vanilla-density-slice.png (512 × 225 px)
+Zakres wartości: od -0.45833334 do 0.43309215. Kolor niebieski oznacza wartości poniżej 0, brązowy powyżej 0, a biały dokładnie 0
 ```
 
 Kolor jest najintensywniejszy tam, gdzie wartość funkcji na danym obrazie jest najdalsza od zera. Dlatego dwa obrazy mogą wyglądać tak samo mimo różnych wartości. Różnicę zobaczysz w ostatnim wierszu wyniku polecenia.
@@ -170,7 +170,7 @@ Dla tych samych współrzędnych generator musi za każdym razem tworzyć identy
 ```
 
 ```text
-The same with --workers 1,4,8, and with --workers 8 in reverse order. Chunks: 1024 of minecraft:overworld, from -256, -256 to 255, 255
+Takie same wyniki dla --workers 1,4,8 oraz dla --workers 8 w odwrotnej kolejności. Sprawdzono 1024 chunki z wymiaru minecraft:overworld od -256, -256 do 255, 255
 ```
 
 Calcite generuje chunki kolejno przy użyciu 1, 4 i 8 wątków, a potem jeszcze raz na 8 wątkach, tym razem w odwrotnej kolejności. Bloki, biomy i byty z każdej kolejnej próby porównuje z wynikami pierwszej. Aby sprawdzić inne liczby wątków, użyj np. `--workers 1,16`. Możesz podać do 8 wartości. Polecenie obsługuje też opcje `--seed`, `--area` i `--dimension`.
@@ -178,8 +178,8 @@ Calcite generuje chunki kolejno przy użyciu 1, 4 i 8 wątków, a potem jeszcze 
 W razie rozbieżności Calcite wskazuje konkretny chunk i pierwszy blok lub biom, który różni się od tego z pierwszej próby. Polecenie kończy się kodem 1.
 
 ```text
-Chunk 3, -2 isn't the same with --workers 4 as with --workers 1
-The block at 51, 64, -27 was minecraft:granite and is now minecraft:diorite
+Chunk 3, -2 wygenerowany z --workers 4 różni się od wygenerowanego z --workers 1
+Blok na pozycji 51, 64, -27 zmienił się z minecraft:granite na minecraft:diorite
 ```
 
 Najczęściej przyczyną jest stan, który wtyczka zachowuje między kolejnymi chunkami, np. licznik lub własny generator liczb losowych. Zamiast tego użyj [`worldgen_seed()`](../plugins/worldgen.md#calls).

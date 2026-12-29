@@ -107,7 +107,7 @@ Leser rekkevidden og vibrasjonsfrekvensen til en innebygd spillhendelse. En hend
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.74 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);

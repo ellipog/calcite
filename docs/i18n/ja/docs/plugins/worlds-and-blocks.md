@@ -196,6 +196,26 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
+### 時計とタイムライン {#clocks-and-timelines}
+
+`calcite.clocks` でデータパックのファイルを作れます。最初の JSON 値を `data/market/world_clock/bell.json` に、もう一つを `data/market/timeline/day.json` に保存します。時計のファイルは空のオブジェクトです。経過時間はサーバーが管理します。`add_marker` の最後の引数で `market:open` がコマンドの候補に表示されます。
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` と `Timeline.live` は選択中のパックのファイルを読み込みます。手元の JSON には `Timeline.read` を使います。マーカーのキーは時計ごとに一意にします。マーカーは周期の終点より前に置きますが、トラックの最後のキーフレームは終点にも置けます。繰り返さない場合は `period_ticks` を `none` にします。`occurs_at` と `resolve_to` には対応する時計のティック数を渡します。`WorldState.time` はワールドの既定の時計にのみ使用します。繰り返しマーカーの時刻にいる場合、`resolve_to` は 1 周期先の時刻を返します。
+
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}
 
 `block_get` が読めるのは呼び出し元のリージョンだけです。次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを調べられます。そのため、プラグインは誰かをテレポートさせる前に安全な場所を探せます：

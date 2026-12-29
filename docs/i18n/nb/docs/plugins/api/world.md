@@ -278,7 +278,7 @@ int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t di
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
-| `difficulty` | `i32` | 0 for peaceful, 1 for easy, 2 for normal eller 3 for hard. |
+| `difficulty` | `i32` | 0 for fredelig, 1 for lett, 2 for normal eller 3 for vanskelig. |
 
 Returnerer 0 når kallet lykkes.
 
