@@ -49,7 +49,7 @@ Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in 
 
 ## Fallengelassene Gegenstände {#dropped-items}
 
-Verwende `calcite.dropped_items` für ein `minecraft:item` in einer Region oder mit `whole_world`. Die beiden optionalen UUIDs haben unterschiedliche Aufgaben. `owner` beschränkt das Aufheben auf einen Spieler. `thrower` hält fest, wer den Gegenstand geworfen hat. `ready_for` prüft nur Besitzer und Wartezeit. Auch die Bindung des Stapels, Schutzregeln, Ereignisse und Platz im Inventar spielen eine Rolle.
+Verwende `calcite.dropped_items` für ein `minecraft:item` in einer Region oder mit `whole_world`. Die beiden optionalen UUIDs haben unterschiedliche Aufgaben. `owner` beschränkt das Aufheben auf einen Spieler. `thrower` hält fest, wer den Gegenstand geworfen hat. `ready_for` prüft nur Besitzer und Wartezeit. Auch die Bindung des Stapels, Schutzregeln, Ereignisse und Platz im Inventar spielen eine Rolle. Trichter ignorieren Besitzer und Wartezeit, Mobs ignorieren den Besitzer.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,11 +63,11 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` reiht eine Änderung mit `world_write` ein. Ausgelassene Felder bleiben unverändert. Mit `none` lässt sich keine UUID löschen. Beim Lesen wird das gesamte NBT der Entität abgerufen, bei Änderungen wird der Stapel neu geladen. Vermeide beides in jedem Tick.
+`DropEdit.apply` reiht eine Änderung mit `world_write` ein. Ausgelassene Felder bleiben unverändert. `clear_owner` und `clear_thrower` entfernen eine UUID. Ein im selben Aufruf erzeugter Gegenstand lässt sich noch nicht bearbeiten. Gib seine Felder im NBT beim Erzeugen an. Beim Lesen wird das gesamte NBT der Entität abgerufen, bei Änderungen wird der Stapel neu geladen. Vermeide beides in jedem Tick.
 
 `health` legt die verbleibende Gesundheit des fallengelassenen Gegenstands auf 1 bis 32767 fest. Die Haltbarkeit des Stapels bleibt gleich.
 
-`age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Mit Auch einige Mobs beachten diese Wartezeit. `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
+`age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Auch einige Mobs beachten diese Wartezeit. Mit `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
 
 ## Aufrufe {#calls}
 

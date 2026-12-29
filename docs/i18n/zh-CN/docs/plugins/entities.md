@@ -49,7 +49,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 掉落物 {#dropped-items}
 
-在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。
+在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。漏斗会忽略所有者和拾取延迟，生物会忽略所有者。
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,7 +63,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` 使用 `world_write` 将一次修改加入队列。省略的字段保留原值。`none` 无法清除 UUID。读取会获取实体的完整 NBT，修改会重新加载物品堆，因此请避免每刻执行这些操作。
+`DropEdit.apply` 使用 `world_write` 将一次修改加入队列。省略的字段保留原值。`clear_owner` 和 `clear_thrower` 可清除 UUID。同一次调用中生成的物品还不能修改，请在生成时把这些字段写入 NBT。读取会获取实体的完整 NBT，修改会重新加载物品堆，因此请避免每刻执行这些操作。
 
 `health` 可将掉落物的剩余生命值设为 1 至 32767，不会改变物品的耐久度。
 

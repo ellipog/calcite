@@ -49,7 +49,7 @@ Den misslyckas med `stale_handle` för en entitet den inte hittar, och `out_of_r
 
 ## Tappade föremål {#dropped-items}
 
-Använd `calcite.dropped_items` för ett `minecraft:item` i en region eller med `whole_world`. De två valfria UUID:na har olika roller. `owner` gör att bara en viss spelare kan plocka upp föremålet. `thrower` anger vem som kastade det. `ready_for` kontrollerar bara ägaren och väntetiden. Stapelns bindning, skydd, händelser och plats i förrådet spelar också roll.
+Använd `calcite.dropped_items` för ett `minecraft:item` i en region eller med `whole_world`. De två valfria UUID:na har olika roller. `owner` gör att bara en viss spelare kan plocka upp föremålet. `thrower` anger vem som kastade det. `ready_for` kontrollerar bara ägaren och väntetiden. Stapelns bindning, skydd, händelser och plats i förrådet spelar också roll. Trattar bryr sig varken om ägaren eller väntetiden, och mobbar bryr sig inte om ägaren.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,7 +63,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` köar en enda ändring med `world_write`. Utelämnade fält behåller sina värden. `none` kan inte radera ett UUID. En läsning hämtar entitetens alla NBT-data och en ändring läser in stapeln på nytt. Undvik att göra detta varje tick.
+`DropEdit.apply` köar en enda ändring med `world_write`. Utelämnade fält behåller sina värden. `clear_owner` och `clear_thrower` tar bort ett UUID. Ett föremål som skapades i samma anrop kan inte ändras än, så ange fälten i dess NBT när du skapar det. En läsning hämtar entitetens alla NBT-data och en ändring läser in stapeln på nytt. Undvik att göra detta varje tick.
 
 `health` sätter det tappade föremålets återstående hälsa till mellan 1 och 32767. Stapelns hållbarhet ändras inte.
 

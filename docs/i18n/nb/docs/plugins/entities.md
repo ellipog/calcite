@@ -49,7 +49,7 @@ Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis de
 
 ## Gjenstander på bakken {#dropped-items}
 
-Bruk `calcite.dropped_items` med et `minecraft:item` i en region eller med `whole_world`. De to valgfrie UUID-ene har ulike roller. `owner` begrenser hvem som kan plukke opp gjenstanden, til én spiller. `thrower` registrerer hvem som kastet den. `ready_for` sjekker bare eieren og ventetiden. Bindingen til stabelen, beskyttelse, hendelser og plass i inventaret spiller også inn.
+Bruk `calcite.dropped_items` med et `minecraft:item` i en region eller med `whole_world`. De to valgfrie UUID-ene har ulike roller. `owner` begrenser hvem som kan plukke opp gjenstanden, til én spiller. `thrower` registrerer hvem som kastet den. `ready_for` sjekker bare eieren og ventetiden. Bindingen til stabelen, beskyttelse, hendelser og plass i inventaret spiller også inn. Trakter ser bort fra både eieren og ventetiden, og mobber ser bort fra eieren.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,11 +63,11 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` legger én endring i kø med `world_write`. Felt som utelates, beholder verdien. `none` kan ikke fjerne en UUID. En lesing henter alle NBT-dataene til enheten, og en endring laster stabelen på nytt. Unngå å gjøre dette hvert tikk.
+`DropEdit.apply` legger én endring i kø med `world_write`. Felt som utelates, beholder verdien. `clear_owner` og `clear_thrower` fjerner en UUID. En gjenstand som ble opprettet i samme kall, kan ikke endres ennå, så legg feltene i NBT-dataene når du oppretter den. En lesing henter alle NBT-dataene til enheten, og en endring laster stabelen på nytt. Unngå å gjøre dette hvert tikk.
 
 `health` setter den gjenværende helsen til den slupne gjenstanden fra 1 til 32767. Slitestyrken til stabelen endres ikke.
 
-`age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Med Noen mobber sjekker også denne ventetiden. `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
+`age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
 
 ## Kall {#calls}
 

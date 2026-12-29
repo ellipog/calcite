@@ -49,7 +49,7 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 
 ## Itens soltos {#dropped-items}
 
-Use `calcite.dropped_items` com um `minecraft:item` em uma região ou com `whole_world`. Os dois UUIDs opcionais têm funções diferentes. `owner` restringe a coleta a um jogador. `thrower` registra quem lançou o item. `ready_for` verifica apenas o dono e o tempo de espera. O vínculo da pilha, a proteção, os eventos e o espaço no inventário também influenciam a coleta.
+Use `calcite.dropped_items` com um `minecraft:item` em uma região ou com `whole_world`. Os dois UUIDs opcionais têm funções diferentes. `owner` restringe a coleta a um jogador. `thrower` registra quem lançou o item. `ready_for` verifica apenas o dono e o tempo de espera. O vínculo da pilha, a proteção, os eventos e o espaço no inventário também influenciam a coleta. Funis ignoram o dono e o tempo de espera, e as criaturas ignoram o dono.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,7 +63,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` coloca uma única alteração na fila com `world_write`. Os campos omitidos mantêm seus valores. `none` não apaga um UUID. A leitura obtém todo o NBT da entidade e uma alteração recarrega a pilha. Evite essas operações a cada tick.
+`DropEdit.apply` coloca uma única alteração na fila com `world_write`. Os campos omitidos mantêm seus valores. `clear_owner` e `clear_thrower` removem um UUID. Um item gerado na mesma chamada ainda não pode ser alterado, então coloque os campos no NBT ao gerá-lo. A leitura obtém todo o NBT da entidade e uma alteração recarrega a pilha. Evite essas operações a cada tick.
 
 `health` define a vida restante do item no chão entre 1 e 32767. A durabilidade da pilha permanece a mesma.
 

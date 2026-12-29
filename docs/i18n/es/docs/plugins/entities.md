@@ -49,7 +49,7 @@ Falla con `stale_handle` para una entidad que no encuentra y con `out_of_region`
 
 ## Objetos soltados {#dropped-items}
 
-Usa `calcite.dropped_items` con un `minecraft:item` en una región o con `whole_world`. Los dos UUID opcionales cumplen funciones distintas. `owner` limita la recogida a un jugador. `thrower` registra quién lanzó el objeto. `ready_for` solo comprueba el propietario y la espera. También influyen la vinculación de la pila, la protección, los eventos y el espacio del inventario.
+Usa `calcite.dropped_items` con un `minecraft:item` en una región o con `whole_world`. Los dos UUID opcionales cumplen funciones distintas. `owner` limita la recogida a un jugador. `thrower` registra quién lanzó el objeto. `ready_for` solo comprueba el propietario y la espera. También influyen la vinculación de la pila, la protección, los eventos y el espacio del inventario. Las tolvas ignoran el propietario y la espera, y los mobs ignoran el propietario.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,7 +63,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` pone en cola una única modificación con `world_write`. Los campos omitidos conservan su valor. `none` no borra un UUID. La lectura obtiene todo el NBT de la entidad y un cambio vuelve a cargar la pila. Evita ambas operaciones en cada tick.
+`DropEdit.apply` pone en cola una única modificación con `world_write`. Los campos omitidos conservan su valor. `clear_owner` y `clear_thrower` quitan un UUID. Un objeto generado en la misma llamada todavía no se puede modificar, así que pon sus campos en el NBT al generarlo. La lectura obtiene todo el NBT de la entidad y un cambio vuelve a cargar la pila. Evita ambas operaciones en cada tick.
 
 `health` ajusta la salud restante del objeto caído de 1 a 32767. No cambia la durabilidad de la pila.
 

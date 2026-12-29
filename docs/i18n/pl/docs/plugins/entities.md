@@ -49,7 +49,7 @@ Jeśli nie uda się znaleźć bytu, funkcja zwraca błąd `stale_handle`. Jeśli
 
 ## Upuszczone przedmioty {#dropped-items}
 
-Użyj `calcite.dropped_items` dla `minecraft:item` w regionie lub z `whole_world`. Dwa opcjonalne identyfikatory UUID pełnią różne funkcje. `owner` pozwala podnieść przedmiot tylko jednemu graczowi. `thrower` wskazuje, kto go wyrzucił. `ready_for` sprawdza tylko właściciela i czas oczekiwania. Liczą się też przypisanie stosu do gracza, ochrona, zdarzenia i miejsce w ekwipunku.
+Użyj `calcite.dropped_items` dla `minecraft:item` w regionie lub z `whole_world`. Dwa opcjonalne identyfikatory UUID pełnią różne funkcje. `owner` pozwala podnieść przedmiot tylko jednemu graczowi. `thrower` wskazuje, kto go wyrzucił. `ready_for` sprawdza tylko właściciela i czas oczekiwania. Liczą się też przypisanie stosu do gracza, ochrona, zdarzenia i miejsce w ekwipunku. Leje ignorują właściciela i czas oczekiwania, a moby ignorują właściciela.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,7 +63,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` umieszcza w kolejce jedną zmianę z użyciem `world_write`. Pominięte pola zachowują wartości. `none` nie usuwa UUID. Odczyt pobiera całe NBT bytu, a zmiana ponownie wczytuje stos. Unikaj wykonywania tych operacji w każdym ticku.
+`DropEdit.apply` umieszcza w kolejce jedną zmianę z użyciem `world_write`. Pominięte pola zachowują wartości. `clear_owner` i `clear_thrower` usuwają UUID. Przedmiotu utworzonego w tym samym wywołaniu nie można jeszcze zmienić, więc podaj jego pola w NBT przy tworzeniu. Odczyt pobiera całe NBT bytu, a zmiana ponownie wczytuje stos. Unikaj wykonywania tych operacji w każdym ticku.
 
 `health` ustawia pozostałe zdrowie upuszczonego przedmiotu w zakresie od 1 do 32767. Nie zmienia wytrzymałości stosu.
 

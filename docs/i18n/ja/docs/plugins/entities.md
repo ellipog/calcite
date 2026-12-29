@@ -49,7 +49,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## ドロップしたアイテム {#dropped-items}
 
-リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。
+リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。ホッパーは所有者も待ち時間も無視し、モブは所有者を無視します。
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx, Uuid}
@@ -63,7 +63,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 }
 ```
 
-`DropEdit.apply` は `world_write` を使って 1 件の変更をキューに入れます。省略したフィールドの値は変わりません。`none` で UUID を消すことはできません。読み取り時にはエンティティの NBT 全体を取得し、変更時にはスタックを読み込み直すため、毎ティックの実行は避けてください。
+`DropEdit.apply` は `world_write` を使って 1 件の変更をキューに入れます。省略したフィールドの値は変わりません。`clear_owner` と `clear_thrower` で UUID を消せます。同じ呼び出しの中で出現させたアイテムはまだ変更できないため、出現時の NBT にフィールドを入れてください。読み取り時にはエンティティの NBT 全体を取得し、変更時にはスタックを読み込み直すため、毎ティックの実行は避けてください。
 
 `health` はドロップしたアイテムの残り体力を 1 から 32767 の範囲で設定します。スタックの耐久値は変わりません。
 
