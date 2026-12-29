@@ -2518,3 +2518,24 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_craft_preview
+
+Previsualiza una fabricación en el orden de las recetas sin modificar inventarios. Devuelve `not_found` si no hay resultado o `pending` si una receta anterior aún espera la respuesta de su plugin. No ejecuta ni encola callbacks.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cuyos mapas lee la receta de un mapa. |
+| `width` | `u32` | La anchura de la cuadrícula, de 1 a 16. |
+| `height` | `u32` | Su altura, de 1 a 16. |
+| `grid` | `bytes` | Sus pilas fila a fila, cada una precedida de su longitud como `u32` little-endian. |
+
+Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante, una pila por cada casilla original tras la fabricación y las pilas sobrantes en orden de ranura. Cada campo empieza por su longitud en bytes como `u32` little-endian.

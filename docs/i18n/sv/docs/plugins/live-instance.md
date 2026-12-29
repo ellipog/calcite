@@ -393,6 +393,7 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stack som paket skriver den, läst från ett paket, eller läst från ett recepts JSON. |
 | `live_item`, `live_burn_time` | Ett föremåls standardkomponenter, och hur länge det brinner. |
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
+| `live_craft_preview` | Skicka livestackarna rad för rad till `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutnätet `matrix` efter en tillverkning och `overflow` för föremål som inte fick plats. Inga föremål flyttas och inga spelarhändelser utlöses. |
 | `live_act`, `live_dispense` | Använder en stack som en spelare skulle, utan en spelare, eller som en dispenser skulle. |
 
 För att trattar, utmatare och tillverkare ska nå pluginens eget block har dess definition `container: 1b` och instansen svarar på tre anrop: `container_read` med byten 1 och platserna som sidan når, `container_may` med om en stack får gå in eller ut, och `container_set` tar emot platsens nya stack. Svara också på `container_fits`, med byten 1 och varje plats som en stack får gå in i och som har rum för den: det är ett anrop för alla platser i stället för ett `container_may` för var och en, och det enda som en tratt över en full behållare gör. En annan plugins live-instans når den också bara om definitionen har `container_shared: 1b`; utan nyckeln ger dess anrop `not_found` och instansen tillfrågas inte, medan trattar fungerar som förut.
@@ -593,7 +594,7 @@ De flesta av de här dök upp när Create-modden gjordes om till en plugin.
 - **Vad klienter kan få pluginen att minnas.** En payload kan ange vilken position, spelare eller vilket tal som helst. Begränsa hur mycket som behålls för varje spelare, och kasta det vid `player_leave`.
 - **Ett gammalt handtag.** En entitet i en annan värld har ett annat handtag. Behåll UUID:n för det som måste vara, och slå upp dem med `live_entity_by_uuid`.
 - **Ett svar på `craft` som beror på mer än rutnätet.** Servern behåller varje svar.
-- **`live_craft` för ett recept i pluginens egen kod.** Ett liveanrop kan inte göras inuti ett annat, så `live_craft` frågar inte `craft`, och hittar inget av recepten vars `recipe_serializer` har `crafting`. En plugin som tillverkar själv måste pröva dem också. Av samma skäl kommer inte `entity_save` och `block_entity_read` under ett anrop: `live_entity_read` ger det som senast behölls.
+- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning kan ge svaret. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` och `block_entity_read` under ett anrop: `live_entity_read` ger det som senast behölls.
 - **Ett debugbygge i bruk.** Se [gränser](#limits).
 
 ## Testning {#testing}

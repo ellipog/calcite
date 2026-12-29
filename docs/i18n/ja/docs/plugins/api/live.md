@@ -2518,3 +2518,24 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | 表示先または追跡中のプレイヤーに加えて、攻撃を受けた本人にも表示します。ほかのエンティティでは無視されます。 |
 
 成功時は 0 を返します。
+
+## live_craft_preview
+
+インベントリを変更せず、レシピの順に 1 回分のクラフト結果を調べます。結果がない場合は `not_found`、先に調べたレシピが所有プラグインの回答待ちなら `pending` を返します。コールバックを実行したりキューに入れたりしません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。地図のレシピはこのワールドの地図を読みます。 |
+| `width` | `u32` | グリッドの幅。1 から 16。 |
+| `height` | `u32` | 高さ。1 から 16。 |
+| `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
+
+結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタック、最後にマスに収まらなかったスタックがスロット順に並びます。各フィールドの先頭にはバイト長をリトルエンディアンの `u32` で付けます。

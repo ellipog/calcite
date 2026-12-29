@@ -2518,3 +2518,24 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
 
 Returnerar 0 vid framgång.
+
+## live_craft_preview
+
+Förhandsvisar en tillverkning i receptordning utan att ändra något inventarium. Ger `not_found` om inget tillverkas eller `pending` om ett tidigare recept väntar på svar från sin plugin. Inget återanrop körs eller köas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen vars kartor ett kartrecept läser. |
+| `width` | `u32` | Hur brett rutnätet är, 1 till 16. |
+| `height` | `u32` | Hur högt det är, 1 till 16. |
+| `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
+
+Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken, en stack per ursprunglig ruta efter tillverkningen och sist de stackar som inte fick plats i rutornas ordning. Varje fält börjar med sin längd i byte som ett `u32`-värde i little-endian-format.

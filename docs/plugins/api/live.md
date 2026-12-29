@@ -2518,3 +2518,24 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
 
 Returns 0 on success.
+
+## live_craft_preview
+
+Previews one craft in recipe order without changing an inventory. Returns `not_found` for no result or `pending` if an earlier recipe still needs its owner's answer. No callback is made or queued.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world whose maps the recipes use. |
+| `width` | `u32` | The grid width, 1 to 16. |
+| `height` | `u32` | The grid height, 1 to 16. |
+| `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
+
+Result: `bytes`. The recipe ID in UTF-8, the result stack, one stack per original cell after crafting, then any overflow stacks in slot order. Each field starts with its byte length as a little-endian `u32`.

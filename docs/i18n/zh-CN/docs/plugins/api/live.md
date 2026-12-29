@@ -2518,3 +2518,24 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
 
 成功时返回 0。
+
+## live_craft_preview
+
+预览一次合成，不改变物品栏。按配方顺序查找，没有结果时返回 `not_found`，遇到尚未得到所属插件答复的配方时返回 `pending`。不会触发回调或将其加入队列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，地图的配方会读取其中的地图。 |
+| `width` | `u32` | 网格的宽度，1 至 16。 |
+| `height` | `u32` | 其高度，1 至 16。 |
+| `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
+
+结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆，最后是按槽位顺序排列的溢出物品堆。每个字段都以小端序 `u32` 表示的字节长度开头。

@@ -2518,3 +2518,24 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Mostrar também ao jogador atingido, além do destinatário ou dos jogadores que acompanham a entidade. É ignorado para outras entidades. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_craft_preview
+
+Simula uma fabricação na ordem das receitas sem alterar inventários. Retorna `not_found` se não houver resultado ou `pending` se uma receita anterior ainda aguardar a resposta do plugin responsável. Não executa nem enfileira callbacks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo cujos mapas a receita de um mapa lê. |
+| `width` | `u32` | A largura da grade, de 1 a 16. |
+| `height` | `u32` | Sua altura, de 1 a 16. |
+| `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
+
+Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante, uma pilha por célula original após a fabricação e as pilhas excedentes na ordem dos slots. Cada campo começa com seu tamanho em bytes como `u32` little-endian.

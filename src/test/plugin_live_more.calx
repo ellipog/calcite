@@ -3,14 +3,17 @@
 /// portal leads (CAL-2676).
 module test.plugin_live_more
 
+import nbt.snbt.{parse}
+import plugin.live_stack.{crafted_slot}
 import std.env.{variable}
 import test.support.hostile.{stopped}
 import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
+import world.menu.{with_count}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_LIVING, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_SHAPES, Location, REGISTRY_ITEM"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_LIVING, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_SHAPES, Location, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND"
 
 const CODE: str = #"
 struct Probe {
@@ -52,6 +55,61 @@ fn crafts(ctx: LiveCtx, world: World, width: u32, height: u32, grid: List<str>) 
     say(ctx, "{String.from_utf8(got[4..4 + n].copy())!}: {stacks(got, 4 + n)}")
 }
 
+fn previews(ctx: LiveCtx, world: World) ! AbiError {
+    // A shifted cake. Two buckets fit and the middle one has to come out.
+    let milk = try item(ctx, "milk_bucket")
+    let bucket = stack(try item(ctx, "bucket"), 1, "")
+    var cake = List<List<u8>>()
+    for name in ["", "", "", "", "", "milk_bucket", "milk_bucket", "milk_bucket", "", "sugar", "egg", "sugar", "", "wheat", "wheat", "wheat"] {
+        let count = if cake.len() == 6 or cake.len() == 13 { 3 } else { 1 }
+        cake.push(if name == "" { [] } else { stack(try item(ctx, name), count, "") })
+    }
+    let made = try preview(ctx, world, 4, 4, cake)
+    assert(made.recipe == "minecraft:cake" and made.result == stack(try item(ctx, "cake"), 1, ""))
+    assert(made.matrix.len() == 16 and made.matrix[4].is_empty() and made.matrix[9].is_empty())
+    assert(made.matrix[5] == bucket and made.matrix[6] == stack(milk, 2, "") and made.matrix[7] == bucket)
+    assert(made.matrix[13] == stack(try item(ctx, "wheat"), 2, "") and made.overflow == [bucket.copy()])
+    assert(cake[6] == stack(milk, 3, ""))
+
+    let banner = try item(ctx, "white_banner")
+    let patterned = stack(banner, 3, "\{'minecraft:banner_patterns':[\{color:'red',pattern:'minecraft:creeper'\}]\}")
+    let flags = try preview(ctx, world, 2, 1, [patterned, stack(banner, 2, "")])
+    assert(flags.overflow.is_empty() and flags.matrix[1] == stack(banner, 1, ""))
+    assert(u32_le(flags.matrix[0], 4) == 3 and flags.result.len() > 8 and flags.matrix[0][8..] == flags.result[8..])
+
+    let book = try item(ctx, "written_book")
+    let source = stack(book, 1, "\{'minecraft:written_book_content':\{title:'Note',author:'Pat',pages:['Hello']\}\}")
+    let books = try preview(ctx, world, 2, 1, [source, stack(try item(ctx, "writable_book"), 1, "")])
+    assert(books.matrix[1].is_empty() and books.overflow.is_empty())
+    assert(u32_le(books.matrix[0], 0) == book and u32_le(books.result, 0) == book and books.result != books.matrix[0])
+
+    let sword = try item(ctx, "diamond_sword")
+    let worn = stack(sword, 1, "\{'minecraft:damage':1000\}")
+    let fixed = try preview(ctx, world, 1, 2, [worn.copy(), worn.copy()])
+    assert(u32_le(fixed.result, 0) == sword and fixed.result != worn and fixed.matrix.all(|s| s.is_empty()))
+
+    // The last cell of the largest grid, including its empty edges.
+    var big = List<List<u8>>()
+    while big.len() < 255 { big.push([]) }
+    let log = try item(ctx, "oak_log")
+    big.push(stack(log, 2, ""))
+    let plank = try preview(ctx, world, 16, 16, big)
+    assert(plank.matrix.len() == 256 and plank.matrix[254].is_empty() and plank.matrix[255] == stack(log, 1, ""))
+    assert(plank.result == stack(try item(ctx, "oak_planks"), 4, "") and plank.overflow.is_empty())
+
+    let err(nothing) = preview(ctx, world, 1, 1, [[]]) else panic("an empty grid made something")
+    assert(nothing.code == STATUS_NOT_FOUND)
+    let err(wrong) = preview(ctx, world, 1, 2, [[]]) else panic("accepted a missing cell")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    let bad: List<List<u8>> = [[], [1, 0, 0, 0], [1, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0]]
+    for data in bad {
+        let err(e) = ctx.live_craft_preview(world, 1, 1, data.copy()) else panic("accepted a malformed grid")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(wide) = ctx.live_craft_preview(world, 17, 1, []) else panic("accepted an oversized grid")
+    assert(wide.code == STATUS_BAD_ARGUMENT)
+}
+
 impl Probe {
     fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
         self.calls += 1
@@ -76,6 +134,9 @@ impl Probe {
         } else if n == 1 {
             say(ctx, "build {try ctx.live_may_build(player, 3, -60, 3)} below {try ctx.live_may_build(player, 3, -90, 3)} outside {try ctx.live_may_build(player, 200, -60, 3)}")
         } else if n == 2 {
+            let before = try ctx.live_player_stacks(player)
+            try previews(ctx, world)
+            assert((try ctx.live_player_stacks(player)) == before)
             try crafts(ctx, world, 3, 3, ["", "", "", "", "oak_planks", "", "", "oak_planks", ""])
             try crafts(ctx, world, 2, 2, ["paper", "gunpowder", "gunpowder", ""])
             try crafts(ctx, world, 4, 4, ["", "", "", "", "milk_bucket", "milk_bucket", "milk_bucket", "", "sugar", "egg", "sugar", "", "wheat", "wheat", "wheat", ""])
@@ -148,9 +209,21 @@ impl Probe {
 }
 "#
 
+fn return_to_grid() {
+    let used = parse(#"{id:'test:pot',count:3,components:{'minecraft:custom_data':{color:5}}}"#)!
+    let other = parse(#"{id:'test:pot',count:1,components:{'minecraft:custom_data':{color:7}}}"#)!
+    let rest = parse(#"{id:'test:pot',count:2,components:{'minecraft:custom_data':{color:5}}}"#)!
+    let (kept, extra) = crafted_slot(some(used.copy()), some(other.copy()))
+    assert(kept == some(rest.copy()) and extra == some(other))
+    let (same, none_left) = crafted_slot(some(used.copy()), some(with_count(rest, 1)!))
+    assert(same == some(used) and none_left == none)
+}
+
 pub fn main() {
     if variable("CALCITE_LIVE_MORE") == none {
-        let built = live_fixture("more", ID, probe(IMPORTS, CODE), "\"live\"") else return
+        return_to_grid()
+        let code = "import calcite.crafting.\{preview\}\n{probe(IMPORTS, CODE)}"
+        let built = live_fixture("more", ID, code, "\"live\"") else return
         run_child("plugin_live_more", "CALCITE_LIVE_MORE", built)
         println("ok")
         return
