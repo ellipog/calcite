@@ -101,6 +101,104 @@ fn plays(rig: mut Rig, h: mut Hand, person: usize) {
     assert(not rig.clients[person].closed, "the person was sent away")
 }
 
+fn steps(rig: mut Rig, n: i32) { for _ in 0..n { rig.tick(); rig.wait_step() } }
+
+// Ticks for as long as it takes the client, whose clock is the real one.
+fn waits(rig: mut Rig, secs: f64) {
+    let since = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(since) < secs { steps(mut rig, 1) }
+}
+
+fn numbers(j: Json) -> List<f64> {
+    var out: List<f64> = []
+    if let Json.Array(all) = j { for v in all { out.push(v.as_f64() ?? panic("{j}")) } }
+    return out
+}
+
+fn at_of(j: Json) -> List<f64> { return numbers(j.get("position") ?? panic("no position: {j}")) }
+
+// Whether `kind` is among the blocks in sight.
+fn has_block(seen: Json, kind: str) -> bool { return "{seen}".contains(#""block":"minecraft:#{kind}""#) }
+
+// It sees what's in sight, not what's behind a wall, and walks to where it's told.
+fn sees_and_walks(rig: mut Rig, h: mut Hand) {
+    _ = data(mut rig, mut h, "eve", "join_game")
+    // A room of its own, high up: a floor, and a wall with gold behind it.
+    for line in [
+        "fill 0 150 0 24 150 12 minecraft:stone",
+        "fill 0 151 0 24 156 12 minecraft:air",
+        "fill 6 151 0 6 154 12 minecraft:bricks",
+        "setblock 8 151 6 minecraft:gold_block",
+        "setblock 3 151 3 minecraft:diamond_block",
+        "setblock 2 151 8 minecraft:torch",
+        "tp AI-eve 2.5 151 6.5 0 0",
+        #"summon minecraft:pig 4 151 9 {NoAI:1b,CustomName:'Hammy'}"#,
+        #"summon minecraft:cow 9 151 9 {NoAI:1b}"#,
+        #"summon minecraft:armor_stand 4 151 4 {Invisible:1b}"#,
+        #"summon minecraft:item 1.5 151 10.5 {Item:{id:'minecraft:emerald',count:3},PickupDelay:32767}"#,
+    ] { _ = answer(mut rig, String(line)) }
+    steps(mut rig, 40)
+    let seen = data(mut rig, mut h, "eve", "look_around")
+    let text = "{seen}"
+    assert(has_block(seen, "diamond_block") and has_block(seen, "bricks") and has_block(seen, "torch") and has_block(seen, "stone"), "{text}")
+    assert(not has_block(seen, "gold_block"), "it saw through a wall: {text}")
+    assert(text.contains(#""nearest":[[3,151,3]]"#), "{text}")
+    assert(text.contains(#""type":"minecraft:pig","name":{"from_player":"Hammy"}"#), "{text}")
+    assert(text.contains(#""item":"minecraft:emerald","count":3"#), "{text}")
+    assert(not text.contains("minecraft:cow") and not text.contains("armor_stand"), "it saw what it can't: {text}")
+    assert(text.contains(#""dimension":"minecraft:overworld","game_mode":"survival""#), "{text}")
+    let only = "{data(mut rig, mut h, "eve", "look_around", #"{"only":"torch","radius":16}"#)}"
+    assert(only.contains(#""blocks":[{"block":"minecraft:torch","count":1,"nearest":[[2,151,8]]}]"#), "{only}")
+    refused(mut rig, mut h, "eve", "look_around", #"{"radius":40}"#, "radius has to be from 1 to 16")
+
+    // A change to a block and the wall's end are seen at once.
+    let gold = "{data(mut rig, mut h, "eve", "look_at", #"{"x":8,"y":151,"z":6}"#)}"
+    assert(gold.contains(#""block":"minecraft:bricks""#), "{gold}")
+    _ = answer(mut rig, String("fill 6 151 6 6 152 6 minecraft:air"))
+    steps(mut rig, 5)
+    let open = "{data(mut rig, mut h, "eve", "look_at", #"{"x":8,"y":151,"z":6}"#)}"
+    assert(open.contains(#""block":"minecraft:gold_block""#), "{open}")
+    refused(mut rig, mut h, "eve", "look_at", #"{"entity":99999}"#, "no such entity in sight")
+
+    // Through the gap, and up a step on the other side.
+    _ = answer(mut rig, String("fill 14 151 0 24 151 12 minecraft:stone"))
+    steps(mut rig, 5)
+    let there = data(mut rig, mut h, "eve", "go_to", #"{"x":18,"y":152,"z":2,"within":0}"#)
+    let at = at_of(there)
+    assert(there.get("arrived") == some(Json.Bool(true)) and (at[0] - 18.5).abs() < 1.0 and at[1] == 152.0 and (at[2] - 2.5).abs() < 1.0, "{there}")
+    // The server has it there too, and never put it back.
+    let real = answer(mut rig, String("data get entity AI-eve Pos"))
+    assert(real.contains("[18.") and real.contains("152.0d"), "{real}")
+    // Closed in, there's no way, and it says so.
+    _ = answer(mut rig, String("fill 6 151 6 6 152 6 minecraft:bricks"))
+    steps(mut rig, 5)
+    let shut = data(mut rig, mut h, "eve", "go_to", #"{"x":2,"y":151,"z":6}"#)
+    assert(shut.get("arrived") == some(Json.Bool(false)) and "{shut}".contains("no way on"), "{shut}")
+
+    // What pushes and drops a player does so to it, and it comes back once it's died.
+    _ = answer(mut rig, String("gamerule natural_health_regeneration false"))
+    _ = answer(mut rig, String("tp AI-eve 18.5 158 6.5"))
+    waits(mut rig, 2.5)
+    let fallen = data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#)
+    assert(at_of(fallen)[1] == 152.0 and ((fallen.get("health") ?? Json.Null).as_f64() ?? 20.0) < 20.0, "{fallen}")
+    _ = answer(mut rig, String("kill AI-eve"))
+    waits(mut rig, 2.5)
+    let back = data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#)
+    assert((back.get("health") ?? Json.Null).as_f64() == some(20.0), "{back}")
+    _ = hears(mut rig, mut h, "eve", "AI-eve was killed")
+
+    // In another dimension, whose heights are others.
+    _ = answer(mut rig, String("execute in minecraft:the_nether run forceload add 0 0"))
+    waits(mut rig, 2.5)
+    for line in ["execute in minecraft:the_nether run fill 0 99 0 8 105 8 minecraft:air", "execute in minecraft:the_nether run fill 0 99 0 8 99 8 minecraft:glowstone", "execute in minecraft:the_nether run tp AI-eve 2.5 100 2.5"] { _ = answer(mut rig, String(line)) }
+    waits(mut rig, 2.5)
+    let below = data(mut rig, mut h, "eve", "look_around")
+    assert("{below}".contains(#""dimension":"minecraft:the_nether""#) and has_block(below, "glowstone"), "{below}")
+    let across = data(mut rig, mut h, "eve", "go_to", #"{"x":6,"y":100,"z":6}"#)
+    assert(across.get("arrived") == some(Json.Bool(true)), "{across}")
+    _ = data(mut rig, mut h, "eve", "leave_game")
+}
+
 // `/agents` is for people, whatever an agent's player may otherwise do, and a removed agent's player goes.
 fn guarded(rig: mut Rig, h: mut Hand) {
     _ = data(mut rig, mut h, "bob", "join_game")
@@ -176,6 +274,7 @@ pub fn main() {
     var h = hand(mut rig, keys.copy())
     plays(mut rig, mut h, person)
     leaves(mut rig, mut h)
+    sees_and_walks(mut rig, mut h)
     crowd(mut rig, mut h)
     rig.server.close_management()
     stopped(mut rig)
