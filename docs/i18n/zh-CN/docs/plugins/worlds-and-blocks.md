@@ -242,7 +242,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 }
 ```
 
-使用 `BlockData.parse` 时，服务器会补全默认值。`matches` 只检查模式中明确写出的属性。`merge` 要求使用从文本解析出的同种方块的模式，并且只应用明确写出的属性。`text(true)` 会省略未指定的默认值。`transform` 对单个状态调用 `blocks_transform`。只有 `place` 会更改世界，它和 `block_set` 一样需要 `world_write` 权限。
+使用 `BlockData.parse` 时，服务器会补全默认值。`matches` 只检查模式中明确写出的属性。`merge` 要求使用从文本解析出的同种方块的模式，并且只应用明确写出的属性。`text(true)` 会省略未指定的默认值。从世界读取、编辑、合并或变换后的方块不再是模式：它只匹配完全相同的状态，`merge` 也会拒绝它。`transform` 对单个状态调用 `blocks_transform`。只有 `place` 会更改世界，它和 `block_set` 一样需要 `world_write` 权限。
 
 ## 方块的性质 {#what-a-block-is-like}
 

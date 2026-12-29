@@ -242,7 +242,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 }
 ```
 
-Przy `BlockData.parse` serwer uzupełnia wartości domyślne. `matches` sprawdza tylko właściwości podane we wzorcu. `merge` stosuje tylko te właściwości i wymaga wzorca odczytanego z tekstu dla tego samego typu bloku. `text(true)` pomija niepodane wartości domyślne. `transform` wywołuje `blocks_transform` dla jednego stanu. Tylko `place` zmienia świat i podobnie jak `block_set` wymaga `world_write`.
+Przy `BlockData.parse` serwer uzupełnia wartości domyślne. `matches` sprawdza tylko właściwości podane we wzorcu. `merge` stosuje tylko te właściwości i wymaga wzorca odczytanego z tekstu dla tego samego typu bloku. `text(true)` pomija niepodane wartości domyślne. Blok odczytany ze świata, zmieniony, scalony lub przekształcony nie jest już wzorcem: pasuje tylko do dokładnie swojego stanu, a `merge` go odrzuca. `transform` wywołuje `blocks_transform` dla jednego stanu. Tylko `place` zmienia świat i podobnie jak `block_set` wymaga `world_write`.
 
 ## Właściwości bloku {#what-a-block-is-like}
 

@@ -242,7 +242,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 }
 ```
 
-`BlockData.parse` lets the server fill in defaults. `matches` checks only the properties written in the pattern. `merge` applies just those properties and requires a parsed pattern for the same block. `text(true)` omits defaults you left out. `transform` uses `blocks_transform` on one state. Only `place` writes to the world, with the same `world_write` requirement as `block_set`.
+`BlockData.parse` lets the server fill in defaults. `matches` checks only the properties written in the pattern. `merge` applies just those properties and requires a parsed pattern for the same block. `text(true)` omits defaults you left out. A block that was read, edited, merged or transformed no longer counts as a pattern: it matches only its exact state, and `merge` refuses it. `transform` uses `blocks_transform` on one state. Only `place` writes to the world, with the same `world_write` requirement as `block_set`.
 
 ## What a block is like
 

@@ -242,7 +242,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 }
 ```
 
-Con `BlockData.parse`, el servidor completa los valores predeterminados. `matches` solo comprueba las propiedades indicadas en el patrón. `merge` aplica solo esas propiedades y requiere un patrón leído con el analizador para el mismo tipo de bloque. `text(true)` omite los valores predeterminados que no especificaste. `transform` usa `blocks_transform` en un solo estado. Solo `place` modifica el mundo y, como `block_set`, requiere `world_write`.
+Con `BlockData.parse`, el servidor completa los valores predeterminados. `matches` solo comprueba las propiedades indicadas en el patrón. `merge` aplica solo esas propiedades y requiere un patrón leído con el analizador para el mismo tipo de bloque. `text(true)` omite los valores predeterminados que no especificaste. Un bloque leído del mundo, editado, combinado o transformado deja de ser un patrón: solo coincide con su estado exacto y `merge` lo rechaza. `transform` usa `blocks_transform` en un solo estado. Solo `place` modifica el mundo y, como `block_set`, requiere `world_write`.
 
 ## Cómo es un bloque {#what-a-block-is-like}
 

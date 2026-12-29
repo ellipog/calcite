@@ -242,7 +242,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 }
 ```
 
-`BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
+`BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。ワールドから読み取ったブロックや、編集、`merge`、変換をしたブロックはパターンとして扱われません。完全に同じ状態にだけ一致し、`merge` には渡せません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
 
 ## ブロックの性質 {#what-a-block-is-like}
 
