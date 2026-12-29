@@ -24,7 +24,7 @@ description: 在 Calcite、Paper、Fabric 和 NeoForge 上对矿透（X-ray）�
    hide-ores=true
    ```
 
-2. 在控制台输入 `restart`。日志随后会显示 `Anti-xray: on`。
+2. 在控制台输入 `restart`。日志随后会显示 `反矿透：已开启；额外方块：无`。
 
 现在，六面都被完整的不透明方块围住的矿石、箱子和刷怪笼，会以周围的石头发送。有人破坏它旁边的方块时，它会在同一刻以原样发送。
 

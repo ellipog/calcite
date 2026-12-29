@@ -24,7 +24,7 @@ W żadnym z tych przypadków gracze niczego nie instalują, a ci, którzy grają
    hide-ores=true
    ```
 
-2. Wpisz `restart` w konsoli. W dzienniku pojawi się wtedy `Anti-xray: on`.
+2. Wpisz `restart` w konsoli. W dzienniku pojawi się wtedy `Anti-Xray: włączone. Dodatkowe bloki: brak`.
 
 Rudy, skrzynie i generatory mobów, które ze wszystkich sześciu stron otaczają pełne bloki, serwer wysyła teraz jako kamień, który je otacza. Gdy ktoś zniszczy blok obok, serwer jeszcze w tym samym ticku wysyła prawdziwy blok.
 

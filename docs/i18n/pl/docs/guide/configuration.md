@@ -153,7 +153,7 @@ Osobne wątki generują, oświetlają, wczytują i zapisują chunki oraz kodują
 
 Moby pojawiają się wtedy, a uprawy rosną, według zasad i w tempie gry vanilla, ale nie dokładnie w tych miejscach, które wybrałby serwer vanilla.
 
-Aby to wyłączyć, ustaw `parallel-regions=false` w pliku `calcite.properties` i uruchom serwer ponownie. Domyślna wartość `auto` zależy od tego, z ilu procesorów serwer może korzystać, a `true` włącza tę funkcję także przy jednym lub dwóch. Przy uruchamianiu serwer wpisuje do dziennika po angielsku `Parallel regions: on` lub `Parallel regions: off`.
+Aby to wyłączyć, ustaw `parallel-regions=false` w pliku `calcite.properties` i uruchom serwer ponownie. Domyślna wartość `auto` zależy od tego, z ilu procesorów serwer może korzystać, a `true` włącza tę funkcję także przy jednym lub dwóch. Przy uruchamianiu serwer wpisuje do dziennika `Równoległe przetwarzanie regionów: włączone` lub `Równoległe przetwarzanie regionów: wyłączone`.
 
 ## Język {#language}
 

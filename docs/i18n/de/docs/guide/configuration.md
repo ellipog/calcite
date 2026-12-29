@@ -153,7 +153,7 @@ Eigene Threads generieren, beleuchten, laden und speichern Chunks und kodieren u
 
 Mobs spawnen und Feldfrüchte wachsen dann nach den Regeln und in den Raten von Vanilla, aber nicht genau an den Stellen, die Vanilla wählen würde.
 
-Um das auszuschalten, setze `parallel-regions=false` in `calcite.properties` und starte den Server neu. Der Standardwert `auto` richtet sich danach, wie viele Prozessoren der Server nutzen darf. Mit `true` ist die Funktion auch bei einem oder zwei Prozessoren aktiv. Beim Start schreibt der Server auf Englisch `Parallel regions: on` oder `Parallel regions: off` ins Log.
+Um das auszuschalten, setze `parallel-regions=false` in `calcite.properties` und starte den Server neu. Der Standardwert `auto` richtet sich danach, wie viele Prozessoren der Server nutzen darf. Mit `true` ist die Funktion auch bei einem oder zwei Prozessoren aktiv. Beim Start schreibt der Server `Parallele Regionen: an` oder `Parallele Regionen: aus` ins Log.
 
 ## Sprache {#language}
 
