@@ -45,7 +45,7 @@ Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne kor
 | [Polecenia](command.md) | Drzewa poleceń Brigadier rejestrowane podczas ładowania, odpowiedzi dla nadawców i polecenia konsoli. |
 | [Uprawnienia](permission.md) | Węzły uprawnień, ich wartości domyślne dla poszczególnych poziomów operatora oraz sprawdzanie uprawnień. |
 | [Dane trwałe i dane sesji](data.md) | Rekordy NBT zarządzane przez hosta dla poszczególnych graczy, bytów, chunków i światów lub dla instancji globalnej, zapisywane razem ze światem oraz w dzienniku ratunkowym (D36). |
-| [Konfiguracja](config.md) | Plik `config.toml` wtyczki i cztery ustawienia serwera wymagające osobnego uprawnienia. |
+| [Konfiguracja](config.md) | Plik `config.toml` wtyczki. |
 | [Zadania](task.md) | Zadania opóźnione i cykliczne, które podążają za właścicielem między regionami. |
 | [Wiadomości](message.md) | Wiadomości przesyłane między instancjami wtyczki oraz do innych wtyczek, dostarczane w ustalonej kolejności na barierze synchronizacji (D16, D50). |
 | [Usługi](service.md) | Usługi o określonych typach, które jedna wtyczka eksportuje, a inne wywołują. Działają zarówno we wtyczkach natywnych, jak i WASM. |

@@ -45,7 +45,7 @@ Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins grei
 | [Befehle](command.md) | Beim Laden registrierte Brigadier-Befehlsbäume, Antworten an Absender und Konsolenbefehle. |
 | [Berechtigungen](permission.md) | Berechtigungsknoten mit Standardwerten je Operatorstufe und deren Prüfung. |
 | [Dauerhafte Daten und Sitzungsdaten](data.md) | Vom Host verwaltete NBT-Datensätze pro Spieler, Entität, Chunk, Welt oder globaler Instanz. Sie werden zusammen mit der Welt und im Rettungsjournal gespeichert (D36). |
-| [Konfiguration](config.md) | Die `config.toml` des Plugins und vier Servereinstellungen mit eigener Berechtigung. |
+| [Konfiguration](config.md) | Die Datei `config.toml` des Plugins. |
 | [Aufgaben](task.md) | Verzögerte und wiederkehrende Aufgaben, die ihrem Besitzer über Regionsgrenzen hinweg folgen. |
 | [Nachrichten](message.md) | Nachrichten zwischen den Instanzen eines Plugins und an andere Plugins. Die Zustellung erfolgt an der Barriere in fester Reihenfolge (D16, D50). |
 | [Dienste](service.md) | Typisierte Dienste, die ein Plugin exportiert und andere aufrufen, unabhängig davon, ob sie nativ oder als WASM laufen. |

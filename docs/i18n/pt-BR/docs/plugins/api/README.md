@@ -45,7 +45,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Comandos](command.md) | Árvores de comandos do Brigadier registradas no carregamento, respostas aos emissores e comandos do console. |
 | [Permissões](permission.md) | Nós de permissão com valores padrão por nível de operador e verificação de permissões. |
 | [Dados persistentes e de sessão](data.md) | Registros NBT mantidos pelo host por jogador, entidade, chunk, mundo ou instância global, salvos junto do mundo e no diário de resgate (D36). |
-| [Configuração](config.md) | O `config.toml` do plugin e quatro configurações do servidor que exigem uma permissão separada. |
+| [Configuração](config.md) | O arquivo `config.toml` do plugin. |
 | [Tarefas](task.md) | Tarefas agendadas e recorrentes que acompanham o dono entre regiões. |
 | [Mensagens](message.md) | Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50). |
 | [Serviços](service.md) | Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM. |

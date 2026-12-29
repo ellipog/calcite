@@ -1,13 +1,13 @@
 ---
 title: 設定
-description: プラグインの設定を読み、既定値を補い、次回起動時の鉱石設定を要求します。
+description: プラグインの config.toml を読み取り、ファイルがなければ既定値で作成します。
 ---
 
 # 設定
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-プラグインの `config.toml` と、別途許可が必要なサーバーの 4 つの設定です。
+プラグインの設定ファイル `config.toml`。
 
 ## config_read
 

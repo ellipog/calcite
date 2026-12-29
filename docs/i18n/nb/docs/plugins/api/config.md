@@ -1,13 +1,13 @@
 ---
 title: Konfigurasjon
-description: Les innstillingene for tillegget, angi standardverdier og be om malminnstillinger for neste oppstart.
+description: Les pluginens config.toml, og skriv en med standardverdier hvis den ikke finnes.
 ---
 
 # Konfigurasjon
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Tilleggets `config.toml` og fire serverinnstillinger med en egen rettighet.
+Pluginens `config.toml`.
 
 ## config_read
 

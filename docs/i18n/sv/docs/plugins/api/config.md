@@ -1,13 +1,13 @@
 ---
 title: Konfiguration
-description: Läs inställningarna för insticksprogrammet, ange standardvärden och begär malminställningar för nästa start.
+description: Läs pluginens config.toml och skriv en med standardvärden om den inte finns.
 ---
 
 # Konfiguration
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Insticksprogrammets `config.toml` och fyra serverinställningar med en egen behörighet.
+Pluginens `config.toml`.
 
 ## config_read
 

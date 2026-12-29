@@ -1,13 +1,13 @@
 ---
 title: Konfiguration
-description: Liest die Plugin-Konfiguration, ergänzt Standardwerte und beantragt Erzeinstellungen für den nächsten Start.
+description: Die config.toml des Plugins lesen und bei Bedarf eine neue Datei mit Standardwerten erstellen.
 ---
 
 # Konfiguration
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Die `config.toml` des Plugins und vier Servereinstellungen mit eigener Berechtigung.
+Die Datei `config.toml` des Plugins.
 
 ## config_read
 

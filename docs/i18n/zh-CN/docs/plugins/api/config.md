@@ -1,13 +1,13 @@
 ---
 title: 配置
-description: 读取插件配置、补充默认值并申请下次启动时的矿石设置。
+description: 读取插件的 config.toml，如果没有该文件，则用默认值写入一个。
 ---
 
 # 配置
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-插件的 `config.toml` 和需要单独授权的四项服务器设置。
+插件的 `config.toml` 文件。
 
 ## config_read
 

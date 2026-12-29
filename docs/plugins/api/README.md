@@ -45,7 +45,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Commands](command.md) | Brigadier command trees registered at load, replies to senders, and console commands. |
 | [Permissions](permission.md) | Permission nodes with defaults by op level, and checking them. |
 | [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
-| [Config](config.md) | The plugin's `config.toml` and four separately granted server settings. |
+| [Config](config.md) | The plugin's `config.toml`. |
 | [Tasks](task.md) | Delayed and repeating tasks that follow their owner across regions. |
 | [Messages](message.md) | Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50). |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |

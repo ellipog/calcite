@@ -45,7 +45,7 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | [Kommandoer](command.md) | Brigadier-kommandotrær registrert ved innlasting, svar til avsendere og konsollkommandoer. |
 | [Tillatelser](permission.md) | Tillatelsesnoder med standardverdier etter op-nivå og kontroll av tillatelser. |
 | [Varige data og øktdata](data.md) | NBT-poster som hosten eier per spiller, entitet, chunk, verden eller global instans. De lagres ved siden av verdenen og i rescue-journalen (D36). |
-| [Konfigurasjon](config.md) | Tilleggets `config.toml` og fire serverinnstillinger med en egen rettighet. |
+| [Konfigurasjon](config.md) | Pluginens `config.toml`. |
 | [Oppgaver](task.md) | Forsinkede og gjentakende oppgaver som følger eieren på tvers av regioner. |
 | [Meldinger](message.md) | Meldinger mellom instanser av samme plugin og til andre plugins. De leveres i fast rekkefølge ved barrieren (D16, D50). |
 | [Tjenester](service.md) | Typede tjenester som én plugin eksporterer og andre kaller, både native og WASM. |

@@ -1,13 +1,13 @@
 ---
 title: Konfiguracja
-description: Odczytuje konfigurację wtyczki, uzupełnia wartości domyślne i zgłasza ustawienia rud na następne uruchomienie.
+description: Odczytuj plik config.toml wtyczki, a jeśli go brakuje, utwórz go z wartościami domyślnymi.
 ---
 
 # Konfiguracja
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Plik `config.toml` wtyczki i cztery ustawienia serwera wymagające osobnego uprawnienia.
+Plik `config.toml` wtyczki.
 
 ## config_read
 

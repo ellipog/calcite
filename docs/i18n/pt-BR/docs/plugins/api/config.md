@@ -1,13 +1,13 @@
 ---
 title: Configuração
-description: Lê as configurações do plugin, fornece valores padrão e solicita configurações de minérios para a próxima inicialização.
+description: Leia o config.toml do plugin e grave um com valores padrão se ele não existir.
 ---
 
 # Configuração
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-O `config.toml` do plugin e quatro configurações do servidor que exigem uma permissão separada.
+O arquivo `config.toml` do plugin.
 
 ## config_read
 
