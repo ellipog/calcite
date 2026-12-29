@@ -1447,7 +1447,7 @@ Inicia el ataque giratorio del jugador cuando la llamada termina bien. El impuls
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 466 | 1.79 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);

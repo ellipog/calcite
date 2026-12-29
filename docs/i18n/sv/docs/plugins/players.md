@@ -9,6 +9,10 @@ En plugin namnger en spelare med ett `Player`-handtag. Hanterare får ett från 
 
 En spelare på dödsskärmen är fortfarande online. Inventariet, maten, erfarenheten och framstegen går att läsa, men anrop som ändrar dem eller använder spelarens entitet misslyckas med `stale_handle` tills spelaren återuppstår. Äldre versioner av Calcite nekar även läsningarna.
 
+Importera `calcite.player_history.{PlayerHistory}` och anropa `try PlayerHistory.read(ctx, player)` i en region-, server- eller livehanterare för att läsa data om en levande spelare. Du får poängen på dödsskärmen, sovtid, utmattning, föregående spelläge om det är känt, om spelaren har sett eftertexterna och varningarna från sculkskrikare. Både den senaste dödsplatsen och den valda återuppståndelseplatsen kan saknas. Dimensionens ID och blockets position säger inget om det är säkert att återuppstå där.
+
+Anropet läser hela entitetens NBT-objekt en gång, med samma gränser för region och 1 MiB som `entity_nbt_read`. Återanvänd resultatet under anropet. Använd `PlayerHistory.from_nbt(tag)` om du redan har objektet.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

@@ -1447,7 +1447,7 @@ Inicia o ataque giratório do jogador após uma chamada bem-sucedida. O impulso,
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 466 | 1.79 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);

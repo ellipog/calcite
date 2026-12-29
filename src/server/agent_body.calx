@@ -1,0 +1,263 @@
+/// The body of an AI agent's player, as its client moves it (CAL-3710, D2800): it stands, falls, swims
+/// and walks by `world.living`, the code that moves mobs, at a player's speed, and finds its way by
+/// `world.path_finder` through the blocks its client has.
+module server.agent_body
+
+import math.mth.{RAD_TO_DEG, floor, table_atan2, wrap_degrees}
+import protocol.play.{HORIZONTAL_COLLISION, ON_GROUND, SentAttribute, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly}
+import protocol.state.{State}
+import protocol.wire.{Writer, write_packet}
+import random.legacy.{LegacyRandom}
+import server.agent_view.{Kit, View}
+import world.body.{EntitySound}
+import world.effects.{ActiveEffect}
+import world.entity_data.{player_data}
+import world.experience_orb.{Follower}
+import world.living.{Living}
+import world.path_finder.{Path, Seeker, default_maluses, find_path}
+import world.paths.{PathTypeCache}
+
+const WIDTH: f32 = 0.6
+const HEIGHT: f32 = 1.8
+pub const EYES: f32 = 1.62
+// How far a way may lead, in blocks, and how many places its search looks at.
+const WAY_MAX: f32 = 160.0
+const LOOKED_MAX: i32 = 8192
+// How near the middle of a block on its way it has to come before it goes on to the next.
+const NEAR: f64 = 0.35
+// Every so many ticks it has to have got this far, or it's stuck, and so often it tries another way.
+const STUCK_TICKS: i32 = 20
+const STUCK_FAR: f64 = 0.4
+const TRIES: i32 = 4
+// A client says where it is this often when it doesn't move, and leaves out moves smaller than this.
+const REMIND: i32 = 20
+const SMALL: f64 = 0.0002
+
+/// Where it's going, for the agent's call `number`.
+pub struct Going {
+    pub number: u64
+    pub to: (i32, i32, i32)
+    /// How near is near enough, in blocks.
+    pub within: i32
+    /// When it gives up, by the client's clock.
+    pub until: u64
+    path: Path? = none
+    at: usize = 0
+    // The nearest a way has led it, and how often one led no nearer.
+    nearest: f64 = 1.0e30
+    tries: i32 = 0
+    // Where it was when it was last seen to get on, and the ticks since.
+    was: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    ticks: i32 = 0
+}
+
+/// How a walk ended.
+pub enum Walked {
+    Arrived
+    NoWay
+    Stuck
+    TooLong
+}
+
+pub struct Body {
+    pub living: Living
+    pub going: Going? = none
+    // What the server was last told.
+    sent: (f64, f64, f64)
+    said: (f32, f32)
+    flags: u8 = 255
+    quiet: i32 = 0
+}
+
+fn far(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let (x, y, z) = (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+    return (x * x + y * y + z * z).sqrt()
+}
+
+fn middle(at: (i32, i32, i32)) -> (f64, f64, f64) { return (f64(at.0) + 0.5, f64(at.1), f64(at.2) + 0.5) }
+
+impl Body {
+    pub fn new(kit: Kit, id: i32, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32) -> Body {
+        var l = Living.made(kit.lives, kit.player, id, i64(id), x, y, z, WIDTH, HEIGHT, EYES, player_data())
+        l.snap_to(x, y, z, y_rot, x_rot)
+        return Body { living: l, sent: (x, y, z), said: (y_rot, x_rot) }
+    }
+
+    pub fn place(self) -> (f64, f64, f64) { return (self.living.body.x, self.living.body.y, self.living.body.z) }
+
+    pub fn turned(self) -> (f32, f32) { return (self.living.body.y_rot, self.living.body.x_rot) }
+
+    pub fn eyes(self) -> (f64, f64, f64) { return (self.living.body.x, self.living.body.y + f64(EYES), self.living.body.z) }
+
+    /// The server put it somewhere. The client's answer says where it is, so it isn't said again.
+    pub fn put(mut self, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, motion: (f64, f64, f64)) {
+        self.living.snap_to(x, y, z, y_rot, x_rot)
+        self.push(motion)
+        self.living.body.reset_fall()
+        self.sent = (x, y, z)
+        self.said = (y_rot, x_rot)
+    }
+
+    pub fn push(mut self, motion: (f64, f64, f64)) {
+        self.living.body.vx = motion.0
+        self.living.body.vy = motion.1
+        self.living.body.vz = motion.2
+    }
+
+    pub fn motion(self) -> (f64, f64, f64) { return (self.living.body.vx, self.living.body.vy, self.living.body.vz) }
+
+    /// An attribute as the server has it, with what changes it worked in.
+    pub fn attribute(mut self, a: SentAttribute) {
+        if a.attribute < 0 { return }
+        var base = a.base
+        for m in a.modifiers { if m.operation == 0 { base += m.amount } }
+        var value = base
+        for m in a.modifiers { if m.operation == 1 { value += base * m.amount } }
+        for m in a.modifiers { if m.operation == 2 { value *= 1.0 + m.amount } }
+        self.living.attributes.set_base(u32.wrap(a.attribute), value)
+    }
+
+    pub fn effect(mut self, id: i32, amplifier: i32) {
+        self.no_effect(id)
+        // It lasts until the server says that it's over.
+        self.living.effects.push(ActiveEffect.new(id, -1, amplifier))
+    }
+
+    pub fn no_effect(mut self, id: i32) { self.living.effects.retain(|e| e.id != id) }
+
+    pub fn turn(mut self, y_rot: f32, x_rot: f32) {
+        self.living.body.y_rot = wrap_degrees(y_rot)
+        self.living.body.x_rot = x_rot.max(-90.0f32).min(90.0f32)
+    }
+
+    /// Turns it to look at a place.
+    pub fn face(mut self, x: f64, y: f64, z: f64) {
+        let (ex, ey, ez) = self.eyes()
+        let across = ((x - ex) * (x - ex) + (z - ez) * (z - ez)).sqrt()
+        let yaw = f32.nearest((table_atan2(z - ez, x - ex) ?? 0.0) * RAD_TO_DEG) - 90.0f32
+        let pitch = f32.nearest(-((table_atan2(y - ey, across) ?? 0.0) * RAD_TO_DEG))
+        let was = self.living.body.y_rot
+        self.turn(if across < 1.0e-4 { was } else { yaw }, pitch)
+    }
+
+    /// A tick of it: its way, then its body. It's `some` where a walk ended.
+    pub fn tick(mut self, kit: Kit, view: View, now: u64) -> Walked? {
+        var ended: Walked? = none
+        self.living.xxa = 0.0f32
+        self.living.zza = 0.0f32
+        // It holds itself up in deep water, or it would drown while its agent thinks.
+        self.living.jumping = self.living.body.in_liquid() and self.living.body.water.max(self.living.body.lava) > 0.4
+        if let g = self.going.take() {
+            var going = g
+            ended = self.walk(kit, view, mut going, now)
+            if ended == none { self.going = some(going) }
+        }
+        self.move(kit, view)
+        return ended
+    }
+
+    // Turns and walks it toward the next block on its way.
+    fn walk(mut self, kit: Kit, view: View, g: mut Going, now: u64) -> Walked? {
+        if now >= g.until { return some(Walked.TooLong) }
+        let here = self.place()
+        if far(here, middle(g.to)) <= f64(g.within) + NEAR { return some(Walked.Arrived) }
+        g.ticks += 1
+        if g.ticks >= STUCK_TICKS {
+            if far(here, g.was) < STUCK_FAR {
+                g.tries += 1
+                g.path = none
+                if g.tries >= TRIES { return some(Walked.Stuck) }
+            }
+            g.was = here
+            g.ticks = 0
+        }
+        if g.path == none {
+            // In the air there's nothing to start a way from.
+            if not self.living.body.on_ground and not self.living.body.in_liquid() { return none }
+            let b = self.living.body.bounding_box()
+            let seeker = Seeker { x: here.0, y: here.1, z: here.2, bounds: b, width: WIDTH, height: HEIGHT, on_ground: self.living.body.on_ground, maluses: default_maluses(), can_float: true, floating: self.living.body.in_liquid(), in_water: self.living.body.in_water }
+            var cache = PathTypeCache.new()
+            var random = LegacyRandom.new(0)
+            let found = find_path(kit.paths, kit.moves, kit.facts, view, mut cache, mut random, seeker, view.min_y, [g.to], WAY_MAX, g.within, LOOKED_MAX, 1.0f32) else return some(Walked.NoWay)
+            if found.nodes.is_empty() { return some(Walked.NoWay) }
+            // One that ends short of it may lead to where more of the world is known, but not for ever.
+            let last = found.nodes[found.nodes.len() - 1]
+            let short = far(middle((last.x, last.y, last.z)), middle(g.to))
+            if not found.reached {
+                if short >= g.nearest - 1.0 { return some(Walked.NoWay) }
+                g.nearest = short
+            }
+            g.path = some(found)
+            g.at = 0
+        }
+        let path = g.path.take() else return none
+        var at = g.at
+        while at < path.nodes.len() {
+            let n = path.nodes[at]
+            let (x, y, z) = middle((n.x, n.y, n.z))
+            if (x - here.0).abs() >= NEAR or (z - here.2).abs() >= NEAR or (y - here.1).abs() >= 1.1 { break }
+            at += 1
+        }
+        if at >= path.nodes.len() {
+            // The way's end, within reach of the place where it led there.
+            return if path.reached { some(Walked.Arrived) } else { none }
+        }
+        let n = path.nodes[at]
+        let (x, y, z) = middle((n.x, n.y, n.z))
+        self.face(x, here.1 + f64(EYES), z)
+        self.living.zza = 1.0f32
+        let near = (x - here.0).abs() < 1.3 and (z - here.2).abs() < 1.3
+        if y > here.1 + 0.6 and near { self.living.jumping = true }
+        g.at = at
+        g.path = some(path)
+        return none
+    }
+
+    fn move(mut self, kit: Kit, view: View) {
+        self.living.speed = f32.nearest(self.living.attributes.value(kit.lives.movement_speed))
+        self.living.refresh_body(kit.lives)
+        var sounds = List<EntitySound>()
+        _ = self.living.entity_tick(kit.lives, kit.facts, kit.bodies, view, false, mut sounds)
+        _ = self.living.base_tick_end(kit.lives, kit.facts, kit.bodies, view, sounds.len())
+        self.living.base_tick_after(kit.lives, sounds.len(), List<Follower>())
+        _ = self.living.ai_step(kit.lives, kit.facts, kit.moves, kit.bodies, view, false, true, mut sounds)
+        self.living.tick_end()
+        // What others would be shown of it is the server's to say.
+        self.living.shown.clear()
+        self.living.shown_after.clear()
+    }
+
+    /// What a client says of where it is, as `LocalPlayer.sendPosition` does: what changed, or that it's
+    /// still there now and then.
+    pub fn report(mut self) -> List<u8>? {
+        let (x, y, z) = self.place()
+        let (y_rot, x_rot) = self.turned()
+        let flags = (if self.living.body.on_ground { ON_GROUND } else { 0 }) | (if self.living.body.horizontal_collision { HORIZONTAL_COLLISION } else { 0 })
+        self.quiet += 1
+        let moved = far((x, y, z), self.sent) > SMALL or self.quiet >= REMIND
+        let turned = (y_rot, x_rot) != self.said
+        if not moved and not turned and flags == self.flags { return none }
+        var w = Writer.new()
+        if moved and turned {
+            write_packet(ServerboundMovePlayerPosRot { x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, flags: flags }, State.Play, mut w)
+        } else if moved {
+            write_packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play, mut w)
+        } else if turned {
+            write_packet(ServerboundMovePlayerRot { y_rot: y_rot, x_rot: x_rot, flags: flags }, State.Play, mut w)
+        } else {
+            write_packet(ServerboundMovePlayerStatusOnly { flags: flags }, State.Play, mut w)
+        }
+        if moved {
+            self.sent = (x, y, z)
+            self.quiet = 0
+        }
+        self.said = (y_rot, x_rot)
+        self.flags = flags
+        return some(w.into_bytes())
+    }
+
+    /// Whether the blocks where it is have come, before which it would fall through the world.
+    pub fn grounded(self, view: View) -> bool {
+        return view.loaded_at(floor(self.living.body.x), 0, floor(self.living.body.z))
+    }
+}

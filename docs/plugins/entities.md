@@ -63,6 +63,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | `entity_set_velocity(entity, velocity)` | Sets the velocity, in blocks per tick. | `bad_argument` for an axis that isn't finite or is over 10 either way. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Queues a swing without resetting attack strength. The main hand is 0 and the off hand is 1. The kind is 0 for none, 1 for a whack or 2 for a stab. The duration is in ticks. Set `to_self` to include the player. The call succeeds without a swing during the first half of an earlier one, or if the item in the player's hand doesn't swing. A swing can't be ended early, so a long one hides the entity's other swings for half its length. | `bad_argument` for a nonliving entity, an unknown hand or kind, or a negative duration. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules, as `/damage` does. `source` is a damage type and `attacker` a mob in this region, or the null handle for none. No player is credited, though a mob a player hurt in the last 100 ticks still counts as their kill. | `bad_argument` for an amount that's negative or not finite, a `source` that isn't a damage type, or an attacker that's a player or a tame animal with an owner. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Queues a visible hit without damage or knockback. Choose one viewer per call or use `none` for all players tracking the entity. Players don't track themselves, so set `to_self` to show it to the hit player as well. `yaw` is where the hit comes from, clockwise from the front in degrees. It tilts the hit player's own camera, and everyone else sees the same animation at any angle. | `bad_argument` for a nonliving entity or a nonfinite angle. `stale_handle` for a viewer who left or is dead. `out_of_region` if the entity or viewer is outside the region. |
 | `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument` for an amount that's negative or not finite. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. `duration` is ticks, or -1 for no end. `flags`: 1 ambient, 2 show particles, 4 show the icon. | `bad_argument` for a duration of 0 or below -1, an amplifier outside 0 to 255 or another flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument` for something that isn't a mob effect. `out_of_region`. |
@@ -106,6 +107,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
+
+## Displays and interactions
+
+`calcite.displays` edits saved entities for everyone tracking them. Use `RegionCtx` or `ServerCtx` with `whole_world`. Spawns and edits require `world_write` and take effect at step end. Use a virtual object for a view that only one player sees.
+
+`DisplayState.read` gives the transformation, lighting and content. A display’s width and height control culling. An interaction’s dimensions change its hit box. `Interaction.read` also gives the last attack and use, each with a player UUID and game tick when present.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+The last argument of `DisplayEdit.apply` starts interpolation with a fresh delay in ticks. The server sends this delay to viewers and leaves it out of the save. `teleport_duration` takes 0 to 59 ticks. `Brightness` sets block and sky light from 0 to 15 each. `clear_brightness` removes the override, so the world lights the display again. The editor rejects negative dimensions and durations, nonfinite transforms and zero-length rotation quaternions.
+
+Use `DisplayEdit.spawn` with `DisplayKind.Item(some(stack))` for an `ItemEdit`. Later edits can change `item_display` and keep the stack. Merging item components cannot reliably replace a whole stack. For a block display, supply a resolved `BlockData`.
 
 ## Mob orders
 

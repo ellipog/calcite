@@ -87,6 +87,26 @@ Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `r
 
 `id_resolve` finner egendefinerte oppføringer etter navn på samme måte som vanilla-oppføringer.
 
+Et `calcite.registry_sets.RegistrySet` lagrer oppføringer fra ett register i den rekkefølgen de ble lagt til. `add` og `add_entry` gir false for duplikater. `names` gir et øyeblikksbilde. `entries` slår opp navnene for dette kallet.
+
+Bruk `from_nbt` og `to_nbt` for predikater som tar et navn, en navneliste eller en tagg som `#minecraft:logs`. Taggen beholdes. `contains` sjekker gjeldende pakker med `id_in_tag`. Det kan feile under lasting eller hvis taggen er ukjent. For en tagg gir `names` verdien `none` og `entries` gir `unsupported`. `entries` gir `not_found` hvis en omlasting har fjernet ett av navnene. `contains` virker fortsatt for de andre. I en [live-instans](live-instance.md) viser `live_tag` hva en tagg inneholder. I et `"feature"`-kall kan bare blokktagger sjekkes, og en tagg som ikke finnes, inneholder ingenting.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## Spillhendelser {#game-events}
+
+Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
+
+Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
+
 ## Dette kan du registrere {#what-can-be-registered}
 
 | Register | Nøkler i definisjonen |
@@ -109,7 +129,7 @@ Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og e
 
 En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
 
-En blokk der definisjonen har `storage: 1b`, lar instansene til andre plugins nå ressurslageret med `live_storage_read` og `live_storage_move` og en `StorageKind`: gjenstand, væske eller energi. Instansen dens svarer på `storage_read` og `storage_move`, og svarer ingenting for typer den ikke støtter. Uten `storage` gir slike kall `not_found`, og blokkens instans blir ikke spurt. Det plassbaserte `container`-grensesnittet er fortsatt eget, for hoppere og inventarer.
+En blokk der definisjonen har `storage: 1b`, lar instansene til andre plugins nå ressurslageret med `live_storage_read` og `live_storage_move` og en `StorageKind`: gjenstand, væske eller energi. Instansen dens svarer på `storage_read` og `storage_move`, og svarer ingenting for typer den ikke støtter. Uten `storage` gir slike kall `not_found`, og blokkens instans blir ikke spurt. Det plassbaserte `container`-grensesnittet er fortsatt eget, for hoppere og inventarer. En plugin på kallersiden kan bruke de typede lagrene i [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Blokker som snur seg {#blocks-that-turn}
 

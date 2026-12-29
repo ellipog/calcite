@@ -1447,7 +1447,7 @@ Starts a player's spin attack after a successful call. A trident's push, lift an
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 466 | 1.79 | region, server, live | `world_write` | `core` | version-resilient |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);

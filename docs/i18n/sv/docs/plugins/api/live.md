@@ -2497,3 +2497,101 @@ int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what,
 | `what` | [`enum:LiveField`](types.md#livefield) | Vilket. |
 
 Resultat: `f64`. Talet, 0 eller 1 för ett som är sant eller falskt.
+
+## live_entity_hurt_animation
+
+Visar träffanimationen direkt. Mottagare och riktning anges som för `entity_hurt_animation`. Entiteten tar ingen skada och knuffas inte bort.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spelaren, moben eller rustningsstället som ska se ut att bli träffad. |
+| `yaw` | `f32` | Riktningen som träffen kommer från, i grader medurs från rakt fram. Värdet måste vara ändligt. Bara den träffade spelarens kamera använder det. |
+| `viewer` | [`handle:player`](README.md#handles) | En mottagare, även den träffade spelaren själv. Utan mottagare visas träffen för alla som följer entiteten utom den träffade spelaren. Kan vara nollhandtaget. |
+| `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
+
+Returnerar 0 vid framgång.
+
+## live_minecart_explode
+
+Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort. Ger `conflict` om en skyddsregel nekar, vagnen redan exploderar, en annan region äger den under den här ticken eller vagnens egen rörelse eller styrka inte är ändlig. Ger `not_found` i en chunk som inte är helt inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvvagn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Vem skadan tillskrivs, eller 0 för den som tände stubinen. Kan vara nollhandtaget. |
+| `speed` | `f64` | Hastigheten i block per tick. Högre hastighet ger en kraftigare explosion, upp till 5. Ange -1 för vagnens egen horisontella hastighet. Ett annat negativt värde, eller ett som inte är ändligt, ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_raider
+
+Läser vilken räd en inläst angripare deltar i. En väntande ändring kan ge `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En häxa, en illager eller en ödeläggare. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriparens värld och deltagande i räden.
+
+## live_raider_join
+
+Sätter en angripare i den sista vågen i en räd, som spelet gör när det rekryterar. Den blir aldrig vågens ledare. Ger false om räden redan räknar med den. Ger `not_found` om räden inte finns, eller om angriparens eller rädmittens chunk inte är helt inläst. Ger `conflict` om en skyddsregel nekar, en annan räd räknar med angriparen, räden är över, inte är aktiv eller inte är den närmaste inom 96 block, spelregeln `raids` är avstängd, angriparen är i en annan värld, inte får rekryteras eller har varit inaktiv i över 2 400 ticks, eller en region håller på med den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `world` | [`handle:world`](README.md#handles) | Den värld där både angriparen och räden finns. |
+| `raid` | `i32` | Rädens id. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_raider_leave
+
+Tar en angripare ur sin räd utan att någon får äran för det. Ger false om ingen räd räknade med den. Ger `not_found` om dess chunk inte är helt inläst, och `conflict` om en skyddsregel vid angriparen eller rädens mitt nekar eller en region håller på med den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `may_rejoin` | `bool` | Om den får rekryteras igen. Med true kan en räd i närheten ta tillbaka den inom en sekund. Gäller även en angripare utanför en räd. |
+
+Returnerar 1 för ja och 0 för nej.

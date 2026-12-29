@@ -9,6 +9,10 @@ description: 查找玩家、读取玩家所在的位置，以及向玩家发送�
 
 处于死亡界面的玩家仍然在线。其物品栏、饥饿值、经验和进度可以读取，但在玩家重生之前，更改这些内容或使用玩家实体的调用会以 `stale_handle` 失败。较旧版本的 Calcite 也会拒绝读取。
 
+要查看存活玩家的状态，请导入 `calcite.player_history.{PlayerHistory}`，在区域、服务器或实时处理器中调用 `try PlayerHistory.read(ctx, player)`。结果包括死亡界面显示的分数、睡眠时间、消耗度、已知的上一个游戏模式、是否看过终末之诗后的制作人员名单，以及幽匿尖啸体的警告信息。上次死亡地点和指定的重生点都可能为空。维度 ID 和方块坐标无法保证玩家可以在那里安全重生。
+
+该方法会一次读取整个实体的复合标签，受 `entity_nbt_read` 相同的区域限制和 1 MiB 大小限制。请在本次调用中复用结果。如果已有复合标签，直接使用 `PlayerHistory.from_nbt(tag)`。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

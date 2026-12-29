@@ -2497,3 +2497,101 @@ int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what,
 | `what` | [`enum:LiveField`](types.md#livefield) | 哪一个。 |
 
 结果： `f64`. 该数值；表示是否的数值为 0 或 1。
+
+## live_entity_hurt_animation
+
+立即显示受伤动画。观看者和方向的规则与 `entity_hurt_animation` 相同，不造成伤害或击退。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的玩家、生物或盔甲架。 |
+| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。只影响受击玩家自己的视角。 |
+| `viewer` | [`handle:player`](README.md#handles) | 指定一名观看者，可以是玩家自己。省略时，除实体本身外，所有追踪该实体的玩家都能看到。 可以是空句柄。 |
+| `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
+
+成功时返回 0。
+
+## live_minecart_explode
+
+立即引爆 TNT 矿车。发生爆炸时返回 true。爆炸威力由矿车决定。已点燃的矿车不会炸毁铁轨和支撑铁轨的方块。关闭 `tnt_explodes` 时不会发生爆炸，且只移除已点燃的矿车。如果保护规则拒绝、矿车正在爆炸、矿车在当前刻属于其他区域，或矿车自身的运动或威力不是有限值，则返回 `conflict`。如果所在区块未完全加载，则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | TNT 矿车。 |
+| `igniter` | [`handle:entity`](README.md#handles) | 伤害归于谁，或传入 0 表示点燃矿车者。 可以是空句柄。 |
+| `speed` | `f64` | 以格每刻为单位的速度。速度越快爆炸越强，最高按 5 计算。传入 -1 可使用矿车自身的水平速度。其他负值或非有限值会返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_raider
+
+读取已加载袭击者当前参与的袭击。若有待处理的更改，可能返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 女巫、灾厄村民或劫掠兽。 |
+
+结果： [`layout:LiveRaider`](types.md#liveraider). 袭击者的世界和参与情况。
+
+## live_raider_join
+
+将袭击者加入袭击的最后一波，与游戏自行招募时相同。它不会成为该波的队长。袭击已将其计入队伍时返回 false。找不到袭击，或袭击者或袭击中心所在区块未完全加载时返回 `not_found`。以下情况返回 `conflict`：保护规则拒绝；另一场袭击已将其计入队伍；袭击已结束、未处于活动状态或不是 96 格内最近的袭击；`raids` 规则已关闭；袭击者在其他世界、不允许加入袭击或已闲置超过 2400 刻；某个区域正在处理它。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `world` | [`handle:world`](README.md#handles) | 该袭击者和袭击共同所在的世界。 |
+| `raid` | `i32` | 袭击 ID。 |
+
+是则返回 1，否则返回 0。
+
+## live_raider_leave
+
+让袭击者退出所属袭击，不计入任何人的功劳。没有袭击将其计入队伍时返回 false。所在区块未完全加载时返回 `not_found`。袭击者所在位置或袭击中心的保护规则拒绝，或某个区域正在处理它时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `may_rejoin` | `bool` | 今后是否可以再次加入袭击。传入 true 时，附近的袭击可能在一秒内重新招募它。对未参与袭击的袭击者同样有效。 |
+
+是则返回 1，否则返回 0。

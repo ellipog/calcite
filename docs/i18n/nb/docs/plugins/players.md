@@ -9,6 +9,10 @@ En plugin viser til en spiller med et handle av typen `Player`. Håndterere får
 
 En spiller på dødsskjermen er fortsatt pålogget. Du kan lese inventaret, maten, erfaringen og advancements, men kall som endrer dem eller bruker spillerens entitet, gir feilen `stale_handle` til spilleren gjenoppstår. Eldre versjoner av Calcite avviser også lesingen.
 
+Importer `calcite.player_history.{PlayerHistory}` og kall `try PlayerHistory.read(ctx, player)` i en region-, server- eller livebehandler for å lese data om en spiller i live. Du får poengene på dødsskjermen, sovetid, utmattelse, forrige spillmodus hvis den er kjent, om spilleren har sett rulleteksten og advarslene fra sculk-skrikere. Både det siste dødsstedet og det valgte startpunktet kan mangle. Dimensjons-ID og blokkposisjon forteller ikke om det er trygt å gjenoppstå der.
+
+Kallet leser hele NBT-objektet til enheten én gang. De samme grensene for region og 1 MiB gjelder som for `entity_nbt_read`. Bruk resultatet om igjen i samme kall. Har du allerede objektet, bruk `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
