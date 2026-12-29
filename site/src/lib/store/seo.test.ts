@@ -40,7 +40,7 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 	assert.ok(paths.some((p) => /^\/plugins\/creators\/github\/[1-9][0-9]*$/.test(p)));
 	assert.equal(new Set(paths).size, paths.length);
 	for (const [, at] of pages) if (at) assert.match(at, /^\d{4}-\d{2}-\d{2}$/);
-	assert.deepEqual(storePages([]), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined]]);
+	assert.deepEqual(storePages([]), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined], ['/forums', undefined]]);
 
 	const urls = (await sitemap()).map((e) => e.url);
 	assert.equal(urls.some((u) => /^https:\/\/calcitemc\.com(?:\/[a-z]{2})?\/plugins(?:\/|$)/.test(u)), STORE_INDEXED);

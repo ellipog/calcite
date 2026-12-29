@@ -2,7 +2,7 @@
 
 import type { Metadata } from 'next';
 import type { Project } from './catalogue';
-import { projectPath, STORE_BASE, tabPath } from './config';
+import { FORUM_BASE, projectPath, STORE_BASE, tabPath } from './config';
 import { CREATORS, creatorPath, creatorsOf } from './creators';
 
 /** Opt in to Store indexing and sitemap inclusion. */
@@ -10,7 +10,7 @@ export const indexed = (storeIndexable: string | undefined) => storeIndexable ==
 
 export const STORE_INDEXED: boolean = indexed(process.env.STORE_INDEXABLE);
 
-/** For pages that are never indexed: Creator Studio and the admin pages. */
+/** Creator Studio, admin pages and individual discussions are never indexed. */
 export const PRIVATE = { index: false, follow: false } satisfies Metadata['robots'];
 
 export const storeRobots = (on = STORE_INDEXED): Metadata['robots'] => (on ? { index: true, follow: true } : PRIVATE);
@@ -23,7 +23,7 @@ const newest = (projects: Project[]) =>
 		.at(-1);
 
 /** The Store pages a sitemap lists, unprefixed, each with the day it last changed when known:
- *  the browse page, its mod ports, every project, the creator index and every creator. */
+ *  the browse page, its mod ports, every project, the creator index, each creator and the forums. */
 export function storePages(projects: Project[]): [path: string, modified?: string][] {
 	return [
 		[STORE_BASE, newest(projects)],
@@ -31,5 +31,6 @@ export function storePages(projects: Project[]): [path: string, modified?: strin
 		...projects.map((p): [string, string?] => [projectPath(p.id), newest([p])]),
 		[CREATORS, newest(projects)],
 		...creatorsOf(projects).map((c): [string, string?] => [creatorPath(c.account), newest(c.projects)]),
+		[FORUM_BASE, undefined],
 	];
 }

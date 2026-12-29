@@ -8,12 +8,14 @@ import { DATA } from '@/lib/data';
 import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
 import { t } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
+import { getForumDict } from '@/lib/i18n/forum';
 import { getServerDict } from '@/lib/i18n/server';
 import { getVersionsDict } from '@/lib/i18n/versions';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
 import { fetchMinecraftVersions, fetchReleaseCatalog, fetchReleases } from '@/lib/releases';
 import { SITE } from '@/lib/site';
+import { FORUM_BASE } from '@/lib/store/config';
 import { versionPath } from '@/lib/versions';
 
 export const revalidate = 300;
@@ -51,6 +53,9 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 				<div className="flex flex-wrap gap-x-8 gap-y-3 pt-8">
 					<Link href={lp('/docs/start')} className="link">
 						{dl.gettingStarted}
+					</Link>
+					<Link href={lp(`${FORUM_BASE}?area=release`)} className="link">
+						{getForumDict(locale).releaseLink}
 					</Link>
 					{pages?.versions.map(({ version }) => (
 						<Link key={version} href={lp(versionPath(version))} className="link">

@@ -10,12 +10,15 @@ import { SiteHeader } from '@/components/site/header';
 import { Card } from '@/components/store/card';
 import { StoreProvider } from '@/components/store/context';
 import { CreatorList, CreatorPage } from '@/components/store/creators';
+import { ThreadRow } from '@/components/store/forum';
+import { PostText } from '@/components/store/forum-thread';
 import { StoreBar } from '@/components/store/header';
 import { ProjectPage } from '@/components/store/project';
 import { Rich } from '@/components/store/rich';
 import { Shop } from '@/components/store/shop';
 import { getClientDict } from '@/lib/i18n/client';
-import { LOCALES, type Locale } from '@/lib/i18n/config';
+import { LOCALES, localePath, type Locale } from '@/lib/i18n/config';
+import { getForumDict } from '@/lib/i18n/forum';
 import { getStoreDict } from '@/lib/i18n/store';
 import { catalogueOf, ymd, type Project } from '@/lib/store/catalogue';
 import { creatorsOf, publisherOf } from '@/lib/store/creators';
@@ -34,7 +37,7 @@ const render = (locale: Locale, content: ReactNode, asOf = ymd(AS_OF)) => {
 	);
 	return renderToStaticMarkup(
 		<LocaleProvider locale={locale} dict={getClientDict(locale)}>
-			<StoreProvider d={getStoreDict(locale)} asOf={asOf} categories={[]}>
+			<StoreProvider d={getStoreDict(locale)} forum={getForumDict(locale)} asOf={asOf} categories={[]}>
 				{routed}
 			</StoreProvider>
 		</LocaleProvider>,
@@ -61,13 +64,54 @@ test('a card reads as its downloads, then when it was updated', () => {
 	assert.match(at('en', 99, 4), / 99 downloads Updated 4 days ago /);
 	assert.match(at('en', 1, 1), / 1 download Updated yesterday /);
 	assert.match(at('en', 24512, 4), / 24\.5K downloads Updated 4 days ago /);
-	assert.match(at('nb', 99, 4), / 99 nedlastinger Oppdatert for 4 døgn siden /);
+	// Both forms occur in the Norwegian day unit across versions of ICU.
+	assert.match(at('nb', 99, 4), / 99 nedlastinger Oppdatert for 4 (?:døgn|dager) siden /);
 	assert.match(at('de', 99, 4), / 99 Downloads vor 4 Tagen aktualisiert /);
 	assert.match(at('pl', 99, 4), / Pobrania: 99 Zaktualizowano 4 dni temu /);
 	// The number and the age are all that shows.
 	const facts = card('en', { ...project, downloads: 99 }, daysAfter(published!, 4)).match(/<div class="facts">.*?<\/div>/)?.[0] ?? '';
 	assert.equal(plain(facts.replace(/<span class="sr-only">[^<]*<\/span>/g, '')), '99 4 days ago');
 	assert.ok(facts.includes(`<time dateTime="${published}"`), facts);
+});
+
+test('the store bar names all three tabs and links back to the forum in the current language', () => {
+	for (const locale of LOCALES) {
+		const d = getStoreDict(locale);
+		const forums = localePath(locale, '/forums');
+		const html = render(locale, <PathnameContext.Provider value={`${forums}/42`}><StoreBar /></PathnameContext.Provider>);
+		const nav = html.match(/<nav\b.*?<\/nav>/)?.[0] ?? '';
+		assert.equal(plain(nav), [d.tabs.plugins, d.creators.title, getForumDict(locale).title].join(' '), locale);
+		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="true")(?=[^>]*href="${forums}")[^>]*>`), locale);
+	}
+});
+
+test('every plugin links into its own discussions and the forums link back in every language', () => {
+	const project = projects[0];
+	for (const locale of LOCALES) {
+		const d = getForumDict(locale);
+		const html = render(locale, <ProjectPage project={project} publisher={null} description={null} />);
+		assert.ok(html.includes('href="#discussions">' + d.discussions + '</a>'), locale);
+		assert.ok(html.includes('id="discussions"'), locale);
+		assert.ok(html.includes('href="' + localePath(locale, '/forums?plugin=' + project.id) + '"'), locale);
+		const row = render(locale, <ThreadRow thread={{
+			id: 25, title: '', kind: 'comment', area: '', plugin: project.id, version: '1.0.1',
+			author: { provider: 'github', account_id: '42', login: 'Someone' }, developer: true,
+			body: '<script>unsafe()</script>', created_at: AS_OF, updated_at: AS_OF, edited_at: null,
+			replies: 0, solution: null, voted: false, votes: 0, following: false,
+		}} />);
+		assert.ok(row.includes('href="' + localePath(locale, '/forums/25') + '"'));
+		assert.ok(row.includes('href="' + localePath(locale, '/plugins/' + project.id) + '"'));
+		assert.ok(row.includes(d.developer), locale);
+		assert.match(row, /&lt;script&gt;unsafe\(\)&lt;\/script&gt;/);
+	}
+});
+
+test('discussion text keeps literal markup, code blocks and unmatched fences safe', () => {
+	const body = 'First\n```<img src="x">``` and then ```unfinished';
+	const html = render('en', <PostText body={body} />);
+	assert.match(html, /<pre><code>&lt;img src=&quot;x&quot;&gt;<\/code><\/pre>/);
+	assert.ok(html.includes('and then ```unfinished'));
+	assert.ok(!html.includes('<img'));
 });
 
 test('no two texts on a store page touch without its tags, in every language', () => {

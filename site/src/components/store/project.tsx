@@ -18,6 +18,7 @@ import { pageSources, translateProject, type ProjectText } from '@/lib/store/tra
 import { Emblem, Picture } from './art';
 import { Avatar } from './avatar';
 import { useStore } from './context';
+import { PluginDiscussions } from './forum';
 import { CreatorName } from './creator-name';
 import { Gallery } from './gallery';
 import { Icon } from './icons';
@@ -281,7 +282,7 @@ function Capabilities({ entry }: { entry: Entry }) {
 }
 
 export function ProjectPage({ project: written, publisher, description }: { project: ProjectText; publisher: Publisher | null; description: ReactNode }) {
-	const { d, locale, intl, href } = useStore();
+	const { d, forum, locale, intl, href } = useStore();
 	const sources = pageSources(written, locale);
 	const [project, translation] = useTranslated(written, sources, translateProject);
 	const router = useRouter();
@@ -329,6 +330,7 @@ export function ProjectPage({ project: written, publisher, description }: { proj
 						<Avatar account={listing.publisher} /> <span><CreatorName name={displayName(d, publisher)} verified={publisher?.verified} /></span>
 					</Link>{' '}
 					<span>{downloadCount(d, intl, project.downloads)}</span>{' '}
+					<a className="link" href="#discussions">{forum.discussions}</a>{' '}
 					{port && (
 						<>
 							<Link className="port-tag" href={href(tabPath('ports'))}>
@@ -403,7 +405,8 @@ export function ProjectPage({ project: written, publisher, description }: { proj
 							</summary>
 							<Details entry={release.entry} />
 						</details>
-					</section>
+					</section>{' '}
+					<PluginDiscussions key={project.id} plugin={project.id} versions={project.releases.map((r) => r.version)} selected={release.version} />
 				</div>{' '}
 				<div className="technical">
 					<Install project={project} release={release} onVersion={setVersion} />{' '}

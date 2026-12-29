@@ -19,7 +19,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | Command | What it does |
 |---|---|
 | `bun run dev` | The site and the internal pages, reloading as files change |
-| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Studio and Admin |
+| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Forums, Studio and Admin |
 | `bun run build:internal` | The same, with the internal pages in it |
 | `bun run start` | Serves the last build |
 | `bun run typecheck` | TypeScript, without building |
@@ -43,6 +43,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
 | `/profile` and `/profile/*` | The profiler's viewer, `src/components/profile/`, and the profiles servers upload to `/api/profiles` |
 | `/plugins` and `/plugins/*` | The plugin directory's `/api/v1` routes: the plugins and mod ports, the creators, the Studio and the Admin pages, from `src/components/store/` |
+| `/forums` and `/forums/<id>` | The [Forums](#forums) components in `src/components/store/forum*.tsx` call the directory's [`/api/v1/forum` and `/api/v1/forum/<id>` routes](../src/directory/routes.calx) |
 | `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
 | `/minecraft/<version>` | A page for each Minecraft version from 26.4.1 on that has a build, made from the same releases as `/download` ([Minecraft versions](#minecraft-versions)) |
 | `/minecraft-motd-editor`, `/server-properties-generator` and `/pregeneration-calculator` | The tools for people who run a server, any server: `src/components/site/tools/`, with their texts in `src/lib/i18n/tools.ts` and its translations. The first two are the parts of the download page's setup |
@@ -56,6 +57,18 @@ The Store gives each plugin creator's own translations priority. If a field is m
 When the browser supports the Translator API for a language pair, it can translate summaries, descriptions and release notes locally. Choose the target language on a listing or browse page, or use the translation button to download a language. Text from a second language may need another click. The Store remembers when a reader chooses to see originals. Search matches both the original and the translated summary. Search engines and link cards get the creator's text.
 
 `src/lib/store/translation.ts` keeps code, links, settings and known names intact. It uses the command list to identify subcommands and conservatively keeps likely arguments for unlisted commands. Put commands in backticks to make their boundaries clear. `src/components/store/translated.tsx` shows the translated text and status together, with a retry if translation fails or a download stalls for 30 seconds.
+
+### Forums
+
+Open **Forums** in the Store to search threads and replies or filter by area, plugin, version or type. Guide pages link to `/forums?area=guide` and the download page links to `/forums?area=release`. Under **Discussions** on a plugin or mod port page, a comment starts a thread for the selected release or all versions. All nine languages share the same posts. The interface text lives in `src/lib/i18n/forum-*.ts`.
+
+Posts, GitHub logins and account IDs are public. Sign in with GitHub through the Store to post, edit your own messages, vote, follow threads or report a post. Whoever asked a question can mark a reply as the solution. Only Store admins can see reports and hidden posts, dismiss reports or hide and restore posts. Hiding the first post hides the whole thread.
+
+When `sessionStorage` is available, drafts survive reloads in the same tab and stay separate by account. Posting or choosing **Cancel** clears the draft. The directory allows 110 characters per title, 4,000 per message and 20 changes per account per minute. Comments and replies have no title.
+
+For local development, configure a separate store and keys using the [directory settings](../src/directory/settings.calx). Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory. Forum responses depend on the session, so keep them out of shared caches.
+
+To test sign-in, serve both processes behind one origin. Set the directory's `public_url` to that origin with a trailing slash. Route `/auth/callback/directory` to the directory and register its full URL in both `sign_in.redirect_url` and the GitHub OAuth app. See [Store operations](../docs/store-operations.md) for the proxy and admin settings.
 
 ### Benchmark numbers
 
@@ -188,7 +201,7 @@ src/app/                 icons, the site's card, robots.txt, the sitemap and the
 src/components/ui/       the components, each drawn in the brand's dither
 src/components/site/     pieces of the public pages: the header, the footer and its ground, the strip of steps, the charts, the page and docs navs
 src/components/profile/  the profile viewer
-src/components/store/    the Store, Creator Studio and Admin
+src/components/store/    the Store, Forums, Creator Studio and Admin
 src/lib/                 the brand's math and tiles, the Markdown parser, what's read from the repo
 src/lib/i18n/            the site's text in each language
 scripts/                 data.ts, tiles.ts, banner.tsx, readme.tsx, chart.tsx and chart/, post.tsx and posts/
@@ -238,6 +251,6 @@ The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Ne
 
 The Store deployment uses `STORE_BUILD=public` to include the Store without the brand and component pages. `STORE_PRIVATE=0` removes the staging password gate without enabling indexing.
 
-Until `STORE_INDEXABLE=1` is set and deployed, Store pages say `noindex, nofollow` and the sitemap leaves the Store out. Creator Studio and the admin pages stay `noindex` either way.
+Until `STORE_INDEXABLE=1` is set and deployed, Store pages including `/forums` say `noindex, nofollow` and the sitemap leaves them out. Individual threads, Creator Studio and the admin pages stay `noindex` either way.
 
 Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/github`, `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.

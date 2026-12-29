@@ -1,13 +1,16 @@
 'use client';
 
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import type { Locale } from '@/lib/i18n/config';
+import { FORUM_EN, type ForumDict } from '@/lib/i18n/forum-en';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
+import { session, type Session } from '@/lib/store/admin';
 import type { Category } from '@/lib/store/listing';
 
 interface StoreData {
 	d: StoreDict;
+	forum: ForumDict;
 	/** The day the data is as of, YYYY-MM-DD. */
 	asOf: string;
 	categories: Category[];
@@ -15,10 +18,27 @@ interface StoreData {
 	names: Record<string, string>;
 }
 
-const StoreContext = createContext<StoreData>({ d: STORE_EN, asOf: '1970-01-01', categories: [], names: {} });
+const StoreContext = createContext<StoreData>({ d: STORE_EN, forum: FORUM_EN, asOf: '1970-01-01', categories: [], names: {} });
+const AccountContext = createContext<Session | null | undefined>(undefined);
 
-export function StoreProvider({ children, asOf = '1970-01-01', names = {}, ...value }: Omit<StoreData, 'asOf' | 'names'> & Partial<Pick<StoreData, 'asOf' | 'names'>> & { children?: ReactNode }) {
-	return <StoreContext.Provider value={{ ...value, asOf, names }}>{children}</StoreContext.Provider>;
+/** The header and discussions see the same signed-in account, including while it loads. */
+export const useStoreAccount = () => useContext(AccountContext);
+
+export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, ...value }: Pick<StoreData, 'd' | 'categories'> & Partial<StoreData> & { children?: ReactNode }) {
+	const [account, setAccount] = useState<Session | null | undefined>(undefined);
+	useEffect(() => {
+		let live = true;
+		session().then(
+			(value) => { if (live) setAccount(value); },
+			() => { if (live) setAccount(null); },
+		);
+		return () => { live = false; };
+	}, []);
+	return (
+		<StoreContext.Provider value={{ ...value, forum, asOf, names }}>
+			<AccountContext.Provider value={account}>{children}</AccountContext.Provider>
+		</StoreContext.Provider>
+	);
 }
 
 export function StoreCatalogueData({ children, ...data }: Partial<Pick<StoreData, 'asOf' | 'names'>> & { children: ReactNode }) {

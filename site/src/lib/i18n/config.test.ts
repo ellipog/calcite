@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { getRedirectUrl, getRewrittenUrl, unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
 import config from '../../../next.config';
 import { getClientDict } from './client';
+import { getForumDict } from './forum';
 import { getServerDict } from './server';
 import { getStoreDict } from './store';
 import { LOCALES, localePath, openGraphLocale, pickLocale, preferredLocale, stripLocale } from './config';
@@ -138,7 +139,7 @@ function checkTranslation(en: unknown, translated: unknown, key: string) {
 for (const locale of LOCALES) {
 	if (locale === 'en') continue;
 	test(`${locale} preserves the placeholders in every English string`, () => {
-		for (const get of [getClientDict, getServerDict, getStoreDict]) {
+		for (const get of [getClientDict, getServerDict, getStoreDict, getForumDict]) {
 			checkTranslation(get('en'), get(locale), get.name);
 		}
 	});

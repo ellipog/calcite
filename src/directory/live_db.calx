@@ -82,6 +82,24 @@ impl LiveDb {
         return try self.conn[0].query(sql, params)
     }
 
+    /// A read that may scan user content on a shared connection. None when SQLite interrupted
+    /// it. Never leave its deadline on the next request, which might be a write.
+    pub fn bounded_query(self, sql: String, params: List<Value>, timeout_ms: u32) -> List<List<Value>>? ! SqliteError {
+        try self.usable()
+        _ = try self.conn[0].set_progress(timeout_ms: timeout_ms)
+        match self.conn[0].query(sql, params) {
+            ok(rows) => {
+                self.conn[0].clear_progress()
+                return some(rows)
+            },
+            err(e) => {
+                self.conn[0].clear_progress()
+                if e.code == 9 { return none }
+                fail e
+            },
+        }
+    }
+
     pub fn query_one(self, sql: String, params: List<Value> = []) -> List<Value>? ! SqliteError {
         try self.usable()
         return try self.conn[0].query_one(sql, params)
@@ -172,6 +190,19 @@ impl LiveDb {
 // before it does anything.
 fn interrupt_next(db: LiveDb) {
     _ = db.conn[0].set_progress(instructions: 1)!
+}
+
+@test
+fn a_slow_read_does_not_interrupt_the_next_request() {
+    let db = LiveDb.open(":memory:", "", "CREATE TABLE t (x INTEGER);")!
+    let slow = String("WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000000) SELECT sum(n) FROM numbers")
+    assert(db.bounded_query(slow, [], 1)! == none)
+    _ = db.execute("INSERT INTO t VALUES(4)")!
+    assert(db.bounded_query("SELECT x FROM t", [], 1000)! == some([[Value.Int(4)]]))
+    assert(match db.bounded_query("SELECT x FROM missing", [], 1000) { ok(_) => false, err(e) => e.code != 9 })
+    _ = db.execute("INSERT INTO t VALUES(5)")!
+    assert(db.query("SELECT sum(x) FROM t")! == [[Value.Int(9)]])
+    db.close()!
 }
 
 // Whether every kind of call fails.
