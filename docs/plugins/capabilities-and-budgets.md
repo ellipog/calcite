@@ -36,7 +36,11 @@ If a fault disables a plugin, its `reserved_loot` rules stay in force. A plugin 
 
 ### Keeping an empty server ticking
 
-Request `pause_hold` and ask the owner to grant it in `plugins/capabilities.toml`. To keep a job running when everyone leaves, call `server_pause_hold(true)` in `on_load`, a global command or a global task. Call `server_pause_hold(false)` when the job finishes. Repeating a request takes no extra hold. If the server has already paused, world ticks resume on the next tick. The usual `pause-when-empty-seconds` countdown starts again when the last hold ends and nobody is playing.
+Request `pause_hold` and ask the owner to grant it in `plugins/capabilities.toml`. To keep a job running when everyone leaves, call `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` in `on_load`, a global command or a global task. Call `server_pause_hold(PAUSE_HOLD_RELEASE)` when the job finishes. Repeating a request takes no extra hold. If the server has already paused, world ticks resume on the next tick. The usual `pause-when-empty-seconds` countdown starts again when the last hold ends and nobody is playing.
+
+Instead of `PAUSE_HOLD_UNTIL_RELEASED` you can pass a number of server ticks. The hold then ends by itself. A plugin has only one hold, so each call replaces what is left of the last one. The server logs when a hold starts and ends. All of this needs API 1.123.
+
+A world with nobody in it still follows the game's own rule. After 300 ticks its entities and block entities stand still and it gets no `level_tick`. If your job needs them, keep a chunk of that world loaded with `/forceload`.
 
 `server_paused()` reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A hold takes effect at the next decision. This flag is independent of `/tick freeze`.
 
@@ -45,7 +49,7 @@ Request `pause_hold` and ask the owner to grant it in `plugins/capabilities.toml
 grant = ["pause_hold"]
 ```
 
-A disabled plugin loses its hold. After a successful reload the new version must ask again. A failed reload leaves the old version in place. Restart to change grants. A hold does not override `/tick freeze` or prevent shutdown.
+A disabled plugin loses its hold. After a successful reload or a restart the plugin must ask again. A failed reload leaves the old version in place. Restart to change grants. A hold does not override `/tick freeze` or prevent shutdown. A held server doesn't go into [deep sleep](../hosting.md#deep-sleep).
 
 ## Budgets
 

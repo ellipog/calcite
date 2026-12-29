@@ -186,21 +186,49 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 Resultat: `str`. Navnet, for eksempel `world`.
 
-## server_pause_hold
+## server_plugins
 
-Bestemmer om denne pluginen hindrer pause på tom server. Bruk `on_load`, en global kommando eller en global oppgave. Ellers returneres `wrong_phase`. Bare den siste forespørselen i et vellykket kall gjelder. En ukjent kommando eller en kommando som melder feil, endrer ingenting. Forespørselen bortfaller når pluginen deaktiveres eller erstattes.
+Viser aktive plugins i den rekkefølgen de ble lastet inn. En ny versjon vises først når den tar over. En liste over 1 MiB gir `budget_exceeded`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | global, server, live | `pause_hold` | `core` | versjonsuavhengig |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Ett par `id version` per linje, uten byggmetadata. Hopp over det en rad har etter dem, for senere versjoner kan legge til mer. Tom hvis ingen plugins er aktive.
+
+## server_ticking_worlds
+
+Om dette kallet kjører mens serveren er midt i tikket til en verden, uansett hvilken. Et fryst tikk teller også. Nøstede kall ser samme fase. Både `tick_start` og `tick_end` kjører utenfor den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.
+
+## server_pause_hold
+
+Bestemmer om denne pluginen hindrer pause på tom server. Bruk `on_load`, en global kommando eller en global oppgave. Ellers returneres `wrong_phase`, også i en kommando fra en `live`-plugin, som heller kan planlegge en global oppgave. Bare den siste forespørselen i et vellykket kall gjelder. En ukjent kommando eller en kommando som melder feil, endrer ingenting. Forespørselen bortfaller når pluginen deaktiveres eller erstattes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `on` | `bool` | `true` holder serveren i gang uten spillere. `false` trekker bare tilbake denne pluginens forespørsel. |
+| `ticks` | `u32` | Hvor mange servertikk forespørselen gjelder, eller en verdi fra `PauseHold`. Erstatter det som er igjen av denne pluginens forrige forespørsel, og påvirker ikke andres. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -210,7 +238,7 @@ Viser siste avgjørelse om pause på tom server. Avlesning endrer ikke nedtellin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 501 | 1.123 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_paused(uint64_t ctx);

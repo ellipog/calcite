@@ -36,7 +36,11 @@ deny = ["files"]
 
 ### 空服时继续运行 {#keeping-an-empty-server-ticking}
 
-申请 `pause_hold`，并请服主在 `plugins/capabilities.toml` 中授权。要在所有玩家离开后继续工作，在 `on_load`、全局命令或全局任务中调用 `server_pause_hold(true)`，完成后调用 `server_pause_hold(false)`。重复请求只计算一次。如果服务器已暂停，世界将从下一刻恢复运行。撤销最后一个请求且没有玩家在线时，`pause-when-empty-seconds` 会重新开始计时。
+申请 `pause_hold`，并请服主在 `plugins/capabilities.toml` 中授权。要在所有玩家离开后继续工作，在 `on_load`、全局命令或全局任务中调用 `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)`，完成后调用 `server_pause_hold(PAUSE_HOLD_RELEASE)`。重复请求只计算一次。如果服务器已暂停，世界将从下一刻恢复运行。撤销最后一个请求且没有玩家在线时，`pause-when-empty-seconds` 会重新开始计时。
+
+也可以不用 `PAUSE_HOLD_UNTIL_RELEASED`，而是传入服务器刻数，到时请求会自动结束。每个插件只有一个请求，因此每次调用都会替换上一个请求的剩余部分。请求开始和结束时，服务器都会写入日志。以上功能需要 API 1.123。
+
+没有玩家的世界仍遵循游戏自身的规则：300 刻之后，其中的实体和方块实体会停止运行，也不再收到 `level_tick`。如果任务需要它们，请用 `/forceload` 让该世界的一个区块保持加载。
 
 `server_paused()` 返回服务器最近一次判断是否因无人在线而暂停的结果。读取该值不会改变倒计时。保持运行的请求从下一次判断起生效。该值与 `/tick freeze` 无关。
 
@@ -45,7 +49,7 @@ deny = ["files"]
 grant = ["pause_hold"]
 ```
 
-停用插件将撤销其请求。重载成功后，新版本必须重新请求。重载失败则保留旧版本。更改授权后需重启服务器。该请求不会取消 `/tick freeze`，也不会阻止服务器关闭。
+停用插件将撤销其请求。重载成功或重启服务器后，插件必须重新请求。重载失败则保留旧版本。更改授权后需重启服务器。该请求不会取消 `/tick freeze`，也不会阻止服务器关闭。请求有效期间，服务器不会进入[深度休眠](../hosting.md#deep-sleep)。
 
 ## 预算 {#budgets}
 

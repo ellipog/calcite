@@ -7,7 +7,7 @@ import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
 import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, ready_in, sched_in, started_in, stolen_in, threads_in}
 import server.i18n.{Locale, cmd_profile_status_running}
 import server.pool_use.{POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
-import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
 import std.env.{os}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
@@ -367,7 +367,75 @@ fn pools_and_waits() {
     }
 }
 
+fn chunk_spikes() {
+    var p = Profiler.new()
+    p.begin_tick(1, 1000000000, 1000)
+    // Unloading took the most across the two dimensions, but not in the first one alone.
+    p.add_chunk_sub(0, CHUNK_SUB_TICKETS, 32000000)
+    p.add_chunk_sub(0, CHUNK_SUB_UNLOAD, 23000000)
+    p.add_chunk_sub(1, CHUNK_SUB_UNLOAD, 18000000)
+    p.add_dim_phase(0, PHASE_CHUNKS, 59000000)
+    p.add_dim_phase(1, PHASE_CHUNKS, 21000000)
+    let last = p.last_tick(82000000, 0, none)
+    _ = p.end_tick(82000000)
+    let spikes = p.spikes()
+    assert(spikes.len() == 1 and spikes[0].dominant == "chunks")
+    assert(spikes[0].phases[PHASE_CHUNKS] == 80000000)
+    assert(last.chunk_part == some(("chunk_unload", 41000000u64)) and last.chunk_part == spikes[0].chunk_part)
+    for loc in Locale.all() {
+        var text = String()
+        for line in format_spikes_lines_in(spikes.copy(), 50000000, 1000, loc) {
+            text.push_str(line.get_string(Language.empty()))
+        }
+        assert(text.contains("chunk_unload {measurement(loc, "41.0")}"))
+    }
+
+    // A lower monitor threshold, a fresh set of times and the interval before broadcast.
+    p.monitor_threshold_ns = some(20000000)
+    p.begin_tick(2, 2000000000, 2000)
+    p.add_chunk_sub(0, CHUNK_SUB_BROADCAST, 3000000)
+    p.add_chunk_sub(0, CHUNK_SUB_POIS, 2000000)
+    p.add_chunk_sub(0, CHUNK_SUB_EAGER_SAVE, 4000000)
+    p.add_dim_phase(0, PHASE_CHUNKS, 30000000)
+    let (sp, _) = p.end_tick(31000000) else panic("no monitor line")
+    assert(format_monitor_line(sp, 0).get_string(Language.empty()).contains("chunks 30.0ms (tick_and_events 21.0ms)"))
+    assert(p.spikes().len() == 1)
+
+    p.begin_tick(3, 3000000000, 3000)
+    p.add_phase(PHASE_CHUNKS, 60000000)
+    _ = p.end_tick(60000000)
+    assert(p.spikes()[0].chunk_part == none)
+    p.begin_tick(4, 4000000000, 4000)
+    p.add_chunk_sub(0, CHUNK_SUB_POIS, 6000000)
+    p.add_phase(PHASE_CHUNKS, 6000000)
+    p.add_phase(PHASE_ENTITIES, 60000000)
+    let (other, _) = p.end_tick(67000000) else panic("no second monitor line")
+    assert(not format_monitor_line(other, 0).get_string(Language.empty()).contains("poi_tick"))
+
+    // Even when both timings fit on their own, their sum may exceed the phase.
+    p.begin_tick(5, 5000000000, 5000)
+    p.add_chunk_sub(0, CHUNK_SUB_TICKETS, 46000000)
+    p.add_chunk_sub(0, CHUNK_SUB_UNLOAD, 35000000)
+    p.add_dim_phase(0, PHASE_CHUNKS, 80000000)
+    _ = p.end_tick(80000000)
+    let bad = p.spikes()
+    assert(bad[0].tick == 5 and bad[0].chunk_part == none, "the chunk parts add up to more than the phase")
+
+    // While recording, spawning and random ticks are also timed inside tick_and_events.
+    assert(p.start(6000000000, 6000, 6, ProfileOptions { local_only: true }))
+    p.begin_tick(6, 6000000000, 6000)
+    p.add_chunk_sub(0, CHUNK_SUB_TICKETS, 31000000)
+    p.add_chunk_sub(0, CHUNK_SUB_SPAWNING, 29000000)
+    p.add_chunk_sub(0, CHUNK_SUB_RANDOM, 15000000)
+    p.add_dim_phase(0, PHASE_CHUNKS, 80000000)
+    _ = p.end_tick(80000000)
+    let recorded = p.spikes()
+    assert(recorded[0].tick == 6 and recorded[0].chunk_part == some(("tick_and_events", 49000000u64)), "lost the interval while profiling")
+    _ = p.finish(6080000000, ServerSnapshot { mc_version: String("26.4.1") }, none, none)
+}
+
 pub fn main() {
+    chunk_spikes()
     pools_and_waits()
     says_it_in_every_language()
     // Duration parsing

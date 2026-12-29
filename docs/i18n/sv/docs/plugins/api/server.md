@@ -186,21 +186,49 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 Resultat: `str`. Namnet, till exempel `world`.
 
-## server_pause_hold
+## server_plugins
 
-Anger om den här pluginen ska hindra paus när servern är tom. Använd `on_load`, ett globalt kommando eller en global uppgift. Annars returneras `wrong_phase`. Bara den sista begäran i ett lyckat anrop gäller. Ett okänt kommando eller ett kommando som rapporterar fel ändrar ingenting. Begäran tas bort när pluginen inaktiveras eller ersätts.
+Visar aktiva pluginer i den ordning de lästes in. En ny version syns först när den tar över. Om listan överstiger 1 MiB blir svaret `budget_exceeded`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | global, server, live | `pause_hold` | `core` | versionstålig |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Ett par `id version` per rad utan byggmetadata. Hoppa över det en rad har efter dem, eftersom senare versioner kan lägga till mer. Tomt om inga pluginer är aktiva.
+
+## server_ticking_worlds
+
+Anger om anropet sker medan servern är mitt i en världs tick, oavsett vilken. En fryst tick räknas också. Nästlade anrop ser samma fas. Både `tick_start` och `tick_end` körs utanför den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.
+
+## server_pause_hold
+
+Anger om den här pluginen ska hindra paus när servern är tom. Använd `on_load`, ett globalt kommando eller en global uppgift. Annars returneras `wrong_phase`, även i ett kommando från en `live`-plugin, som i stället kan schemalägga en global uppgift. Bara den sista begäran i ett lyckat anrop gäller. Ett okänt kommando eller ett kommando som rapporterar fel ändrar ingenting. Begäran tas bort när pluginen inaktiveras eller ersätts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
 ```
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `on` | `bool` | `true` håller servern igång utan spelare. `false` återkallar bara den här pluginens begäran. |
+| `ticks` | `u32` | Hur många servertick begäran gäller, eller ett värde från `PauseHold`. Ersätter det som är kvar av den här pluginens förra begäran och påverkar inte andras. |
 
 Returnerar 0 vid framgång.
 
@@ -210,7 +238,7 @@ Visar det senaste beslutet om paus för en tom server. Avläsningen påverkar in
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, global, server, live | ingen | `core` | versionstålig |
+| 501 | 1.123 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_paused(uint64_t ctx);

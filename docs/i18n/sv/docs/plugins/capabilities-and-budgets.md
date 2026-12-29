@@ -36,7 +36,11 @@ Om ett fel inaktiverar en plugin gäller dess regler för `reserved_loot` även 
 
 ### Håll servern igång utan spelare {#keeping-an-empty-server-ticking}
 
-Begär `pause_hold` och be ägaren ge behörigheten i `plugins/capabilities.toml`. Om ett jobb ska fortsätta när alla spelare har lämnat anropar du `server_pause_hold(true)` i `on_load`, ett globalt kommando eller en global uppgift. Anropa `server_pause_hold(false)` när jobbet är klart. Upprepade anrop räknas bara en gång. Om servern redan har pausats fortsätter världarna vid nästa tick. När den sista begäran återkallas och ingen spelar börjar nedräkningen i `pause-when-empty-seconds` om.
+Begär `pause_hold` och be ägaren ge behörigheten i `plugins/capabilities.toml`. Om ett jobb ska fortsätta när alla spelare har lämnat anropar du `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` i `on_load`, ett globalt kommando eller en global uppgift. Anropa `server_pause_hold(PAUSE_HOLD_RELEASE)` när jobbet är klart. Upprepade anrop räknas bara en gång. Om servern redan har pausats fortsätter världarna vid nästa tick. När den sista begäran återkallas och ingen spelar börjar nedräkningen i `pause-when-empty-seconds` om.
+
+I stället för `PAUSE_HOLD_UNTIL_RELEASED` kan du ange ett antal servertick. Begäran upphör då av sig själv. En plugin har bara en begäran, så varje anrop ersätter det som är kvar av den förra. Servern loggar när den börjar och slutar. Allt detta kräver API 1.123.
+
+En värld utan spelare följer fortfarande spelets egen regel. Efter 300 tick står dess entiteter och blockentiteter stilla och den får ingen `level_tick`. Behöver jobbet dem håller du en chunk i den världen inläst med `/forceload`.
 
 `server_paused()` visar det senaste beslutet om paus för en tom server. Avläsningen påverkar inte nedräkningen. En begäran gäller från nästa beslut. Värdet är oberoende av `/tick freeze`.
 
@@ -45,7 +49,7 @@ Begär `pause_hold` och be ägaren ge behörigheten i `plugins/capabilities.toml
 grant = ["pause_hold"]
 ```
 
-När en plugin inaktiveras försvinner dess begäran. Efter en lyckad omladdning måste den nya versionen be om samma sak igen. Om omladdningen misslyckas fortsätter den gamla versionen att gälla. Starta om servern för att ändra behörigheter. Begäran upphäver inte `/tick freeze` och hindrar inte avstängning.
+När en plugin inaktiveras försvinner dess begäran. Efter en lyckad omladdning eller en omstart måste pluginen be om samma sak igen. Om omladdningen misslyckas fortsätter den gamla versionen att gälla. Starta om servern för att ändra behörigheter. Begäran upphäver inte `/tick freeze` och hindrar inte avstängning. Så länge den gäller går servern inte in i [viloläge](../hosting.md#deep-sleep).
 
 ## Budgetar {#budgets}
 

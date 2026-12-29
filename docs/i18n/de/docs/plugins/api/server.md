@@ -186,21 +186,49 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 Ergebnis: `str`. Der Name, wie `world`.
 
-## server_pause_hold
+## server_plugins
 
-Legt fest, ob dieses Plugin die Pause bei leerem Server verhindert. Zulässig in `on_load`, in einem globalen Befehl oder einer globalen Aufgabe. Sonst lautet das Ergebnis `wrong_phase`. Nur die letzte Anforderung eines erfolgreichen Aufrufs gilt. Ein unbekannter Befehl oder eine Fehlermeldung des Befehls ändert nichts. Bei Deaktivierung oder Austausch des Plugins entfällt die Anforderung.
+Listet die aktivierten Plugins in Ladereihenfolge auf. Beim Laden erscheint eine neue Version erst, wenn sie übernimmt. Bei mehr als 1 MiB liefert der Aufruf `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | global, server, live | `pause_hold` | `core` | versionsunabhängig |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Pro Zeile ein Paar `id version` ohne Build-Metadaten. Überspringe, was eine Zeile danach enthält, da spätere Versionen mehr ergänzen können. Leer, wenn kein Plugin aktiviert ist.
+
+## server_ticking_worlds
+
+Gibt an, ob dieser Aufruf läuft, während der Server mitten im Tick einer Welt ist, egal welcher. Auch ein eingefrorener Tick zählt. Verschachtelte Aufrufe sehen dieselbe Phase. `tick_start` und `tick_end` liegen beide außerhalb dieser Phase.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## server_pause_hold
+
+Legt fest, ob dieses Plugin die Pause bei leerem Server verhindert. Zulässig in `on_load`, in einem globalen Befehl oder einer globalen Aufgabe. Sonst lautet das Ergebnis `wrong_phase`, auch im Befehl eines `live`-Plugins, das stattdessen eine globale Aufgabe planen kann. Nur die letzte Anforderung eines erfolgreichen Aufrufs gilt. Ein unbekannter Befehl oder eine Fehlermeldung des Befehls ändert nichts. Bei Deaktivierung oder Austausch des Plugins entfällt die Anforderung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `on` | `bool` | `true` lässt einen leeren Server weiterticken. `false` hebt nur die Anforderung dieses Plugins auf. |
+| `ticks` | `u32` | Für wie viele Server-Ticks die Anforderung gilt, oder ein Wert aus `PauseHold`. Ersetzt den Rest der vorigen Anforderung dieses Plugins und lässt die anderer Plugins unberührt. |
 
 Gibt bei Erfolg 0 zurück.
 
@@ -210,7 +238,7 @@ Liest die letzte Entscheidung zur Pause bei leerem Server. Die Abfrage lässt de
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 501 | 1.123 | region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_paused(uint64_t ctx);

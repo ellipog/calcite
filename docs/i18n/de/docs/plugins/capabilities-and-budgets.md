@@ -36,7 +36,11 @@ Deaktiviert ein Fehler ein Plugin, gelten dessen `reserved_loot`-Regeln weiter. 
 
 ### Einen leeren Server weiterticken lassen {#keeping-an-empty-server-ticking}
 
-Fordere `pause_hold` an und bitte den Betreiber um die Freigabe in `plugins/capabilities.toml`. Soll ein Auftrag weiterlaufen, nachdem alle Spieler gegangen sind, rufe `server_pause_hold(true)` in `on_load`, einem globalen Befehl oder einer globalen Aufgabe auf. Rufe zum Abschluss `server_pause_hold(false)` auf. Eine Wiederholung zählt nicht doppelt. War der Server bereits pausiert, laufen die Welten ab dem nächsten Tick weiter. Sobald die letzte Anforderung entfällt und niemand spielt, beginnt die Wartezeit aus `pause-when-empty-seconds` von vorn.
+Fordere `pause_hold` an und bitte den Betreiber um die Freigabe in `plugins/capabilities.toml`. Soll ein Auftrag weiterlaufen, nachdem alle Spieler gegangen sind, rufe `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` in `on_load`, einem globalen Befehl oder einer globalen Aufgabe auf. Rufe zum Abschluss `server_pause_hold(PAUSE_HOLD_RELEASE)` auf. Eine Wiederholung zählt nicht doppelt. War der Server bereits pausiert, laufen die Welten ab dem nächsten Tick weiter. Sobald die letzte Anforderung entfällt und niemand spielt, beginnt die Wartezeit aus `pause-when-empty-seconds` von vorn.
+
+Statt `PAUSE_HOLD_UNTIL_RELEASED` kannst du eine Anzahl Server-Ticks angeben. Die Anforderung endet dann von selbst. Ein Plugin hat nur eine Anforderung, jeder Aufruf ersetzt also den Rest der vorigen. Der Server protokolliert Beginn und Ende. All das braucht API 1.123.
+
+Für eine Welt ohne Spieler gilt weiterhin die Regel des Spiels: Nach 300 Ticks stehen ihre Entitäten und Blockentitäten still und `level_tick` bleibt aus. Braucht dein Auftrag sie, halte mit `/forceload` einen Chunk dieser Welt geladen.
 
 `server_paused()` liest die letzte Entscheidung zur Pause bei leerem Server. Die Abfrage lässt den Countdown unverändert. Eine Anforderung wirkt bei der nächsten Entscheidung. `/tick freeze` ist davon unabhängig.
 
@@ -45,7 +49,7 @@ Fordere `pause_hold` an und bitte den Betreiber um die Freigabe in `plugins/capa
 grant = ["pause_hold"]
 ```
 
-Wird ein Plugin deaktiviert, entfällt seine Anforderung. Nach erfolgreichem Neuladen muss die neue Version sie erneut stellen. Schlägt das Neuladen fehl, bleibt die alte Version aktiv. Änderungen der Freigaben erfordern einen Neustart. Die Anforderung hebt `/tick freeze` nicht auf und verhindert kein Herunterfahren.
+Wird ein Plugin deaktiviert, entfällt seine Anforderung. Nach erfolgreichem Neuladen oder einem Neustart muss das Plugin sie erneut stellen. Schlägt das Neuladen fehl, bleibt die alte Version aktiv. Änderungen der Freigaben erfordern einen Neustart. Die Anforderung hebt `/tick freeze` nicht auf und verhindert kein Herunterfahren. Solange sie gilt, geht der Server nicht in den [Tiefschlaf](../hosting.md#deep-sleep).
 
 ## Zeitbudgets {#budgets}
 

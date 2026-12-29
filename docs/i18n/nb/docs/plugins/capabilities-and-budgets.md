@@ -36,7 +36,11 @@ Hvis en feil deaktiverer en plugin, gjelder fortsatt reglene for `reserved_loot`
 
 ### Hold serveren i gang uten spillere {#keeping-an-empty-server-ticking}
 
-Be om `pause_hold` og be eieren gi tilgang i `plugins/capabilities.toml`. Skal en jobb fortsette når alle har gått, kaller du `server_pause_hold(true)` i `on_load`, en global kommando eller en global oppgave. Kall `server_pause_hold(false)` når jobben er ferdig. Gjentatte forespørsler teller bare én gang. Er serveren allerede satt på pause, fortsetter verdenene fra neste tikk. Når den siste forespørselen trekkes tilbake og ingen spiller, starter nedtellingen i `pause-when-empty-seconds` på nytt.
+Be om `pause_hold` og be eieren gi tilgang i `plugins/capabilities.toml`. Skal en jobb fortsette når alle har gått, kaller du `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` i `on_load`, en global kommando eller en global oppgave. Kall `server_pause_hold(PAUSE_HOLD_RELEASE)` når jobben er ferdig. Gjentatte forespørsler teller bare én gang. Er serveren allerede satt på pause, fortsetter verdenene fra neste tikk. Når den siste forespørselen trekkes tilbake og ingen spiller, starter nedtellingen i `pause-when-empty-seconds` på nytt.
+
+I stedet for `PAUSE_HOLD_UNTIL_RELEASED` kan du oppgi et antall servertikk. Da tar forespørselen slutt av seg selv. En plugin har bare én forespørsel, så hvert kall erstatter det som er igjen av den forrige. Serveren logger når den starter og slutter. Alt dette krever API 1.123.
+
+En verden uten spillere følger fortsatt spillets egen regel. Etter 300 tikk står entitetene og blokkentitetene stille, og den får ingen `level_tick`. Trenger jobben dem, holder du en chunk i den verdenen lastet med `/forceload`.
 
 `server_paused()` viser siste avgjørelse om pause på tom server. Avlesning endrer ikke nedtellingen. En forespørsel gjelder fra neste avgjørelse. Verdien er uavhengig av `/tick freeze`.
 
@@ -45,7 +49,7 @@ Be om `pause_hold` og be eieren gi tilgang i `plugins/capabilities.toml`. Skal e
 grant = ["pause_hold"]
 ```
 
-Når en plugin deaktiveres, fjernes forespørselen. Etter en vellykket omlasting må den nye versjonen spørre på nytt. Hvis omlastingen mislykkes, beholdes den gamle versjonen. Start serveren på nytt for å endre rettigheter. Forespørselen opphever ikke `/tick freeze` og hindrer ikke avslutning.
+Når en plugin deaktiveres, fjernes forespørselen. Etter en vellykket omlasting eller en omstart må pluginen spørre på nytt. Hvis omlastingen mislykkes, beholdes den gamle versjonen. Start serveren på nytt for å endre rettigheter. Forespørselen opphever ikke `/tick freeze` og hindrer ikke avslutning. Så lenge den gjelder, går ikke serveren i [dvale](../hosting.md#deep-sleep).
 
 ## Budsjetter {#budgets}
 

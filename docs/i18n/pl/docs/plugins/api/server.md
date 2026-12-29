@@ -186,21 +186,49 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 Wynik: `str`. Nazwa, np. `world`.
 
-## server_pause_hold
+## server_plugins
 
-Określa, czy ta wtyczka zapobiega wstrzymaniu pustego serwera. Działa w `on_load`, poleceniu globalnym lub zadaniu globalnym. W pozostałych przypadkach zwraca `wrong_phase`. Liczy się tylko ostatnie żądanie udanego wywołania. Nieznane polecenie lub polecenie zgłaszające błąd niczego nie zmienia. Wyłączenie lub zastąpienie wtyczki usuwa jej żądanie.
+Wyświetla włączone wtyczki w kolejności ładowania. Nowa wersja pojawia się dopiero po przejęciu działania. Gdy lista przekracza 1 MiB, zwraca `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | global, server, live | `pause_hold` | `core` | odporne na zmiany wersji |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, jeśli nie ma włączonych wtyczek.
+
+## server_ticking_worlds
+
+Czy to wywołanie trwa, gdy serwer jest w trakcie ticku świata, bez względu na to, którego. Zamrożony tick też się liczy. Zagnieżdżone wywołania widzą tę samą fazę. Zarówno `tick_start`, jak i `tick_end` odbywają się poza nią.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## server_pause_hold
+
+Określa, czy ta wtyczka zapobiega wstrzymaniu pustego serwera. Działa w `on_load`, poleceniu globalnym lub zadaniu globalnym. W pozostałych przypadkach zwraca `wrong_phase`, także w poleceniu wtyczki `live`, która może zamiast tego zaplanować zadanie globalne. Liczy się tylko ostatnie żądanie udanego wywołania. Nieznane polecenie lub polecenie zgłaszające błąd niczego nie zmienia. Wyłączenie lub zastąpienie wtyczki usuwa jej żądanie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
 ```
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `on` | `bool` | `true` utrzymuje ticki bez graczy. `false` wycofuje tylko żądanie tej wtyczki. |
+| `ticks` | `u32` | Przez ile ticków serwera ma działać, albo wartość z `PauseHold`. Zastępuje to, co zostało z poprzedniego żądania tej wtyczki, i nie wpływa na żądania innych. |
 
 W razie powodzenia zwraca 0.
 
@@ -210,7 +238,7 @@ Zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na o
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 501 | 1.123 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_paused(uint64_t ctx);

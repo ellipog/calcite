@@ -16,28 +16,28 @@ import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, pac
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
 
 const CODE: str = #"
-import calcite.{AbiError, CALL_KIND_COMMAND, CALL_KIND_TASK, CAP_PAUSE_HOLD, COMMAND_ANSWER_UNKNOWN, GlobalCtx, STATUS_MISSING_CAPABILITY, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL}
+import calcite.{AbiError, CALL_KIND_COMMAND, CALL_KIND_TASK, CAP_PAUSE_HOLD, COMMAND_ANSWER_UNKNOWN, GlobalCtx, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, STATUS_MISSING_CAPABILITY, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL}
 import calcite.attrs.{plugin}
 import calcite.kit.{CommandInput, Part, Text, arg_spec, arg_text, command_spec, reply, suggest}
 import std.nbt.{Tag}
 
-@plugin(id: "nightwatch", api: "1.96")
+@plugin(id: "nightwatch", api: "1.123")
 pub struct Nightwatch {
     watch: Watch
 }
 
 pub struct Watch {}
 
-fn requested(ctx: GlobalCtx, on: bool) -> i32 {
-    return match ctx.server_pause_hold(on) { ok => 0, err(e) => e.code }
+fn requested(ctx: GlobalCtx, ticks: u32) -> i32 {
+    return match ctx.server_pause_hold(ticks) { ok => 0, err(e) => e.code }
 }
 
 impl Part for Watch {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         if try ctx.has_capability(CAP_PAUSE_HOLD) {
-            if (try ctx.config_read()).contains("awake = true") { try ctx.server_pause_hold(true) }
+            if (try ctx.config_read()).contains("awake = true") { try ctx.server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED) }
         } else {
-            assert(requested(ctx, true) == STATUS_MISSING_CAPABILITY)
+            assert(requested(ctx, PAUSE_HOLD_UNTIL_RELEASED) == STATUS_MISSING_CAPABILITY)
         }
         let word = arg_spec("action", "word", LinkedMap<String, Tag>(), true)
         _ = try ctx.command_register(command_spec(["watch"], [word], -1, "", "global"))
@@ -46,14 +46,14 @@ impl Part for Watch {
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         let ctx = GlobalCtx { token: token }
         if kind == CALL_KIND_TASK and target == 5 {
-            ctx.server_pause_hold(false)!
+            ctx.server_pause_hold(PAUSE_HOLD_RELEASE)!
             return some(0)
         }
         if kind != CALL_KIND_COMMAND { return none }
         let cmd = CommandInput.read(data)!
         if cmd.command != "watch" { return none }
         if cmd.suggest != none {
-            let result = requested(ctx, true)
+            let result = requested(ctx, PAUSE_HOLD_UNTIL_RELEASED)
             suggest(ctx, [if result == STATUS_WRONG_PHASE { String("blocked") } else { "wrong{result}" }])!
             return some(0)
         }
@@ -67,8 +67,9 @@ impl Part for Watch {
         if action == "later" {
             _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 0, 5, [])!
         } else {
-            if action == "twice" { ctx.server_pause_hold(false)! }
-            let code = requested(ctx, action != "release" and action != "fault")
+            if action == "twice" { ctx.server_pause_hold(PAUSE_HOLD_RELEASE)! }
+            let ticks = if action == "release" or action == "fault" { PAUSE_HOLD_RELEASE } else if action == "brief" { 40u32 } else { PAUSE_HOLD_UNTIL_RELEASED }
+            let code = requested(ctx, ticks)
             if code != 0 {
                 reply(ctx, Text.plain("status {code}"), false)!
                 return some(0)
@@ -198,6 +199,21 @@ fn exercise(dir: String, runtime: String, granted: bool) {
     changed(mut rig, 1, 0)
     state(mut rig, true)
     changed(mut rig, 1, 0)
+    // A hold with an end keeps exactly its own ticks going, then the countdown starts again.
+    assert(rig.server.empty(), "an empty server can fall asleep")
+    let paused_at = rig.game_time()
+    watch(mut rig, "brief")
+    assert(held(rig) and not rig.server.empty(), "a held server stays awake")
+    var waited = 0
+    while held(rig) {
+        rig.tick()
+        waited += 1
+        assert(waited <= 40, "the hold has no end")
+    }
+    assert(rig.game_time() - paused_at == 40, "{rig.game_time() - paused_at} ticks of 40")
+    assert(rig.server.empty(), "released, it can fall asleep")
+    changed(mut rig, 19, 19)
+    changed(mut rig, 2, 0)
     write_text(config, "awake = true\n")!
     replace_watch(mut rig, true)
     assert(held(rig))
@@ -232,7 +248,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "nightwatch", String(CODE), #""commands", "pause_hold""#, runtime == "wasm", "1.96"))
+            assert(build_plugin(dir.copy(), "nightwatch", String(CODE), #""commands", "pause_hold""#, runtime == "wasm", "1.123"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

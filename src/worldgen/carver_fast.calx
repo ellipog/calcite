@@ -486,8 +486,16 @@ pub unsafe fn carve_ellipsoid(
         let mzd = (cz_d - fz) / hr
         if mxd * mxd + mzd * mzd >= 1.0 { return 0 }
 
-        var zd2 = [0.0; 16]
+        var zd2: [f64; 16] = uninit()
+        let vhr = f64x4.splat(hr)
+        let vz_bias = f64x4.splat(f64(min_z) + 0.5 - z)
+        let vstep4 = f64x4.load_array([0.0, 1.0, 2.0, 3.0])
         var zc = min_zi
+        while zc + 3 <= max_zi {
+            let vzd = (f64x4.splat(f64(zc)) + vstep4 + vz_bias) / vhr
+            (vzd * vzd).store(zd2.as_mut_ptr().add(usize.wrap(zc)))
+            zc += 4
+        }
         while zc <= max_zi {
             let zd = (f64(min_z + zc) + 0.5 - z) / hr
             zd2[usize.wrap(zc)] = zd * zd
@@ -497,11 +505,6 @@ pub unsafe fn carve_ellipsoid(
         if is_canyon == 0 {
             let fl_y = floor_i32(y + 0.5 + floor_level * vr)
             let min_y_clamp = if fl_y > min_y + 1 { fl_y } else { min_y + 1 }
-            let ny_cave = max_y - min_y
-            var yd_c: [f64; 64] = uninit()
-            var yd2_c: [f64; 64] = uninit()
-            let use_yd = ny_cave > 0 and ny_cave <= 64
-            var yd_ready = false
             var xz2_b: [f64; 16] = uninit()
             var lo_b: [i32; 16] = uninit()
             var hi_b: [i32; 16] = uninit()
@@ -530,15 +533,6 @@ pub unsafe fn carve_ellipsoid(
                     let zi = zlo + zk
                     let xz2 = if batched { xz2_b[usize.wrap(zk)] } else { xd2 + zd2[usize.wrap(zi)] }
                     if xz2 >= 1.0 { zk += 1; continue }
-                    if use_yd and not yd_ready {
-                        for k in 0..usize.wrap(ny_cave) {
-                            let wy = min_y + 1 + i32.wrap(k)
-                            let yd = (f64(wy) - 0.5 - y) / vr
-                            yd_c[k] = yd
-                            yd2_c[k] = yd * yd
-                        }
-                        yd_ready = true
-                    }
                     var wy_lo = 0
                     var wy_hi = 0
                     if batched {
@@ -551,24 +545,13 @@ pub unsafe fn carve_ellipsoid(
                     }
                     if wy_lo < min_y_clamp { wy_lo = min_y_clamp }
                     if wy_hi > max_y { wy_hi = max_y }
-                    if use_yd {
-                        while wy_lo <= wy_hi {
-                            let yi = usize.wrap(wy_lo - (min_y + 1))
-                            if yd_c[yi] <= floor_level or xz2 + yd2_c[yi] >= 1.0 { wy_lo += 1 } else { break }
-                        }
-                        while wy_hi >= wy_lo {
-                            let yi = usize.wrap(wy_hi - (min_y + 1))
-                            if yd_c[yi] <= floor_level or xz2 + yd2_c[yi] >= 1.0 { wy_hi -= 1 } else { break }
-                        }
-                    } else {
-                        while wy_lo <= wy_hi {
-                            let yd = (f64(wy_lo) - 0.5 - y) / vr
-                            if yd <= floor_level or xz2 + yd * yd >= 1.0 { wy_lo += 1 } else { break }
-                        }
-                        while wy_hi >= wy_lo {
-                            let yd = (f64(wy_hi) - 0.5 - y) / vr
-                            if yd <= floor_level or xz2 + yd * yd >= 1.0 { wy_hi -= 1 } else { break }
-                        }
+                    while wy_lo <= wy_hi {
+                        let yd = (f64(wy_lo) - 0.5 - y) / vr
+                        if yd <= floor_level or xz2 + yd * yd >= 1.0 { wy_lo += 1 } else { break }
+                    }
+                    while wy_hi >= wy_lo {
+                        let yd = (f64(wy_hi) - 0.5 - y) / vr
+                        if yd <= floor_level or xz2 + yd * yd >= 1.0 { wy_hi -= 1 } else { break }
                     }
                     if wy_lo <= wy_hi {
                         let col_base = usize.wrap(zi + (xi << 4)) * wpc
@@ -594,9 +577,9 @@ pub unsafe fn carve_ellipsoid(
         }
         let g_min_y = gen_min_y + 1
         let ny_c = max_y - min_y
-        var yd_stack: [f64; 128] = uninit()
-        var w_stack: [f64; 128] = uninit()
-        let use_yd_s = ny_c <= 128
+        var yd_stack: [f64; 256] = uninit()
+        var w_stack: [f64; 256] = uninit()
+        let use_yd_s = ny_c > 0 and ny_c <= 256
         var yd_s_ready = false
         var xi = min_xi
         while xi <= max_xi {
@@ -618,11 +601,24 @@ pub unsafe fn carve_ellipsoid(
                 let xz2 = xd2 + zd2[usize.wrap(zi)]
                 if xz2 >= 1.0 { zi += 1; continue }
                 if use_yd_s and not yd_s_ready {
-                    for k in 0..usize.wrap(ny_c) {
+                    let ny_u = usize.wrap(ny_c)
+                    let vvr = f64x4.splat(vr)
+                    let v6 = f64x4.splat(6.0)
+                    let vy_base = f64x4.splat(f64(min_y + 1) - 0.5 - y)
+                    let w_base = usize.wrap((min_y + 1) - g_min_y)
+                    var k = 0usize
+                    while k + 4usize <= ny_u {
+                        let vyd = (vy_base + f64x4.splat(f64(i32.wrap(k))) + vstep4) / vvr
+                        ((vyd * vyd) / v6).store(yd_stack.as_mut_ptr().add(k))
+                        f32x4.load(widths.add(w_base + k)).to_f64x4().store(w_stack.as_mut_ptr().add(k))
+                        k += 4usize
+                    }
+                    while k < ny_u {
                         let wy = min_y + 1 + i32.wrap(k)
                         let yd = (f64(wy) - 0.5 - y) / vr
                         yd_stack[k] = (yd * yd) / 6.0
-                        w_stack[k] = f64(widths.read_at(usize.wrap(wy - g_min_y)))
+                        w_stack[k] = f64(widths.read_at(w_base + k))
+                        k += 1usize
                     }
                     yd_s_ready = true
                 }

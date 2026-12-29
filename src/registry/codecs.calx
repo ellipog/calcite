@@ -15,7 +15,6 @@ import java.uri.{Uri, exception_message}
 import java.uuid.{Uuid}
 import json.tree.{Json, Member}
 import nbt.path.{PathError, read as read_path}
-import nbt.snbt.{units_of}
 import nbt.tag.{Tag, json_number_tag}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, DoubleRange, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, LongRange, Many, MapOf, Need, PluginHolders, Read, Refs, Then, after, given, same}
@@ -381,9 +380,291 @@ pub fn read_compound_tag(c: Codecs, value: Json, _r: Registries) -> Read {
     return Read.ok(tag)
 }
 
+fn utf16_len(s: String) -> usize {
+    let n = s.len()
+    var ascii = true
+    for i in 0..n {
+        if s.byte_at(i) >= 128u8 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        return n
+    }
+    var count = 0usize
+    for c in s.chars() {
+        count += if u32(c) >= 0x10000 { 2usize } else { 1usize }
+    }
+    return count
+}
+
+fn is_valid_player_name_str(s: String) -> bool {
+    let n = s.len()
+    if n > 16 {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte_at(i)
+        if b <= 32u8 or b >= 127u8 {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_builtin_mob_effect(path: String) -> bool {
+    return match path {
+        "speed" | "slowness" | "haste" | "mining_fatigue" | "strength" | "instant_health" | "instant_damage" | "jump_boost" | "nausea" | "regeneration" | "resistance" | "fire_resistance" | "water_breathing" | "invisibility" | "blindness" | "night_vision" | "hunger" | "weakness" | "poison" | "wither" | "health_boost" | "absorption" | "saturation" | "glowing" | "levitation" | "luck" | "unluck" | "slow_falling" | "conduit_power" | "dolphins_grace" | "bad_omen" | "hero_of_the_village" | "darkness" | "trial_omen" | "raid_omen" | "wind_charged" | "weaving" | "oozing" | "infested" | "breath_of_the_nautilus" | "freezing" => true,
+        _ => false,
+    }
+}
+
+fn fast_saved_uuid(v: Tag) -> Tag? {
+    match v {
+        Tag.IntArray(a) => {
+            if a.len() == 4 {
+                return some(Tag.IntArray(a.copy()))
+            }
+            return none
+        },
+        Tag.List(items) => {
+            if items.len() != 4 {
+                return none
+            }
+            var out = List<i32>()
+            out.reserve(4)
+            for each in items {
+                let n = each.number_int() else return none
+                out.push(n)
+            }
+            return some(Tag.IntArray(out))
+        },
+        Tag.ByteArray(a) => {
+            if a.len() != 4 {
+                return none
+            }
+            return some(Tag.IntArray([i32(a[0]), i32(a[1]), i32(a[2]), i32(a[3])]))
+        },
+        Tag.LongArray(a) => {
+            if a.len() != 4 {
+                return none
+            }
+            return some(Tag.IntArray([i32.wrap(a[0]), i32.wrap(a[1]), i32.wrap(a[2]), i32.wrap(a[3])]))
+        },
+        _ => return none,
+    }
+}
+
+fn fast_saved_properties(v: Tag) -> Tag? {
+    let Tag.List(items) = v else return none
+    if items.len() > 16 {
+        return none
+    }
+    var groups = JavaHashMap<String, List<Tag>>()
+    groups.keep_order()
+    for each in items {
+        let Tag.Compound(pm) = each else return none
+        let Tag.Str(pname) = pm.find("name") else return none
+        let Tag.Str(pval) = pm.find("value") else return none
+        if utf16_len(pname) > 64 or utf16_len(pval) > 32767 {
+            return none
+        }
+        var p = JavaHashMap<String, Tag>()
+        p.insert(String("name"), Tag.Str(pname.copy()))
+        p.insert(String("value"), Tag.Str(pval.copy()))
+        if let sig = pm.find("signature") {
+            let Tag.Str(psig) = sig else return none
+            if utf16_len(psig) > 1024 {
+                return none
+            }
+            p.insert(String("signature"), Tag.Str(psig.copy()))
+        }
+        if not groups.contains(pname) {
+            groups.insert(pname.copy(), List<Tag>())
+        }
+        groups[pname].push(Tag.Compound(p))
+    }
+    var out = List<Tag>()
+    out.reserve(items.len())
+    for (_, bucket) in groups {
+        for each in bucket {
+            out.push(each.copy())
+        }
+    }
+    return some(Tag.List(out))
+}
+
+// Fast path for valid saved profiles (no Codecs graph rebuild or typed-JSON round-trip).
+// Returns none on any edge case or partial failure so the full Codecs path handles it.
+fn try_fast_saved_profile(t: Tag) -> Tag? {
+    match t {
+        Tag.Str(s) => {
+            if is_valid_player_name_str(s) {
+                var m = JavaHashMap<String, Tag>()
+                m.insert(String("name"), Tag.Str(s.copy()))
+                return some(Tag.Compound(m))
+            }
+            return none
+        },
+        Tag.Compound(m) => {
+            var id_tag: Tag? = none
+            if let raw_id = m.find("id") {
+                id_tag = fast_saved_uuid(raw_id)
+                if id_tag == none {
+                    return none
+                }
+            }
+            var name_tag: Tag? = none
+            if let raw_name = m.find("name") {
+                let Tag.Str(ns) = raw_name else return none
+                if not is_valid_player_name_str(ns) {
+                    return none
+                }
+                name_tag = some(Tag.Str(ns.copy()))
+            }
+            var props_tag: Tag? = none
+            if let raw_props = m.find("properties") {
+                let parsed = fast_saved_properties(raw_props) else return none
+                let Tag.List(pl) = parsed else return none
+                if not pl.is_empty() {
+                    props_tag = some(Tag.List(pl))
+                }
+            }
+            var tex_tag: Tag? = none
+            if let raw_tex = m.find("texture") {
+                let Tag.Str(s) = raw_tex else return none
+                let ok(ident) = Identifier.parse(s) else return none
+                tex_tag = some(Tag.Str(ident.to_string()))
+            }
+            var cape_tag: Tag? = none
+            if let raw_cape = m.find("cape") {
+                let Tag.Str(s) = raw_cape else return none
+                let ok(ident) = Identifier.parse(s) else return none
+                cape_tag = some(Tag.Str(ident.to_string()))
+            }
+            var elytra_tag: Tag? = none
+            if let raw_elytra = m.find("elytra") {
+                let Tag.Str(s) = raw_elytra else return none
+                let ok(ident) = Identifier.parse(s) else return none
+                elytra_tag = some(Tag.Str(ident.to_string()))
+            }
+            var model_tag: Tag? = none
+            if let raw_model = m.find("model") {
+                let Tag.Str(s) = raw_model else return none
+                if s != "slim" and s != "wide" {
+                    return none
+                }
+                model_tag = some(Tag.Str(s.copy()))
+            }
+            var out = JavaHashMap<String, Tag>()
+            // Match exact field order: stored (id, name, properties) when both id & name exist,
+            // else partial (name, id, properties), then patch (texture, cape, elytra, model).
+            if id_tag != none and name_tag != none {
+                if let iv = id_tag { out.insert(String("id"), iv) }
+                if let nv = name_tag { out.insert(String("name"), nv) }
+            } else {
+                if let nv = name_tag { out.insert(String("name"), nv) }
+                if let iv = id_tag { out.insert(String("id"), iv) }
+            }
+            if let pv = props_tag { out.insert(String("properties"), pv) }
+            if let tv = tex_tag { out.insert(String("texture"), tv) }
+            if let cv = cape_tag { out.insert(String("cape"), cv) }
+            if let ev = elytra_tag { out.insert(String("elytra"), ev) }
+            if let mv = model_tag { out.insert(String("model"), mv) }
+            return some(Tag.Compound(out))
+        },
+        _ => return none,
+    }
+}
+
+fn fast_saved_text_fields(m: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>? {
+    var has_text = false
+    var has_translate = false
+    var has_keybind = false
+    for (k, _) in m {
+        match k {
+            "text" => { has_text = true },
+            "translate" => { has_translate = true },
+            "keybind" => { has_keybind = true },
+            "fallback" | "extra" | "color" | "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated" | "insertion" | "font" => {},
+            _ => return none,
+        }
+    }
+    var out = JavaHashMap<String, Tag>()
+    if has_text {
+        let Tag.Str(s) = m.find("text") else return none
+        out.insert(String("text"), Tag.Str(s.copy()))
+    } else if has_translate {
+        let Tag.Str(s) = m.find("translate") else return none
+        out.insert(String("translate"), Tag.Str(s.copy()))
+        if let fb = m.find("fallback") {
+            if let Tag.Str(fs) = fb {
+                out.insert(String("fallback"), Tag.Str(fs.copy()))
+            }
+        }
+    } else if has_keybind {
+        let Tag.Str(s) = m.find("keybind") else return none
+        out.insert(String("keybind"), Tag.Str(s.copy()))
+    } else {
+        return none
+    }
+    if let cv = m.find("color") {
+        let Tag.Str(cs) = cv else return none
+        let ok(parsed) = TextColor.parse(cs) else return none
+        out.insert(String("color"), Tag.Str(parsed.to_string()))
+    }
+    for bkey in ["bold", "italic", "underlined", "strikethrough", "obfuscated"] {
+        if let bv = m.find(bkey) {
+            let b = bv.number_bool() else return none
+            out.insert(String(bkey), Tag.Byte(if b { 1i8 } else { 0i8 }))
+        }
+    }
+    if let ins = m.find("insertion") {
+        let Tag.Str(s) = ins else return none
+        out.insert(String("insertion"), Tag.Str(s.copy()))
+    }
+    if let fnt = m.find("font") {
+        let Tag.Str(s) = fnt else return none
+        let ok(ident) = Identifier.parse(s) else return none
+        out.insert(String("font"), Tag.Str(ident.to_string()))
+    }
+    return some(out)
+}
+
+fn try_fast_saved_text_raw(t: Tag, depth: i32) -> Tag? {
+    if depth >= 16 {
+        return none
+    }
+    match t {
+        Tag.Str(s) => return some(Tag.Str(s.copy())),
+        Tag.Compound(m) => {
+            var out = fast_saved_text_fields(m) else return none
+            if let ex = m.find("extra") {
+                let Tag.List(items) = ex else return none
+                if items.is_empty() {
+                    return none
+                }
+                var out_extra = List<Tag>()
+                out_extra.reserve(items.len())
+                for item in items {
+                    let child = try_fast_saved_text_raw(item, depth + 1) else return none
+                    out_extra.push(child)
+                }
+                out.insert(String("extra"), Tag.List(out_extra))
+            }
+            return some(Tag.Compound(out))
+        },
+        _ => return none,
+    }
+}
+
 /// `ResolvableProfile.CODEC` of saved `t`, written back as NbtOps writes it, or what reads in
 /// part; none where nothing reads, as `TagValueInput.read` takes the field.
 pub fn saved_profile(t: Tag) -> Tag? {
+    if let fast = try_fast_saved_profile(t) {
+        return some(fast)
+    }
     var c = Codecs.new()
     c.nbt = true
     c.frozen = true
@@ -396,6 +677,11 @@ pub fn saved_profile(t: Tag) -> Tag? {
 /// `ComponentSerialization.CODEC` of saved `t`, written back as `Component.to_nbt` writes it, or
 /// what reads in part; none where nothing reads, as `TagValueInput.read` takes the field.
 pub fn saved_text(t: Tag) -> Tag? {
+    if let raw = try_fast_saved_text_raw(t, 0) {
+        if let ok(comp) = Component.from_raw(raw) {
+            return some(comp.to_nbt())
+        }
+    }
     var c = Codecs.new()
     c.nbt = true
     c.frozen = true
@@ -1248,16 +1534,18 @@ fn block_for(c: Codecs, states: StateCodec, name: String) -> u32 ! String {
 fn read_block_state(c: Codecs, value: Json, _r: Registries) -> Read {
     match c.states {
         some(states) => {
-            let first = match value {
-                Json.Str(s) => match block_for(c, states, s) {
-                    ok(block) => return Read.ok(states.encode(states.default_state(block))),
-                    err(e) => e,
-                },
-                _ => c.not_string(value),
+            if let Json.Str(s) = value {
+                return match block_for(c, states, s) {
+                    ok(block) => Read.ok(states.encode(states.default_state(block))),
+                    err(first) => match full_state(c, states, value) {
+                        ok(state) => Read.ok(states.encode(state)),
+                        err(second) => Read.bad("Failed to parse either. First: {first}; Second: {second}"),
+                    },
+                }
             }
             return match full_state(c, states, value) {
                 ok(state) => Read.ok(states.encode(state)),
-                err(second) => Read.bad("Failed to parse either. First: {first}; Second: {second}"),
+                err(second) => Read.bad("Failed to parse either. First: {c.not_string(value)}; Second: {second}"),
             }
         },
         none => return Read.bad(String("no block states to read")),
@@ -1531,13 +1819,10 @@ pub fn checked(c: mut Codecs, fields: own List<Field>, check: fn(Codecs, Tag, Ta
 
 // The field `key` of a compound, or `Tag.End` where there's none.
 pub fn field(value: Tag, key: String) -> Tag {
-    match value {
-        Tag.Compound(fields) => {
-            if fields.contains(key) {
-                return fields[key].copy()
-            }
-        },
-        _ => {},
+    if let Tag.Compound(fields) = value {
+        if let v = fields.find(key) {
+            return v.copy()
+        }
     }
     return Tag.End
 }
@@ -1755,23 +2040,33 @@ pub fn builtin_registry(name: String) -> Registry? {
 /// entry's effect name as the registry names it, its duration left out where it's 160, and what
 /// doesn't read left out, or none where nothing does.
 pub fn saved_stew_effects(t: Tag) -> Tag? {
-    var c = Codecs.new()
-    c.nbt = true
-    c.frozen = true
-    let effect = by_name(mut c, String("minecraft:mob_effect"))
-    let fields: List<Field> = [
-        req(String("id"), effect),
-        Field { name: String("duration"), of: i32_codec(mut c), need: Need.Lenient(Tag.Int(160)) },
-    ]
-    let entry = c.add(Codec.Record(fields))
-    let at = c.add(Codec.ListOf(Many { of: entry }))
-    var refs = Refs.new()
-    var builtin = List<Registry>()
-    if let effects = builtin_registry(String("mob_effect")) {
-        builtin.push(effects)
+    match t {
+        Tag.ByteArray(_) | Tag.IntArray(_) | Tag.LongArray(_) => return some(Tag.List(List<Tag>())),
+        Tag.List(items) => {
+            var out = List<Tag>()
+            out.reserve(items.len())
+            for item in items {
+                let Tag.Compound(m) = item else continue
+                let Tag.Str(raw_id) = m.find("id") else continue
+                let ok(ident) = Identifier.parse(raw_id) else continue
+                if ident.namespace != "minecraft" or not is_builtin_mob_effect(ident.path) {
+                    continue
+                }
+                var entry = JavaHashMap<String, Tag>()
+                entry.insert(String("id"), Tag.Str(ident.to_string()))
+                if let dur = m.find("duration") {
+                    if let d = dur.number_int() {
+                        if d != 160 {
+                            entry.insert(String("duration"), Tag.Int(d))
+                        }
+                    }
+                }
+                out.push(Tag.Compound(entry))
+            }
+            return some(Tag.List(out))
+        },
+        _ => return none,
     }
-    let got = c.read(at, t.to_typed_json(), Registries { synced: [], builtin: builtin }, mut refs)
-    return got.value
 }
 
 // A record whose fields go in this one's.
@@ -2226,7 +2521,7 @@ fn uuid_of_text(_c: Codecs, value: Tag, _with: Tag) -> Read {
         _ => return Read.ok(value.copy()),
     }
     let parsed = Uuid.parse(written_as) else {
-        if units_of(written_as).len() > 36 {
+        if utf16_len(written_as) > 36 {
             return Read.bad("Invalid UUID {written_as}: UUID string too large")
         }
         return Read.bad("Invalid UUID {written_as}: Invalid UUID string: {written_as}")
@@ -2366,15 +2661,26 @@ fn object_ids(json: Json) -> List<String> {
     var out = List<String>()
     match json {
         Json.Object(members) => {
-            for m in members {
-                match Identifier.parse(m.key) {
-                    ok(i) => {
+            out.reserve(members.len())
+            if members.len() > 8 {
+                var seen = Set<String>()
+                for m in members {
+                    if let ok(i) = Identifier.parse(m.key) {
+                        let s = i.to_string()
+                        if not seen.contains(s) {
+                            seen.insert(s.copy())
+                            out.push(s)
+                        }
+                    }
+                }
+            } else {
+                for m in members {
+                    if let ok(i) = Identifier.parse(m.key) {
                         let s = i.to_string()
                         if not listed(out, s) {
                             out.push(s)
                         }
-                    },
-                    err(_) => {},
+                    }
                 }
             }
         },
@@ -2447,12 +2753,10 @@ fn is_empty_compound(value: Tag) -> bool {
 
 // Whether the attribute `key` is a colour, `rgb_color` or `argb_color`.
 fn color_attribute(key: String) -> bool {
-    for (name, kind, _flags) in environment_attributes() {
-        if key == "minecraft:{name}" {
-            return kind == "rgb_color" or kind == "argb_color"
-        }
+    return match key {
+        "minecraft:visual/fog_color" | "minecraft:visual/water_fog_color" | "minecraft:visual/sky_color" | "minecraft:visual/sunrise_sunset_color" | "minecraft:visual/cloud_color" | "minecraft:visual/block_light_tint" | "minecraft:visual/sky_light_color" | "minecraft:visual/night_vision_color" | "minecraft:visual/ambient_light_color" => true,
+        _ => false,
     }
-    return false
 }
 
 // A colour attribute's entry or track as the network writes it: each colour given as floats,
@@ -2512,6 +2816,15 @@ fn keyframe_hexed(frame: Tag) -> Tag {
 
 // Whether the attribute `key` has the flag `flag` in `environment_attributes`.
 fn attribute_flag(key: String, flag: String) -> bool {
+    if flag == "n" {
+        return key == "minecraft:gameplay/sky_light_level" or key == "minecraft:gameplay/fast_lava"
+    }
+    if flag == "s" {
+        return match key {
+            "minecraft:visual/fog_color" | "minecraft:visual/fog_start_distance" | "minecraft:visual/fog_end_distance" | "minecraft:visual/sky_fog_end_distance" | "minecraft:visual/cloud_fog_end_distance" | "minecraft:visual/water_fog_color" | "minecraft:visual/water_fog_start_distance" | "minecraft:visual/water_fog_end_distance" | "minecraft:visual/sky_color" | "minecraft:visual/sunrise_sunset_color" | "minecraft:visual/cloud_color" | "minecraft:visual/cloud_height" | "minecraft:visual/sun_angle" | "minecraft:visual/moon_angle" | "minecraft:visual/star_angle" | "minecraft:visual/moon_phase" | "minecraft:visual/star_brightness" | "minecraft:visual/has_sky_occluder" | "minecraft:visual/block_light_tint" | "minecraft:visual/sky_light_color" | "minecraft:visual/sky_light_factor" | "minecraft:visual/night_vision_color" | "minecraft:visual/ambient_light_color" | "minecraft:visual/default_dripstone_particle" | "minecraft:visual/ambient_particles" | "minecraft:audio/background_music" | "minecraft:audio/music_volume" | "minecraft:audio/ambient_sounds" | "minecraft:audio/firefly_bush_sounds" | "minecraft:gameplay/sky_light_level" | "minecraft:gameplay/water_evaporates" | "minecraft:gameplay/fast_lava" | "minecraft:gameplay/piglins_zombify" | "minecraft:gameplay/creaking_active" => true,
+            _ => false,
+        }
+    }
     for (name, _kind, flags) in environment_attributes() {
         if key == "minecraft:{name}" {
             return flags.contains(flag)
@@ -2920,18 +3233,12 @@ fn make_easing(c: mut Codecs) -> Codec {
 }
 
 fn check_easing(_c: Codecs, value: Tag, _with: Tag) -> Read {
-    let name = match value {
-        Tag.Str(s) => s.copy(),
-        _ => String(),
+    let Tag.Str(name) = value else return Read.bad(String("Unknown element id: "))
+    let valid = match name {
+        "constant" | "linear" | "in_back" | "in_bounce" | "in_circ" | "in_cubic" | "in_elastic" | "in_expo" | "in_quad" | "in_quart" | "in_quint" | "in_sine" | "in_out_back" | "in_out_bounce" | "in_out_circ" | "in_out_cubic" | "in_out_elastic" | "in_out_expo" | "in_out_quad" | "in_out_quart" | "in_out_quint" | "in_out_sine" | "out_back" | "out_bounce" | "out_circ" | "out_cubic" | "out_elastic" | "out_expo" | "out_quad" | "out_quart" | "out_quint" | "out_sine" => true,
+        _ => false,
     }
-    let names: List<String> = [
-        "constant", "linear", "in_back", "in_bounce", "in_circ", "in_cubic", "in_elastic", "in_expo", "in_quad",
-        "in_quart", "in_quint", "in_sine", "in_out_back", "in_out_bounce", "in_out_circ", "in_out_cubic",
-        "in_out_elastic", "in_out_expo", "in_out_quad", "in_out_quart", "in_out_quint", "in_out_sine", "out_back",
-        "out_bounce", "out_circ", "out_cubic", "out_elastic", "out_expo", "out_quad", "out_quart", "out_quint",
-        "out_sine",
-    ]
-    if listed(names, name) {
+    if valid {
         return Read.ok(value.copy())
     }
     return Read.bad("Unknown element id: {name}")
@@ -3656,7 +3963,19 @@ fn read_biome(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
 // A biome as `NETWORK_CODEC` writes it: without what it generates, and with only the attributes
 // clients are sent.
 fn network_biome(value: Tag) -> Tag {
-    return without_generation(synced_field(value, "attributes"))
+    let Tag.Compound(fields) = value else return value.copy()
+    var out = JavaHashMap<String, Tag>()
+    for (k, v) in fields {
+        if k == "carvers" or k == "features" {
+            continue
+        }
+        if k == "attributes" {
+            out.insert(k.copy(), synced_only(v))
+        } else {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    return Tag.Compound(out)
 }
 
 // `EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL`: attributes as `CODEC` reads them, with none
@@ -3712,24 +4031,19 @@ pub fn string_within(c: mut Codecs, min: i32, max: i32) -> usize {
 }
 
 fn length_within(_c: Codecs, value: Tag, with: Tag) -> Read {
-    let s = match value {
-        Tag.Str(s) => s.copy(),
-        _ => return Read.ok(value.copy()),
+    let Tag.Str(s) = value else return Read.ok(value.copy())
+    let (min, max) = match with {
+        Tag.IntArray(b) => (b[0], b[1]),
+        _ => (0, 0),
     }
-    let bounds: List<i32> = match with {
-        Tag.IntArray(b) => b.copy(),
-        _ => [0, 0],
-    }
-    let min = bounds[0]
-    let max = bounds[1]
-    let length = i32.wrap(units_of(s.copy()).len())
+    let length = i32.wrap(utf16_len(s))
     if length < min {
         return Read.bad("String \"{s}\" is too short: {length}, expected range [{min}-{max}]")
     }
     if length > max {
         return Read.bad("String \"{s}\" is too long: {length}, expected range [{min}-{max}]")
     }
-    return Read.ok(Tag.Str(s))
+    return Read.ok(Tag.Str(s.copy()))
 }
 
 // `ResolvableProfile.CODEC`: a whole profile, an ID and name, or part of one, with the skin it
@@ -3773,17 +4087,14 @@ fn player_name(c: mut Codecs) -> usize {
 }
 
 fn valid_player_name(_c: Codecs, value: Tag, _with: Tag) -> Read {
-    let s = match value {
-        Tag.Str(s) => s.copy(),
-        _ => return Read.ok(value.copy()),
-    }
-    for each in units_of(s.copy()) {
-        let v = u32(each)
-        if v <= 32 or v >= 127 {
+    let Tag.Str(s) = value else return Read.ok(value.copy())
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b <= 32u8 or b >= 127u8 {
             return Read.bad("Player name contained disallowed characters: '{s}'")
         }
     }
-    return Read.ok(Tag.Str(s))
+    return Read.ok(Tag.Str(s.copy()))
 }
 
 // `ExtraCodecs.PROPERTY_MAP`: a profile's properties, as an object of each name's values, at
@@ -3830,19 +4141,13 @@ fn read_property_object(c: Codecs, value: Json, r: Registries, refs: mut Refs) -
     match value {
         Json.Object(members) => {
             for m in members {
-                if not read.contains(m.key.copy()) {
-                    continue
-                }
-                match read[m.key.copy()] {
-                    Tag.List(values) => {
-                        for v in values {
-                            var p = JavaHashMap<String, Tag>()
-                            p.insert(String("name"), Tag.Str(m.key.copy()))
-                            p.insert(String("value"), v.copy())
-                            out.push(Tag.Compound(p))
-                        }
-                    },
-                    _ => {},
+                if let Tag.List(values) = read.find(m.key) {
+                    for v in values {
+                        var p = JavaHashMap<String, Tag>()
+                        p.insert(String("name"), Tag.Str(m.key.copy()))
+                        p.insert(String("value"), v.copy())
+                        out.push(Tag.Compound(p))
+                    }
                 }
             }
         },
@@ -3853,13 +4158,40 @@ fn read_property_object(c: Codecs, value: Json, r: Registries, refs: mut Refs) -
 
 // Properties with each name's together, the names in the order they're first given.
 fn grouped(_c: Codecs, value: Tag, _with: Tag) -> Read {
-    let items = match value {
-        Tag.List(items) => items.copy(),
-        _ => return Read.ok(value.copy()),
+    let Tag.List(items) = value else return Read.ok(value.copy())
+    if items.len() <= 1 {
+        return Read.ok(value.copy())
+    }
+    var groups = JavaHashMap<String, List<Tag>>()
+    groups.keep_order()
+    var all_strings = true
+    for each in items {
+        let Tag.Compound(m) = each else {
+            all_strings = false
+            break
+        }
+        let Tag.Str(n) = m.find("name") else {
+            all_strings = false
+            break
+        }
+        if not groups.contains(n) {
+            groups.insert(n.copy(), List<Tag>())
+        }
+        groups[n].push(each.copy())
+    }
+    if all_strings {
+        var out = List<Tag>()
+        out.reserve(items.len())
+        for (_, bucket) in groups {
+            for each in bucket {
+                out.push(each.copy())
+            }
+        }
+        return Read.ok(Tag.List(out))
     }
     var names = List<Tag>()
     for each in items {
-        let n = field(each.copy(), String("name"))
+        let n = field(each, String("name"))
         var seen = false
         for kept in names {
             if same(kept, n) {
@@ -3871,9 +4203,10 @@ fn grouped(_c: Codecs, value: Tag, _with: Tag) -> Read {
         }
     }
     var out = List<Tag>()
+    out.reserve(items.len())
     for n in names {
         for each in items {
-            if same(field(each.copy(), String("name")), n) {
+            if same(field(each, String("name")), n) {
                 out.push(each.copy())
             }
         }

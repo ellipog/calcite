@@ -36,7 +36,11 @@ Jeśli błąd wyłączy wtyczkę, jej reguły `reserved_loot` nadal obowiązują
 
 ### Działanie serwera bez graczy {#keeping-an-empty-server-ticking}
 
-Poproś o `pause_hold` i zwróć się do właściciela o przyznanie uprawnienia w `plugins/capabilities.toml`. Aby praca trwała po wyjściu ostatniego gracza, wywołaj `server_pause_hold(true)` w `on_load`, poleceniu globalnym lub zadaniu globalnym. Po zakończeniu wywołaj `server_pause_hold(false)`. Powtórzenie żądania nie zwiększa ich liczby. Wstrzymany serwer wznowi pracę światów od następnego ticka. Gdy wycofano ostatnie żądanie i nikt nie gra, odliczanie `pause-when-empty-seconds` zaczyna się od nowa.
+Poproś o `pause_hold` i zwróć się do właściciela o przyznanie uprawnienia w `plugins/capabilities.toml`. Aby praca trwała po wyjściu ostatniego gracza, wywołaj `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` w `on_load`, poleceniu globalnym lub zadaniu globalnym. Po zakończeniu wywołaj `server_pause_hold(PAUSE_HOLD_RELEASE)`. Powtórzenie żądania nie zwiększa ich liczby. Wstrzymany serwer wznowi pracę światów od następnego ticka. Gdy wycofano ostatnie żądanie i nikt nie gra, odliczanie `pause-when-empty-seconds` zaczyna się od nowa.
+
+Zamiast `PAUSE_HOLD_UNTIL_RELEASED` możesz podać liczbę ticków serwera. Żądanie wygaśnie wtedy samo. Wtyczka ma tylko jedno żądanie, więc każde wywołanie zastępuje to, co zostało z poprzedniego. Serwer zapisuje w logu początek i koniec. Wszystko to wymaga API 1.123.
+
+Świat bez graczy nadal podlega regule samej gry. Po 300 tickach jego byty i byty blokowe zatrzymują się i nie dostaje on `level_tick`. Jeśli praca ich wymaga, utrzymuj wczytany chunk tego świata poleceniem `/forceload`.
 
 `server_paused()` zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na odliczanie. Żądanie działa od następnej decyzji. Ta wartość jest niezależna od `/tick freeze`.
 
@@ -45,7 +49,7 @@ Poproś o `pause_hold` i zwróć się do właściciela o przyznanie uprawnienia 
 grant = ["pause_hold"]
 ```
 
-Wyłączenie wtyczki usuwa jej żądanie. Po udanym przeładowaniu nowa wersja musi ponowić żądanie. Jeśli przeładowanie się nie powiedzie, pozostaje poprzednia wersja. Zmiana uprawnień wymaga ponownego uruchomienia serwera. Żądanie nie anuluje `/tick freeze` ani nie blokuje zamknięcia serwera.
+Wyłączenie wtyczki usuwa jej żądanie. Po udanym przeładowaniu lub ponownym uruchomieniu serwera wtyczka musi ponowić żądanie. Jeśli przeładowanie się nie powiedzie, pozostaje poprzednia wersja. Zmiana uprawnień wymaga ponownego uruchomienia serwera. Żądanie nie anuluje `/tick freeze` ani nie blokuje zamknięcia serwera. Dopóki trwa, serwer nie przechodzi w [głębokie uśpienie](../hosting.md#deep-sleep).
 
 ## Budżety czasu {#budgets}
 

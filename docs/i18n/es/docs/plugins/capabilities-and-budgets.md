@@ -36,7 +36,11 @@ Si un fallo desactiva un plugin, sus reglas de `reserved_loot` siguen vigentes. 
 
 ### Mantener los ticks sin jugadores {#keeping-an-empty-server-ticking}
 
-Solicita `pause_hold` y pide al propietario que la conceda en `plugins/capabilities.toml`. Para que un trabajo continúe cuando se vaya el último jugador, llama a `server_pause_hold(true)` en `on_load`, un comando global o una tarea global. Al terminar llama a `server_pause_hold(false)`. Repetir la petición no la duplica. Si el servidor ya estaba en pausa, los mundos se reanudan en el siguiente tick. Cuando se retira la última petición y no hay jugadores, se reinicia la cuenta de `pause-when-empty-seconds`.
+Solicita `pause_hold` y pide al propietario que la conceda en `plugins/capabilities.toml`. Para que un trabajo continúe cuando se vaya el último jugador, llama a `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` en `on_load`, un comando global o una tarea global. Al terminar llama a `server_pause_hold(PAUSE_HOLD_RELEASE)`. Repetir la petición no la duplica. Si el servidor ya estaba en pausa, los mundos se reanudan en el siguiente tick. Cuando se retira la última petición y no hay jugadores, se reinicia la cuenta de `pause-when-empty-seconds`.
+
+En lugar de `PAUSE_HOLD_UNTIL_RELEASED` puedes indicar un número de ticks del servidor. La petición termina entonces por sí sola. Cada plugin tiene una sola petición, así que cada llamada reemplaza lo que quede de la anterior. El servidor registra cuándo empieza y cuándo termina. Todo esto requiere la API 1.123.
+
+Un mundo sin jugadores sigue la regla del propio juego: tras 300 ticks, sus entidades y entidades de bloque se detienen y deja de recibir `level_tick`. Si tu trabajo las necesita, mantén cargado un chunk de ese mundo con `/forceload`.
 
 `server_paused()` indica la última decisión de pausa por falta de jugadores. La consulta no altera la cuenta atrás. Una solicitud surte efecto en la siguiente decisión. Este valor es independiente de `/tick freeze`.
 
@@ -45,7 +49,7 @@ Solicita `pause_hold` y pide al propietario que la conceda en `plugins/capabilit
 grant = ["pause_hold"]
 ```
 
-Al desactivar un plugin se retira su petición. Si la recarga se completa, la nueva versión debe volver a pedirlo. Si falla, se mantiene la versión anterior. Reinicia para aplicar cambios de permisos. La petición no anula `/tick freeze` ni impide el apagado.
+Al desactivar un plugin se retira su petición. Tras una recarga correcta o un reinicio, el plugin debe volver a pedirlo. Si falla, se mantiene la versión anterior. Reinicia para aplicar cambios de permisos. La petición no anula `/tick freeze` ni impide el apagado. Mientras dura, el servidor no entra en [suspensión profunda](../hosting.md#deep-sleep).
 
 ## Presupuestos {#budgets}
 

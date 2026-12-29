@@ -186,21 +186,49 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 結果: `str`. `world` などの名前。
 
-## server_pause_hold
+## server_plugins
 
-このプラグインが無人時の一時停止を抑止するかを指定します。`on_load`、グローバルコマンド、グローバルタスク以外では `wrong_phase` を返します。呼び出しが成功した場合に限り、その中の最後の要求が有効になります。コマンドが不明または失敗を報告した場合は変わりません。プラグインの無効化や置き換えで要求が解除されます。
+有効なプラグインを読み込み順に一覧にします。新しいバージョンは引き継ぎが完了した時点で一覧に現れます。1 MiB を超えると `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | global, server, live | `pause_hold` | `core` | プロトコルバージョンに非依存 |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. 1 行に 1 組の `id version`。行のそれより後ろにあるデータは読み飛ばしてください。今後のバージョンで追加される可能性があります。ビルドメタデータは省きます。有効なプラグインがなければ空です。
+
+## server_ticking_worlds
+
+この呼び出しが、サーバーがいずれかのワールドのティックを処理している途中かどうかを返します。停止中のティックも含みます。ネストした呼び出しでも同じフェーズを参照します。`tick_start` と `tick_end` はどちらもこの処理の外で実行されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## server_pause_hold
+
+このプラグインが無人時の一時停止を抑止するかを指定します。`on_load`、グローバルコマンド、グローバルタスク以外では `wrong_phase` を返します。`live` プラグインのコマンドでも同じなので、代わりにグローバルタスクを予約してください。呼び出しが成功した場合に限り、その中の最後の要求が有効になります。コマンドが不明または失敗を報告した場合は変わりません。プラグインの無効化や置き換えで要求が解除されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `on` | `bool` | `true` で無人時もティックを継続し、`false` でこのプラグインの要求だけを解除します。 |
+| `ticks` | `u32` | 継続するサーバーのティック数、または `PauseHold` の値です。このプラグインの前の要求の残りを置き換え、他のプラグインの要求には影響しません。 |
 
 成功時は 0 を返します。
 
@@ -210,7 +238,7 @@ int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 501 | 1.123 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_paused(uint64_t ctx);

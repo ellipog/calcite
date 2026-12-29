@@ -159,7 +159,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- Parametr `cooldown_ticks` (od 0 do 72000) włącza na przedmiocie standardowy wskaźnik czasu odnowienia. Działa tylko ze zdarzeniem `"player_use_item"`. Zamachu ręką nie można anulować, więc oznaczenie go jako obsłużonego nie powstrzyma ataku.
+- Parametr `cooldown_ticks` (od 0 do 72000) włącza na przedmiocie standardowy wskaźnik czasu odnowienia. Działa tylko ze zdarzeniem `"player_use_item"`. Przejęcie zamachu zachowuje animację. Użyj `Event.cancel`, aby ukryć ją przed innymi graczami. Atak jest obsługiwany oddzielnie.
 - Aby zużyć ładunek wraz z rozpoczęciem odnowienia, ustaw `after_use: some(try item.build(ctx))` w regule `Ability` przekazywanej do `claim` w `player_use_item`. To propozycja zmiany. Nie zmieniaj zawartości tego pola do końca zdarzenia. Użyj `after_use: some([])`, aby opróżnić rękę. Pomiń argument, aby zachować przedmiot.
 - Kliknięcie bloku może też wywołać zdarzenie użycia przedmiotu. Osobna dla każdego gracza struktura `AbilityGate` pozwala uruchomić daną zdolność najwyżej raz na tick.
 - Rozpoznawaj przedmiot po identyfikatorze lub prywatnym komponencie. Nie polegaj na nazwie ani opisie, bo gracz może je skopiować.
@@ -172,6 +172,26 @@ W obsłudze przedmiotów pomagają też poniższe moduły.
 | `calcite.item_triggers` | Funkcja `first_trigger(ctx, e, rules)` zwraca indeks pierwszej reguły pasującej do zdarzenia. Uwzględnia m.in. przedmiot, rękę, blok, świat i uprawnienia. Sama nie uruchamia żadnej akcji. |
 | `calcite.item_instances` | Obsługuje unikatowe przedmioty. Każdy otrzymuje numer seryjny i numer wersji w prywatnych komponentach oraz własny zapis na serwerze. Moduł odrzuca kopie starszych wersji. Korzystaj z niego tylko w instancji globalnej. W nagłówku modułu znajdziesz opis bezpiecznego przekazywania przedmiotów. |
 | `calcite.item_models` | Umożliwia narzędziu do budowania wtyczki tworzenie definicji przedmiotów, modeli, tekstur i plików wyposażenia dla paczki zasobów (`ModelPack`). Umieść te pliki w katalogu wtyczki przed jej spakowaniem. |
+
+### Sprawdź pliki obrazów przed pakowaniem {#check-image-files-before-packing}
+
+`TextureAsset.new` łączy identyfikator z plikiem PNG. `identifier()` zwraca identyfikator, `texture_path()` klucz zasobu, a `file()` ścieżkę względem katalogu głównego wtyczki. `TextureAsset.from_file` ustala typowy identyfikator. Drugi klucz wskazuje, gdzie klient już szuka obrazu. Nie zmienia tego miejsca.
+
+Jawna ścieżka musi wskazywać plik PNG w katalogu `textures/`, na przykład `smith:textures/entity/ash.png`. Dla skórek zwierząt i noszonego wyposażenia przekaż `none` jako animację. Metadane animacji dotyczą obrazów w atlasie, takich jak tekstury bloków i przedmiotów.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` wymienia każdy obraz raz, zaczynając od dorosłych zwierząt. `EquipmentLayers.textures()` zachowuje kolejność rysowania. Dwie części ciała mogą używać tego samego identyfikatora z różnymi plikami. `missing_textures` wymienia każdy brakujący plik w tej przestrzeni nazw raz. Ustaw `include_external` na `true`, aby uwzględnić inne przestrzenie. Sprawdzane są tylko pliki dodane do tej kompilacji.
 
 ### Zestawy wyposażenia i statystyki {#equipment-sets-and-stats}
 
@@ -233,6 +253,7 @@ Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkSha
 | --- | --- | --- |
 | `item_make(item, count, components)` | Tworzy stos zawierający `count` sztuk przedmiotu wskazanego przez wpis rejestru `item`. W parametrze `components` przekaż tag złożony ze zmianami komponentów danych w takim samym formacie jak w polu `components` stosu. Znak `!` przed identyfikatorem usuwa dany komponent. Jeśli nie ma zmian, przekaż pusty ciąg bajtów. Funkcja zwraca stos w formacie NBT akceptowanym przez `inventory_set`. Sprawdza go tak samo jak standardowy Minecraft sprawdza stos utworzony na podstawie argumentu polecenia. Każdy komponent musi być zgodny ze swoim kodekiem, a liczba sztuk musi mieścić się w zakresie od 1 do maksymalnego rozmiaru stosu danego przedmiotu. | `bad_handle`, jeśli wpis nie wskazuje przedmiotu. `bad_argument`, jeśli podano powietrze, liczbę sztuk spoza zakresu od 1 do maksymalnego rozmiaru stosu, nieistniejący typ komponentu, wartość odrzucaną przez kodek lub komponent wtyczki, który jest wysyłany, ale nigdy nie jest zapisywany. Ten sam błąd występuje, gdy `custom_data` ustawia `"calcite:item"`, stos zajmuje ponad 2 MiB w formacie NBT lub `components` nie jest tagiem złożonym. `bad_layout`, jeśli `components` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`. |
 | `item_component(stack, component)` | Na podstawie wpisu typu komponentu w rejestrze zwraca jeden komponent danych stosu w formacie NBT. Zwraca wartość ze stosu, a jeśli jej nie ma, domyślną wartość przedmiotu. Jeśli brakuje obu wartości lub stos jest pusty, zwraca pusty ciąg bajtów. | `bad_handle`, jeśli wpis nie wskazuje typu komponentu. `bad_argument`, jeśli z danych nie można odczytać stosu. `bad_layout`, jeśli `stack` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne. |
+| `item_potion(stack)` | Odczytuje zawartość mikstury w stosie, efekty bazowe przed użyciem i wyświetlany kolor. Nie nakłada efektów. Złożony znacznik NBT z zapisaną wartością `contents`, listą `base_effects` i 32-bitową liczbą całkowitą `color`. Brak bajtów, gdy brakuje komponentu lub stos jest pusty. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Zwraca przedmiot, który zwykle pozostaje w siatce wytwarzania po zużyciu jednej sztuki składnika. Pozostaje jedna sztuka z domyślnymi komponentami. | `not_found`, gdy nic nie pozostaje lub pozostały przedmiot jest niedostępny. `bad_handle`, gdy wpis jest nieprawidłowy, przedmiot został wycofany lub wpis pochodzi z innego rejestru. `wrong_phase` podczas ładowania lub zanim rejestry przedmiotów będą gotowe. |
 
 Po użyciu wiadra wody zostaje puste wiadro. W przypadku własnego przedmiotu przed rejestracją ustaw `ItemType.crafting_remainder` na przykład na `some(String("minecraft:bowl"))`. Receptura może samodzielnie określać, co pozostaje, jak przy kopiowaniu książki. Komponent `minecraft:use_remainder` dotyczy używania przedmiotu.
@@ -244,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Podczas edycji mikstury lub strzały z efektem trzymaj efekty bazowe oddzielnie. Dopisanie ich do listy własnych efektów podwoiłoby dawkę. `effects()` podaje obie grupy w kolejności użycia przed przeliczeniem czasu trwania.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Wirtualne pojemniki {#virtual-containers}
@@ -401,6 +434,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` najpierw uzupełnia zgodne stosy, a następnie zajmuje puste sloty. Obowiązuje mniejsza z dwóch wartości, `max_stack_size` przedmiotu lub opcjonalny limit slotu (od 1 do 99, domyślnie 99). `remove` pobiera pasujące przedmioty we wskazanej kolejności. Obie operacje używają żądanej liczby, pomijają liczbę we wzorcu i zwracają liczbę przeniesionych przedmiotów. Dane prywatne, liczby w zagnieżdżonych stosach i nieaktywne zaklęcia muszą się zgadzać. `stack(slot)` odczytuje planowany wynik.
 
 Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`. W przeciwnym razie zbuduj żądanie i przekaż je do `player_item_transaction` dla tego samego gracza. Serwer porównuje ze stanem początkowym tylko zmienione sloty. Każda migawka może zajmować do 262144 bajtów. Całe żądanie wciąż podlega powyższemu limitowi.
+
+### Sprawdzanie wymiany {#checking-a-trade}
+
+Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli próbka zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
+
+Wymiana kosztuje siedem szmaragdów i jedno jabłko. `quote` sprawdza kolejno do 36 pozycji kosztów, a potem próbuje rozmieścić do 36 nagród. Każda para określa liczbę przedmiotów. Zero pomija pozycję.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` zwraca braki w kolejności kosztów i pomija nagrody. `StorageQuote.Overflow` zwraca liczby przedmiotów, które się nie zmieściły, w kolejności nagród. Obie listy zachowują zera. `StorageQuote.Fits` uwzględnia wcześniejsze zmiany i zawiera `none`, jeśli plan nie wprowadza zmian netto.
+
+Sprawdzenie nie zmienia planu ani niczego nie rezerwuje. Wywołaj `build`, aby sprawdzić rozmiar żądania. Wyślij je dla tego samego gracza i później sprawdź `player_item_sequence`. Wymiana nadal może się nie udać, jeśli zawartość slotu się zmieniła lub nagroda jest przypisana do innego gracza.
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 
