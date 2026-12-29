@@ -523,6 +523,7 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
+| `entry` | `block_pos` | nei | Portalblokken i `from` som startet reisen. For en tilskuer er det blokken de klikket på. Fra 1.115. |
 
 ## chunk_load
 

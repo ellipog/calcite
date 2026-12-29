@@ -523,6 +523,7 @@ Un jugador u otra entidad va a atravesar un portal, antes de que se construya la
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale la entidad. |
 | `to` | [`handle:world`](README.md#handles) | no | El mundo al que va. |
+| `entry` | `block_pos` | no | El bloque del portal en `from` que inició el viaje. Para un espectador es el bloque en el que hizo clic. Desde 1.115. |
 
 ## chunk_load
 

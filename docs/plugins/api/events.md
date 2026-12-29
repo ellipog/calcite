@@ -523,6 +523,7 @@ A player or another entity is about to go through a portal, before the way out i
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
+| `entry` | `block_pos` | no | The portal block in `from` that started the trip. For a spectator, the block they clicked. Since 1.115. |
 
 ## chunk_load
 

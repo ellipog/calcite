@@ -713,7 +713,7 @@ Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_ope
 | `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to` |
+| `"portal_use"` | ja | `entity`, `from`, `to`, `entry` |
 
 Vid nästa pluginbarriär jämför `"entity_target"` målet före den första ändringen under mobbens tur med det aktuella målet. Om de är lika utlöses ingen händelse. Ett avbrott återställer det tidigare målet om det finns kvar, annars rensas målet. En redan utförd attack kan inte göras ogjord.
 
@@ -785,6 +785,8 @@ När spelaren kastar ut linan anger `fishing_max_distance` hur långt från äga
 De vanliga tidsbudgetarna för klienter gäller. Om en budget tar slut och en hanterare som kunde ha avbrutit skottet hoppas över kan servern stoppa skottet. Användningen av föremålet räknas fortfarande. Under den här händelsen returnerar `inventory_set` värdet `STATUS_CONFLICT` för inventariet som tillhör spelaren i händelsen. Schemalägg ändringar i inventariet till efter att åtgärden har slutförts.
 
 `"portal_use"` utlöses en gång när en spelare eller en annan entitet just ska gå genom en Netherportal, en Endportal eller en Endport, eller när en spelare klickar på en som åskådare. Det sker innan utgången byggs, så om du avbryter skapas varken portal, plattform i End eller utgång från porten. Om du avbryter för en spelare som gick in i portalen måste spelaren gå ut och vänta 10 tick före nästa försök. Andra entiteter måste hålla sig utanför i 300 tick, båtar, gruvvagnar och mobbar som en spelare rider på i 10 och projektiler i 2. Det som rider på en entitet följer med utan en egen händelse, även spelare. Vill du skicka spelaren någon annanstans avbryter du och anropar `player_teleport`, som avslutar resan. För en annan entitet avbryter du och anropar `entity_teleport`. Använd `"player_teleport"` med orsaken `portal` när du behöver den exakta utgången. Eftertexterna och resor som spelregeln `allow_entering_nether_using_portals` stoppar utlöser den inte.
+
+Från API 1.115 är `entry` (en `BlockPos`) portalblocket i `from` som startade resan. För en åskådare är det blocket som åskådaren klickade på.
 
 Träffar, skador, läkningar och entiteters resor utlöses på serverns tråd, en i taget. Inom en region kommer de i den ordning entiteterna tickar. Förlita dig inte på ordningen mellan regioner.
 

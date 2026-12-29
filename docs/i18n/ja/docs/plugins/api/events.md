@@ -523,6 +523,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
 | `to` | [`handle:world`](README.md#handles) | いいえ | 移動先のワールド。 |
+| `entry` | `block_pos` | いいえ | 移動のきっかけになった `from` のポータルブロック。スペクテイターの場合はクリックしたブロック。1.115 以降。 |
 
 ## chunk_load
 
