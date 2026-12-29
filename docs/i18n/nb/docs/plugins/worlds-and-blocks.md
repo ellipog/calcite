@@ -48,7 +48,7 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `world_create(name, settings)` | Oppretter en verden i pluginens navnerom, eller åpner den som allerede er lagret under det navnet. Returnerer et handle til en verden som først er under klargjøring. | `denied` for navnerommet til en annen plugin. `bad_argument` for et navn på over 255 byte eller et navn som ikke kan brukes på en mappe, og for innstillinger der en nøkkel mangler eller har feil type. `conflict` for en verden som er lastet inn eller på vei inn. `unsupported` for en `source` når `storage` er noe annet enn `anvil`. `wrong_phase` under innlasting, i et tjenestekall eller i en hendelsesbehandler som kjører under et [live-kall](live-instance.md). |
+| `world_create(name, settings)` | Oppretter en verden i pluginens navnerom, eller åpner den som allerede er lagret under det navnet. Returnerer et handle til en verden som først er under klargjøring. | `denied` for navnerommet til en annen plugin. `bad_argument` for et navn på over 255 byte eller et navn som ikke kan brukes på en mappe, innstillinger som ikke er én sammensatt NBT-tagg, innstillinger der en nøkkel mangler eller har feil type, eller `like` sammen med `dimension_type`, `generator` eller `seed`. `bad_layout` for innstillinger som ikke er én NBT-tagg. `not_found` for en `like` som ikke navngir en verden som er lastet inn. `conflict` for en verden som er lastet inn eller på vei inn. `unsupported` for en `source` når `storage` er noe annet enn `anvil`. `wrong_phase` under innlasting, i et tjenestekall eller i en hendelsesbehandler som kjører under et [live-kall](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, slik det var ved forrige tick-grense. Hvis verdenen ikke kunne åpnes, står årsaken i serverloggen. Du kan ikke finne en verden etter navn før den er klar. | `stale_handle` for et handle som ikke kommer fra disse kallene, eller for en verden som er borte. |
 | `world_unload(world, save)` | Lagrer og laster ut en verden pluginen har opprettet. `save` må være true. Kallet gir `pending` til det er ferdig, så gjenta det i senere tick. | `conflict` mens en spiller er i verdenen, eller mens den fortsatt laster inn eller lagrer chunker. Ingen flyttes, så teleporter spillerne ut og kall på nytt. `bad_argument` når `save` er false. `denied` for verdenen til en annen plugin. `io_error` når verdenen ikke kunne lagres. |
 | `world_snapshot(world)` | Lagrer og laster ut verdenen og tar så en kopi som erstatter den forrige. | Som `world_unload`, og se nedenfor. |
@@ -192,9 +192,29 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Om spillere kan skade hverandre der. | `stale_handle`. |
 | `world_set_spawning(world, enabled)` | Om mobs spawner der. | `stale_handle`. |
-| `world_set_difficulty(world, difficulty)` | 0 for peaceful, 1 for easy, 2 for normal eller 3 for hard. | `bad_argument` for et annet tall. |
+| `world_set_difficulty(world, difficulty)` | 0 for fredelig, 1 for lett, 2 for normal eller 3 for vanskelig. | `bad_argument` for et annet tall. |
 | `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. Fra da av har verdenen sin egen tid, som `/time` kjørt i den også flytter. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
 | `world_set_weather(world, weather, ticks)` | 0 for klart vær, 1 for regn eller 2 for torden, så lenge som `ticks` angir. Utløser `"weather_change"`. | `bad_argument` for et annet tall eller en varighet under 1. `unsupported` for en verden uten vær. |
+
+### Klokker og tidslinjer {#clocks-and-timelines}
+
+Bruk `calcite.clocks` for å lage filer til en datapakke. Lagre den første JSON-verdien som `data/market/world_clock/bell.json` og den andre som `data/market/timeline/day.json`. Klokkefilen inneholder et tomt objekt. Serveren holder styr på tiden som går. Det siste argumentet til `add_marker` gjør at `market:open` vises i kommandoforslagene.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` og `Timeline.live` leser filer fra de valgte pakkene. Bruk `Timeline.read` når du allerede har JSON. Hver markørnøkkel må være unik for klokken. Markører må ligge før slutten av perioden, mens det siste nøkkelbildet i et spor kan ligge helt på slutten. Sett `period_ticks` til `none` for markører som bare gjelder én gang. Gi `occurs_at` og `resolve_to` antall tikk fra klokken som styrer tidslinjen. Bruk `WorldState.time` bare for verdens standardklokke. Ved en gjentakende markør går `resolve_to` en hel periode frem.
 
 ## Sjekk et sted før du teleporterer noen {#looking-at-a-place-before-a-teleport}
 
@@ -864,9 +884,9 @@ Den ber om `commands`, `permissions`, `persistence` og `world_write`.
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Tilstander og biomer i en hel seksjon som en `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Erstatter en hel seksjon, beregner belysningen på nytt og sender den til klientene. Krever `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Chunken på de angitte chunkkoordinatene, for NBT-dataene, [postene](data-and-config.md#owners-and-lifetimes) og oppgavene til chunken. | `out_of_region`, `not_found`. `budget_exceeded` når serveren er tom for chunkhandles. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Tilstander og biomer i en hel seksjon som en `ChunkSection`. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727 eller en seksjon over eller under verdenen. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Erstatter en hel seksjon, beregner belysningen på nytt og sender den til klientene. Krever `world_write`. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727, en seksjon over eller under verdenen eller et nummer på en blokktilstand eller et biom som ikke finnes. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Chunken på de angitte chunkkoordinatene, for NBT-dataene, [postene](data-and-config.md#owners-and-lifetimes) og oppgavene til chunken. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `out_of_region`, `not_found`. `budget_exceeded` når serveren er tom for chunkhandles. |
 | `chunk_nbt_read(chunk)` | NBT-dataene til chunken slik Anvil lagrer dem, i en midlertidig buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for et chunkhandle som ikke lenger er gyldig. `budget_exceeded` ved for mange midlertidige buffere. |
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.

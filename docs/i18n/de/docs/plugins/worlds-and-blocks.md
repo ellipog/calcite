@@ -48,7 +48,7 @@ Jeder Aufruf reiht den Auftrag nur in die Warteschlange ein. Die Verarbeitung er
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
-| `world_create(name, settings)` | Erstellt eine Welt im Namensraum des Plugins oder öffnet die bereits unter diesem Namen gespeicherte Welt. Das zurückgegebene Handle hat zunächst den Status „ausstehend“. | `denied` für den Namensraum eines anderen Plugins. `bad_argument` bei einem Namen mit mehr als 255 Bytes, einem ungültigen Ordnernamen oder einem fehlenden Schlüssel bzw. falschen Datentyp in den Einstellungen. `conflict`, wenn die Welt bereits geladen ist oder gerade geladen wird. `unsupported` für `source` in Kombination mit einem anderen Wert für `storage`. `wrong_phase` beim Laden des Plugins, in einem Dienstaufruf oder in einem Ereignishandler während eines [Live-Aufrufs](live-instance.md). |
+| `world_create(name, settings)` | Erstellt eine Welt im Namensraum des Plugins oder öffnet die bereits unter diesem Namen gespeicherte Welt. Das zurückgegebene Handle hat zunächst den Status „ausstehend“. | `denied` für den Namensraum eines anderen Plugins. `bad_argument` bei einem Namen mit mehr als 255 Bytes, einem ungültigen Ordnernamen, Einstellungen, die kein einzelnes Compound sind, einem fehlenden Schlüssel bzw. falschen Datentyp in den Einstellungen oder `like` zusammen mit `dimension_type`, `generator` oder `seed`. `bad_layout`, wenn die Einstellungen kein einzelnes NBT-Tag ergeben. `not_found` für ein `like`, das keine geladene Welt nennt. `conflict`, wenn die Welt bereits geladen ist oder gerade geladen wird. `unsupported` für `source` in Kombination mit einem anderen Wert für `storage`. `wrong_phase` beim Laden des Plugins, in einem Dienstaufruf oder in einem Ereignishandler während eines [Live-Aufrufs](live-instance.md). |
 | `world_open_state(world)` | Liefert den Status an der letzten Tick-Grenze (`WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` oder `WORLD_OPEN_STATE_FAILED`). Die Fehlerursache steht im Serverprotokoll. Erst wenn die Welt bereit ist, kannst du sie über ihren Namen finden. | `stale_handle` bei einem Handle, das nicht zu diesen Welten gehört, oder wenn die Welt nicht mehr existiert. |
 | `world_unload(world, save)` | Speichert und entlädt eine vom Plugin erstellte Welt. `save` muss wahr sein. Solange du `pending` erhältst, wiederhole den Aufruf in späteren Ticks. | `conflict`, solange sich Spieler in der Welt befinden oder die Welt noch Chunks lädt oder speichert. Teleportiere die Spieler selbst hinaus und wiederhole den Aufruf. `bad_argument`, wenn `save` falsch ist. `denied` bei einer Welt eines anderen Plugins. `io_error`, wenn das Speichern scheitert. |
 | `world_snapshot(world)` | Speichert und entlädt die Welt und erstellt anschließend eine Kopie. Diese ersetzt die bisherige Kopie. | Wie bei `world_unload`. Weitere Hinweise findest du unten. |
@@ -195,6 +195,26 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 | `world_set_difficulty(world, difficulty)` | Wählt den Schwierigkeitsgrad (0 friedlich, 1 einfach, 2 normal, 3 schwer). | `bad_argument` für andere Werte. |
 | `world_set_time(world, ticks)` | Stellt die Standarduhr der Welt. Ab dann hat die Welt eine eigene Zeit, die du auch mit `/time` in dieser Welt ändern kannst. | `bad_argument` bei negativer Tickzahl. `unsupported` für eine Welt ohne Uhr. |
 | `world_set_weather(world, weather, ticks)` | Stellt das Wetter für die angegebene Dauer ein (0 klar, 1 Regen, 2 Gewitter). Löst `"weather_change"` aus. | `bad_argument` für andere Werte oder eine Dauer unter einem Tick. `unsupported` für eine Welt ohne Wetter. |
+
+### Uhren und Zeitachsen {#clocks-and-timelines}
+
+Mit `calcite.clocks` erstellst du Dateien für ein Datenpaket. Speichere den ersten JSON-Wert als `data/market/world_clock/bell.json` und den zweiten als `data/market/timeline/day.json`. Die Uhrdatei enthält ein leeres Objekt. Die laufende Zeit verwaltet der Server. Das letzte Argument von `add_marker` sorgt dafür, dass `market:open` in den Befehlsvorschlägen erscheint.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` und `Timeline.live` lesen die Dateien der ausgewählten Pakete. Vorhandenes JSON liest du mit `Timeline.read`. Markenschlüssel müssen pro Uhr eindeutig sein. Marken müssen vor dem Ende der Periode liegen, das letzte Schlüsselbild einer Spur darf genau auf das Ende fallen. Setze `period_ticks` für einmalige Marken auf `none`. Übergib `occurs_at` und `resolve_to` die Ticks der zugehörigen Uhr. Verwende `WorldState.time` nur für die Standarduhr der Welt. An einer wiederkehrenden Marke springt `resolve_to` eine ganze Periode weiter.
 
 ## Ziel vor dem Teleportieren prüfen {#looking-at-a-place-before-a-teleport}
 
@@ -864,9 +884,9 @@ Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Liefert die Blockzustände und Biome eines ganzen Abschnitts als `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersetzt einen ganzen Abschnitt, berechnet die Beleuchtung neu und sendet ihn an die Clients. Erfordert `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Liefert den Chunk an den angegebenen Chunk-Koordinaten, damit du auf seine NBT-Daten, [Datensätze](data-and-config.md#owners-and-lifetimes) und Aufgaben zugreifen kannst. | `out_of_region`, `not_found`. Außerdem `budget_exceeded`, wenn der Server keine freien Chunk-Handles mehr hat. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Liefert die Blockzustände und Biome eines ganzen Abschnitts als `ChunkSection`. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727 oder einen Abschnitt über oder unter der Welt. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersetzt einen ganzen Abschnitt, berechnet die Beleuchtung neu und sendet ihn an die Clients. Erfordert `world_write`. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727, einen Abschnitt über oder unter der Welt oder eine Blockzustands- oder Biomnummer, die es nicht gibt. `bad_layout` bei falscher Länge von `states` oder `biomes` oder wenn `reserved` ungleich 0 ist. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Liefert den Chunk an den angegebenen Chunk-Koordinaten, damit du auf seine NBT-Daten, [Datensätze](data-and-config.md#owners-and-lifetimes) und Aufgaben zugreifen kannst. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `out_of_region`, `not_found`. Außerdem `budget_exceeded`, wenn der Server keine freien Chunk-Handles mehr hat. |
 | `chunk_nbt_read(chunk)` | Liefert die NBT-Daten des Chunks im Anvil-Speicherformat in einem temporären Puffer für `scratch_read`. | `out_of_region`, `not_found`. Außerdem `stale_handle` bei einem nicht mehr gültigen Chunk-Handle und `budget_exceeded` bei zu vielen temporären Puffern. |
 
 Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnlichen Regionsaufruf und einen vollständig geladenen Chunk in dieser Region. Schreibzugriffe werden erst nach erfolgreichem Aufruf wirksam. Lesezugriffe liefern die bereits übernommenen Daten. Ein von `chunk_at` zurückgegebenes Handle kannst du über mehrere Aufrufe hinweg behalten. Ein Handle aus einem Chunk-Ereignis gilt nur während des zugehörigen Callbacks. Bei jedem Lesezugriff prüft der Server, ob der Chunk noch vollständig in der aufrufenden Region geladen ist. Lies die unkomprimierten Anvil-NBT-Daten mit `scratch_read` und gib den Puffer mit `scratch_free` frei.

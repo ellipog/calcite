@@ -1533,3 +1533,64 @@ A projectile crossed into water or lava. Reports each entry along its movement, 
 | `pos` | `block_pos` | no | The first block of this run of liquid. |
 | `fluid` | `str` | no | minecraft:water or minecraft:lava. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
+
+## jukebox_playlist_advance
+
+A jukebox is about to swap discs with the container above it. Cancelling keeps both stacks in place. The cursor stays on the selected slot. A jukebox that was going to replay its old disc does so. An empty one may try again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The jukebox. |
+| `playlist` | `block_pos` | no | The container above it. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot of the playlist, valid only in this handler. For a double chest, only the half above the jukebox. |
+| `slot` | `i32` | no | The chosen slot in the playlist, starting at zero. |
+| `next_disc` | `item` | no | The disc in that slot. |
+| `current_disc` | `item` | no | The disc in the jukebox, left out when empty. Optional. |
+
+## experience_orb_rules
+
+Sets experience orb merging and pickup for this tick in all worlds. Each tick starts with the vanilla defaults.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | yes | How far in blocks an orb looks past each side of its box for others to merge with, from 0 to 8. Defaults to 0.5. |
+| `combine_values` | `bool` | yes | Whether orbs of any value merge into one worth the total, up to 32,767 XP. Defaults to false, where only orbs that vanilla merges do. |
+| `pickup_limit` | `i32` | yes | How many orbs a player collects at once, from 1 to 1,024. Defaults to 1. With a delay of 0 they can come from several stacks, otherwise only from the first. |
+| `pickup_delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
+
+## player_client_tick_end
+
+The server is handling a `client_tick_end` packet, before it clears the player's movement flags. A client may send several in one server tick or none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## player_sign_command
+
+Before each command on the clicked side of an enabled sign. Cancelling stops this command and the rest of the click. Only a plugin with `console` can change the command.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who clicked the sign. |
+| `world` | [`handle:world`](README.md#handles) | no | The sign's world. |
+| `pos` | `block_pos` | no | The sign's block position. |
+| `front` | `bool` | no | True for the front of the sign, false for the back. |
+| `command` | `str` | yes | The command with one leading `/` removed if present. |

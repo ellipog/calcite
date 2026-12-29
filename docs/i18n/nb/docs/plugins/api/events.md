@@ -1533,3 +1533,64 @@ Et prosjektil har kommet inn i vann eller lava. Hendelsen utløses hver gang det
 | `pos` | `block_pos` | nei | Den første blokken i dette sammenhengende området med væske. |
 | `fluid` | `str` | nei | `minecraft:water` eller `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nei | Den levende entiteten som eier prosjektilet, hvis den er tilgjengelig i denne verdenen. Valgfritt. |
+
+## jukebox_playlist_advance
+
+En jukeboks skal bytte plate med beholderen over. Ved avbrudd blir begge stablene liggende. Pekeren blir på den valgte plassen. Skulle den gamle platen spilles igjen, blir den det. En tom jukeboks kan prøve på nytt neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Jukeboksen. |
+| `playlist` | `block_pos` | nei | Beholderen over. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde av spillelisten, gyldig bare i denne behandleren. For en dobbeltkiste bare halvdelen over jukeboksen. |
+| `slot` | `i32` | nei | Den valgte plassen i spillelisten, regnet fra null. |
+| `next_disc` | `item` | nei | Platen på den plassen. |
+| `current_disc` | `item` | nei | Platen i jukeboksen, utelatt når den er tom. Valgfritt. |
+
+## experience_orb_rules
+
+Bestemmer hvordan erfaringskuler slås sammen og plukkes opp i alle verdener dette tikket. Hvert tikk starter med standardverdiene fra Vanilla.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | ja | Hvor mange blokker utenfor hver side av avgrensningsboksen en kule leter etter andre å slå seg sammen med, fra 0 til 8. Standard er 0,5. |
+| `combine_values` | `bool` | ja | Om kuler med alle verdier slås sammen til én med summen, opptil 32 767 erfaringspoeng. Standard er false, og da slås bare de samme kulene sammen som i Vanilla. |
+| `pickup_limit` | `i32` | ja | Hvor mange kuler en spiller plukker opp på én gang, fra 1 til 1024. Standard er 1. Med ventetid 0 kan de komme fra flere stabler, ellers bare fra den første. |
+| `pickup_delay` | `i32` | ja | Tikk til neste opptak, fra 0 til 20. Standard er 2. |
+
+## player_client_tick_end
+
+Serveren behandler en `client_tick_end`-pakke før den nullstiller spillerens bevegelsesflagg. Klienten kan sende flere slike pakker i løpet av ett servertick, eller ingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
+## player_sign_command
+
+Utløses før hver kommando på den siden spilleren klikket på, hvis skiltet kan kjøre kommandoer. Avbryter du, stoppes kommandoen og resten av handlingene for klikket. Bare en plugin med `console` kan endre kommandoen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som klikket på skiltet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen skiltet står i. |
+| `pos` | `block_pos` | nei | Blokkposisjonen til skiltet. |
+| `front` | `bool` | nei | Sann for forsiden av skiltet og usann for baksiden. |
+| `command` | `str` | ja | Kommandoen med den første `/` fjernet hvis den står først. |

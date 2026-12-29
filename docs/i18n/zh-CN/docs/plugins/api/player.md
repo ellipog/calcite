@@ -1328,13 +1328,88 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 
 成功时返回 0。
 
+## player_post_effects
+
+按顺序列出玩家的后处理效果，包括本次调用中暂存的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+
+结果： `bytes`. 一份无名的 NBT 字符串列表，包含完整的效果 ID。
+
+## player_set_post_effects
+
+调用成功后替换列表。每个 ID 只保留第一次出现的位置。空列表会清除全部效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+| `effects` | `bytes` | 一份无名的 NBT 列表，最多包含 1,024 个字符串。输入及补全 ID 后的列表均不得超过 1 MiB。 |
+
+结果： `bool`. 列表是否发生变化。
+
+## player_change_post_effect
+
+将尚未应用的后处理效果追加到末尾，或移除第一个匹配项。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+| `effect` | `str` | 效果 ID。省略命名空间时使用 `minecraft`。 |
+| `add` | `bool` | true 表示添加，false 表示移除。 |
+
+结果： `bool`. 列表是否发生变化。
+
+## player_resend_post_effects
+
+调用成功时重新发送当前列表，即使列表没有变化。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+
+成功时返回 0。
+
 ## player_chunk_sent
 
 查询玩家所在世界内一个区块的发送状态，不加载区块。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 463 | 1.77 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
@@ -1354,7 +1429,7 @@ int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chun
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.72 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 464 | 1.77 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

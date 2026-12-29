@@ -98,6 +98,7 @@ If the server owner has set `plugin-web-url`, every address starts with that ins
 
 | Error | Why |
 | --- | --- |
+| `bad_argument` | The path can't be a page path: it doesn't start with `/`, starts with `//`, has a `.` or `..` part in its path (even escaped), is over 2048 bytes, or has a control or non-ASCII character or a forbidden character such as a space or a backslash |
 | `not_found` | The path isn't under any of the plugin's routes |
 | `denied` | The address can't be known: the server is behind Velocity forwarding, the client sent a host that isn't a plain name or IP address, or `plugin-web-bind` is an address only this machine reaches. The owner has to set `plugin-web-url` |
 

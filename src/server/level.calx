@@ -4194,6 +4194,17 @@ pub struct FillRow {
     pub broadcast: bool = false
 }
 
+/// Row-cached live chunk handle held across contiguous `x` iterations of read-only region scans
+/// such as `blocks_matching`.
+pub struct ReadRow {
+    pub valid: bool = false
+    pub cx: i32 = 0
+    pub cz: i32 = 0
+    pub k: i64 = 0
+    pub li: usize = 0
+    pub has_be: bool = false
+}
+
 /// A search a mining transaction ran on the live level before its callback, in order
 /// (CAL-1687): its answer, and what the level keeps of it only where the break goes ahead,
 /// the chunks it read at `STRUCTURE_STARTS`, what it found missing and its lines.
@@ -5737,6 +5748,7 @@ pub struct Level {
     neighbour_hooks: bool = false
     pub physics_events: bool = false
     pub wire_power_events: bool = false
+    pub playlist_events: bool = false
     /// Whether plugins are asked before a block of it falls or its TNT's primed, `entity_spawn`; never
     /// on a worker's or a dry run's view of it (CAL-2896).
     pub spawn_events: bool = false
@@ -16090,6 +16102,50 @@ impl Level {
         for key in ["id", "x", "y", "z", "keepPacked"] {
             if before.contains(key) {
                 after.insert(String(key), before[key].copy())
+            }
+        }
+        // A potent sulfur keeps the countdown it had where the data has none it can read,
+        // `PotentSulfurBlockEntity.loadAdditional`'s `ifPresent` (CAL-952).
+        if kind == "minecraft:potent_sulfur" and before.contains("countdown") {
+            var reads = false
+            if let v = tag.find("countdown") {
+                reads = match v {
+                    Tag.Byte(_) => true,
+                    Tag.Short(_) => true,
+                    Tag.Int(_) => true,
+                    Tag.Long(_) => true,
+                    Tag.Float(_) => true,
+                    Tag.Double(_) => true,
+                    _ => false,
+                }
+            }
+            if not reads {
+                after.insert(String("countdown"), before["countdown"].copy())
+            }
+        }
+        // A campfire given shorter cooking time arrays keeps the later times it had,
+        // `CampfireBlockEntity.loadAdditional`'s `System.arraycopy` into its four.
+        if kind == "minecraft:campfire" {
+            for key in ["CookingTimes", "CookingTotalTimes"] {
+                var given: List<i32>? = none
+                if let v = tag.find(key) {
+                    if let Tag.IntArray(a) = v {
+                        if a.len() < 4 {
+                            given = some(a.copy())
+                        }
+                    }
+                }
+                if let now = given {
+                    if let v = before.find(key) {
+                        if let Tag.IntArray(old) = v {
+                            var four = old.copy()
+                            for i in 0..now.len().min(four.len()) {
+                                four[i] = now[i]
+                            }
+                            after.insert(String(key), Tag.IntArray(four))
+                        }
+                    }
+                }
             }
         }
         // A beacon keeps the levels it found, which it saves but doesn't read, `loadAdditional`
@@ -31963,6 +32019,46 @@ impl Level {
         }
     }
 
+    // Whether the chunk at `k` currently has any live, pending, or still-packed (`rests`) block entities.
+    fn chunk_has_block_entities(self, k: i64) -> bool {
+        if let m = self.columns.block_entities.find(k) {
+            if not m.is_empty() {
+                return true
+            }
+        } else if self.columns.rests.has_block_entities(k) {
+            return true
+        }
+        if let p = self.columns.pending.find(k) {
+            if not p.is_empty() {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Opens a `ReadRow` for chunk `(cx, cz)` when it is already full and live (never promoting
+    /// `Saved` or `Flat` chunks, and falling back when `post_center` or `terrain` is active).
+    pub fn open_read_row(self, cx: i32, cz: i32) -> ReadRow {
+        if self.post_center != none or self.terrain != none {
+            return ReadRow()
+        }
+        let k = ChunkPos { x: cx, z: cz }.pack()
+        if not self.full_k(k) or not self.columns.has_live(k) {
+            return ReadRow()
+        }
+        let li = self.columns.live_idx[k]
+        return ReadRow { valid: true, cx: cx, cz: cz, k: k, li: li, has_be: self.chunk_has_block_entities(k) }
+    }
+
+    /// Reads the block state at `x`, `y`, `z` directly from a valid `ReadRow` while preserving
+    /// `asked_chunks` LRU and `UNKNOWN` ticket updates.
+    pub fn read_row_block(self, row: ReadRow, x: i32, y: i32, z: i32) -> u32 {
+        if not self.read_cache_hit(row.k, READ_FULL, true) {
+            self.read_block_chunk(x, y, z)
+        }
+        return self.columns.live_chunks[row.li].block(x & 15, y, z & 15)
+    }
+
     /// Preserves the `asked_chunks` LRU and `UNKNOWN` ticket side effects of
     /// `update_from_neighbours` in `UPDATE_SHAPE_ORDER` without running `update_shape` for
     /// stateless plain-shape blocks (`is_plain_shape`).
@@ -41247,6 +41343,13 @@ impl BlockLevel for Level {
         self.dropped_heard.push(self.events.len())
         self.dropped.push(Dropped.CrafterCrafted(cx, cy, cz, recipe, grid.copy()))
         self.dropped_heard.push(self.events.len())
+    }
+
+    fn cancel_playlist(mut self, x: i32, y: i32, z: i32, slot: i32, slots: own List<Tag?>, current: Tag?) -> bool {
+        if not self.playlist_events { return false }
+        let calls = self.rule_calls else return false
+        let here = unsafe { u64(addr_of(self).addr()) }
+        return calls.cancel_playlist(here, BlockPos { x: x, y: y, z: z }, slot, slots, current)
     }
 
     // Unpacked by no one, as a hopper or a comparator reads it, with what the level was lent of

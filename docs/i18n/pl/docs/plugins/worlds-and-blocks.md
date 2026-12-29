@@ -48,7 +48,7 @@ Każde wywołanie tylko dodaje zadanie do kolejki. Serwer wykonuje je poza ticki
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
-| `world_create(name, settings)` | Tworzy świat w przestrzeni nazw wtyczki lub otwiera świat zapisany wcześniej pod tą nazwą. Zwraca uchwyt, który początkowo ma stan oczekiwania. | `denied` dla przestrzeni nazw innej wtyczki. `bad_argument`, jeśli nazwa ma ponad 255 bajtów lub nie może być nazwą katalogu, a także gdy w ustawieniach brakuje klucza lub jego wartość ma niewłaściwy typ. `conflict`, jeśli świat jest już wczytany lub trwa jego wczytywanie. `unsupported`, jeśli wraz z `source` wybrano w `storage` format inny niż Anvil. `wrong_phase` podczas wczytywania wtyczki, w wywołaniu usługi lub w obsłudze zdarzenia podczas [wywołania live](live-instance.md). |
+| `world_create(name, settings)` | Tworzy świat w przestrzeni nazw wtyczki lub otwiera świat zapisany wcześniej pod tą nazwą. Zwraca uchwyt, który początkowo ma stan oczekiwania. | `denied` dla przestrzeni nazw innej wtyczki. `bad_argument`, jeśli nazwa ma ponad 255 bajtów lub nie może być nazwą katalogu, ustawienia nie są pojedynczym tagiem złożonym, w ustawieniach brakuje klucza lub jego wartość ma niewłaściwy typ, a także gdy `like` występuje razem z `dimension_type`, `generator` lub `seed`. `bad_layout`, jeśli ustawienia nie są pojedynczym tagiem NBT. `not_found`, jeśli `like` nie wskazuje żadnego wczytanego świata. `conflict`, jeśli świat jest już wczytany lub trwa jego wczytywanie. `unsupported`, jeśli wraz z `source` wybrano w `storage` format inny niż Anvil. `wrong_phase` podczas wczytywania wtyczki, w wywołaniu usługi lub w obsłudze zdarzenia podczas [wywołania live](live-instance.md). |
 | `world_open_state(world)` | Zwraca stan `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` lub `WORLD_OPEN_STATE_FAILED` z ostatniej bariery synchronizacji ticka. W razie niepowodzenia przyczynę znajdziesz w dzienniku serwera. Dopóki świat nie jest gotowy, nie można go znaleźć po nazwie. | `stale_handle`, jeśli uchwyt nie pochodzi z operacji otwarcia świata lub świat już nie istnieje. |
 | `world_unload(world, save)` | Zapisuje i wyładowuje świat utworzony przez wtyczkę. Parametr `save` musi mieć wartość „prawda”. Do zakończenia operacji funkcja zwraca `pending`. Ponawiaj wywołanie w kolejnych tickach. | `conflict`, jeśli w świecie są gracze lub nadal trwa wczytywanie albo zapisywanie chunków. Serwer nikogo nie przenosi, więc teleportuj graczy do innego świata i ponów wywołanie. `bad_argument`, gdy `save` ma wartość „fałsz”. `denied` dla świata innej wtyczki. `io_error`, jeśli nie udało się zapisać świata. |
 | `world_snapshot(world)` | Zapisuje i wyładowuje świat, po czym tworzy jego migawkę w miejsce poprzedniej. | Jak w `world_unload`. Szczegóły znajdziesz poniżej. |
@@ -195,6 +195,26 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | `world_set_difficulty(world, difficulty)` | Ustawia poziom trudności. 0 oznacza pokojowy, 1 łatwy, 2 normalny, a 3 trudny. | `bad_argument` dla innej liczby. |
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |
 | `world_set_weather(world, weather, ticks)` | Ustawia pogodę na podaną liczbę ticków. 0 oznacza bezchmurne niebo, 1 deszcz, a 2 burzę. Wywołuje zdarzenie `"weather_change"`. | `bad_argument` dla innej liczby lub czasu trwania krótszego niż 1 tick. `unsupported` dla świata bez pogody. |
+
+### Zegary i osie czasu {#clocks-and-timelines}
+
+Za pomocą `calcite.clocks` przygotujesz pliki paczki danych. Zapisz pierwszą wartość JSON w `data/market/world_clock/bell.json`, a drugą w `data/market/timeline/day.json`. Plik zegara zawiera pusty obiekt. Upływ czasu śledzi serwer. Ostatni argument `add_marker` sprawia, że `market:open` pojawia się w podpowiedziach poleceń.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` i `Timeline.live` odczytują pliki wybranych paczek. Do gotowego JSON użyj `Timeline.read`. Klucze znaczników muszą być unikalne w obrębie zegara. Znaczniki muszą wypadać przed końcem okresu, a ostatnia klatka kluczowa ścieżki może wypadać dokładnie na jego końcu. Dla jednorazowych znaczników ustaw `period_ticks` na `none`. Do `occurs_at` i `resolve_to` przekaż liczbę ticków zegara sterującego osią czasu. Używaj `WorldState.time` tylko dla domyślnego zegara świata. Gdy zegar wskazuje powtarzający się znacznik, `resolve_to` zwraca czas o cały okres późniejszy.
 
 ## Sprawdzanie miejsca docelowego przed teleportacją {#looking-at-a-place-before-a-teleport}
 
@@ -864,9 +884,9 @@ Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_wr
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Zwraca stany bloków i biomy całej sekcji w postaci struktury `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Zastępuje całą sekcję, ponownie oblicza jej oświetlenie i wysyła ją do klientów. Wymaga uprawnienia `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Zwraca uchwyt chunka na podstawie współrzędnych w siatce chunków. Pozwala on uzyskać dostęp do danych NBT, [rekordów](data-and-config.md#owners-and-lifetimes) i zadań chunka. | `out_of_region`, `not_found`. `budget_exceeded`, jeśli serwerowi zabrakło wolnych uchwytów chunków. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Zwraca stany bloków i biomy całej sekcji w postaci struktury `ChunkSection`. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727 albo sekcja leży nad światem lub pod nim. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Zastępuje całą sekcję, ponownie oblicza jej oświetlenie i wysyła ją do klientów. Wymaga uprawnienia `world_write`. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727, sekcja leży nad światem lub pod nim albo numer stanu bloku lub biomu nie istnieje. `bad_layout`, jeśli `states` lub `biomes` ma niewłaściwą długość albo `reserved` jest różne od 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Zwraca uchwyt chunka na podstawie współrzędnych w siatce chunków. Pozwala on uzyskać dostęp do danych NBT, [rekordów](data-and-config.md#owners-and-lifetimes) i zadań chunka. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `out_of_region`, `not_found`. `budget_exceeded`, jeśli serwerowi zabrakło wolnych uchwytów chunków. |
 | `chunk_nbt_read(chunk)` | Umieszcza dane NBT chunka w formacie zapisu Anvil w buforze tymczasowym do odczytu przez `scratch_read`. | `out_of_region`, `not_found`. `stale_handle`, jeśli uchwyt chunka stracił ważność. `budget_exceeded`, jeśli jest za dużo buforów tymczasowych. |
 
 Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania regionalnego i w pełni wczytanego chunka w danym regionie. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. Odczyty zwracają zatwierdzone dane. Uchwyt zwrócony przez `chunk_at` możesz zachować między wywołaniami. Uchwyt przekazany w zdarzeniu dotyczącym chunka jest ważny tylko w trakcie obsługi tego zdarzenia. Przy każdym odczycie serwer sprawdza, czy chunk jest nadal w pełni wczytany w regionie wywołania. Odczytaj nieskompresowane dane NBT w formacie Anvil za pomocą `scratch_read`, a następnie zwolnij bufor za pomocą `scratch_free`.

@@ -95,6 +95,31 @@ greeting = "Welcome back"
 
 フィールドを変えたら `version` を上げます：`@save(per: Owner.Player, version: 2, migrator: "upgrade")`。古いバージョンで保存されたレコードは、読み取られる前に `@migrate` 関数 `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` に渡されます。名前を変えたフィールドは、`@was("old")` で古い名前を読み続けられます。プラグインより新しいバージョンで保存されたレコードは読み取られません：`of` は理由をログに出力し、`bad_layout` で失敗します。
 
+## キーごとの永続データ {#persistent-data-by-key}
+
+実行時にキーが変わる場合は `calcite.persistent_data` を使います。`PersistentData.new()` は空のコンテナを作ります。`load(ctx, per)` と `save(ctx, per)` は、プラグインと所有者の組み合わせごとに `@save` とは別のレコードを 1 件使います。`calcite.kit` の `Per` を渡してください。`persistence` 権限が必要で、レコードの上限は 1 MiB です。グローバルインスタンスでは `load_player` と `save_player` に UUID を渡せば、オフラインのプレイヤーのデータも扱えます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+パスには `craft/rank` のように ASCII の英小文字、数字、`_`、`-`、`.`、`/` を使います。アイテムに対して `write_item` を呼ぶと、`custom_data` の自分のプラグインの名前空間にある有効なパスを置き換えます。他のキーはそのまま残ります。`from_item` の後に自分のプラグインがアイテムに付けたキーは、`put_data` によるものも含めて削除されます。スロットに書き込む前に[編集したアイテム](inventories.md)をビルドしてください。クライアントからも見えるデータなので、判定の基準になる値はサーバーに保存してください。
+
+`set` と `get<T>` は `Nbt` を使い、リストや入れ子のコンテナも扱えます。文字列には `set_string` と `get_string`、配列やその他の生のタグには `set_tag` と `tag` を使います。`keys()` はその時点のキーの一覧を返します。`has` はパスの有無を、`has_type` は格納された `DataKind` を調べます。パスがなければ `none` または `get_or` に渡した既定値を返します。整数のビット幅だけが違う場合も、型が合わなければ `bad_layout` になります。`@nbt` レコードの中では、ほかの場所と同じく、小さい整数は広げて読み込まれます。
+
+`copy_to(mut target, false)` は既存の値を保持します。同じキーの値を上書きするには `true` を渡します。`bytes()` は相対パスを持つ無名の NBT 複合タグを 1 つエンコードします。`read_bytes(bytes)` は内容を置き換え、`read_bytes(bytes, false)` は同じキーの場合に読み込んだ値を優先してマージします。コンテナの入れ子は 64 段までで、エンコード後のサイズと計上されるメモリの上限はそれぞれ 2 MiB です。読み込みに失敗しても内容は変わりません。
+
 ## データの呼び出し {#data-calls}
 
 これらはリージョンとグローバルインスタンスで使え、`persistence` が必要です。
@@ -119,6 +144,28 @@ greeting = "Welcome back"
 | --- | --- | --- |
 | `config_read()` | このティック時点の `config.toml` のテキスト。リージョンまたはグローバルインスタンス。 | |
 | `config_write_default(toml)` | ファイルがまだなければ `toml` を設定として書き込み、あればファイルにないキーを追加します。ファイルは読み込みが成功したときに書き込まれます。`@config` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | `toml` が TOML でなければ `bad_argument`。既存のファイルが読み取れなければ `io_error`。書き込めないファイルはログに記録されます。読み込み後は `wrong_phase`。 |
+
+## 設定のセクション {#config-sections}
+
+設定が入れ子になっている場合や、実行時にキーが決まる場合は `calcite.configuration` を使います。パスの引用符は TOML と同じ規則に従います。`quote` を使うと、ドットや引用符を含む名前でもパスの 1 つの要素になります。設定がない場合に限り 3 を使います。パスや型が不正な場合や、値が範囲外の場合はエラーになります。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
 
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 

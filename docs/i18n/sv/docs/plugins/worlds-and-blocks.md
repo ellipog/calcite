@@ -48,7 +48,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen, i ett tjänsteanrop eller i en händelsehanterare som körs under ett [liveanrop](live-instance.md). |
+| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, inställningar som inte är ett NBT-compound, inställningar där en nyckel saknas eller har fel typ, eller `like` tillsammans med `dimension_type`, `generator` eller `seed`. `bad_layout` för inställningar som inte är en enda NBT-tagg. `not_found` för en `like` som inte namnger någon inläst värld. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen, i ett tjänsteanrop eller i en händelsehanterare som körs under ett [liveanrop](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, som det var vid den senaste tickgränsen. Orsaken till ett misslyckande står i serverloggen. En värld som inte är klar går inte att hitta via namn. | `stale_handle` för ett handtag som inte är ett av de här eller en värld som är borta. |
 | `world_unload(world, save)` | Sparar och laddar ur en värld som pluginen har skapat. `save` måste vara true. Det misslyckas med `pending` tills det är klart: anropa det igen i senare tickar. | `conflict` medan en spelare är i världen eller den fortfarande läser in eller sparar chunkar. Ingen flyttas, så teleportera ut dem och anropa det igen. `bad_argument` när `save` är false. `denied` för en annan plugins värld. `io_error` när den inte kunde sparas. |
 | `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
@@ -195,6 +195,26 @@ Anropen som ändrar dem körs i den globala instansen på vilken inläst värld 
 | `world_set_difficulty(world, difficulty)` | 0 fredlig, 1 lätt, 2 normal eller 3 svår. | `bad_argument` för ett annat tal. |
 | `world_set_time(world, ticks)` | Ställer världens standardklocka. Därefter har världen en egen tid, som `/time` kört i den också flyttar. | `bad_argument` för ett negativt antal tickar. `unsupported` för en värld utan klocka. |
 | `world_set_weather(world, weather, ticks)` | 0 klart, 1 regn eller 2 åska, så länge. Utlöser `"weather_change"`. | `bad_argument` för ett annat tal eller en längd under 1. `unsupported` för en värld utan väder. |
+
+### Klockor och tidslinjer {#clocks-and-timelines}
+
+Använd `calcite.clocks` för att skapa filer till ett datapaket. Spara det första JSON-värdet som `data/market/world_clock/bell.json` och det andra som `data/market/timeline/day.json`. Klockfilen innehåller ett tomt objekt. Servern håller reda på tiden som går. Det sista argumentet till `add_marker` gör att `market:open` visas i kommandoförslagen.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` och `Timeline.live` läser filerna från valda paket. Använd `Timeline.read` för JSON du redan har. Markörernas nycklar måste vara unika för varje klocka. Markörerna måste ligga före periodens slut, medan spårets sista nyckelbild får ligga precis på gränsen. Sätt `period_ticks` till `none` för engångsmarkörer. Skicka antalet tick från klockan som styr tidslinjen till `occurs_at` och `resolve_to`. Använd `WorldState.time` enbart för världens standardklocka. Vid en återkommande markör går `resolve_to` en hel period framåt.
 
 ## Titta på en plats före en teleport {#looking-at-a-place-before-a-teleport}
 
@@ -864,9 +884,9 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | En hel sektions tillstånd och biomer, som en `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | En hel sektions tillstånd och biomer, som en `ChunkSection`. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727 eller en sektion ovanför eller under världen. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727, en sektion ovanför eller under världen eller ett nummer på ett blocktillstånd eller en biom som inte finns. `bad_layout` om `states` eller `biomes` har fel längd eller `reserved` inte är 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
 | `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.

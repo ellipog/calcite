@@ -1328,13 +1328,88 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 
 Devuelve 0 si la operación se completa correctamente.
 
+## player_post_effects
+
+Enumera en orden los efectos de posprocesado del jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+
+Resultado: `bytes`. Una lista NBT sin nombre de cadenas con los identificadores completos.
+
+## player_set_post_effects
+
+Reemplaza la lista si la llamada tiene éxito. Conserva la primera aparición de cada identificador. Una lista vacía quita todos los efectos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `effects` | `bytes` | Una lista NBT sin nombre de hasta 1024 cadenas. La entrada y la lista con los identificadores completos deben caber en 1 MiB cada una. |
+
+Resultado: `bool`. Si la lista cambió.
+
+## player_change_post_effect
+
+Añade al final un efecto que falta o quita la primera coincidencia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `effect` | `str` | Un identificador de efecto. Si se omite el espacio de nombres se usa `minecraft`. |
+| `add` | `bool` | True para añadir, false para quitar. |
+
+Resultado: `bool`. Si la lista cambió.
+
+## player_resend_post_effects
+
+Vuelve a enviar la lista actual si la llamada tiene éxito, aunque no haya cambiado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## player_chunk_sent
 
 Consulta el envío de un chunk del mundo del jugador sin cargarlo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 463 | 1.77 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
@@ -1354,7 +1429,7 @@ Copia los chunks que el servidor ha enviado al jugador y aún considera enviados
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.72 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 464 | 1.77 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

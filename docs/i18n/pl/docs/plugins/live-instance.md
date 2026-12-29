@@ -343,6 +343,8 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
 | `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` przyjmuje te same argumenty co `entity_swing` i działa od razu. W pierwszej połowie wymachu nie można rozpocząć kolejnego. Może go też zablokować przedmiot w ręce gracza. `live_entity_swing` nadal stosuje uderzenie trwające sześć ticków.
+
 Własny typ bytu [zarejestruj](registries.md#what-can-be-registered) podczas ładowania wtyczki. Stan bytu przechowuj tak jak stan bytu blokowego. W pamięci trzymaj strukturę, a dane, które mają przetrwać, zapisuj za pomocą `live_entity_keep`. Przy `entity_unload` jest już za późno na zapis. Zapisuj dane na bieżąco przy każdej zmianie albo w odpowiedzi na `entity_save` zwróć dane NBT do zachowania. Serwer wysyła to wywołanie tuż przed zapisem lub odczytem bytu.
 
 ```calx
@@ -475,6 +477,32 @@ Katalog `data/` wtyczki to [paczka danych](registries.md#in-a-data-pack) z jej r
 | `live_data_fix` | Struktura, tekst, stan bloku lub stos przedmiotów ze starszej wersji gry po konwersji do bieżącej wersji. |
 
 Odczytaj potrzebne dane przy `start`, a następnie ponownie przy `reload`. Nie rób tego w każdym ticku. W obu wywołaniach możesz czytać własne pliki wtyczki, których podstawowa wersja gry nie używa, na przykład receptury dla maszyn wtyczki. Jeśli pod daną nazwą nic nie ma, funkcja zwraca `not_found`. Taki błąd łatwo przeoczyć w dzienniku, więc napisz test, który wyszuka każdy tag, dźwięk i postęp wymieniony w kodzie.
+
+### Warianty zwierząt {#animal-variants}
+
+Użyj `calcite.variants` dla kotów, kur, krów, żab, świń, wilków i łodzików zombie. Żaby i łodziki zombie mają tylko warianty wyglądu. Dla wilków `Assets.Wolf` przechowuje tekstury dzikiego, oswojonego i rozgniewanego wilka. Zapisz pierwszy wynik JSON pod ścieżką `Animal.Pig.skin_path("farm:reed")`, a drugi pod `Animal.Pig.sound_path("farm:reed")`. Umieść teksturę w paczce zasobów.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Aby określić naturalne pojawianie się zwierząt, dodaj wpisy `SpawnRule` do `spawn_conditions`. Reguła bez warunku obowiązuje wszędzie. Przy tworzeniu JSON pominięty wymagany zestaw dla młodych jest kopiowany od dorosłych. Jawnie pusty zestaw dźwięków dla młodych pozostaje pusty. Krowy korzystają z jednego zestawu dźwięków. `SkinVariant.read` i `SoundVariant.read` odczytują JSON. Ich metody `live` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Przy odczycie oba zestawy muszą być obecne, jeśli wymaga tego format.
 
 ## Zwykłe API {#the-ordinary-api}
 

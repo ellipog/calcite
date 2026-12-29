@@ -30,7 +30,7 @@ Ergebnis: [`handle:subscription`](README.md#handles). Das Abonnement.
 
 ## event_cancel
 
-Bricht das aktuelle Ereignis ab oder hebt den Abbruch auf. Ein Abbruch bleibt wirksam, bis ein späterer Handler ihn aufhebt. Der Aufruf liefert `denied` in einem `observe`-Handler oder wenn sich das Ereignis nicht abbrechen lässt, was etwa bei `block_break` vorkommen kann. Die Aktionen eines Handlers werden bei seiner Rückkehr übernommen, unabhängig davon, ob das Ereignis am Ende abgebrochen ist. Ein Veto in `player_break_check` oder `block_break_check` ist endgültig. Der Versuch, es aufzuheben, liefert `denied`.
+Bricht das aktuelle Ereignis ab oder hebt den Abbruch auf. Ein Abbruch bleibt wirksam, bis ein späterer Handler ihn aufhebt. Der Aufruf liefert `denied` in einem `observe`-Handler oder wenn sich das Ereignis nicht abbrechen lässt, was etwa bei `block_break` vorkommen kann. Die Aktionen eines Handlers werden bei seiner Rückkehr übernommen, unabhängig davon, ob das Ereignis am Ende abgebrochen ist. Ein Veto in `player_break_check`, `block_break_check` oder `player_sign_command` ist endgültig. Der Versuch, es aufzuheben, liefert `denied`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

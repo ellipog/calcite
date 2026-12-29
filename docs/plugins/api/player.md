@@ -1328,13 +1328,88 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 
 Returns 0 on success.
 
+## player_post_effects
+
+Lists the player's post effects in order, including changes staged by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT list of strings with the full effect IDs.
+
+## player_set_post_effects
+
+Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty list clears all effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `effects` | `bytes` | An unnamed NBT list of up to 1,024 strings. Both the input and the full IDs must fit in 1 MiB. |
+
+Result: `bool`. Whether the list changed.
+
+## player_change_post_effect
+
+Appends a missing post effect or removes the first match.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `effect` | `str` | An effect ID. Omit the namespace for `minecraft`. |
+| `add` | `bool` | True to add, false to remove. |
+
+Result: `bool`. Whether the list changed.
+
+## player_resend_post_effects
+
+Sends the current list again when this call succeeds, even if it has not changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Returns 0 on success.
+
 ## player_chunk_sent
 
 Checks the sender for one chunk in the player's world. Never loads it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | region, server, live | none | `core` | version-resilient |
+| 463 | 1.77 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
@@ -1354,7 +1429,7 @@ Copies the chunks the server has sent to the player and still counts as sent. Re
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.72 | region, server, live | none | `core` | version-resilient |
+| 464 | 1.77 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
