@@ -278,6 +278,7 @@ Los tipos de sockets asíncronos.
 | `udp` | 1 | Un socket UDP. |
 | `websocket` | 2 | Una conexión WebSocket. |
 | `tls` | 3 | Una conexión TCP cifrada con TLS, a un servidor cuyo certificado siempre se comprueba. Los certificados en PEM tras un salto de línea en la dirección sustituyen a los del sistema. |
+| `dns` | 4 | No es un socket, sino una pregunta a DNS que se responde con un solo resultado. La dirección es `KIND NAME`, como `SRV _minecraft._tcp.example.net`, y puede llevar después la dirección IP de un servidor de nombres, con puerto o sin él. `KIND` es `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` o `TXT`, o `HOST` para las direcciones que el sistema tiene de un nombre. `data` contiene los registros, cada uno en su línea, como `0 5 25566 mc.example.net.`, o nada si no hay ninguno. El error es `NXDOMAIN` si el nombre no existe. |
 
 ### ProtocolState
 

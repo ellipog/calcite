@@ -278,6 +278,7 @@ Typerna av asynkrona socketar.
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-anslutning. |
 | `tls` | 3 | En TCP-anslutning krypterad med TLS, till en server vars certifikat alltid kontrolleras. Certifikat i PEM efter en radbrytning i adressen används i stället för systemets. |
+| `dns` | 4 | Ingen socket utan en fråga till DNS, som ett enda resultat svarar på. Adressen är `KIND NAME`, som `SRV _minecraft._tcp.example.net`, och IP-adressen till en namnserver kan stå efter den, med eller utan port. `KIND` är `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` eller `TXT`, eller `HOST` för de adresser systemet har för ett namn. `data` har posterna, var och en på en egen rad, som `0 5 25566 mc.example.net.`, eller ingenting när det inte finns några. Felet är `NXDOMAIN` när namnet inte finns. |
 
 ### ProtocolState
 

@@ -1,0 +1,231 @@
+/// Questions to DNS (`plugin.dns_query`, CAL-2839), asked of a name server of the test's own on this machine: services,
+/// texts, names that lead to others, an answer that's too long for UDP, one that comes from somebody else, and what
+/// there isn't.
+module test.plugin_dns
+
+import plugin.dns_query.{Question, ask_dns, asking, read_answer, read_question, servers_in}
+import std.net.{Conn, Event, Ip, Net}
+import std.thread.{Task}
+import std.time.{Instant}
+
+const QUESTION_END: usize = 12
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn put16(out: mut List<u8>, n: u32) {
+    out.push(u8.wrap(n >> 8))
+    out.push(u8.wrap(n))
+}
+
+fn put_name(out: mut List<u8>, name: str) {
+    for label in name.split(".") {
+        out.push(u8.wrap(label.len()))
+        out.extend(label.to_bytes())
+    }
+    out.push(0)
+}
+
+// One record of the question's name, or of `name`.
+fn put_record(out: mut List<u8>, name: str, kind: u32, data: List<u8>) {
+    // The question's own, by where it is.
+    if name.is_empty() { out.extend([0xc0, 12]) } else { put_name(mut out, name) }
+    put16(mut out, kind)
+    put16(mut out, 1)
+    for _ in 0..4 { out.push(0) }
+    put16(mut out, u32.wrap(data.len()))
+    out.extend(data)
+}
+
+fn service(priority: u32, weight: u32, port: u32, name: str) -> List<u8> {
+    var out = List<u8>()
+    for n in [priority, weight, port] { put16(mut out, n) }
+    put_name(mut out, name)
+    return out
+}
+
+fn texts(all: List<str>) -> List<u8> {
+    var out = List<u8>()
+    for t in all {
+        out.push(u8.wrap(t.len()))
+        out.extend(t.to_bytes())
+    }
+    return out
+}
+
+// The name a question asks for.
+fn asked(question: List<u8>) -> String {
+    var words = List<String>()
+    var at = QUESTION_END
+    while question[at] != 0 {
+        let size = usize(question[at])
+        words.push(String.from_utf8(question[at + 1..at + 1 + size]) ?? String())
+        at += 1 + size
+    }
+    return words.join(".")
+}
+
+// What the name server says to `question`, over TCP where `whole`.
+fn answer(question: List<u8>, whole: bool) -> List<u8> {
+    var records = List<u8>()
+    var count = 0u32
+    var code = 0u8
+    var is_cut = false
+    match asked(question) {
+        "_mongodb._tcp.db.test" => {
+            put_record(mut records, "", 33, service(0, 5, 27017, "one.db.test"))
+            put_record(mut records, "", 33, service(10, 0, 27018, "two.db.test"))
+            count = 2
+        },
+        "db.test" => {
+            put_record(mut records, "", 16, texts(["authSource=admin", "replicaSet=rs 0"]))
+            count = 1
+        },
+        "www.test" => {
+            put_record(mut records, "", 5, asking(0, "web.test", 0)[QUESTION_END..QUESTION_END + 10])
+            put_record(mut records, "web.test", 1, [192, 0, 2, 7])
+            put_record(mut records, "web.test", 1, [192, 0, 2, 8])
+            count = 3
+        },
+        "long.test" => {
+            is_cut = not whole
+            if whole {
+                for i in 0..200 { put_record(mut records, "", 1, [10, 0, 0, u8.wrap(i)]) }
+                count = 200
+            }
+        },
+        "empty.test" => {},
+        "broken.test" => { code = 2 },
+        _ => { code = 3 },
+    }
+    var out = question[..2]
+    out.push(if is_cut { 0x83 } else { 0x81 })
+    out.push(0x80 | code)
+    put16(mut out, 1)
+    put16(mut out, count)
+    out.extend([0, 0, 0, 0])
+    out.extend(question[QUESTION_END..])
+    out.extend(records)
+    return out
+}
+
+/// The name server, until it's told to stop.
+struct Serves {
+    ready: Sender<u16>
+    stop: Receiver<bool>
+}
+
+impl Task for Serves {
+    fn run(own self) {
+        var me = self
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let udp = net.bind_udp("127.0.0.1", port)!
+        me.ready.send(port)
+        var events = List<Event>()
+        while me.stop.next() == none {
+            net.poll(20, mut events)
+            while let d = udp.receive_from() {
+                // Somebody who guesses, and gets the number wrong.
+                var wrong = answer(d.bytes, false)
+                wrong[0] = wrong[0] ^ 0xff
+                udp.send_to(wrong, d.from)!
+                udp.send_to(answer(d.bytes, false), d.from)!
+            }
+            for e in events {
+                if let Event.Received(c) = e { says(net, c) }
+            }
+        }
+        net.free()
+    }
+}
+
+fn says(net: Net, c: Conn) {
+    var got = List<u8>()
+    _ = net.read(c, mut got)
+    let whole = answer(got[2..], true)
+    var out = List<u8>()
+    put16(mut out, u32.wrap(whole.len()))
+    out.extend(whole)
+    net.write(c, out)
+    net.flush()
+}
+
+fn said(kind: str, name: str, port: u16) -> String {
+    let q = read_question("{kind} {name} 127.0.0.1:{port}") else return String("no question")
+    var stops = Receiver<bool>()
+    return match ask_dns(q, mut stops) {
+        ok(records) => records.join(" | "),
+        err(why) => "failed: {why}",
+    }
+}
+
+// What an answer to the question 7 has.
+fn read(bytes: List<u8>, kind: u16) -> String {
+    return match read_answer(bytes, 7, kind) {
+        ok(records) => records.join(" "),
+        err(why) => "failed: {why}",
+    }
+}
+
+fn reads() {
+    for (text, fine) in [("SRV _minecraft._tcp.example.net", true), ("A example.net 192.0.2.1", true), ("AAAA example.net [2001:db8::1]:5353", true), ("TXT example.net.", true), ("HOST localhost", true), ("HOST localhost 192.0.2.1", false), ("ANY example.net", false), ("A", false), ("A a..b", false), ("A example.net somewhere", false), ("A exa\nmple.net", false)] {
+        check((read_question(text) != none) == fine, "{text} is {if fine { "no" } else { "a" }} question")
+    }
+    let conf = servers_in("# made by somebody\nsearch lan\nnameserver 192.0.2.53\n nameserver\t2001:db8::53\noptions ndots:1\nnameserver nobody\n")
+    check(conf.map(|a| "{a.ip.to_string()} {a.port}") == ["192.0.2.53 53", "2001:db8::53 53"], "the system's: {conf.len()}")
+    // An answer that's nonsense is refused, however it's cut, and never read past its end.
+    let question = asking(7, "www.test", 1)
+    let whole = answer(question, false)
+    check(read(whole, 1) == "192.0.2.7 192.0.2.8", "the whole of it")
+    let other = asking(8, "www.test", 1)
+    check(read(answer(other, false), 1).starts_with("failed"), "another question's answer")
+    for n in 0..whole.len() { check(read(whole[..n], 1).starts_with("failed"), "cut at {n} it's still an answer") }
+    var loop_of_names = whole.copy()
+    loop_of_names[QUESTION_END] = 0xc0
+    loop_of_names[QUESTION_END + 1] = 12
+    check(read(loop_of_names, 1).starts_with("failed"), "a name that leads to itself")
+}
+
+pub fn main() {
+    reads()
+    let up = Receiver<u16>()
+    var ready = up
+    let stop = Receiver<bool>()
+    var stops = stop.sender()
+    let thread = unsafe { Thread.spawn(Serves { ready: ready.sender(), stop: stop }) }
+    let port = ready.wait() ?? 0
+    for (kind, name, wanted) in [
+        ("SRV", "_mongodb._tcp.db.test", "0 5 27017 one.db.test. | 10 0 27018 two.db.test."),
+        ("TXT", "db.test", "authSource=admin \"replicaSet=rs 0\""),
+        ("A", "www.test", "192.0.2.7 | 192.0.2.8"),
+        ("CNAME", "www.test", "web.test."),
+        ("AAAA", "empty.test", ""),
+        ("SRV", "nobody.test", "failed: NXDOMAIN"),
+        ("A", "broken.test", "failed: SERVFAIL"),
+    ] {
+        let got = said(kind, name, port)
+        check(got == wanted, "{kind} {name} gives {got}, not {wanted}")
+    }
+    let long = said("A", "long.test", port)
+    check(long.split(" | ").len() == 200 and long.ends_with("10.0.0.199"), "over TCP: {long.len()}")
+    stops.send(true)
+    thread.join()
+    // The system's own way, which knows this machine without asking anybody.
+    var never = Receiver<bool>()
+    let here = ask_dns(Question { kind: "HOST", name: "localhost" }, mut never)!
+    check(here.all(|a| if let ip = Ip.parse(a) { ip.is_loopback() } else { false }) and not here.is_empty(), "this machine: {here}")
+    // A question that nobody waits for any more is over at once, though its name server never answers.
+    let net = Net.new()!
+    let silent = net.bind_udp("127.0.0.1", 0)!
+    var stop_it = never.sender()
+    stop_it.send(true)
+    let began = unsafe { Instant.now() }
+    let is_left = match ask_dns(read_question("A www.test 127.0.0.1:{silent.port()}")!, mut never) {
+        ok(_) => false,
+        err(why) => why.contains("nobody waits"),
+    }
+    check(is_left and unsafe { Instant.now() }.nanos_since(began) < 900000000, "one that's stopped goes on")
+    println("ok")
+}

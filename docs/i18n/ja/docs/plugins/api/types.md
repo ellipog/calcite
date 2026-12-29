@@ -278,6 +278,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `udp` | 1 | UDP ソケット。 |
 | `websocket` | 2 | WebSocket 接続。 |
 | `tls` | 3 | TLS で暗号化された TCP 接続。サーバーの証明書は必ず検証されます。アドレスの改行の後に置いた PEM 形式の証明書は、システムの証明書の代わりに信頼されます。 |
+| `dns` | 4 | ソケットではなく、DNS への問い合わせです。結果は 1 回だけ返ります。アドレスは `SRV _minecraft._tcp.example.net` のような `KIND NAME` で、その後にネームサーバーの IP アドレスを、ポート付きでもなしでも書けます。`KIND` は `A`、`AAAA`、`CNAME`、`MX`、`NS`、`PTR`、`SRV`、`TXT` のいずれか、またはシステムが持つ名前のアドレスを求める `HOST` です。`data` には `0 5 25566 mc.example.net.` のようなレコードが 1 行に 1 つずつ入り、なければ空です。名前が存在しない場合のエラーは `NXDOMAIN` です。 |
 
 ### ProtocolState
 
