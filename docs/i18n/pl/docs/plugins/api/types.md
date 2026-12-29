@@ -541,6 +541,22 @@ Przyczyna ruchu gracza. Obecnie `player_move_block` zgłasza tylko `walk`.
 | `vehicle` | 2 | Ruch pojazdu, którym podróżuje gracz. |
 | `pushed` | 3 | Popchnięcie przez byt, tłok lub wodę. |
 
+### TeleportRelative
+
+Które składowe teleportacji są względne na początku zdarzenia. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `x` | 1 | Przesuń względem bieżącej współrzędnej X gracza. |
+| `y` | 2 | Przesuń względem bieżącej współrzędnej Y gracza. |
+| `z` | 4 | Przesuń względem bieżącej współrzędnej Z gracza. |
+| `yaw` | 8 | Obróć względem bieżącego kierunku patrzenia gracza w poziomie. |
+| `pitch` | 16 | Obróć względem bieżącego kąta patrzenia gracza w pionie. |
+| `velocity_x` | 32 | Zachowaj prędkość wzdłuż osi X. |
+| `velocity_y` | 64 | Zachowaj prędkość wzdłuż osi Y. |
+| `velocity_z` | 128 | Zachowaj prędkość wzdłuż osi Z. |
+| `rotate_velocity` | 256 | Przed zachowaniem składowych prędkości obróć jej wektor zgodnie ze zmianą kierunku patrzenia w poziomie i w pionie. |
+
 ### TeleportCause
 
 Przyczyna teleportacji gracza poza odrodzeniem.
@@ -649,6 +665,17 @@ Przyczyna pojawienia się bytu.
 | `structure` | 7 | Struktura umieszczona w świecie, np. poleceniem `/place`. |
 | `conversion` | 8 | Przemiana innego bytu, np. wyleczenie osadnika zombie. |
 | `other` | 9 | Wszystko inne, np. upuszczony przedmiot, pocisk, spadający blok, zbudowany golem lub najazd. |
+
+### OrbSource
+
+Nagroda, która utworzyła kulę doświadczenia. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `bottle` | 0 | Rozbiła się butelka z doświadczeniem. |
+| `trade` | 1 | Kupiec przyznał nagrodę za wymianę. |
+| `breeding` | 2 | Zwierzęta się rozmnożyły. |
+| `fishing` | 3 | Gracz wyciągnął zdobycz na wędce. |
 
 ### WorldgenStage
 
@@ -1085,6 +1112,46 @@ Stan najazdu, w którym bierze udział najeźdźca.
 | `victory` | 2 | Wygrali gracze. |
 | `loss` | 3 | Wygrali najeźdźcy. |
 | `stopped` | 4 | Przerwany. |
+
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
+
+### FishingHookProgress
+
+Zmiana podczas unoszenia się haczyka na wodzie. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `lured` | 0 | Ryba zaczyna się zbliżać do haczyka. |
+| `bite` | 1 | Ryba bierze. Gracz może ją wyciągnąć. |
+| `missed` | 2 | Ryba uciekła, zanim gracz zwinął żyłkę. |
+
+### HealSource
+
+Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `regeneration` | 0 | Efekt regeneracji przywraca zdrowie bytowi. |
+| `passive` | 1 | Mob sam odzyskuje zdrowie. |
+| `wither_spawn` | 2 | Wither odzyskuje zdrowie podczas pojawiania się. |
+| `instant_effect` | 3 | Natychmiastowy efekt przywraca zdrowie. |
+| `peaceful` | 4 | Gracz odzyskuje zdrowie dzięki pokojowemu poziomowi trudności. |
+| `food` | 5 | Gracz odzyskuje zdrowie dzięki jedzeniu lub nasyceniu. |
+| `interaction` | 6 | Gracz karmi lub naprawia moba. |
+| `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
 
 ## Układy rekordów {#layouts}
 

@@ -11,11 +11,11 @@ import test.support.hostile.{Rig, answer, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
 
 const CODE: str = #"
-import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, World}
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, Location, RegionCtx, STATUS_DENIED, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 
-@plugin(id: "hazard", api: "1.95")
+@plugin(id: "hazard", api: "1.116")
 pub struct Hazard {
     guard: Guard
     seen: Seen
@@ -32,6 +32,10 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
     var edit = e.copy()
     let err(failure) = edit.set(ctx, "pos", pos) else fail AbiError { code: -1 }
     assert(failure.code == STATUS_DENIED)
+    if (try ctx.block_state_name(state)).starts_with("minecraft:wither_rose") {
+        if pos.x == 0 { try ctx.player_teleport(player, Location { world: world.raw, x: 1.0, y: -60.0, z: 8.5, yaw: 0.0f32, pitch: 0.0f32 }) }
+        return
+    }
     if pos.x == 0 { try Event.cancel(ctx, true) }
 }
 
@@ -42,6 +46,10 @@ pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
     let refused = try ctx.event_cancelled()
     let err(failure) = Event.cancel(ctx, not refused) else fail AbiError { code: -1 }
     assert(failure.code == STATUS_DENIED)
+    if name.starts_with("minecraft:wither_rose") {
+        try ctx.log(LOG_LEVEL_INFO, "{pos.x} rose from {(try ctx.player_location(e.player("player")!)).z}")
+        return
+    }
     let kind = if name.starts_with("minecraft:fire") { String("fire") } else { name }
     try ctx.log(LOG_LEVEL_INFO, "{pos.x} {kind} {refused}")
 }
@@ -66,6 +74,12 @@ fn health(rig: mut Rig) -> f64 {
     var value = report[at + 2..]
     if value.ends_with("f") { value = value[..value.len() - 1] }
     return f64.parse(value) ?? panic(report)
+}
+
+fn stuck(rig: Rig, slot: usize) -> bool {
+    let con = rig.server.connections[slot]!.value!
+    let held = con.player.body else return false
+    return held.value.body.stuck != (0.0, 0.0, 0.0)
 }
 
 fn scene(rig: mut Rig) {
@@ -98,6 +112,27 @@ fn scene(rig: mut Rig) {
     rig.tick()
     let web = heard(mut rig)
     assert(web == "0 minecraft:cobweb true", web)
+    assert(not stuck(rig, alex), "a refused cobweb slows the player")
+    // The handler would refuse it, but its budget leaves it out, so the cobweb holds the player.
+    let budget = rig.server.driver.value!.host.plugins[0].guard.budgets.tick_ms
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.budgets.tick_ms = 0 }
+    rig.tick()
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.budgets.tick_ms = budget }
+    assert(stuck(rig, alex), "a cobweb nobody was asked about does nothing")
+    rig.console("setblock 0 -60 0 minecraft:air")
+    rig.tick_n(10)
+    _ = heard(mut rig)
+    // A teleport from a handler waits until every block has acted.
+    rig.console("setblock 0 -60 0 minecraft:wither_rose")
+    rig.console("setblock 1 -60 0 minecraft:wither_rose")
+    rig.tick()
+    let roses = heard(mut rig)
+    assert(roses == "0 rose from 0.5, 1 rose from 0.5", roses)
+    rig.accept_pending(alex)
+    assert(rig.clients[alex].at == (1.0, -60.0, 8.5), "{rig.clients[alex].at}")
+    rig.tick_n(2)
+    assert(heard(mut rig).is_empty())
+    rig.console("setblock 0 -60 8 minecraft:cobweb")
     rig.console("gamemode spectator Alex")
     rig.tick_n(2)
     assert(heard(mut rig).is_empty())
@@ -129,7 +164,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "hazard", String(CODE), "\"events\"", runtime == "wasm", "1.95"))
+            assert(build_plugin(dir.copy(), "hazard", String(CODE), "\"events\"", runtime == "wasm", "1.116"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child_on("plugin_block_contact", "CALCITE_BLOCK_CONTACT_RECORD", dir.copy(), 1, true)

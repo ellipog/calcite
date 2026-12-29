@@ -296,6 +296,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_signal`, `live_signal_set` | Read a redstone signal, and set those one of the plugin's blocks gives. |
 | `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place, a block's at most 72,000 ticks ahead. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
+| `live_sign_editor`, `live_sign_editor_set` | Read, reserve or release a loaded sign for editing. A reservation opens no screen and lasts in memory only. Submitting text still goes through the server's checks. The editor opens when the player clicks the sign, or when the plugin sends the packet with `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | How far a chunk is loaded, and who sees it. |
 | `live_chunk_pause` | Has a chunk stand still, or go on. |
 | `live_drops`, `live_tree` | What a block would drop, and what a sapling would grow into. |
@@ -384,6 +385,25 @@ Of other plugins' events, only `"entity_damage"` and `"entity_heal"` fire during
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 
+### Player statistics
+
+`StatisticKind.Mined` counts blocks. `Crafted`, `Used`, `Broken`, `PickedUp` and `Dropped` count items. `Killed` and `KilledBy` count entity types. `from_entry` checks the registry even when a block and an item share a name.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+Use `named` with a short or namespaced ID. For built-in counters use a name only, as in `StatisticKind.Custom.named("jump")`. The server checks the name on each read or award. An unknown name gives `not_found`. A known statistic starts at zero.
+
+`award` adds one by default. A zero or negative amount gives `bad_argument`. The server caps the count at `2147483647` and updates matching scoreboard objectives as usual.
+
 ## Containers and stacks
 
 A stack is its item's runtime ID as a little-endian `u32`, the count as a little-endian `i32`, then its components as nameless NBT where it has any. No bytes are an empty stack. An item's runtime ID is the low 32 bits of the handle that `id_resolve(REGISTRY_ITEM, ...)` gives.
@@ -394,7 +414,8 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_container_side`, `live_container_may` | The slots a side reaches, and whether a stack may go in or out. |
 | `live_storage_read`, `live_storage_move` | Another plugin's resource storage behind a side, as Fabric's Transfer API's `Storage<T>` reads it: item, fluid or energy views, and inserting or extracting up to an amount, or only finding how much would move. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | A stack as packets write it, read from a packet, or read from a recipe's JSON. |
-| `live_item`, `live_burn_time` | An item's default components, and how long it burns. |
+| `live_item`, `live_item_info`, `live_burn_time` | An item's default components, the block it places and whether it goes in container items, and how long it burns. |
+| `live_fluid_info` | What a fluid is like in a world, as `calcite.fluids.FluidInfo`: its translation key, block, bucket, flow and physics. |
 | `live_craft` | What a crafting grid makes. |
 | `live_craft_preview` | Pass a flat list of live stacks in row order to `calcite.crafting.preview(ctx, world, width, height, grid)`. It returns `recipe`, `result`, the `matrix` after one craft and `overflow` for items that did not fit, each with its `slot`. It moves nothing and runs no player events. It's a craft in a player's grid or a crafting table: a crafter ejects everything a recipe returns, and never makes a recipe marked `player_only`. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
@@ -417,12 +438,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep.
+Simulating doesn't check other plugins' guards, so ask `guarded` before you take anything out. If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep. For energy, `calcite.energy` does this: `move(ctx, from, to, most)` gives the `amount` that arrived and how much is `unconfirmed`, which is what neither end answers for. It puts energy back only where it's sure the target didn't store it.
 
 ## Menus
 
@@ -469,6 +491,8 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
+
+From API 1.97 on, a vibration from `live_particles` can follow a moving entity. Set `destination` to `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` with its UUID, and give `arrival_in_ticks` a positive integer. It goes to the target's feet. Set `y_offset` in the destination for a point above them, such as 1.62 for a standing player's eyes. The target must be in this world. Only players tracking it and the target player can see the particle, even with `far` or `only`.
 
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
 

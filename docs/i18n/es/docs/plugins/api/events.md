@@ -83,6 +83,7 @@ Un jugador salió.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `message` | `text` | sí | El mensaje de salida. Si se omite, no se envía ninguno. Opcional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | no | Por qué terminó esta sesión. Desde 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Un jugador está a punto de teletransportarse.
 | `to` | `vec3` | sí | La posición a la que va el jugador. |
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | no | Los indicadores originales de valores relativos. Las coordenadas de `to` siempre son absolutas. |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
+| `drop_leads` | `bool` | sí | Indica si las riendas que se sueltan con este clic caen como objetos. El valor inicial es `true`. Usa `false` para evitar que caigan sin cancelar el clic. Desde 1.110. |
 
 ## block_break
 
@@ -272,6 +275,8 @@ Un jugador está a punto de recoger una entidad de objeto.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
 | `item` | `item` | no | Su pila de objetos. |
+| `remaining` | `i32` | no | Cuántos objetos quedarían en el suelo con el inventario que había antes de ejecutar los manejadores. Desde 1.108. |
+| `show_pickup` | `bool` | sí | Indica si se envía la animación de recogida a quienes ven el objeto cuando se recoge la pila entera. Empieza en true. Los clientes reproducen con ella el sonido de recogida. Desde 1.108. |
 
 ## item_consumed
 
@@ -369,6 +374,7 @@ Una entidad está a punto de llegar a un mundo, sea cual sea su origen. Cancelar
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | El motivo por el que aparece la entidad. |
 | `parent` | [`handle:entity`](README.md#handles) | no | Presente al duplicarse un shulker: el shulker original, que ya se ha teletransportado. Cancelar impide la aparición del duplicado y deja al original en su destino. Es posible que versiones posteriores lo incluyan en otras apariciones, así que comprueba el tipo de la entidad. Opcional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | no | Qué dio lugar a este nuevo orbe de experiencia, si se conoce. Desde 1.114. Versiones posteriores pueden incluirlo en otros orbes, así que si falta trátalo como desconocido. Opcional. |
 
 ## entity_remove
 
@@ -431,6 +437,7 @@ Un jugador o una criatura está a punto de recuperar salud.
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `amount` | `f32` | sí | Puntos de salud, finitos y como mínimo 0. |
 | `reason` | `str` | no | El motivo: `eating`, `peaceful`, `regen`, `magic` o `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | La acción que restaura la salud. Desde la versión 1.111. Los servidores anteriores solo indican la causa en `reason`. Opcional. |
 
 ## effect_apply
 
@@ -516,6 +523,7 @@ Un jugador u otra entidad va a atravesar un portal, antes de que se construya la
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale la entidad. |
 | `to` | [`handle:world`](README.md#handles) | no | El mundo al que va. |
+| `entry` | `block_pos` | no | El bloque del portal en `from` que inició el viaje. Para un espectador es el bloque en el que hizo clic. Desde 1.115. |
 
 ## chunk_load
 
@@ -804,11 +812,11 @@ Un jugador murió, después de que desaparecieran los objetos con maldición de 
 
 ## player_swing
 
-El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquete no indica la mano; se usa la principal.
+El cliente pidió una animación de la mano principal. Al cancelarla, los demás jugadores no la ven. La fuerza del ataque se reinicia igualmente. Se puede cancelar desde 1.113.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1677,13 +1685,46 @@ El generador de fantasmas por insomnio ha encontrado un sitio para un grupo. Con
 | `count` | `i32` | no | El número de fantasmas elegido al azar antes de las cancelaciones. |
 | `abort_group` | `bool` | sí | Ponlo en true y cancela para omitir el resto del grupo de este jugador. Por defecto vale false. Los demás jugadores conservan su turno. |
 
-## player_block_contact
+## entity_effect_tick
 
-Un jugador toca un bloque que puede afectarle. Cancelar omite solo la reacción de ese bloque a ese contacto. El mismo bloque puede volver a preguntar en el siguiente tick.
+Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción. El tiempo sigue corriendo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
 | 106 | 1.95 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El jugador, la criatura o el soporte para armaduras afectado. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto de estado activo. |
+| `duration` | `i32` | no | Ticks restantes antes de esta acción, o -1 si el efecto es infinito. |
+| `amplifier` | `i32` | no | El nivel del efecto menos uno. |
+| `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
+| `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
+## fishing_hook_progress
+
+Un pez ha empezado a acercarse, ha picado o se ha escapado. Este aviso no se puede cancelar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del anzuelo. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | Lo que acaba de ocurrir en el anzuelo. |
+| `ticks` | `i32` | no | El nuevo contador de acercamiento o picada, o cero si el pez escapó. La lluvia y la cubierta afectan al ritmo de acercamiento. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |
+
+## player_block_contact
+
+Un jugador toca uno de los bloques integrados que enumera la guía de eventos, como el fuego o una telaraña. Las versiones posteriores pueden añadir más. Cancelar omite solo la reacción de ese bloque a ese contacto. El mismo bloque puede volver a preguntar en el siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

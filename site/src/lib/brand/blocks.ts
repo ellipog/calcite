@@ -13,7 +13,8 @@
 // the ground shows under the leaves. Each pixel is worked out once and written straight into the
 // image as ink or nothing: the edges' fade and the Bayer threshold are one table a row.
 
-import { INK, noise, rgb, type Noise } from '../dither/math';
+import { live } from '../dither/ink';
+import { noise, type Noise } from '../dither/math';
 import { bayer } from '../dither/bayer';
 import type { Cam } from './terrain';
 
@@ -239,10 +240,9 @@ export interface BlockOptions {
 	/** How far down the view the sky fades in from the page, and up from the bottom the land fades out, as fractions of its height. */
 	fadeTop?: number;
 	fadeBottom?: number;
+	/** The ink, as a little-endian RGBA word; the page's own without it. */
+	ink?: number;
 }
-
-// The image's ink, as one little-endian RGBA word.
-const [IR, IG, IB] = rgb(INK), INK32 = (255 << 24) | (IB << 16) | (IG << 8) | IR;
 
 // Per-frame scratch, kept between frames of the same size.
 let size = '', thr = new Float32Array(0), stamp = new Int32Array(0), rowT = new Float32Array(0), rowF = new Float32Array(0), rowSky = new Float32Array(0), mark = 0;
@@ -254,6 +254,7 @@ let fogKey = '';
 export function frame(px: Uint32Array, cols: number, rows: number, cam: Cam, o: BlockOptions) {
 	store();
 	const C = getClouds();
+	const INK32 = o.ink ?? live().ink32;
 	const hor = rows * (o.horizon ?? 0.3), Kp = Math.max(rows * 0.95, cols * 0.36), far = o.far ?? 360, sky = o.sky ?? 0.3, haze = o.haze ?? 0, camH = o.height;
 	const fx = Math.sin(cam.yaw), fy = -Math.cos(cam.yaw), rx = -fy, ry = fx;
 	const drift = o.drift ?? 0, cloudH = 150 * B - camH, cloudFar = far * 4;
