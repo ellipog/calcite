@@ -2595,3 +2595,79 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Ob er wieder rekrutiert werden darf. Mit true kann ihn ein naher Überfall innerhalb einer Sekunde zurückholen. Gilt auch für einen Angreifer außerhalb eines Überfalls. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_player_hook
+
+Sucht die aktuelle Angel des Spielers in dieser Welt. Ohne ausgeworfene Angel kommt `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Angler. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Der Haken dieses Wurfs.
+
+## live_hook_pull
+
+Zieht den Fang zum Angler, ohne die Leine einzuholen. Ohne Fang kommt false. Eine Leine über ihrer größten Länge ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch zum Angler gehört. Ein Schutzgebiet oder ein unerreichbarer Fang ergibt `conflict`. Ein Haken, den es nicht mehr gibt, ergibt `stale_handle`, eine andere Entität `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_hook_retrieve
+
+Holt den Haken ein und gibt den Haltbarkeitsverlust zurück, ohne die Angel abzunutzen. Fehlt die Angel, kommt `conflict`. Eine Leine über ihrer größten Länge endet ohne Fang und gibt 0 zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch zum Angler gehört. Ein Schutzgebiet oder ein unerreichbarer Fang ergibt `conflict`. Ein Haken, den es nicht mehr gibt, ergibt `stale_handle`, eine andere Entität `bad_argument`. |
+| `hand` | `u32` | Die Hand mit der Angel, 0 für die Haupthand oder 1 für die Nebenhand. |
+
+Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.
+
+## live_craft_preview
+
+Zeigt das Ergebnis einer Herstellung in Rezeptreihenfolge, ohne Inventare zu ändern. Liefert `not_found`, wenn es kein Ergebnis gibt, oder `pending`, wenn die Antwort des zuständigen Plugins auf ein früheres Rezept noch aussteht. Es wird kein Callback ausgeführt. Es ist eine Herstellung im Feld eines Spielers oder an einer Werkbank, nicht in einem Werker.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, aus der Kartenrezepte die Kartendaten lesen. |
+| `width` | `u32` | Die Rasterbreite von 1 bis 16. |
+| `height` | `u32` | Die Rasterhöhe von 1 bis 16. |
+| `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
+
+Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.

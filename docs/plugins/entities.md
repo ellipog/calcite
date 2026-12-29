@@ -47,6 +47,28 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Dropped items
+
+Use `calcite.dropped_items` with a `minecraft:item` in a region or with `whole_world`. The optional UUIDs have different roles. `owner` limits pickup to one player. `thrower` records who threw the item. `ready_for` checks the owner and delay only. Stack bindings, protection, events and inventory space still matter. Hoppers ignore both the owner and the delay, and mobs ignore the owner.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` queues one `world_write` merge. Omitted fields stay as they are. `clear_owner` and `clear_thrower` remove a UUID. An item spawned in the same call can't be edited yet, so put its fields in the spawn's NBT. A read takes the full entity NBT and a change reloads the stack, so avoid doing either every tick.
+
+`health` sets the dropped item's remaining health from 1 to 32767. It leaves the stack's durability alone.
+
+`age` accepts -32768 to 32767. At 6000 ticks the item despawns. `FROZEN_AGE` stops aging. `pickup_delay` accepts 0 to 32767 ticks. Some mobs also check this delay. `NEVER_PICKUP` keeps the delay from counting down. Either special value prevents merging. Set the corresponding field to 0 to restart the lifetime or end the delay. A live instance can change the timers immediately with `live_set_age` and `live_set_pickup_delay`.
+
 ## Calls
 
 Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.
@@ -62,6 +84,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | `entity_teleport(entity, to)` | Teleports a local entity. A player's teleport out of the region passes through the barrier. | `bad_argument` for a position outside the world or an angle that isn't finite. `bad_handle` or `stale_handle` for the world. `denied` in a `"player_teleport"` handler. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Sets the velocity, in blocks per tick. | `bad_argument` for an axis that isn't finite or is over 10 either way. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Queues a swing without resetting attack strength. The main hand is 0 and the off hand is 1. The kind is 0 for none, 1 for a whack or 2 for a stab. The duration is in ticks. Set `to_self` to include the player. The call succeeds without a swing during the first half of an earlier one, or if the item in the player's hand doesn't swing. A swing can't be ended early, so a long one hides the entity's other swings for half its length. | `bad_argument` for a nonliving entity, an unknown hand or kind, or a negative duration. `out_of_region`. |
+| `projectile_hit_entity(projectile, target, use_point, at)` | Asks a projectile to hit another entity. The server checks both entities, their chunks, the region and protection again before `projectile_hit`. Cancelling the hit lets the projectile pass that target. Nothing happens when the projectile couldn't hit the target in flight: an item or a marker, a player its owner may not hurt, an arrow stuck in a block, or a trident that has dealt its damage. A supplied point sets where the landing game event occurs. It does not move the projectile or advance its flight. | `bad_argument` for a non-projectile, a self-hit or an invalid point. `out_of_region` for different worlds or a point outside the region. |
 | `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules, as `/damage` does. `source` is a damage type and `attacker` a mob in this region, or the null handle for none. No player is credited, though a mob a player hurt in the last 100 ticks still counts as their kill. | `bad_argument` for an amount that's negative or not finite, a `source` that isn't a damage type, or an attacker that's a player or a tame animal with an owner. `out_of_region`. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Queues a visible hit without damage or knockback. Choose one viewer per call or use `none` for all players tracking the entity. Players don't track themselves, so set `to_self` to show it to the hit player as well. `yaw` is where the hit comes from, clockwise from the front in degrees. It tilts the hit player's own camera, and everyone else sees the same animation at any angle. | `bad_argument` for a nonliving entity or a nonfinite angle. `stale_handle` for a viewer who left or is dead. `out_of_region` if the entity or viewer is outside the region. |
 | `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument` for an amount that's negative or not finite. `out_of_region`. |

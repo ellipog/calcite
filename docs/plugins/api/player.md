@@ -1461,3 +1461,22 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | `item` | `bytes` | An NBT stack to use as a separate weapon, or empty bytes for an unarmed spin. |
 
 Returns 0 on success.
+
+## player_teleport_request
+
+Ask to teleport a player once the destination chunks are ready. Requires a `player_teleport_result` subscription. The request waits at the barrier even within one region. Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded` with 8 trips waiting for this player or 256 on the server, all plugins counted.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `to` | [`layout:Location`](types.md#location) | The absolute destination. |
+
+Result: `i64`. A positive request number. It says nothing about arrival yet.

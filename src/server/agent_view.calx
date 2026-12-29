@@ -10,9 +10,11 @@ import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 
 import protocol.configuration.{ClientboundRegistryData}
-import protocol.play.{ClientboundBlockUpdate, ClientboundForgetLevelChunk, ClientboundLevelChunkWithLight, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetPassengers}
+import protocol.play.{ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundForgetLevelChunk, ClientboundLevelChunkWithLight, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetPassengers}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.streams.{Streams}
 
 import world.body.{BodyFacts}
 import world.clip.{clip_visual}
@@ -26,6 +28,8 @@ import world.movement.{MovementStates, Mover}
 import world.paths.{PathStates}
 import worldgen.facts.{Facts, step_x, step_y, step_z}
 
+// `ClientboundEntityEvent`'s death.
+const DIED: i8 = 3
 const AIR: u32 = 0
 const SECTION: usize = 4096
 // An entity's fields up to the last that's read here, a dropped item's stack.
@@ -34,9 +38,15 @@ const ITEM_FIELD: usize = 8
 const ON_SIDE: [(f64, f64); 5] = [(0.0, 0.0), (0.4, 0.4), (-0.4, 0.4), (0.4, -0.4), (-0.4, -0.4)]
 const EYES_OFF: f64 = 0.01
 /// How much of an entity's name is kept.
-const NAMED_MAX: usize = 256
+pub const NAMED_MAX: usize = 256
 /// How high one sits in a boat or a minecart.
 const LOW_SEAT: f64 = 0.1875
+
+/// What reads the items a client is sent.
+pub struct Items {
+    pub codecs: ItemCodecs
+    pub streams: Streams
+}
 
 /// What the clients read of the game: tables made from the block facts, once for all of them.
 pub struct Kit {
@@ -45,11 +55,14 @@ pub struct Kit {
     pub paths: PathStates
     pub bodies: BodyFacts
     pub lives: LivingFacts
-    /// The entity types, items and effects by their IDs, and how high each entity type is.
+    /// The entity types, items, effects and menus by their IDs, and how high and wide each entity type is.
     pub kinds: List<String>
-    pub items: List<String>
+    pub item_names: List<String>
     pub effects: List<String>
+    pub menus: List<String>
     pub heights: List<f32>
+    pub widths: List<f32>
+    pub items: Items? = none
     /// The player's entity type.
     pub player: u32
 }
@@ -63,14 +76,14 @@ fn named(registry: str) -> List<String> {
 }
 
 impl Kit {
-    pub fn new(facts: own Facts) -> Kit {
+    pub fn new(facts: own Facts, items: own Items?) -> Kit {
         let kinds = named("entity_type")
         let player = kinds.position(|k| k == "player") ?? panic("there's no player type")
         let moves = MovementStates.new(facts)
         let paths = PathStates.new(facts)
         let bodies = BodyFacts.new(facts)
         let lives = LivingFacts.new(facts)
-        return Kit { facts: facts, moves: moves, paths: paths, bodies: bodies, lives: lives, kinds: kinds, items: named("item"), effects: named("mob_effect"), heights: types().map(|t| t.height), player: u32.wrap(player) }
+        return Kit { facts: facts, moves: moves, paths: paths, bodies: bodies, lives: lives, kinds: kinds, item_names: named("item"), effects: named("mob_effect"), menus: named("menu"), heights: types().map(|t| t.height), widths: types().map(|t| t.half_width * 2.0f32), items: items, player: u32.wrap(player) }
     }
 
     /// The name of the block of `state`, without its state.
@@ -156,6 +169,8 @@ pub struct Seen {
     pub y: f64
     pub z: f64
     pub invisible: bool = false
+    /// It has died, and lies there a second longer.
+    pub dying: bool = false
     pub name: String? = none
     /// The stack of a dropped item: which item, and how many.
     pub item: (usize, i32)? = none
@@ -227,6 +242,9 @@ impl View {
         self.height = high
     }
 
+    /// Whether the entity `id` is there, and hasn't died.
+    pub fn lives(self, id: i32) -> bool { return if let e = self.entities.find(id) { not e.dying } else { false } }
+
     /// Takes the packet `name`, where it's about blocks or entities.
     pub fn take(mut self, name: String, r: mut Reader, lang: Language) ! DecodeError {
         match name {
@@ -263,6 +281,10 @@ impl View {
                 let uuid = try r.uuid()
                 let kind = usize.wrap(try r.varint())
                 self.entities.insert(id, Seen { id: id, uuid: uuid, kind: kind, x: try r.f64(), y: try r.f64(), z: try r.f64() })
+            },
+            "entity_event" => {
+                let e = try ClientboundEntityEvent.read(mut r)
+                if e.event == DIED { if let s = mut self.entities.find(e.entity_id) { s.dying = true } }
             },
             "remove_entities" => {
                 for id in (try ClientboundRemoveEntities.read(mut r)).entity_ids {

@@ -11,7 +11,7 @@ Assinatura de eventos, alteração e cancelamento do evento atual e eventos defi
 
 ## event_subscribe
 
-Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`.
+Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`. `player_teleport_result` também exige `world_write`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Resultado: [`enum:EventFlag`](types.md#eventflag). Os bits de `EventFlag`.
 
 ## event_subscribe_filtered
 
-Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` e `portal_use`, e retorna `bad_argument` para outros eventos. Nos dois eventos de projétil, o filtro se aplica ao projétil, não ao que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
+Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` e `portal_use`, e retorna `bad_argument` para outros eventos. Nos dois eventos de projétil, o filtro se aplica ao projétil, não ao que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
