@@ -349,7 +349,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"player_mined"` | nej | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | ja | `player`, `item`* |
-| `"item_pickup"` | ja | `player`, `entity`, `item` |
+| `"item_pickup"` | ja | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
 | `"block_break_check"` | ja | `player`, `record` |
 | `"block_break_committed"` | nej | `player`, `record` |
 | `"item_pickup_committed"` | nej | `player`, `record` |
@@ -472,6 +472,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 Använd `"player_crafted"` för att räkna lyckade tillverkningar. Den rapporterar varje omgång i ordning efter att hela klicket har bekräftats, inklusive eventuella kontroller av släppta föremål. Om den andra omgången får veto rapporteras ingen av omgångarna. Fälten är skrivskyddade. `batch` börjar på 1 och `batches` är totalen för det här klicket. `result` innehåller ändringar från `"craft_item"` och kommer före kartbehandling och ändringar av släppta föremål. Den garanterar inte att stacken nådde inventariet.
 
 `"item_pickup"` körs när en spelare kan plocka upp minst ett föremål. `item` är hela stacken som erbjuds. Att avbryta lämnar den på marken för ett nytt försök. Ändringar av inventariet tillämpas före överföringen, så även ett tillåtet försök kan flytta färre föremål eller inga. Om en hanterare ställer en borttagning av entiteten i kö bör den också avbryta upplockningen.
+
+Från API 1.86 uppskattar `remaining` hur många föremål som skulle bli kvar på marken innan den första hanteraren körs. Ändringar i inventariet kan påverka resultatet. Se `"item_pickup_committed"` för antalet som faktiskt lades till. Sätt `show_pickup` till `false` för att dölja animationen för alla som följer föremålet, även spelaren som plockar upp det. Värdet börjar på `true` vid varje försök. I vanliga fall skickas animationen bara när hela stapeln plockas upp. Entiteten tas bort även om animationen döljs.
 
 API 1.4 lägger till tre händelser för pluginer som behöver en åtgärdspost: `"block_break_check"`, `"block_break_committed"` och `"item_pickup_committed"`. De kräver `events` och `action_audit`. Poster kan avslöja behållares innehåll och privat inventariedata, så en operatör som inte litar på en plugin med det innehållet bör neka den `action_audit`.
 

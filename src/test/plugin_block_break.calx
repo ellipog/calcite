@@ -3929,7 +3929,7 @@ fn quarry_fixtures() {
 }
 
 const AUDIT: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, Entity, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_WRONG_PHASE}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -3942,6 +3942,7 @@ pub struct Audit {
     override_check: OverrideCheck
     committed: Committed
     offer: Offer
+    watch_offer: WatchOffer
     picked_up: PickedUp
 }
 
@@ -4053,8 +4054,36 @@ pub fn offer(ctx: RegionCtx, e: Event) ! AbiError {
     let target = try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })
     let item = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")
     assert(target.entity == u64.wrap(raw) and target.kind == item.raw)
-    if id == "minecraft:diamond" { try Event.cancel(ctx, true) }
+    let Tag.Int(left) = e.fields["remaining"] else fail AbiError { code: -1 }
+    assert(e.fields["show_pickup"] == Tag.Byte(1))
+    if id == "minecraft:apple" and count == 3 {
+        // Two fit when offered. A handler fills one of those spaces before pickup.
+        assert(left == 1)
+        let err(denied) = ctx.event_set_field("remaining", to_bytes(Tag.Int(0))) else panic("edited the preview")
+        assert(denied.code == STATUS_DENIED)
+        let player = e.player("player") else fail AbiError { code: -1 }
+        var edited = stack.copy()
+        edited.insert("count", Tag.Int(63))
+        try ctx.inventory_set(try ctx.player_inventory(player), 0, to_bytes(Tag.Compound(edited)))
+    } else {
+        assert(left == 0)
+        if id == "minecraft:diamond" { try Event.cancel(ctx, true) }
+        if id == "minecraft:apple" {
+            assert(count == 2)
+            let err(invalid) = ctx.event_set_field("show_pickup", to_bytes(Tag.Byte(2))) else panic("accepted a bad flag")
+            assert(invalid.code == STATUS_BAD_ARGUMENT)
+            try ctx.event_set_field("show_pickup", to_bytes(Tag.Byte(0)))
+        }
+    }
     try ctx.log(LOG_LEVEL_INFO, "offer {id} {count}")
+}
+
+@on("item_pickup", priority: Priority.Observe)
+pub fn watch_offer(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.fields["show_pickup"] != Tag.Byte(0) { return }
+    let err(denied) = ctx.event_set_field("show_pickup", to_bytes(Tag.Byte(1))) else panic("observer changed the cue")
+    assert(denied.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "hidden")
 }
 
 @on("item_pickup_committed")
@@ -4189,7 +4218,7 @@ fn audit_scene(rig: mut Rig) -> List<String> {
     remove_rewards(mut rig)
     rig.console("attribute Steve minecraft:block_break_speed base set 1024")
     rig.console("give Steve stone 2304")
-    rig.console("give Alex apple 63")
+    rig.console("give Alex apple 62")
     rig.console("give Alex stone 2240")
     for x in [0, -2, 2] { rig.console("setblock {x} -60 2 {audit_chest()}") }
     rig.tick()
@@ -4217,27 +4246,49 @@ fn audit_scene(rig: mut Rig) -> List<String> {
     quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:apple",count:3}}]"#)
     // The same entity is offered twice. Between transfers the inventory
     // is full, so a second contact emits neither an offer nor a receipt.
+    for i in 0..rig.clients.len() {
+        rig.clients[i].listening = true
+        rig.clients[i].heard.clear()
+    }
     rig.console(#"tp @e[type=item,nbt={Item:{id:"minecraft:apple"}}] Alex"#)
     rig.tick_n(2)
     let partial = notices(mut rig)
     assert(partial == [String("offer minecraft:apple 3"), "linked {fields[2]} 1 2"], "partial transfer: {partial}")
+    for i in 0..rig.clients.len() {
+        assert(heard_count(rig.clients[i].heard, "take_item_entity") == 0)
+        rig.clients[i].heard.clear()
+    }
     quarry_pass(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:apple",count:2}}]"#)
     quarry_pass(mut rig, #"if data entity Alex Inventory[{id:"minecraft:apple",count:64}]"#)
     rig.console("clear Alex minecraft:apple")
     rig.console(#"tp @e[type=item,nbt={Item:{id:"minecraft:apple"}}] Alex"#)
     rig.tick_n(2)
     let taken = notices(mut rig)
-    assert(taken == [String("offer minecraft:apple 2"), "linked {fields[2]} 2 0"], "completed transfer: {taken}")
+    assert(taken == [String("offer minecraft:apple 2"), String("hidden"), "linked {fields[2]} 2 0"], "completed transfer: {taken}")
+    for i in 0..rig.clients.len() {
+        assert(heard_count(rig.clients[i].heard, "take_item_entity") == 0)
+        assert(heard_count(rig.clients[i].heard, "remove_entities") > 0)
+    }
     quarry_pass(mut rig, #"unless entity @e[type=item,nbt={Item:{id:"minecraft:apple"}}]"#)
     quarry_pass(mut rig, #"if data entity Alex Inventory[{id:"minecraft:apple",count:2}]"#)
     rig.console("gamemode creative Alex")
-    rig.console(#"summon item 8.5 -60 0.5 {Item:{id:"minecraft:emerald",count:11},Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Tags:["overflow"]}"#)
+    // Let both clients track the drop first. Creative overflow removes it
+    // with the usual pickup packet but without an inventory receipt.
+    rig.console(#"summon item 4.5 -60 0.5 {Item:{id:"minecraft:emerald",count:11},Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Tags:["overflow"]}"#)
     rig.tick_n(2)
+    for i in 0..rig.clients.len() { rig.clients[i].heard.clear() }
+    rig.console("tp @e[tag=overflow] Alex")
+    rig.tick_n(2)
+    for i in 0..rig.clients.len() {
+        assert(heard_count(rig.clients[i].heard, "take_item_entity") == 1)
+        assert(heard_count(rig.clients[i].heard, "remove_entities") > 0)
+        rig.clients[i].listening = false
+    }
     quarry_pass(mut rig, "unless entity @e[tag=overflow]")
     quarry_pass(mut rig, #"unless data entity Alex Inventory[{id:"minecraft:emerald"}]"#)
     let overflow = notices(mut rig)
     assert(overflow == [String("offer minecraft:emerald 11")], "creative overflow: {overflow}")
-    var receipts: List<String> = [changed[2].copy(), partial[1].copy(), taken[1].copy()]
+    var receipts: List<String> = [changed[2].copy(), partial[1].copy(), taken[2].copy()]
     receipts.extend(audit_final_states(mut rig, steve))
     return receipts
 }
@@ -4272,7 +4323,7 @@ fn audit_fixtures() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "audit", String(AUDIT), "\"events\", \"action_audit\", \"persistence\"", runtime == "wasm", "1.4"), "building audit needs calx")
+            assert(build_plugin(dir.copy(), "audit", String(AUDIT), "\"events\", \"action_audit\", \"persistence\", \"world_write\"", runtime == "wasm", "1.89"), "building audit needs calx")
         }
         let path: str = if runtime == "wasm" { "audit/wasm" } else { "audit/native" }
         if not published(dir.copy(), publish, path) {

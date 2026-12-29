@@ -349,7 +349,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
 | `"item_drop"` | 是 | `player`、`item`* |
-| `"item_pickup"` | 是 | `player`、`entity`、`item` |
+| `"item_pickup"` | 是 | `player`、`entity`、`item`、`remaining`、`show_pickup`* |
 | `"block_break_check"` | 是 | `player`、`record` |
 | `"block_break_committed"` | 否 | `player`、`record` |
 | `"item_pickup_committed"` | 否 | `player`、`record` |
@@ -472,6 +472,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 统计成功合成次数时请使用 `"player_crafted"`。整个点击操作提交后（包括丢弃物品的检查），按顺序逐批通知。如果第二批被取消，第一批也不会通知。所有字段均为只读。`batch` 从 1 开始，`batches` 为本次点击的总批数。`result` 包含 `"craft_item"` 的修改，表示处理地图和修改丢弃物品前的产物，不保证物品已进入背包。
 
 玩家至少能拾取一件物品时会触发 `"item_pickup"`。`item` 包含整堆物品。取消后物品仍在地上，下次还可以拾取。物品栏的修改会在转移前生效，因此即使允许拾取，实际拾取数量也可能减少或为零。如果处理器已请求移除物品实体，也应取消本次拾取。
+
+从 API 1.86 开始，`remaining` 根据首个处理器运行前的状态，估算会留在地上的物品数量。修改物品栏可能会改变结果。实际放入物品栏的数量见 `"item_pickup_committed"`。将 `show_pickup` 设为 `false`，可对追踪该物品的所有玩家隐藏拾取动画，包括拾取者本人。每次尝试拾取时，初始值都是 `true`。通常只有整堆物品都被拾取时才会发送动画。即使隐藏动画，已拾取的物品实体仍会被移除。
 
 API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_break_committed"` 和 `"item_pickup_committed"`。它们需要 `events` 和 `action_audit`。记录可能包含容器内容和私人物品栏数据，因此管理员如果不放心让某个插件看到这些内容，应拒绝授予它 `action_audit`。
 

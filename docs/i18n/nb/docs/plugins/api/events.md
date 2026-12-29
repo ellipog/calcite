@@ -272,6 +272,8 @@ En spiller er i ferd med å plukke opp en itementitet.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Itementiteten. |
 | `item` | `item` | nei | Stabelen til entiteten. |
+| `remaining` | `i32` | nei | Hvor mange gjenstander som ville blitt liggende på bakken med inventaret slik det var før hendelsen ble behandlet. |
+| `show_pickup` | `bool` | ja | Om alle som følger gjenstanden skal få animasjonen når hele stabelen plukkes opp. Starter som true. |
 
 ## item_consumed
 

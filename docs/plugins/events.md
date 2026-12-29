@@ -349,7 +349,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | yes | `player`, `item`* |
-| `"item_pickup"` | yes | `player`, `entity`, `item` |
+| `"item_pickup"` | yes | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
 | `"block_break_check"` | yes | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |
 | `"item_pickup_committed"` | no | `player`, `record` |
@@ -472,6 +472,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 Use `"player_crafted"` to count successful crafts. It reports each batch in order after the full click commits, including any drop checks. If the second batch is vetoed, neither batch is reported. Fields are read-only. `batch` starts at 1 and `batches` is the total for this click. `result` includes edits from `"craft_item"` and precedes map processing and drop edits. It does not guarantee that the stack reached the inventory.
 
 `"item_pickup"` runs when a player can collect at least one item. `item` is the full stack offered. Cancelling leaves it on the ground for another attempt. Inventory edits apply before the transfer, so even an allowed attempt can move fewer items or none. If a handler queues removal of the entity, it should cancel the pickup too.
+
+Since API 1.86, `remaining` estimates how many items would stay on the ground before any handler runs. Inventory edits can change the result. For actual gains, use `"item_pickup_committed"`. Set `show_pickup` to `false` to hide the collection animation for everyone tracking the item, including the collector. It starts `true` on every offer. The server normally sends the animation only when the whole stack is taken. It still removes the collected entity if you hide the animation.
 
 API 1.4 adds three events for plugins that need an action record: `"block_break_check"`, `"block_break_committed"` and `"item_pickup_committed"`. They need `events` and `action_audit`. Records can reveal container contents and private inventory data, so an operator who doesn't trust a plugin with those should deny it `action_audit`.
 

@@ -272,6 +272,8 @@ Um jogador está prestes a recolher uma entidade de item.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade de item. |
 | `item` | `item` | não | Sua pilha de itens. |
+| `remaining` | `i32` | não | Quantos itens ficariam no chão com o inventário que o jogador tinha antes da execução dos manipuladores. |
+| `show_pickup` | `bool` | sim | Indica se os jogadores que acompanham o item recebem a animação de coleta quando a pilha inteira é recolhida. Começa em true. |
 
 ## item_consumed
 

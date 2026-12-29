@@ -272,6 +272,8 @@ A player is about to pick up an item entity.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
 | `item` | `item` | no | Its stack. |
+| `remaining` | `i32` | no | How many would stay on the ground with the inventory as it was before handlers ran. |
+| `show_pickup` | `bool` | yes | Whether to send the collection animation to players tracking the item if the whole stack is taken. Starts true. |
 
 ## item_consumed
 

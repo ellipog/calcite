@@ -272,6 +272,8 @@ Gracz ma podnieść przedmiot leżący w świecie.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt przedmiotu. |
 | `item` | `item` | nie | Stos przedmiotów tego bytu. |
+| `remaining` | `i32` | nie | Ile przedmiotów zostałoby na ziemi przy stanie ekwipunku sprzed wywołania procedur obsługi. |
+| `show_pickup` | `bool` | tak | Czy po podniesieniu całego stosu wysłać animację graczom śledzącym przedmiot. Początkowo true. |
 
 ## item_consumed
 

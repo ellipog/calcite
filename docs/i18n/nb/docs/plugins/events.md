@@ -349,7 +349,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | ja | `player`, `item`* |
-| `"item_pickup"` | ja | `player`, `entity`, `item` |
+| `"item_pickup"` | ja | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
 | `"block_break_check"` | ja | `player`, `record` |
 | `"block_break_committed"` | nei | `player`, `record` |
 | `"item_pickup_committed"` | nei | `player`, `record` |
@@ -472,6 +472,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 Bruk `"player_crafted"` for å telle fullførte oppskrifter. Hver runde rapporteres i rekkefølge når hele klikket er gjennomført og eventuelle kast er godkjent. Avvises den andre runden, rapporteres ingen av dem. Feltene kan bare leses. `batch` starter på 1 og `batches` er antall runder i klikket. `result` inkluderer endringer fra `"craft_item"` før kart behandles og kastede items endres. Det er ingen garanti for at itemet havner i inventaret.
 
 `"item_pickup"` utløses når spilleren kan plukke opp minst ett item. `item` er hele stabelen. Ved avbryting blir den liggende på bakken til neste forsøk. Endringer i inventaret skjer før overføringen, så spilleren kan få færre eller ingen items selv med tillatelse. En håndterer som ber om å fjerne entiteten, bør også avbryte opptaket.
+
+Fra API 1.86 anslår `remaining` hvor mange gjenstander som vil bli liggende på bakken før den første behandleren kjører. Endringer i inventaret kan påvirke resultatet. Se `"item_pickup_committed"` for antallet som faktisk kom inn i inventaret. Sett `show_pickup` til `false` for å skjule animasjonen for alle som følger gjenstanden, også spilleren som plukker den opp. Hvert forsøk starter med `true`. Vanligvis sendes animasjonen bare når hele stabelen plukkes opp. Enheten fjernes fortsatt når hele stabelen er tatt.
 
 API 1.4 legger til tre hendelser for plugins som trenger en handlingslogg: `"block_break_check"`, `"block_break_committed"` og `"item_pickup_committed"`. De krever `events` og `action_audit`. Oppføringene kan vise innholdet i beholdere og private inventardata. En operatør som ikke vil at en plugin skal kunne se dette, bør nekte den `action_audit`.
 

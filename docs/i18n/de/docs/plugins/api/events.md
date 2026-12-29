@@ -272,6 +272,8 @@ Ein Spieler ist im Begriff, eine Gegenstandsentität aufzusammeln.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
 | `item` | `item` | nein | Der Stapel der Gegenstandsentität. |
+| `remaining` | `i32` | nein | Wie viele Gegenstände mit dem Inventar vor dem ersten Handler am Boden bleiben würden. |
+| `show_pickup` | `bool` | ja | Ob beim Aufsammeln des ganzen Stapels alle Spieler, die den Gegenstand sehen, die Animation erhalten. Anfangs true. |
 
 ## item_consumed
 
