@@ -11,7 +11,7 @@ Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist 
 
 ## registry_register
 
-Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget.
+Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget. Om föremålet bygger på ett vanilla-föremål kan du använda `reloadable:1b` för att ersätta definitionen eller `{retired:1b}` för att reservera id:t för sparade staplar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

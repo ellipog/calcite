@@ -79,7 +79,7 @@ Con `reconfigure`, `/plugin reload` permite al plugin añadir, cambiar o elimina
 
 La versión antigua ejecuta `on_unload` antes de que la nueva ejecute `on_load`. Si los registros o los servicios exportados no son compatibles, o los procesos de trabajo no pueden cambiar a los registros nuevos, la versión antigua reanuda su ejecución con sus registros y servicios.
 
-El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas y hacer [cambios compatibles en los objetos](registries.md#items-on-vanilla-clients) sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Eliminar o sustituir entradas distintas de las recetas del propio plugin, hacer cambios incompatibles o cambiar los hooks de red sigue requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
+El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas y hacer [cambios compatibles en los objetos](registries.md#items-on-vanilla-clients) sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. El plugin también puede sustituir, retirar o restaurar sus propios objetos con base de vanilla. Los demás cambios en las entradas existentes, salvo las recetas del propio plugin, y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
 
 ## Bibliotecas nativas {#native-libraries}
 
