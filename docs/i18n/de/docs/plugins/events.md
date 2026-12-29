@@ -688,7 +688,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"falling_block_land"` | Nein | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_fired"` | Nein | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | Nein | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
-| `"projectile_launch"` | Ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
+| `"projectile_launch"` | Ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_hit"` | Ja | `projectile`, `entity`?, `pos`? |
 | `"projectile_prepare"` | Ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
@@ -742,9 +742,9 @@ Beide Ereignisse liefern die verwendete `hand` und den vollständigen Stapel `it
 
 `"projectile_launch"` tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, eine Enderperle, einen Schneeball, eine Eiskugel, ein Ei, ein Erfahrungsfläschchen, eine Windkugel oder einen Angelhaken abschießt oder wirft. Du kannst jeden Schuss einzeln abbrechen. Dann spawnt das Projektil nicht, und Verzauberungen, die beim Spawnen wirken, entfallen. Der Gegenstand gilt trotzdem als benutzt, samt Verbrauch und Abnutzung der Waffe.
 
-Beim Auswerfen einer Angel gibt `fishing_distance` den maximalen Abstand des Hakens zum Spieler in Blöcken an. Der Anfangswert ist 32. Die Zahl muss auch auf `f32` gerundet positiv und endlich bleiben. Das Feld lässt sich nur beim Auswerfen ändern und kann nicht gelöscht werden. An der Grenze bleibt der Haken an der Leine. Der nächste Tick oder das Einholen prüft den Abstand erneut.
+Beim Auswerfen einer Angel gibt `fishing_max_distance` an, wie weit sich der Haken höchstens vom Angler entfernen darf, in Blöcken. Der Anfangswert ist 32. Ein Handler kann ihn nur beim Auswerfen ändern, auf einen Wert über 0 und bis 512, und ihn nicht löschen. An der Grenze bleibt der Haken an der Leine. Der nächste Tick oder das Einholen prüft den Abstand erneut. Clients zeigen einen Haken nur bis etwa 64 Blöcke vom Spieler entfernt, und die Leine endet, wenn der Chunk des Hakens entladen wird. Für eine längere Leine muss dieser Chunk geladen bleiben.
 
-`shooter` ist das Entitäts-Handle des Spielers. Für das Handle `projectile` gibt es keine Momentaufnahme, bis die Entität in die Welt kommt. Bei einem Angelhaken fehlt `item`. Ändern lässt sich nur `velocity`, in Blöcken pro Tick und mit Komponenten von -10 bis 10. Geworfene Dreizacke, Enderaugen, Schüsse von Mobs, Werfer, von Hand gezündete Raketen, Beschwörungen, Übertragungen und das Laden lösen das Ereignis nicht aus.
+`shooter` ist das Entitäts-Handle des Spielers. Für das Handle `projectile` gibt es keine Momentaufnahme, bis die Entität in die Welt kommt. Bei einem Angelhaken fehlt `item`. Ändern lässt sich `velocity`, in Blöcken pro Tick und mit Komponenten von -10 bis 10, und seit API 1.78 auch `fishing_max_distance`. Geworfene Dreizacke, Enderaugen, Schüsse von Mobs, Werfer, von Hand gezündete Raketen, Beschwörungen, Übertragungen und das Laden lösen das Ereignis nicht aus.
 
 Es gelten die üblichen Client-Budgets. Ist ein Budget aufgebraucht und wird ein Handler übersprungen, der den Schuss abbrechen könnte, kann der Server den Abschuss verhindern. Der Gegenstand gilt trotzdem als benutzt. Während dieses Ereignisses liefert `inventory_set` für das Inventar des betroffenen Spielers `STATUS_CONFLICT`. Plane Änderungen am Inventar für die Zeit nach der Aktion ein.
 

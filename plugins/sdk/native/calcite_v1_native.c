@@ -3760,12 +3760,12 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
     return t->player_sent_chunks(t->host, ctx, player, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out) {
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 465u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_fishing_distance) + sizeof(t->live_fishing_distance) || t->live_fishing_distance == NULL) {
+    if (t == NULL || t->fn_count <= 465u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_get) + sizeof(t->live_entity_get) || t->live_entity_get == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->live_fishing_distance(t->host, ctx, hook, out);
+    return t->live_entity_get(t->host, ctx, entity, what, out);
 }
 
 #endif

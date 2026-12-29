@@ -332,7 +332,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
-| `live_fishing_distance` | Lee el límite del sedal en bloques. Cámbialo con `live_entity_set` y `LIVE_FIELD_FISHING_DISTANCE`. Usa un `f32` positivo y finito. El nuevo límite se comprueba en el siguiente tick o al recoger el sedal. |
+| `live_entity_get` | Lee un número suyo, según un `LIVE_FIELD_*`. Por ahora solo `LIVE_FIELD_FISHING_MAX_DISTANCE`, lo lejos que puede estar un anzuelo de su dueño. La mayoría de los demás los dan `live_entity` y `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |

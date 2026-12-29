@@ -2479,20 +2479,21 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Returnerer 0 når kallet lykkes.
 
-## live_fishing_distance
+## live_entity_get
 
-Leser avstandsgrensen for en fiskekrok. Endre den med `live_entity_set` og `LiveField.fishing_distance`.
+Leser ett av tallene på en entitet som `live_entity_set` setter. Foreløpig er det bare `fishing_max_distance`, og alle andre gir `unsupported`. Gir `bad_argument` for en entitet som ikke har tallet og for et tall som ikke finnes, og `stale_handle` for en entitet som er borte.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 465 | 1.78 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | En fiskekrok som fortsatt er i verden. |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Hvilket. |
 
-Resultat: `f64`. Største tillatte avstand i blokker mellom kroken og fiskeren, medregnet selve grensen.
+Resultat: `f64`. Tallet, 0 eller 1 for et som er sant eller usant.

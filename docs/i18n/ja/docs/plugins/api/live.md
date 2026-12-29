@@ -2479,20 +2479,21 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 成功時は 0 を返します。
 
-## live_fishing_distance
+## live_entity_get
 
-釣り針の距離の上限を読み取ります。変更には `live_entity_set` と `LiveField.fishing_distance` を使います。
+`live_entity_set` が設定するエンティティの数値を 1 つ読み取ります。現在読み取れるのは `fishing_max_distance` だけで、ほかは `unsupported` を返します。その数値を持たないエンティティや存在しない数値には `bad_argument`、もういないエンティティには `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 465 | 1.78 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | まだワールドに存在する釣り針。 |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `what` | [`enum:LiveField`](types.md#livefield) | どの数値か。 |
 
-結果: `f64`. 釣り針と釣り人の間で許される最大距離（ブロック単位）。上限と同じ距離も許されます。
+結果: `f64`. その数値。真偽を表すものでは 0 か 1。

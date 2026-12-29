@@ -2479,20 +2479,21 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Returns 0 on success.
 
-## live_fishing_distance
+## live_entity_get
 
-Reads a fishing hook's distance limit. Set it with `live_entity_set` and `LiveField.fishing_distance`.
+Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an entity that's gone.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 465 | 1.78 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | A fishing hook still in the world. |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Which. |
 
-Result: `f64`. The maximum distance in blocks from the hook to its owner, including the limit.
+Result: `f64`. The number, 0 or 1 for one that's true or false.

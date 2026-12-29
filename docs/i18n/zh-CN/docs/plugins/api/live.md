@@ -2479,20 +2479,21 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 成功时返回 0。
 
-## live_fishing_distance
+## live_entity_get
 
-读取鱼钩的距离上限。可通过 `live_entity_set` 和 `LiveField.fishing_distance` 修改。
+读取 `live_entity_set` 所设置的一个实体数值。目前只有 `fishing_max_distance`，其他数值返回 `unsupported`。实体没有该数值或数值不存在时返回 `bad_argument`，实体已不在时返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 465 | 1.78 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | 仍在世界中的鱼钩。 |
+| `entity` | [`handle:entity`](README.md#handles) | 实体。 |
+| `what` | [`enum:LiveField`](types.md#livefield) | 哪一个。 |
 
-结果： `f64`. 鱼钩与垂钓者之间允许的最大距离，单位为格，包含上限。
+结果： `f64`. 该数值；表示是否的数值为 0 或 1。

@@ -2479,20 +2479,21 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Devuelve 0 si la operación se completa correctamente.
 
-## live_fishing_distance
+## live_entity_get
 
-Lee el límite de distancia de un anzuelo. Para cambiarlo, usa `live_entity_set` con `LiveField.fishing_distance`.
+Lee uno de los números de una entidad que cambia `live_entity_set`. Por ahora solo `fishing_max_distance`, y cualquier otro devuelve `unsupported`. Devuelve `bad_argument` para una entidad que no tiene ese número y para un número que no existe, y `stale_handle` para una entidad que ya no está.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
 | 465 | 1.78 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo que sigue en el mundo. |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Cuál. |
 
-Resultado: `f64`. Distancia máxima en bloques entre el anzuelo y quien lo lanzó, con el límite incluido.
+Resultado: `f64`. El número, 0 o 1 para uno que es verdadero o falso.

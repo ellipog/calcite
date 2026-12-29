@@ -332,7 +332,7 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Lägger till en, släpper en stack, tar bort en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Sätter den någonstans, flyttar den så långt som block låter den, sätter dess hastighet, tar den till en annan värld. |
 | `live_entity_set` | Sätter ett tal för den, efter en `LIVE_FIELD_*`: hälsa i halva hjärtan, eld i tickar, fallsträcka i block och så vidare. |
-| `live_fishing_distance` | Läser gränsen för linans längd i block. Ändra den med `live_entity_set` och `LIVE_FIELD_FISHING_DISTANCE`. Använd ett positivt, ändligt `f32`. Den nya gränsen kontrolleras vid nästa tick eller när linan vevas in. |
+| `live_entity_get` | Läser ett tal för den, efter en `LIVE_FIELD_*`. Hittills är det bara `LIVE_FIELD_FISHING_MAX_DISTANCE`, hur långt från ägaren en fiskekrok får vara. De flesta andra får du från `live_entity` och `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Dess sparade data, läst och sammanfogad som `/data` gör. Långsammare än de andra. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egen data på en entitet, vilken som helst, sparad med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skadar den, gör det som följer på en attack, ger eller tar bort en effekt, skickar dess händelse till klienter, svingar dess arm. |

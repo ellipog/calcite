@@ -689,7 +689,7 @@ Activa `inventory_events_actor_only = true` en `plugin.toml` solo si `container_
 | `"projectile_fired"` | no | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | no | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | sí | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | sí | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
+| `"projectile_launch"` | sí | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_prepare"` | sí | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | sí | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | sí | `entity`, `target`*? |
@@ -742,9 +742,9 @@ Ambos eventos indican la mano en `hand` y la pila completa antes del uso en `ite
 
 `"projectile_launch"` se dispara antes de que un jugador lance una flecha, un cohete con ballesta, una poción arrojadiza, una perla de ender, una bola de nieve, una bola de hielo, un huevo, un frasco de experiencia, una carga de viento o un anzuelo. Puedes cancelar cada disparo por separado. Al cancelarlo, se impide que aparezca el proyectil y se omiten los efectos de encantamientos que se activan al aparecer. El uso del objeto sigue contando, incluidos el consumo del objeto y el desgaste del arma.
 
-Al lanzar una caña, `fishing_distance` indica la distancia máxima en bloques entre el anzuelo y su dueño. Empieza en 32. El número debe seguir siendo positivo y finito al redondearlo a `f32`. Solo se puede cambiar este campo al lanzar la caña y no se puede borrar. El anzuelo sigue sujeto justo en el límite. La distancia se vuelve a comprobar en el siguiente tick o al recoger el sedal.
+Al lanzar una caña, `fishing_max_distance` indica lo más lejos que puede estar el anzuelo de su dueño, en bloques. Empieza en 32. Un handler solo puede cambiarlo al lanzar la caña, a un valor mayor que 0 y de hasta 512, y no puede borrarlo. Justo en el límite el anzuelo sigue sujeto. La distancia se vuelve a comprobar en el siguiente tick o al recoger el sedal. Los clientes solo muestran un anzuelo a unos 64 bloques del jugador como máximo, y el sedal se acaba cuando se descarga el chunk del anzuelo. Para un sedal más largo, mantén ese chunk cargado.
 
-`shooter` es el identificador del jugador como entidad. El identificador `projectile` no tiene instantánea hasta que la entidad entra en el mundo. El anzuelo no tiene `item`. Solo se puede cambiar `velocity`, en bloques por tick, con cada componente entre -10 y 10. Los tridentes lanzados, los ojos de ender, los disparos de criaturas, los dispensadores, los cohetes usados a mano, las invocaciones, los traslados y las cargas de entidades no disparan este evento.
+`shooter` es el identificador del jugador como entidad. El identificador `projectile` no tiene instantánea hasta que la entidad entra en el mundo. El anzuelo no tiene `item`. Se puede cambiar `velocity`, en bloques por tick, con cada componente entre -10 y 10, y desde la API 1.78 también `fishing_max_distance`. Los tridentes lanzados, los ojos de ender, los disparos de criaturas, los dispensadores, los cohetes usados a mano, las invocaciones, los traslados y las cargas de entidades no disparan este evento.
 
 Se aplican los presupuestos de tiempo habituales por cliente. Si se agotan y se omite un manejador que podría cancelar el disparo, el servidor puede impedir el lanzamiento. El uso del objeto sigue contando. Durante este evento, `inventory_set` devuelve `STATUS_CONFLICT` para el inventario del jugador del evento. Programa los cambios de inventario para después de la acción.
 

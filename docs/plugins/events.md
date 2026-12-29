@@ -689,7 +689,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"projectile_fired"` | no | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | no | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | yes | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
+| `"projectile_launch"` | yes | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_prepare"` | yes | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
@@ -742,9 +742,9 @@ Both events give the firing `hand` and the full `item` stack before use, includi
 
 `"projectile_launch"` fires before a player launches an arrow, crossbow rocket, thrown potion, ender pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. You can cancel each shot separately. Cancelling prevents the projectile from spawning and skips enchantment effects that run on spawn. The item use still counts, including item consumption and weapon wear.
 
-On a rod cast, `fishing_distance` gives the hook's maximum distance from its owner in blocks. It starts at 32. Set a positive number that stays finite and positive when rounded to `f32`. You can only change this field on a rod cast, and you cannot clear it. The hook stays attached at the limit. Its next tick or a reel checks the distance again.
+On a rod cast, `fishing_max_distance` is the farthest the hook may be from its owner, in blocks. It starts at 32. A handler can set it above 0 and up to 512, on a rod cast only, and can't clear it. At the limit the hook stays on the line. Its next tick or a reel checks the distance again. Clients show a hook only within about 64 blocks of the player, and the line ends when the chunk the hook is in unloads. For a longer line, keep that chunk loaded.
 
-`shooter` is the player’s entity handle. The `projectile` handle has no snapshot until the entity enters the world. A fishing hook has no `item`. Only `velocity` can change, in blocks per tick, each part from -10 to 10. Thrown tridents, eyes of ender, mob shots, dispensers, rockets used by hand, summons, transfers and loads do not fire this event.
+`shooter` is the player’s entity handle. The `projectile` handle has no snapshot until the entity enters the world. A fishing hook has no `item`. `velocity` can change, in blocks per tick, each part from -10 to 10, and since API 1.78 `fishing_max_distance` can too. Thrown tridents, eyes of ender, mob shots, dispensers, rockets used by hand, summons, transfers and loads do not fire this event.
 
 The usual client budgets apply. If a budget runs out and a handler that could cancel the shot is skipped, the server can block the launch. The item use still counts. During this event, `inventory_set` on the event player’s inventory returns `STATUS_CONFLICT`. Schedule inventory changes for after the action.
 

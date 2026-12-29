@@ -2479,20 +2479,21 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Gibt bei Erfolg 0 zurück.
 
-## live_fishing_distance
+## live_entity_get
 
-Liest die Reichweite eines Angelhakens. Mit `live_entity_set` und `LiveField.fishing_distance` lässt sie sich ändern.
+Liest einen der Zahlenwerte einer Entität, die `live_entity_set` setzt. Bisher ist das nur `fishing_max_distance`, jeder andere liefert `unsupported`. Liefert `bad_argument` für eine Entität ohne diesen Wert und für einen Wert, den es nicht gibt, und `stale_handle` für eine Entität, die nicht mehr da ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 465 | 1.78 | live | `live` | `live` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch in der Welt ist. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Die Auswahl. |
 
-Ergebnis: `f64`. Der größte zulässige Abstand zwischen Haken und Angler in Blöcken, einschließlich des Grenzwerts.
+Ergebnis: `f64`. Der Wert, bei Wahrheitswerten 0 oder 1.

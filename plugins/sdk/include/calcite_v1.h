@@ -656,7 +656,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_HEAVY 79u
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
-#define CALCITE_V1_LIVE_FIELD_FISHING_DISTANCE 82u
+#define CALCITE_V1_LIVE_FIELD_FISHING_MAX_DISTANCE 82u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -2457,7 +2457,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_swing_animation)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
     int32_t (*player_chunk_sent)(void* host, uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
     int32_t (*player_sent_chunks)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*live_fishing_distance)(void* host, uint64_t ctx, uint64_t hook, double* out);
+    int32_t (*live_entity_get)(void* host, uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4754,10 +4754,12 @@ CALCITE_V1_IMPORT("player_chunk_sent") int32_t calcite_v1_player_chunk_sent(uint
  * recording or replay, and `unsupported` in a call that can't reach their connection. (ID 464)
  */
 CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* Reads a fishing hook's distance limit. Set it with `live_entity_set` and
- * `LiveField.fishing_distance`. (ID 465)
+/* Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only
+ * `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity
+ * that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an
+ * entity that's gone. (ID 465)
  */
-CALCITE_V1_IMPORT("live_fishing_distance") int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+CALCITE_V1_IMPORT("live_entity_get") int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

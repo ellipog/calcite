@@ -980,7 +980,7 @@ Un número de una entidad que cambia `live_entity_set`. El que indica si algo se
 | `heavy` | 79 | Si un jugador bajo el agua cuenta como que no lo está, `isUnderWater`, de modo que camina por ahí y no empieza a nadar. Su respiración y la velocidad a la que excava no dependen de esto. No se guarda. |
 | `damage_cooldown` | 80 | Durante cuántos ticks más una entidad viva solo recibe el daño que supere al último, `damageCooldownTime`: cuenta mientras pasa de 10. |
 | `needs_sync` | 81 | Si su lugar y movimiento se envían en su próxima actualización, `needsSync`, aunque no le toque todavía. |
-| `fishing_distance` | 82 | Distancia máxima en bloques entre este anzuelo y quien lo lanzó. El valor debe seguir siendo positivo y finito al redondearlo a `f32`. Se comprueba en el siguiente tick o al recoger el sedal. |
+| `fishing_max_distance` | 82 | Lo lejos que puede estar este anzuelo de quien lo lanzó, en bloques, más de 0 y hasta 512. Empieza en 32. El nuevo límite se comprueba en el siguiente tick o al recoger el sedal. |
 
 ### LiveSlot
 

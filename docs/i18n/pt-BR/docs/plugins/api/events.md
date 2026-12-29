@@ -1287,7 +1287,7 @@ Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma bes
 | `item` | `str` | não | O ID de registro do item usado como projétil ou da pilha que lhe deu origem, como `minecraft:arrow`. Ausente para anzóis. Opcional. |
 | `pos` | `vec3` | não | A posição de lançamento, em blocos. |
 | `velocity` | `vec3` | sim | A velocidade inicial, em blocos por tick. Cada componente alterado deve ser finito e estar entre -10 e 10, inclusive. |
-| `fishing_distance` | `f64` | sim | Somente ao lançar a vara de pesca. A distância máxima até quem lançou a linha começa em 32 blocos. O valor deve continuar positivo e finito ao ser arredondado para `f32` e não pode ser apagado. Opcional. |
+| `fishing_max_distance` | `f64` | sim | Somente ao lançar a vara de pesca. O mais longe que o anzol pode ficar de seu dono, em blocos, 32 no início. Um handler pode definir um valor acima de 0 e até 512 e não pode apagá-lo. Opcional. |
 
 ## recipe_book_place
 
