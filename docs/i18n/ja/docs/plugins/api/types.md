@@ -568,6 +568,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `ender_pearl` | 3 | エンダーパールの着地。 |
 | `chorus_fruit` | 4 | コーラスフルーツを食べる。 |
 | `dismount` | 5 | 乗っていたものから降りて、降りた場所へ移る。`follows = "paper"` のプラグインが動いている間だけ送られる。 |
+| `exit_bed` | 6 | ベッドから起きて、立つ場所へ移る。`follows = "paper"` のプラグインが動いている間だけ送られる。 |
 
 ### Adoption
 

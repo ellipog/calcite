@@ -1,0 +1,92 @@
+/// Getting out of a bed, for a converted plugin on a live server (CAL-2839): `PlayerTeleportEvent` comes with `EXIT_BED`
+/// after `PlayerBedLeaveEvent`, from where they stand beside the bed to the same place, turned to the bed, as recorded on
+/// Paper. A plugin can send them elsewhere. Where one refuses it they stay beside the bed, which isn't recorded.
+module test.plugin_java_wakes
+
+import protocol.play.{ServerboundPlayerCommand}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String does
+enable
+  does = "nothing"
+on PlayerBedLeaveEvent
+  log "leaves", e.getPlayer().getName()
+on PlayerTeleportEvent
+  if e.getCause().toString().equals("EXIT_BED")
+    log "teleport", e.getCause(), Math.round(e.getFrom().distance(e.getTo())), e.getPlayer().isSleeping()
+    if does.equals("refuse")
+      e.setCancelled(true)
+    end
+    if does.equals("away")
+      e.setTo(new Location(e.getPlayer().getWorld(), 20.5, -60.0, 20.5))
+    end
+  end
+command bed
+  Player p = Bukkit.getPlayer("Ann")
+  log "sleeps", p.sleep(new Location(p.getWorld(), 3.0, -60.0, 3.0), true)
+command refuse
+  does = "refuse"
+command away
+  does = "away"
+"#
+
+fn told(s: mut Server, lines: List<str>, ticks: i32) -> List<String> {
+    s.log.clear()
+    for l in lines { s.rig.console(l) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[wakes] ")).map(|l| l.trim_prefix("[wakes] ").copy())
+}
+
+// Whether Ann is within two blocks of a place.
+fn is_at(s: mut Server, place: str) -> bool {
+    return answer_fast(mut s.rig, "execute positioned {place} if entity @a[name=Ann,distance=..2]").contains("passed")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Wakes.jar")
+    write(jar, plugin_jar("Wakes", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "wakes.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    // Her client has to be taken for loaded before what it does counts.
+    s.rig.tick_n(65)
+    _ = told(mut s, ["time set midnight", "setblock 3 -60 2 minecraft:red_bed[part=foot,facing=south]", "setblock 3 -60 3 minecraft:red_bed[part=head,facing=south]", "tp Ann 1.5 -60 2.5"], 3)
+    s.rig.accept_pending(ann)
+
+    for (how, place) in [("nothing", "3 -60 3"), ("refuse", "3 -60 3"), ("away", "20.5 -60 20.5")] {
+        if how != "nothing" { _ = told(mut s, [how], 1) }
+        let sleeps = told(mut s, ["bed"], 3)
+        s.rig.accept_pending(ann)
+        s.want(sleeps == ["sleeps true"], "{how}: in bed: {sleeps}")
+        // She gets up by herself, as with the button on her screen.
+        s.rig.send(ann, packet(ServerboundPlayerCommand { entity_id: 0, action: 0, data: 0 }, State.Play))
+        let wakes = told(mut s, [], 3)
+        s.rig.accept_pending(ann)
+        s.want(wakes == ["leaves Ann", "teleport EXIT_BED 0 false"], "{how}: out of bed: {wakes}")
+        let there = is_at(mut s, place)
+        s.want(there, "{how}: she's at {place}")
+        if how == "away" { _ = told(mut s, ["tp Ann 1.5 -60 2.5"], 2) }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
