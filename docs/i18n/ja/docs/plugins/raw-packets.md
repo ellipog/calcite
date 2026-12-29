@@ -187,18 +187,20 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 表示ごとに別の `Canvas` を使います。`Canvas.new()` は透明な状態で始まります。`Canvas.new(base)` には行順に並べた 16,384 バイトを渡します。`put` と `fill` に `none` を渡すと背景が見えます。バイト値 0–3 は透明色で、248–255 は無効です。`draw` は入力全体を検証してから座標 0–127 に切り詰めます。`packed` はブロックの `map_color` と 0–3 の明るさを組み合わせます。`Palette.from_rgb` にはバイト値 4–247 の順に 244 色を渡します。`nearest` は最大 244 色を調べ、アルファ値が 128 未満なら 0 を返します。
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` は表示全体を返します。`changes()` は変更箇所の間のピクセルも含むので、隙間の表示を維持するには背景を指定します。必要な送信をすべてキューに入れたら `acknowledge()` を呼び出します。
+`snapshot()` は表示全体を返します。背景がある場合も、最初にこれを送信してください。`changes()` は変更箇所の間のピクセルも含む 1 つの長方形を返します。キャンバスは保存済みの地図のピクセルを知らないため、背景がなければその部分は透明になります。その長方形の必要な送信をすべてキューに入れたら `acknowledge(patch)` を呼び出します。`changes()` の後に変わったピクセルは未送信のまま残ります。
+
+キャンバスがメモリに残るのは、ライブインスタンスか Wasm プラグインの `Global` の中だけです。通常のネイティブプラグインのメモリは呼び出しのたびに消去されます。その場合はキャンバスを作り直して `snapshot()` を送信してください。
 
 ## カスタムペイロードのチャンネル {#custom-payload-channels}
 

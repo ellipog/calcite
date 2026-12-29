@@ -187,18 +187,20 @@ Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det
 Använd ett eget `Canvas` för varje vy som skiljer sig. `Canvas.new()` börjar genomskinlig. `Canvas.new(base)` tar 16 384 byte i radordning. `put` och `fill` visar bakgrunden när du anger `none`. Bytevärdena 0–3 ritar genomskinliga pixlar och 248–255 är ogiltiga. `draw` kontrollerar hela källan innan bilden beskärs till koordinaterna 0–127. `packed` kombinerar ett blocks `map_color` med en nyans från 0 till 3. Ge `Palette.from_rgb` dina 244 färger i ordning för bytevärdena 4–247. `nearest` kontrollerar högst 244 färger och returnerar 0 för alfa under 128.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` ger hela vyn. `changes()` innehåller pixlarna mellan ändringarna. Ange en bakgrund för att bevara mellanrummen. Anropa `acknowledge()` när alla avsedda sändningar har köats.
+`snapshot()` ger hela vyn. Skicka den först, även när ritytan har en bakgrund. `changes()` ger en rektangel som också innehåller pixlarna mellan ändringarna. Ritytan känner inte till den sparade kartans pixlar, så utan en bakgrund är de genomskinliga. Anropa `acknowledge(patch)` när alla avsedda sändningar av rektangeln har köats. Pixlar som ändras efter `changes()` väntar fortfarande på att skickas.
+
+En rityta ligger kvar i minnet bara i en liveinstans eller i en `Global` i en Wasm-plugin. Minnet i en vanlig native plugin töms efter varje anrop. Bygg upp ritytan på nytt där och skicka `snapshot()`.
 
 ## Kanaler för egna payloads {#custom-payload-channels}
 

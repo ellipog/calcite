@@ -187,18 +187,20 @@ Mit `calcite.maps` sendest du einer Verbindung ein Rechteck aus Pixeln. Dafür b
 Verwende pro Ansicht ein eigenes `Canvas`. `Canvas.new()` beginnt transparent. `Canvas.new(base)` nimmt 16.384 Bytes in Zeilenfolge an. `none` zeigt bei `put` und `fill` den Hintergrund. Die Bytes 0–3 zeichnen transparent, 248–255 sind ungültig. `draw` prüft die gesamte Quelle und beschneidet die Zeichnung auf die Koordinaten 0–127. `packed` kombiniert `map_color` eines Blocks mit einer Helligkeitsstufe von 0 bis 3. Übergib `Palette.from_rgb` deine 244 Farben in der Reihenfolge der Bytes 4–247. `nearest` prüft bis zu 244 Farben und gibt bei einem Alphawert unter 128 den Wert 0 zurück.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` liefert die vollständige Ansicht. `changes()` enthält die Pixel zwischen Änderungen. Gib einen Hintergrund an, um die Zwischenräume zu erhalten. Rufe `acknowledge()` auf, sobald alle gewünschten Sendungen in der Warteschlange stehen.
+`snapshot()` liefert die vollständige Ansicht. Sende sie zuerst, auch wenn das Canvas einen Hintergrund hat. `changes()` liefert ein Rechteck, das auch die Pixel zwischen den Änderungen enthält. Das Canvas kennt die Pixel der gespeicherten Karte nicht, ohne Hintergrund sind diese also transparent. Rufe `acknowledge(patch)` auf, sobald alle gewünschten Sendungen dieses Rechtecks in der Warteschlange stehen. Nach `changes()` geänderte Pixel bleiben ausstehend.
+
+Ein Canvas bleibt nur in einer Live-Instanz oder in einem `Global` eines Wasm-Plugins im Speicher. Der Speicher eines gewöhnlichen nativen Plugins wird nach jedem Aufruf geleert. Baue das Canvas dort neu auf und sende `snapshot()`.
 
 ## Kanäle für eigene Nutzdaten {#custom-payload-channels}
 

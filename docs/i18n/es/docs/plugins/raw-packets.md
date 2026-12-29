@@ -187,18 +187,20 @@ Usa `calcite.maps` para enviar un rectángulo de píxeles a una conexión. El en
 Usa un `Canvas` para cada vista distinta. `Canvas.new()` empieza transparente. `Canvas.new(base)` acepta 16.384 bytes por filas. En `put` y `fill`, `none` revela el fondo. Los bytes 0–3 dibujan píxeles transparentes y 248–255 no son válidos. `draw` comprueba todo el origen antes de recortar a las coordenadas 0–127. `packed` combina el `map_color` de un bloque con un tono de 0 a 3. Pasa a `Palette.from_rgb` tus 244 colores en el orden de los bytes 4–247. `nearest` compara hasta 244 colores y devuelve 0 si el alfa es menor que 128.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` devuelve la vista completa. `changes()` incluye los píxeles entre cambios. Proporciona un fondo para conservar los huecos. Llama a `acknowledge()` una vez encolados todos los envíos previstos.
+`snapshot()` devuelve la vista completa. Envíala primero, también cuando el canvas tiene un fondo. `changes()` devuelve un rectángulo que incluye los píxeles entre los cambios. El canvas no conoce los píxeles del mapa guardado, así que sin un fondo son transparentes. Llama a `acknowledge(patch)` una vez encolados todos los envíos previstos de ese rectángulo. Los píxeles que cambian después de `changes()` siguen pendientes.
+
+Un canvas solo permanece en memoria en una instancia en vivo o en un `Global` de un plugin Wasm. La memoria de un plugin nativo corriente se vacía después de cada llamada. Allí, vuelve a crear el canvas y envía `snapshot()`.
 
 ## Canales de payloads personalizados {#custom-payload-channels}
 

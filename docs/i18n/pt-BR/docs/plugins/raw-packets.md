@@ -187,18 +187,20 @@ Use `calcite.maps` para enviar um retângulo de pixels a uma conexão. O envio e
 Mantenha um `Canvas` para cada visualização distinta. `Canvas.new()` começa transparente. `Canvas.new(base)` recebe 16.384 bytes em ordem de linhas. Em `put` e `fill`, `none` revela o fundo. Os bytes 0–3 desenham pixels transparentes e 248–255 são inválidos. `draw` verifica toda a origem antes de recortar nas coordenadas 0–127. `packed` combina o `map_color` de um bloco com um tom de 0 a 3. Forneça a `Palette.from_rgb` suas 244 cores na ordem dos bytes 4–247. `nearest` compara no máximo 244 cores e retorna 0 para alfa abaixo de 128.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` fornece a visualização completa. `changes()` inclui os pixels entre as mudanças. Forneça um fundo para preservar os espaços entre elas. Chame `acknowledge()` quando todos os envios previstos estiverem na fila.
+`snapshot()` fornece a visualização completa. Envie-a primeiro, mesmo quando o canvas tem um fundo. `changes()` fornece um retângulo que inclui também os pixels entre as mudanças. O canvas não conhece os pixels do mapa salvo, então sem um fundo eles ficam transparentes. Chame `acknowledge(patch)` quando todos os envios previstos desse retângulo estiverem na fila. Os pixels alterados depois de `changes()` continuam pendentes.
+
+Um canvas só permanece na memória em uma instância ao vivo ou em um `Global` de um plugin Wasm. A memória de um plugin nativo comum é limpa após cada chamada. Nesse caso, crie o canvas de novo e envie `snapshot()`.
 
 ## Canais de payload personalizado {#custom-payload-channels}
 

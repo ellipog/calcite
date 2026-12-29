@@ -187,18 +187,20 @@ Bruk `calcite.maps` for å sende et rektangel med piksler til én tilkobling. Se
 Bruk et eget `Canvas` for hver visning som er forskjellig. `Canvas.new()` starter gjennomsiktig. `Canvas.new(base)` tar 16 384 byte i radrekkefølge. `put` og `fill` viser bakgrunnen når du gir dem `none`. Byteverdiene 0–3 tegner gjennomsiktige piksler, og 248–255 er ugyldige. `draw` kontrollerer hele kilden før bildet beskjæres til koordinatene 0–127. `packed` kombinerer blokkens `map_color` med en nyanse fra 0 til 3. Gi `Palette.from_rgb` dine 244 farger i rekkefølgen til byteverdiene 4–247. `nearest` sjekker høyst 244 farger og returnerer 0 for alfa under 128.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` gir hele visningen. `changes()` inneholder pikslene mellom endringene. Oppgi en bakgrunn for å bevare mellomrommene. Kall `acknowledge()` når alle de planlagte sendingene står i kø.
+`snapshot()` gir hele visningen. Send den først, også når lerretet har en bakgrunn. `changes()` gir ett rektangel som også inneholder pikslene mellom endringene. Lerretet kjenner ikke pikslene i det lagrede kartet, så uten en bakgrunn er de gjennomsiktige. Kall `acknowledge(patch)` når alle de planlagte sendingene av rektangelet står i kø. Piksler som endres etter `changes()`, venter fortsatt på å bli sendt.
+
+Et lerret blir bare liggende i minnet i en aktiv instans eller i en `Global` i en Wasm-plugin. Minnet til en vanlig native plugin tømmes etter hvert kall. Bygg lerretet på nytt der og send `snapshot()`.
 
 ## Kanaler for egendefinerte data {#custom-payload-channels}
 

@@ -187,18 +187,20 @@ Za pomocą `calcite.maps` wyślesz prostokąt pikseli do jednego połączenia. W
 Każdy odmienny widok wymaga osobnego `Canvas`. `Canvas.new()` zaczyna od przezroczystego tła. `Canvas.new(base)` przyjmuje 16 384 bajty w kolejności wierszy. W `put` i `fill` wartość `none` odsłania tło. Bajty 0–3 rysują przezroczyste piksele, a wartości 248–255 są nieprawidłowe. `draw` sprawdza całe źródło przed przycięciem do współrzędnych 0–127. `packed` łączy `map_color` bloku z odcieniem od 0 do 3. Przekaż do `Palette.from_rgb` swoje 244 kolory w kolejności bajtów 4–247. `nearest` sprawdza co najwyżej 244 kolory i zwraca 0 dla wartości alfa poniżej 128.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` zwraca cały widok. `changes()` obejmuje piksele między zmianami. Podaj tło, aby zachować odstępy między nimi. Wywołaj `acknowledge()` po dodaniu do kolejki wszystkich zamierzonych wysyłek.
+`snapshot()` zwraca cały widok. Wyślij go najpierw, także gdy płótno ma tło. `changes()` zwraca jeden prostokąt, który obejmuje też piksele między zmianami. Płótno nie zna pikseli zapisanej mapy, więc bez tła są one przezroczyste. Wywołaj `acknowledge(patch)` po dodaniu do kolejki wszystkich zamierzonych wysyłek tego prostokąta. Piksele zmienione po `changes()` nadal czekają na wysłanie.
+
+Płótno pozostaje w pamięci tylko w aktywnej instancji albo w `Global` wtyczki Wasm. Pamięć zwykłej wtyczki natywnej jest czyszczona po każdym wywołaniu. Zbuduj tam płótno od nowa i wyślij `snapshot()`.
 
 ## Kanały do przesyłania własnych danych {#custom-payload-channels}
 

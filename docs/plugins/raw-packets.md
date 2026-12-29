@@ -187,18 +187,20 @@ Use `calcite.maps` to send one connection a rectangle of pixels. Sending needs `
 Keep a `Canvas` for each distinct view. `Canvas.new()` starts transparent. `Canvas.new(base)` takes 16,384 bytes in row order. `put` and `fill` take `none` to reveal the base. Bytes 0–3 draw transparent and 248–255 are invalid. `draw` checks the whole source before clipping to coordinates 0–127. `packed` combines a block’s `map_color` with a shade from 0 to 3. For RGB matching, pass your 244 colors for bytes 4–247 in order to `Palette.from_rgb`. `nearest` checks up to 244 colors and returns 0 for alpha below 128.
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` gives a full view. `changes()` includes the pixels between changes, so provide a base to keep the gaps. Call `acknowledge()` once all intended sends are queued.
+`snapshot()` gives a full view. Send it first, also when the canvas has a base. `changes()` gives one rectangle with the pixels between changes too. The canvas doesn't know the saved map's pixels, so without a base those are transparent. Call `acknowledge(patch)` once all intended sends of that patch are queued. Pixels changed after `changes()` stay pending.
+
+A canvas stays in memory only in a live instance or in a Wasm plugin's `Global`. An ordinary native plugin's memory is cleared after each call. Build the canvas again there and send `snapshot()`.
 
 ## Custom payload channels
 

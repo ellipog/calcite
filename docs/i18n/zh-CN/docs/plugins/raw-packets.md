@@ -187,18 +187,20 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 为不同的视图分别保留一个 `Canvas`。`Canvas.new()` 初始为透明。`Canvas.new(base)` 接受按行排列的 16,384 个字节。给 `put` 或 `fill` 传入 `none` 可以显示底图。字节 0–3 绘制透明色，248–255 无效。`draw` 会先校验全部输入，再裁剪到 0–127 的坐标范围。`packed` 将方块的 `map_color` 和 0–3 的明暗级别组合起来。请按字节 4–247 的顺序向 `Palette.from_rgb` 传入自己的 244 种颜色。`nearest` 最多检查 244 种颜色，透明度通道小于 128 时返回 0。
 
 ```calx
-import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
 import calcite.maps.{Canvas, HIGH, packed}
 
-pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
-    canvas.acknowledge()
+    canvas.acknowledge(patch)
 }
 ```
 
-`snapshot()` 返回完整视图。`changes()` 包含改动之间的像素。若要保留这些区域，请提供底图。所有预定发送都已入队后，再调用 `acknowledge()`。
+`snapshot()` 返回完整视图。即使画布有底图，也请先发送它。`changes()` 返回一个矩形，其中也包含改动之间的像素。画布不知道已保存地图的像素，因此没有底图时这些像素是透明的。该矩形的所有预定发送都已入队后，再调用 `acknowledge(patch)`。`changes()` 之后改动的像素仍待发送。
+
+画布只有在实时实例或 Wasm 插件的 `Global` 中才会留在内存里。普通原生插件的内存在每次调用后都会清空。在那里请重新构建画布并发送 `snapshot()`。
 
 ## 自定义负载通道 {#custom-payload-channels}
 
