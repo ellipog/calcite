@@ -396,6 +396,7 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | A stack as packets write it, read from a packet, or read from a recipe's JSON. |
 | `live_item`, `live_burn_time` | An item's default components, and how long it burns. |
 | `live_craft` | What a crafting grid makes. |
+| `live_craft_preview` | Pass a flat list of live stacks in row order to `calcite.crafting.preview(ctx, world, width, height, grid)`. It returns `recipe`, `result`, the `matrix` after one craft and `overflow` for items that did not fit, each with its `slot`. It moves nothing and runs no player events. It's a craft in a player's grid or a crafting table: a crafter ejects everything a recipe returns, and never makes a recipe marked `player_only`. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
 
 For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack may go into that has room for it: that's one call for all slots in place of a `container_may` for each, and all a hopper over a full container makes. Another plugin's live instance reaches it too only if the definition also has `container_shared: 1b`; without that key its calls give `not_found` and its instance isn't asked, while hoppers still work.
@@ -619,7 +620,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
 - **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
-- **`live_craft` for a recipe of the plugin's own code.** A live call can't be made within another, so `live_craft` doesn't ask `craft`, and finds none of the recipes whose `recipe_serializer` has `crafting`. A plugin that crafts by itself has to try those too. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
+- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
 - **A debug build in use.** See [limits](#limits).
 
 ## Testing
