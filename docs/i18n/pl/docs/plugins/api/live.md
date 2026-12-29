@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. |
+| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. Od wersji API 1.97 `destination` wibracji może być też bytem. Starszy serwer odrzuca to, zwracając `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `speed` | `f32` | Prędkość cząsteczek. |

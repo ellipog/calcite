@@ -375,7 +375,7 @@ import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision,
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of, tag_bits}
-import world.uuids.{uuid_of, uuid_tag}
+import world.uuids.{uuid_of, uuid_tag, whole_uuid_of}
 import world.item_binding.{allowed as binding_allows, bound as soulbound}
 import world.conduit.{conduit_ambient}
 import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
@@ -49072,6 +49072,14 @@ impl Network {
             EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
             EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
+            EntityAction.RemoveNbt(name) => {
+                // Read at commit so an earlier merge or removal in this call is still visible.
+                var after = self.data_read(Accessor.Entity(d, id))
+                let removed = if let Tag.Compound(fields) = mut after { fields.remove(name) != none } else { false }
+                if removed {
+                    if let ok = self.entity_data_set(d, id, after) { self.show_outside_tick(d) }
+                }
+            },
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
                 let before = self.data_read(at)
@@ -195526,6 +195534,35 @@ impl Network {
         return dr.host.bindings.custom.value.named(registry, name)
     }
 
+    // The command codec has no live entity lookup. Resolve a moving destination
+    // here, leaving a block destination to the usual particle codec.
+    fn live_vibration(self, d: usize, fields: JavaHashMap<String, Tag>) -> (i32, List<u8>)? ! i32 {
+        let Tag.Compound(dest) = fields.find("destination") else return none
+        let Tag.Str(source) = dest.find("type") else return none
+        if source != "entity" and source != "minecraft:entity" { return none }
+        let uuid = whole_uuid_of(dest, "source_entity") else fail STATUS_BAD_ARGUMENT
+        let given = fields.find("arrival_in_ticks") else fail STATUS_BAD_ARGUMENT
+        let ticks = given.number_int() else fail STATUS_BAD_ARGUMENT
+        if ticks < 1 { fail STATUS_BAD_ARGUMENT }
+        var offset = 0.0f32
+        if let raw = dest.find("y_offset") {
+            let value = raw.number_float() else fail STATUS_BAD_ARGUMENT
+            if not value.is_finite() { fail STATUS_BAD_ARGUMENT }
+            offset = value
+        }
+        let id = if let slot = self.slot_of_uuid(d, uuid) {
+            let p = self.connections[slot]!.value else fail STATUS_NOT_FOUND
+            p.player.entity_id
+        } else {
+            let held = self.entities[d] else fail STATUS_NOT_FOUND
+            let es = held.value else fail STATUS_NOT_FOUND
+            let target = es.list.id_of_uuid(uuid) else fail STATUS_NOT_FOUND
+            if es.list.place(target) == none { fail STATUS_NOT_FOUND }
+            target
+        }
+        return some((id, Level.entity_vibration_option(id, offset, ticks)))
+    }
+
     fn on_live_particles(mut self, world: AbiHandle, particle: List<u8>, at: AbiVec3, spread: AbiVec3, speed: f32, count: i32, far: bool, only: AbiHandle) -> i32 {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
         let slot = self.live_player_slot(only.raw) else return STATUS_STALE_HANDLE
@@ -195537,9 +195574,19 @@ impl Network {
         let fields = given else return STATUS_BAD_ARGUMENT
         let Tag.Str(kind) = fields.find("type") else return STATUS_BAD_ARGUMENT
         let custom = self.custom_named(REGISTRY_PARTICLE_TYPE, kind.copy())
+        var moving: (i32, List<u8>)? = none
+        if kind == "minecraft:vibration" or kind == "vibration" {
+            match self.live_vibration(d, fields) {
+                ok(v) => moving = v,
+                err(status) => return status,
+            }
+        }
         var id = -1
         var option = List<u8>()
-        if let entry = custom {
+        if let (_, bytes) = moving {
+            id = self.particle_id("minecraft:vibration")
+            option = bytes.copy()
+        } else if let entry = custom {
             let PluginDef.Particle(def) = entry.def else return STATUS_BAD_ARGUMENT
             var options = fields.copy()
             _ = options.remove("type")
@@ -195559,7 +195606,19 @@ impl Network {
         self.send_level_events(d)
         let packet = encode_play(ClientboundLevelParticles { particle: Particle { id: id, option: option }, override_limiter: far, always_show: far, x: at.x, y: at.y, z: at.z, x_dist: f32.nearest(spread.x), y_dist: f32.nearest(spread.y), z_dist: f32.nearest(spread.z), x_speed: speed, y_speed: speed, z_speed: speed, count: count, randomization: 0 })
         let range = if far { 512.0 } else { 32.0 }
-        if slot >= 0 {
+        if let (target, _) = moving {
+            // A client can resolve its own ID and the entities it tracks.
+            // Neither a long range nor a named recipient bypasses tracking.
+            var viewers = self.live_viewers(d, target)
+            if self.slot_of_entity(target) != none and not viewers.contains(target) { viewers.push(target) }
+            for pid in viewers {
+                let at_slot = self.slot_of_entity(pid) else continue
+                if slot >= 0 and at_slot != usize.wrap(slot) { continue }
+                var con = self.take_conn(at_slot) else continue
+                self.hear(mut con, d, packet, at.x, at.y, at.z, range, -1, true)
+                self.put_conn(at_slot, con)
+            }
+        } else if slot >= 0 {
             var con = self.take_conn(usize.wrap(slot)) else return STATUS_STALE_HANDLE
             self.hear(mut con, d, packet, at.x, at.y, at.z, range, -1, true)
             self.put_conn(usize.wrap(slot), con)

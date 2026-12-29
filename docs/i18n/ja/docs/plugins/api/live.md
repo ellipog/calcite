@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。 |
+| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。API 1.97 以降、振動の `destination` にはエンティティも指定できます。古いサーバーは `bad_argument` で拒否します。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
 | `speed` | `f32` | パーティクルの速さ。 |
