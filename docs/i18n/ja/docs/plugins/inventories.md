@@ -336,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組み合わせごとに未確定のリクエストは 1 件だけにしてください。後の呼び出しで番号を確認し、同じリクエストを再試行するときは同じ番号を使います。サーバーは取引記録をインベントリと一緒に保存します。保存前のクラッシュやバックアップの復元で両方が元に戻ることがあります。バニラは保存時に取引記録を破棄します。プラグインのデータ、コマンド、外部決済は別扱いです。
 
+### 一部だけ移す計画を立てる {#planning-a-partial-transfer}
+
+同じプレイヤーの `inventory_get` の結果をそのまま `StoragePlan.of` に渡します。0 から 35 のスロットから使う順に重複なく選び、予約したスロットは除きます。次の例では 3 スロットだけにリンゴを 80 個入れようとします。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` は一致するスタックを先に埋めてから空きスロットを使います。アイテムの `max_stack_size` と任意のスロット上限（1 から 99、既定値 99）の小さい方が上限です。`remove` は指定した順に一致するアイテムを取り出します。どちらも見本の個数は無視し、指定した個数のうち移せた数を返します。非公開データ、入れ子のアイテムの個数、無効なエンチャントも一致する必要があります。`stack(slot)` で計画後の状態を読めます。
+
+計画を立てても所持品は変わりません。変更がなければ `transaction()` は `none` を返します。変更があればリクエストを組み立て、同じプレイヤーについて `player_item_transaction` に渡します。変更のあるスロットだけがスナップショットと照合されます。各スナップショットの上限は 262144 バイトです。リクエスト全体にも前述の上限が適用されます。
+
 ## キットをまとめて渡す {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` は、プレイヤーに複数のスタックを渡します。全部が入りきらない場合は、何も渡しません。プレイヤーが自分のリージョンで実行したコマンドの中でのみ動作し（それ以外では `denied`）、`world_write` が必要です。

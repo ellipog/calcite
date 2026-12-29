@@ -1,0 +1,128 @@
+/// A dropped item's health, timers and the two UUIDs it keeps. The stack has its own components.
+module dropped_items
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_PICKUP_DELAY, LiveCtx, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Uuid}
+import kit.{field, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// At the end of a tick an item with this age or more despawns.
+pub const DESPAWN_AGE: i32 = 6000
+/// An age that doesn't advance. Assign zero to restart the lifetime.
+pub const FROZEN_AGE: i32 = -32768
+/// A player pickup delay that doesn't count down. Assign zero to end the delay.
+pub const NEVER_PICKUP: i32 = 32767
+
+fn check_item(ctx: RegionCtx, entity: Entity) ! AbiError {
+    let snapshot = try ctx.entity_snapshot(entity)
+    if (try ctx.id_name(RegistryEntry { raw: snapshot.kind })) != "minecraft:item" {
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
+}
+
+/// A snapshot of the saved fields. An item can have a thrower and still be free for anyone to take.
+/// A command can set a health or delay that `DropEdit` refuses, such as a delay of -1.
+pub struct DropState {
+    pub health: i32
+    pub age: i32
+    pub pickup_delay: i32
+    /// The player allowed to collect the item, if restricted.
+    pub owner: Uuid?
+    /// Who threw it, if known.
+    pub thrower: Uuid?
+}
+
+impl DropState {
+    /// Reads an existing item in a region or with `whole_world`. This reads the full entity NBT.
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> DropState ! AbiError {
+        let region = ctx.blocks_ctx()
+        try check_item(region, entity)
+        let malformed = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(data) = try one_tag(try region.entity_nbt_read(entity)) else fail malformed
+        let Tag.Short(health) = data.find("Health") else fail malformed
+        let Tag.Short(age) = data.find("Age") else fail malformed
+        let Tag.Short(delay) = data.find("PickupDelay") else fail malformed
+        let ok(owner) = field<Uuid>(data, ["Owner"]) else fail malformed
+        let ok(thrower) = field<Uuid>(data, ["Thrower"]) else fail malformed
+        return DropState { health: i32(health), age: i32(age), pickup_delay: i32(delay), owner: owner, thrower: thrower }
+    }
+
+    pub fn will_age(self) -> bool {
+        return self.age != FROZEN_AGE
+    }
+
+    /// Only the two timers. The items must also agree on their owner and fit in one stack.
+    pub fn timers_allow_merge(self) -> bool {
+        return self.will_age() and self.age < DESPAWN_AGE and self.pickup_delay != NEVER_PICKUP
+    }
+
+    /// Only the delay and owner. Bindings, protection, event handlers and inventory space still apply.
+    pub fn ready_for(self, player: Uuid) -> bool {
+        return self.pickup_delay == 0 and (self.owner == none or self.owner == some(player))
+    }
+}
+
+// The live setters take a number, but both fields are saved as signed shorts.
+fn checked_age(ticks: i32) -> i16 ! AbiError {
+    if ticks < FROZEN_AGE or ticks > i32(i16.MAX) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return i16.wrap(ticks)
+}
+
+fn checked_delay(ticks: i32) -> i16 ! AbiError {
+    if ticks < 0 or ticks > NEVER_PICKUP { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return i16.wrap(ticks)
+}
+
+/// A sparse change to a dropped item. Omitted fields stay as they are, including both UUIDs.
+/// Hoppers take an item whatever its owner and delay.
+pub struct DropEdit {
+    /// Remaining health, 1 to 32767. This edit doesn't destroy the item.
+    pub health: i32? = none
+    /// -32768 through 32767. A negative age above `FROZEN_AGE` extends the lifetime.
+    pub age: i32? = none
+    /// 0 through `NEVER_PICKUP`.
+    pub pickup_delay: i32? = none
+    pub owner: Uuid? = none
+    pub thrower: Uuid? = none
+    /// Lets anyone collect the item again. Can't be combined with `owner`.
+    pub clear_owner: bool = false
+    /// Forgets who threw it. Can't be combined with `thrower`.
+    pub clear_thrower: bool = false
+}
+
+impl DropEdit {
+    /// Queues one `world_write` merge. The host reloads the item, so apply only on a change.
+    /// An item spawned in this call isn't readable yet and fails with `stale_handle`. Put its fields
+    /// in the spawn's NBT.
+    pub fn apply<C: BlockCtx>(self, ctx: C, entity: Entity) ! AbiError {
+        if (self.clear_owner and self.owner != none) or (self.clear_thrower and self.thrower != none) {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        var patch = LinkedMap<String, Tag>()
+        if let hp = self.health {
+            if hp < 1 or hp > i32(i16.MAX) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+            patch.insert("Health", Tag.Short(i16.wrap(hp)))
+        }
+        if let value = self.age { patch.insert("Age", Tag.Short(try checked_age(value))) }
+        if let delay = self.pickup_delay { patch.insert("PickupDelay", Tag.Short(try checked_delay(delay))) }
+        if let target = self.owner { patch.insert("Owner", target.to_nbt()) }
+        if let source = self.thrower { patch.insert("Thrower", source.to_nbt()) }
+        // The server reads a UUID that isn't four ints as none.
+        if self.clear_owner { patch.insert("Owner", Tag.IntArray([])) }
+        if self.clear_thrower { patch.insert("Thrower", Tag.IntArray([])) }
+        if patch.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let region = ctx.blocks_ctx()
+        try check_item(region, entity)
+        try region.entity_nbt_merge(entity, to_bytes(Tag.Compound(patch)))
+    }
+}
+
+/// Sets the age immediately in a live instance. Read it back with `ctx.live_entity(entity).age`.
+pub fn live_set_age(ctx: LiveCtx, entity: Entity, ticks: i32) ! AbiError {
+    try ctx.live_entity_set(entity, LIVE_FIELD_ITEM_AGE, f64(try checked_age(ticks)))
+}
+
+/// Sets the player pickup delay immediately in a live instance.
+pub fn live_set_pickup_delay(ctx: LiveCtx, entity: Entity, ticks: i32) ! AbiError {
+    try ctx.live_entity_set(entity, LIVE_FIELD_PICKUP_DELAY, f64(try checked_delay(ticks)))
+}

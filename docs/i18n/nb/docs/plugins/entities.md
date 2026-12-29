@@ -47,6 +47,28 @@ Vanlige regionhendelser, oppgaver som følger en spiller og regionkommandoer kan
 
 Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis den er i en annen region.
 
+## Gjenstander på bakken {#dropped-items}
+
+Bruk `calcite.dropped_items` med et `minecraft:item` i en region eller med `whole_world`. De to valgfrie UUID-ene har ulike roller. `owner` begrenser hvem som kan plukke opp gjenstanden, til én spiller. `thrower` registrerer hvem som kastet den. `ready_for` sjekker bare eieren og ventetiden. Bindingen til stabelen, beskyttelse, hendelser og plass i inventaret spiller også inn. Trakter ser bort fra både eieren og ventetiden, og mobber ser bort fra eieren.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` legger én endring i kø med `world_write`. Felt som utelates, beholder verdien. `clear_owner` og `clear_thrower` fjerner en UUID. En gjenstand som ble opprettet i samme kall, kan ikke endres ennå, så legg feltene i NBT-dataene når du oppretter den. En lesing henter alle NBT-dataene til enheten, og en endring laster stabelen på nytt. Unngå å gjøre dette hvert tikk.
+
+`health` setter den gjenværende helsen til den slupne gjenstanden fra 1 til 32767. Slitestyrken til stabelen endres ikke.
+
+`age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
+
 ## Kall {#calls}
 
 Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er borte, og `bad_handle` for et handle som ikke tilhører en entitet. Kall som endrer noe, krever `world_write`. En entitet som spawnes av et kall, kan endres senere i det samme kallet.
@@ -62,6 +84,7 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | `entity_teleport(entity, to)` | Teleporterer en lokal entitet. En spiller som teleporteres ut av regionen, går via barrieren. | `bad_argument` for en posisjon utenfor verdenen eller en vinkel som ikke er endelig. `bad_handle` eller `stale_handle` for verdenen. `denied` i en håndterer for `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Setter hastigheten, i blokker per tick. | `bad_argument` hvis en av aksene ikke er endelig eller er over 10 i en av retningene. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Legger en bevegelse i kø uten å nullstille angrepsstyrken. Hovedhånden er 0, den andre er 1. Type 0 uten bevegelse, 1 for et slag og 2 for et stikk. Varighet i tikk. Bruk `to_self` for å vise den til spilleren selv. Kallet lykkes uten bevegelse i den første halvdelen av en tidligere bevegelse, eller hvis gjenstanden i spillerens hånd ikke kan svinges. En bevegelse kan ikke avsluttes før tiden, så en lang skjuler figurens andre bevegelser i halve sin varighet. | `bad_argument` for en ikke-levende figur, ukjent hånd eller type eller negativ varighet. `out_of_region`. |
+| `projectile_hit_entity(projectile, target, use_point, at)` | Ber et prosjektil treffe en annen entitet. Før `projectile_hit` sjekker serveren begge entitetene, chunkene, regionen og beskyttelsen på nytt. Avbrytes treffet, passerer prosjektilet målet. Ingenting skjer når prosjektilet ikke kunne ha truffet målet i lufta: en gjenstand eller en markør, en spiller eieren ikke får skade, en pil som sitter fast i en blokk, eller en trefork som allerede har gjort skaden sin. Punktet angir hvor spillhendelsen for nedslaget skjer uten å flytte prosjektilet eller gi det et ekstra tidssteg. | `bad_argument` hvis det ikke er et prosjektil, det treffer seg selv eller punktet er ugyldig. `out_of_region` for ulike verdener eller et punkt utenfor regionen. |
 | `entity_damage(entity, amount, source, attacker)` | Gir skade etter serverens skaderegler, som `/damage`. `source` er en skadetype, og `attacker` er en mob i denne regionen, eller null-handlet hvis ingen angriper. Ingen spiller får æren for skaden, men en mob som en spiller har skadet i løpet av de siste 100 tickene, regnes fortsatt som drept av spilleren. | `bad_argument` for en skade som er negativ eller ikke endelig, en `source` som ikke er en skadetype, eller en angriper som er en spiller eller et tamt dyr med eier. `out_of_region`. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Legger et synlig treff i kø uten skade eller tilbakeslag. Velg én mottaker per kall eller bruk `none` for alle spillere som følger entiteten. Spillere følger ikke seg selv, så slå på `to_self` for å vise treffet også til spilleren som treffes. `yaw` er retningen treffet kommer fra, i grader med klokken fra rett fram. Den vipper kameraet til spilleren som treffes, og alle andre ser den samme animasjonen uansett vinkel. | `bad_argument` hvis entiteten ikke er levende eller vinkelen ikke er endelig. `stale_handle` for en mottaker som har dratt eller er død. `out_of_region` hvis entiteten eller mottakeren er utenfor regionen. |
 | `entity_heal(entity, amount)` | Helbreder opptil maksimal helse. | `bad_argument` for en verdi som er negativ eller ikke endelig. `out_of_region`. |
@@ -169,6 +192,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen til moben kjører fortsatt og kan endre sti eller angrepsmål etterpå. Gi ordren på nytt hvis moben skal holde på den. Den siste ordren av hver type teller. Hvis en [`"mob_ai"`-leverandør](providers.md#mob-ai) erstatter typen eller legger et lag rundt den, går ordrene fra `act` foran en ordre av samme type gitt her.
 
 En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
+
+## Rustningsstativer {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` gir de seks rotasjonene, inkludert standardverdiene som er ulike null for armer og bein, og flaggene `small`, `arms`, `base_plate`, `visible` og `marker`. Bruk en `RegionCtx` eller en `ServerCtx` med `whole_world`. Endringer krever `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Oppgi endelige vinkelverdier i grader. Hver kroppsdel du angir, får alle tre vinklene. Utelatte akser får verdien null. Andre kroppsdeler og utstyret forblir uendret. Bruk `edit.spawn(ctx, world, at)` til å lage et nytt stativ. Les eller rediger det i et senere kall. Hele omdreininger fjernes, så 405 leses som 45.
+
+`state.locked(slot, lock)` sjekker om det er satt en bestemt lås på en hånd- eller rustningsplass. Med `Disabled` hoppes plassen over når spillet velger hvor en gjenstand skal plasseres. `Add` hindrer at en tom plass fylles, og `RemoveOrReplace` beskytter en opptatt plass. Skjulte armer og markører påvirker også hvordan spillere kan bruke stativet. Kommandoer kan fremdeles endre utstyret. Utskytere sjekker bare `Disabled`, som ikke holder på en gjenstand i hovedhånden: bruk `RemoveOrReplace` til det. Send `false` til `set_lock` for å fjerne en lås. Samle alle låsendringer i én redigering siden de lagres i ett og samme tall. En ny redigering i samme kall tar utgangspunkt i de gamle låsene og opphever låsendringene fra den første.
 
 ## Egendefinerte entitetstyper {#custom-entity-types}
 

@@ -336,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 
 从 `player_item_sequence(player)` 加一开始。每个插件对每名玩家只保留一个待确认的请求。在后续调用中检查编号，重试同一请求时使用相同编号。服务器会将回执和物品栏一起保存。保存前崩溃或恢复备份都可能使两者一起回退。原版会在保存时丢弃回执。插件数据、命令和外部支付彼此独立。
 
+### 规划部分转移 {#planning-a-partial-transfer}
+
+把同一名玩家的 `inventory_get` 原始快照传给 `StoragePlan.of`。按使用顺序选取 0 到 35 中互不重复的槽位，跳过预留槽位。这个例子只用三个槽位来装 80 个苹果。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` 先补满匹配的物品堆，再使用空槽。上限取物品的 `max_stack_size` 和可选的槽位上限（1 到 99，默认 99）中的较小值。`remove` 按槽位顺序取出匹配的物品。两者都使用请求的数量，忽略样本的数量，返回已转移的数量。私有数据、嵌套物品的数量和未激活的附魔都必须匹配。用 `stack(slot)` 查看规划结果。
+
+规划不会改变物品栏。如果没有变化，`transaction()` 返回 `none`。否则，构建请求并通过 `player_item_transaction` 为同一名玩家提交。只有发生变化的槽位会与快照核对。每份快照最多 262144 字节，完整请求仍须符合上面的限制。
+
 ## 发放完整礼包 {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` 给予玩家多个堆叠，如果无法全部放下，则一个也不给。它只能在玩家于自己所在区域运行的命令中使用（在其他地方返回 `denied`），并需要 `world_write`。

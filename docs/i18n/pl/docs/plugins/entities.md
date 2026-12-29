@@ -47,6 +47,28 @@ Funkcja `entity_snapshot(entity)` zwraca strukturę `EntitySnapshot` z następuj
 
 Jeśli nie uda się znaleźć bytu, funkcja zwraca błąd `stale_handle`. Jeśli byt znajduje się w innym regionie, zwraca `out_of_region`.
 
+## Upuszczone przedmioty {#dropped-items}
+
+Użyj `calcite.dropped_items` dla `minecraft:item` w regionie lub z `whole_world`. Dwa opcjonalne identyfikatory UUID pełnią różne funkcje. `owner` pozwala podnieść przedmiot tylko jednemu graczowi. `thrower` wskazuje, kto go wyrzucił. `ready_for` sprawdza tylko właściciela i czas oczekiwania. Liczą się też przypisanie stosu do gracza, ochrona, zdarzenia i miejsce w ekwipunku. Leje ignorują właściciela i czas oczekiwania, a moby ignorują właściciela.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` umieszcza w kolejce jedną zmianę z użyciem `world_write`. Pominięte pola zachowują wartości. `clear_owner` i `clear_thrower` usuwają UUID. Przedmiotu utworzonego w tym samym wywołaniu nie można jeszcze zmienić, więc podaj jego pola w NBT przy tworzeniu. Odczyt pobiera całe NBT bytu, a zmiana ponownie wczytuje stos. Unikaj wykonywania tych operacji w każdym ticku.
+
+`health` ustawia pozostałe zdrowie upuszczonego przedmiotu w zakresie od 1 do 32767. Nie zmienia wytrzymałości stosu.
+
+`age` przyjmuje wartości od -32768 do 32767. Po 6000 tickach przedmiot znika. `FROZEN_AGE` zatrzymuje starzenie. `pickup_delay` przyjmuje od 0 do 32767 ticków. Niektóre moby też sprawdzają ten czas oczekiwania. `NEVER_PICKUP` zatrzymuje odliczanie. Obie wartości specjalne uniemożliwiają łączenie stosów. Ustaw odpowiednie pole na 0, aby od nowa liczyć czas życia lub zakończyć oczekiwanie. Instancja live może natychmiast zmienić te czasy za pomocą `live_set_age` i `live_set_pickup_delay`.
+
 ## Wywołania {#calls}
 
 Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle`, jeśli byt już nie istnieje, lub `bad_handle`, jeśli uchwyt nie wskazuje na byt. Funkcje wprowadzające zmiany wymagają uprawnienia `world_write`. Przywołany byt możesz modyfikować jeszcze w tym samym wywołaniu wtyczki.
@@ -62,6 +84,7 @@ Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle
 | `entity_teleport(entity, to)` | Teleportuje byt z bieżącego regionu. Jeśli gracz trafia poza region, serwer przekazuje go do nowego regionu na barierze synchronizacyjnej. | `bad_argument`, jeśli położenie wypada poza światem lub kąt nie jest liczbą skończoną. `bad_handle` lub `stale_handle` dla uchwytu świata. `denied` podczas obsługi `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Ustawia prędkość w blokach na tick. | `bad_argument`, jeśli którakolwiek składowa prędkości nie jest liczbą skończoną lub jej wartość bezwzględna przekracza 10. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Zleca wymach bez zerowania siły ataku. Główna ręka ma numer 0, druga 1. Rodzaj 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. Czas w tickach. `to_self` pokazuje ruch również graczowi. W pierwszej połowie wcześniejszego wymachu, albo gdy przedmiot w ręce gracza na to nie pozwala, wywołanie kończy się powodzeniem bez wymachu. Wymachu nie można zakończyć wcześniej, więc długi przez połowę swojego czasu zasłania pozostałe wymachy bytu. | `bad_argument`, gdy byt nie jest żywą istotą, ręka lub rodzaj są nieznane albo czas jest ujemny. `out_of_region`. |
+| `projectile_hit_entity(projectile, target, use_point, at)` | Żąda trafienia pociskiem w inny byt. Przed `projectile_hit` serwer ponownie sprawdza oba byty, ich chunki, region i ochronę. Po anulowaniu pocisk mija cel. Nic się nie dzieje, gdy pocisk nie mógłby trafić celu w locie: przedmiotu lub znacznika, gracza, którego właściciel nie może zranić, albo gdy strzała tkwi w bloku lub trójząb zadał już obrażenia. Wskazany punkt ustala miejsce zdarzenia gry przy lądowaniu, bez przesuwania pocisku i bez dodatkowego taktu jego lotu. | `bad_argument`, gdy źródło nie jest pociskiem, trafia samo w siebie lub punkt jest nieprawidłowy. `out_of_region` dla różnych światów lub punktu poza regionem. |
 | `entity_damage(entity, amount, source, attacker)` | Zadaje obrażenia zgodnie z zasadami serwera, tak jak `/damage`. Parametr `source` określa typ obrażeń, a `attacker` wskazuje moba w tym regionie. Jeśli nie ma napastnika, przekaż uchwyt zerowy. Funkcja nie przypisuje obrażeń żadnemu graczowi. Jeśli jednak gracz zranił moba w ciągu ostatnich 100 ticków, zabicie moba nadal zalicza się temu graczowi. | `bad_argument`, jeśli wartość obrażeń jest ujemna lub nie jest liczbą skończoną, `source` nie wskazuje typu obrażeń albo napastnikiem jest gracz lub oswojone zwierzę mające właściciela. `out_of_region`. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Dodaje do kolejki widoczne trafienie bez obrażeń ani odrzutu. Wskaż jednego odbiorcę na wywołanie albo użyj `none` dla wszystkich graczy śledzących byt. Gracz nie śledzi samego siebie, więc włącz `to_self`, aby pokazać trafienie także trafionemu graczowi. `yaw` to kierunek, z którego pada cios, w stopniach od przodu zgodnie z ruchem wskazówek zegara. Przechyla kamerę trafionego gracza, a pozostali widzą tę samą animację przy każdym kącie. | `bad_argument`, gdy byt nie jest żywą istotą lub kąt nie jest skończony. `stale_handle` dla odbiorcy, który wyszedł lub nie żyje. `out_of_region`, gdy byt lub odbiorca jest poza regionem. |
 | `entity_heal(entity, amount)` | Przywraca podaną liczbę punktów zdrowia, nie przekraczając maksimum. | `bad_argument`, jeśli podana wartość jest ujemna lub nie jest liczbą skończoną. `out_of_region`. |
@@ -169,6 +192,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. Jego własne cele lub Brain działają dalej i mogą potem zmienić ścieżkę albo cel ataku, więc wydaj polecenie ponownie, jeśli mob ma się go trzymać. Liczy się ostatnie polecenie każdego rodzaju. Jeśli [dostawca `"mob_ai"`](providers.md#mob-ai) zastępuje lub opakowuje dany typ, polecenia z jego `act` mają pierwszeństwo przed poleceniem tego samego rodzaju wydanym tutaj.
 
 Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, np. z `NoAI`, lub jeśli jego chunk nie aktualizuje bytów. Czeka, dopóki działa `/tick freeze`. Byt, który nie jest mobem, zwraca `unsupported`, podobnie jak smok Endu i manekin. Mob w innym regionie zwraca `out_of_region`. To, jakie cele mob przyjmuje i co może trafić `mob_attack`, opisuje sekcja [Sztuczna inteligencja mobów](providers.md#mob-ai).
+
+## Stojaki na zbroję {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` zwraca obroty sześciu części ciała, w tym niezerowe wartości domyślne dla rąk i nóg, oraz flagi `small`, `arms`, `base_plate`, `visible` i `marker`. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Zmiany wymagają `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Podaj skończone wartości kątów w stopniach. Dla każdej wskazanej części ciała ustawiane są wszystkie trzy kąty. Pominięte osie przyjmują wartość zero. Pozostałe części ciała i wyposażenie nie zmieniają się. Aby utworzyć nowy stojak, użyj `edit.spawn(ctx, world, at)`. Odczytaj go lub edytuj w kolejnym wywołaniu. Pełne obroty są pomijane, więc 405 zostanie odczytane jako 45.
+
+`state.locked(slot, lock)` sprawdza konkretną blokadę miejsca na przedmiot w dłoni lub na element zbroi. `Disabled` pomija to miejsce przy wyborze miejsca na przedmiot. `Add` uniemożliwia zajęcie pustego miejsca, a `RemoveOrReplace` chroni zajęte miejsce. Ukryte ręce i tryb znacznika również wpływają na interakcję gracza ze stojakiem. Polecenia nadal mogą zmieniać wyposażenie. Dozowniki sprawdzają tylko `Disabled`, a ta blokada nie zatrzymuje przedmiotu w głównej ręce: użyj do tego `RemoveOrReplace`. Przekaż `false` do `set_lock`, aby usunąć blokadę. Zmień wszystkie blokady w jednej edycji, ponieważ są zapisane w jednej liczbie. Druga edycja w tym samym wywołaniu wychodzi od starych blokad i cofa zmiany blokad z pierwszej.
 
 ## Własne typy bytów {#custom-entity-types}
 

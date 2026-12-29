@@ -457,6 +457,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 服务器先抽取再询问，因此声明不会改变原版的随机抽取。只能用原始输入委托一次。`provider_call_next` 调用下一层或返回原版结果，`provider_call_vanilla` 返回已经抽取的物品。
 
+添加 `import calcite.loot_roll.{LootRoll}` 后，在 `@override` 处理函数中使用 `try LootRoll.read(op, input)`，读取 `invocation_input` 的完整缓冲区时使用 `try LootRoll.from_input(input)`。快照中的已保存工具 `tool` 和各角色对应的实体都是可选的。例如，`attacking_player` 可能不存在，即使存在也可能没有 `player` 资料。读取时会忽略未知字段。操作 ID 错误、字段格式不正确或末尾有多余字节时会返回 `bad_layout`。委托时请原样传递输入字节。
+
 输入为小端 `u32` 操作 ID，后跟不含名称字段的 NBT 复合标签。本次抽取没有的字段会省略。
 
 | 字段 | 类型 | 含义 |
