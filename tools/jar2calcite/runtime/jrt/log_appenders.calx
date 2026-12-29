@@ -1,6 +1,7 @@
 module jrt.log_appenders
 
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{plain}
 import jrt.classes.{ABSTRACT_APPENDER, APPENDER_LOGGING_EXCEPTION, DEFAULT_ERROR_HANDLER, LIFE_CYCLE_STATE, LOG_APPENDER, LOG_APPENDERS, LOG4J_CONFIG, LOG4J_PROPERTY, LOG4J_PROPERTY_ARRAY, RUNTIME_EXCEPTION}
 import jrt.data.{Data}
 import jrt.enums_bukkit.{known}
@@ -70,8 +71,22 @@ pub fn log_as(vm: mut Vm, kind: str, name: String, text: String, thrown: Ref) ! 
     if is_heard { try append_all(mut vm, name, value, event) }
 }
 
-// The logger that a line of the server's own comes from on Paper, by what it says. Most are `MinecraftServer`'s, chat
-// and who comes and goes too.
+/// Shows a component on the console. On Paper that's a line of the root logger's, which has no name, with the text alone.
+pub fn say_on_console(vm: mut Vm, json: String) ! Thrown {
+    let value = value_of_kind("INFO")
+    if is_below(mut vm, "", value) { return }
+    let is_heard = has_any(mut vm)
+    let event = if is_heard or has_filters(mut vm) {
+        let words = plain(mut vm, json)
+        new_event(mut vm, "INFO", "", words, NULL)
+    } else { NULL }
+    if event != NULL and try is_denied(mut vm, "", event) { return }
+    vm.host.send_console(json)
+    if is_heard { try append_all(mut vm, "", value, event) }
+}
+
+// What a line has in it, and the logger it comes from on Paper. Most are `MinecraftServer`'s, chat and who comes and
+// goes too.
 const SOURCES: [(str, str); 6] = [
     (" issued server command: ", "net.minecraft.server.network.ServerGamePacketListenerImpl"),
     (" lost connection: ", "net.minecraft.server.network.ServerGamePacketListenerImpl"),
@@ -82,13 +97,43 @@ const SOURCES: [(str, str); 6] = [
 ]
 const MOST_SOURCES: str = "net.minecraft.server.MinecraftServer"
 
-fn source_of(text: String) -> str {
-    // What a player says can have any words in it.
-    if text.starts_with("<") or text.starts_with("[") { return MOST_SOURCES }
+/// The logger that a line of the server's own comes from on Paper, by what it says.
+pub fn source_of(text: String) -> str {
+    // What a player says can have any words in it, and so can the name of what killed them.
+    if text.starts_with("<") or text.starts_with("[") or text.starts_with(SYSTEM) { return MOST_SOURCES }
     for (words, name) in SOURCES {
         if if words.starts_with(" ") { text.contains(words) } else { text.starts_with(words) } { return name }
     }
     return MOST_SOURCES
+}
+
+// What the server says to the console begins with this, and what's wrong with a command ends with that.
+const SYSTEM: str = "System chat: "
+const HERE: str = "<--[HERE]"
+
+// The lines as Paper has them: what's wrong with a command and where in it are one there, with a break in it, and two of
+// the server's.
+fn as_there(lines: List<Tag>) -> List<LinkedMap<String, Tag>> {
+    var out: List<LinkedMap<String, Tag>> = []
+    for l in lines {
+        let Compound(line) = l else continue
+        let text = text_in(line, "text")
+        if text.starts_with(SYSTEM) and text.ends_with(HERE) and not out.is_empty() {
+            let last = out.len() - 1
+            let before = text_in(out[last], "text")
+            if before.starts_with(SYSTEM) and text_in(out[last], "plugin").is_empty() {
+                out[last].insert("text", Tag.String("{before}\n{text.trim_prefix(SYSTEM)}"))
+                continue
+            }
+        }
+        out.push(line.copy())
+    }
+    return out
+}
+
+/// The thread a line of the server's own is on. Paper has one for what players say in the chat.
+pub fn thread_of(text: String, thread: String) -> String {
+    return if text.trim_prefix("[Not Secure] ").starts_with("<") { "Async Chat Thread - #1" } else { thread.copy() }
 }
 
 fn text_in(line: LinkedMap<String, Tag>, name: str) -> String {
@@ -101,13 +146,17 @@ fn text_in(line: LinkedMap<String, Tag>, name: str) -> String {
 pub fn hear_log(vm: mut Vm, e: Happening) {
     let List(lines) = e.tag("lines") else return
     let mine = vm.host.own_id()
-    for l in lines {
-        let Compound(line) = l else continue
-        if text_in(line, "plugin") == mine or not has_any(mut vm) { continue }
+    for line in as_there(lines) {
+        let plugin = text_in(line, "plugin")
+        if plugin == mine or not has_any(mut vm) { continue }
         let level = if let Int(n) = line.find("level") { n } else { 2 }
         let kind = if level >= 4 { "ERROR" } else if level == 3 { "WARN" } else { "INFO" }
         let at = if let Long(t) = line.find("time") { t } else { vm.now_millis() }
-        if let err(why) = hear_line(mut vm, kind, text_in(line, "name"), text_in(line, "text"), text_in(line, "thread"), at) {
+        let (words, thread) = (text_in(line, "text"), text_in(line, "thread"))
+        // What another plugin sent to the console has no logger's name. The server has a thread of its own for what plugins
+        // log, where Paper has the one they do it on, which is mostly the server's.
+        let (name, on) = if plugin.is_empty() { (String(source_of(words)), thread_of(words, thread)) } else { (text_in(line, "name"), String("Server thread")) }
+        if let err(why) = hear_line(mut vm, kind, name, words, on, at) {
             // On Paper it's thrown where the server logs the line, which is no place of a plugin's.
             let o = vm.caught(why)
             let stack = match stack_text(mut vm, o) {
@@ -119,9 +168,8 @@ pub fn hear_log(vm: mut Vm, e: Happening) {
     }
 }
 
-fn hear_line(vm: mut Vm, kind: str, whose: String, text: String, thread: String, at: i64) ! Thrown {
+fn hear_line(vm: mut Vm, kind: str, name: String, text: String, thread: String, at: i64) ! Thrown {
     let value = value_of_kind(kind)
-    let name = if whose.is_empty() { String(source_of(text)) } else { whose.copy() }
     if is_below(mut vm, name, value) { return }
     let event = event_of_others(mut vm, kind, name, text, thread, at)
     if try is_denied(mut vm, name, event) { return }
@@ -211,6 +259,7 @@ fn tell_handler(vm: mut Vm, appender: Ref, what: String, event: Ref, e: Ref) ! T
 pub fn filter_lines(vm: mut Vm, name: String, filter: Ref) {
     filter_all(mut vm, name, filter)
     vm.log_line = some(log_as)
+    vm.log_said = some(say_on_console)
 }
 
 // Putting one on a logger and taking it off.
@@ -230,6 +279,7 @@ fn put_on(vm: mut Vm, whose: String, appender: Ref, level: Ref, filter: Ref) ! T
     vm.put_r(one, ITS_FILTER, filter)
     all.push(one)
     vm.log_line = some(log_as)
+    vm.log_said = some(say_on_console)
     keep(mut vm, all)
     hear_from_server(mut vm, true)
 }
