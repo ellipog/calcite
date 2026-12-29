@@ -98,6 +98,7 @@ export const STORE_NB: StoreDict = {
 		capabilities: 'Rettigheter',
 		grant: '(må gis eksplisitt når require-trusted-plugins er på, med mindre pluginen er klarert)',
 		ownerGrant: '(må gis eksplisitt når require-trusted-plugins er på)',
+		alwaysGrant: '(krever alltid uttrykkelig tillatelse fra servereieren)',
 	},
 	capabilities: {
 		events: 'Reagerer på hendelser i spillet',
@@ -134,6 +135,7 @@ export const STORE_NB: StoreDict = {
 		hold_tick: 'Kan holde serveren igjen i opptil 5 sekunder om gangen',
 		web: 'Legger ut nettsider fra et program på denne maskinen på adressen til serveren',
 		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
+		ore_settings: 'Endrer hvordan serveren skjuler malm fra neste oppstart',
 		tcp_listen: 'Åpner egne nettverksporter, til en nettside eller for at andre programmer kan koble til',
 		world_files: 'Leser filene til alle verdener, og dermed inventaret, enderkisten og posisjonen til alle spillere',
 	},

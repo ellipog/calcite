@@ -120,6 +120,16 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 | `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
 
+## Serverns inställningar för att dölja malm {#server-ore-settings}
+
+Begär `commands` och `ore_settings` i `plugin.toml` (`api_version = "1.68"`) och be ägaren [bevilja behörigheten uttryckligen](../guide/configuration.md#anti-xray). Låt bara administratörer använda kommandot. Använd `try ctx.ore_setting("hide-ores", "true")` i en kommandohanterare för en region, den globala instansen eller servern. Ange varje nyckel högst en gång per kommando.
+
+`hide-ores` och `hide-ores-raycast` tar `true` eller `false`. `hide-ores-decoys` tar `false`, `veins`, `true` (samma som `veins`) eller `full`. `hide-ores-extra-blocks` tar upp till 64 registrerade block-id:n avgränsade med kommatecken, som `vault,trial_spawner`. En tom sträng tömmer listan. Gränsen är 4096 byte inklusive namnrymder.
+
+Ett lyckat anrop köar ändringen. Om hanteraren slutförs utan fel eller felsvar sparar Calcite ändringarna tillsammans utanför ticktråden till nästa start. Kontrollera loggen för gamla och nya värden eller ett skrivfel.
+
+En upprepad nyckel eller en pågående skrivning ger `conflict`. En ogiltig nyckel eller ett ogiltigt värde ger `bad_argument`, ett okänt block ger `not_found` och anrop utanför ett kommando, även vid kommandoförslag, ger `wrong_phase`. Vid inspelning, uppspelning och avstängning eller när skrivning är inaktiverad får du `denied`. Servern nekar ändringar av inställningar som styrs av miljövariabler och tvetydiga poster i filen.
+
 ## Datamappen {#the-data-folder}
 
 En plugin som var en Java-plugin har sina filer i `plugins/<Name>/` och läser och skriver dem mitt i sin kod. Den kan fortsätta med båda. `data_folder` i `plugin.toml` anger en mapp i `plugins/`, och anropen nedan arbetar i den och svarar direkt, även i `on_load`:

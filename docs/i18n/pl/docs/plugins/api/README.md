@@ -157,7 +157,7 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 
 ## Uprawnienia wtyczek {#capabilities}
 
-Wtyczka zgłasza zapotrzebowanie na uprawnienia w pliku `plugin.toml`. Domyślnie otrzymuje wszystkie żądane uprawnienia poza tymi, które operator wymienił w sekcji `deny` w pliku `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` uprawnienia przyznawane na żądanie nie wymagają dodatkowych działań. Pozostałe uprawnienia operator musi przyznać w tym pliku. W przypadku wszystkich poza sześcioma wystarczy też oznaczyć wtyczkę jako zaufaną za pomocą `trusted-plugins` (D15, D2514).
+Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których operator nie odmówił w `plugins/capabilities.toml`, z wyjątkiem `ore_settings`, które zawsze wymaga jawnej zgody w tym pliku. Przy `require-trusted-plugins=true` dla uprawnień nadawanych na żądanie nie trzeba nic więcej. Pozostałe należy nadać w tym pliku lub, jeśli dane uprawnienie na to pozwala, dodać wtyczkę do `trusted-plugins` (D15, D2514).
 
 | Uprawnienie | Bit | Przyznawane na żądanie | Na co pozwala |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ Wtyczka zgłasza zapotrzebowanie na uprawnienia w pliku `plugin.toml`. Domyślni
 | `live` | 31 | nie | Wtyczka może zachowywać zawartość pamięci między wywołaniami i natychmiast zmieniać stan wszystkich światów, bytów i graczy bezpośrednio w wątku serwera, bez limitu czasu na tick. Serwer nie wczyta wtyczki z tym uprawnieniem, jeśli nie jest ona natywna lub zbudowano ją za pomocą SDK w wersji wcześniejszej niż 1.22. |
 | `hold_tick` | 30 | nie | Wtyczka ma do 5 sekund na obsługę ticka. Tak długiego czasu może wymagać kod napisany dla Paper. Inne wtyczki są zatrzymywane po wyczerpaniu budżetu czasu na tick. Serwer czeka na zakończenie pracy wtyczki i odnotowuje takie sytuacje w dzienniku. Przy ustawieniu `require-trusted-plugins=true` wtyczka musi mieć to uprawnienie od operatora lub należeć do zaufanych. |
 | `data_folder` | 29 | nie | Wtyczka może synchronicznie odczytywać i zapisywać dane w katalogu wskazanym przez `data_folder` w pliku `plugin.toml`, czyli `plugins/<data_folder>/`. Przy ustawieniu `require-trusted-plugins=true` wtyczka musi mieć to uprawnienie od operatora lub należeć do zaufanych. |
-| `world_files` | 34 | nie | Wtyczka może odczytywać pliki wszystkich światów na tym serwerze za pomocą `world_file_open`. Obejmuje to ekwipunek, skrzynię Endu i pozycję każdego gracza. Przy ustawieniu `require-trusted-plugins=true` potrzebna jest zgoda operatora albo zaufana wtyczka. |
-| `tcp_listen` | 35 | nie | Wtyczka może otwierać porty TCP i przyjmować połączenia w zakresie, na jaki pozwala `listen` w `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
+| `world_files` | 61 | nie | Wtyczka może odczytywać pliki wszystkich światów na tym serwerze za pomocą `world_file_open`. Obejmuje to ekwipunek, skrzynię Endu i pozycję każdego gracza. Przy ustawieniu `require-trusted-plugins=true` potrzebna jest zgoda operatora albo zaufana wtyczka. |
+| `tcp_listen` | 60 | nie | Wtyczka może otwierać porty TCP i przyjmować połączenia w zakresie, na jaki pozwala `listen` w `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
 | `web` | 32 | nie | Wtyczka może przekazywać żądania WWW z zewnątrz do programu na tym komputerze, który wcześniej był dostępny tylko z niego. |
 | `reserved_loot` | 33 | nie | Wtyczka może rezerwować nieotwarte skrzynie i beczki według tabeli łupów. W trybie ścisłym nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
+| `ore_settings` | 34 | nie | Zmienia cztery ustawienia rud w `calcite.properties` na następne uruchomienie. Właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom przy `require-trusted-plugins=false`. |
 
 ### Importy według uprawnień {#imports-by-capability}
 
@@ -237,6 +238,7 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Eksporty {#exports}
 

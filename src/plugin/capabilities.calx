@@ -1,9 +1,10 @@
 /// What a plugin may do (P7.4, CAL-1563, D15, CAL-2621): the capabilities it's granted from those
 /// its `plugin.toml` asks for, whether it's trusted to run `unsafe` native code, and its budgets.
 ///
-/// By default (`require-trusted-plugins=false`), any known capability a plugin asks for in
-/// `plugin.toml` is granted unless `deny` in `plugins/capabilities.toml` revokes it, and elevated
-/// capabilities (outside `CAPS_GRANTED` and not explicitly granted) are logged at startup.
+/// By default (`require-trusted-plugins=false`), a plugin gets the known capabilities it asks for
+/// in `plugin.toml` unless `deny` in `plugins/capabilities.toml` revokes them. The one exception is
+/// `ore_settings`, which always needs an explicit grant. The server logs elevated capabilities
+/// (outside `CAPS_GRANTED` and not explicitly granted) at startup.
 ///
 /// In strict mode (`require-trusted-plugins=true`), only capabilities the ABI marks `granted` are
 /// granted on request. The others need the operator, in `plugins/capabilities.toml`:
@@ -34,10 +35,10 @@
 /// load a prebuilt native library in strict mode and is compiled from source with `--allow-unsafe`;
 /// in strict mode it's also granted every capability it asks for except `session_op`,
 /// `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mine_as_player`, `protect_mining`,
-/// `mining_observer`, `visibility_control` and `reserved_loot`.
+/// `mining_observer`, `visibility_control`, `reserved_loot` and `ore_settings`.
 module plugin.capabilities
 
-import plugin.abi_v1.{CAPS_GRANTED, CAP_HOLD_TICK, PluginLimits}
+import plugin.abi_v1.{CAPS_GRANTED, CAP_HOLD_TICK, CAP_TCP_LISTEN, CAP_WORLD_FILES, PluginLimits}
 import plugin.known_certificates.{KnownCertificate}
 import plugin.tcp_listen.{ListenOn}
 import std.fs.{kind, read_text}
@@ -47,14 +48,18 @@ import std.toml.{Toml}
 /// The operator's file, in `plugins/`.
 pub const CAPABILITIES_FILE: str = "capabilities.toml"
 
-/// Each capability's name, at its bit.
-pub const CAPABILITY_NAMES: [str; 36] = [
+/// Each capability's name, at its bit but for the last ones, whose bits are in `FAR_BITS`.
+pub const CAPABILITY_NAMES: [str; 37] = [
     "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
     "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
     "modded_clients", "session_op", "management_rpc", "moderation", "mine_as_player", "protect_mining", "action_audit",
     "udp_listen", "mine_from_origin", "mining_observer", "visibility_control", "whole_world", "data_folder",
-    "hold_tick", "live", "web", "reserved_loot", "world_files", "tcp_listen",
+    "hold_tick", "live", "web", "reserved_loot", "ore_settings", "tcp_listen", "world_files",
 ]
+
+// The bits of the last names, at the far end so that what comes in between has room. A plugin that was built
+// asks by the name, and by the bit for what it may call, so these stay as they are once they are out.
+const FAR_BITS: [u32; 2] = [CAP_TCP_LISTEN, CAP_WORLD_FILES]
 
 /// The default tick handler budget, in milliseconds a plugin may run each tick.
 pub const DEFAULT_TICK_BUDGET_MS: i32 = 10
@@ -95,8 +100,22 @@ pub const WASM_STACK: usize = 2097152
 pub fn capability_bit(name: String) -> u32? {
     for i in 0usize..CAPABILITY_NAMES.len() {
         if name == CAPABILITY_NAMES[i] {
-            return some(u32.wrap(i))
+            return some(bit_of(i))
         }
+    }
+    return none
+}
+
+// The bit of the name at `i` in `CAPABILITY_NAMES`.
+fn bit_of(i: usize) -> u32 {
+    let first = CAPABILITY_NAMES.len() - FAR_BITS.len()
+    return if i < first { u32.wrap(i) } else { FAR_BITS[i - first] }
+}
+
+/// The name of the capability at `bit`, or none where the ABI has none there.
+pub fn capability_name(bit: u32) -> str? {
+    for i in 0usize..CAPABILITY_NAMES.len() {
+        if bit_of(i) == bit { return some(CAPABILITY_NAMES[i]) }
     }
     return none
 }
@@ -105,7 +124,7 @@ pub fn capability_bit(name: String) -> u32? {
 pub fn capability_names(set: u64) -> List<String> {
     var out: List<String> = []
     for i in 0usize..CAPABILITY_NAMES.len() {
-        if ((set >> u64(i)) & 1) != 0 {
+        if ((set >> u64(bit_of(i))) & 1) != 0 {
             out.push(String(CAPABILITY_NAMES[i]))
         }
     }
@@ -351,13 +370,13 @@ impl Policy {
                 continue
             }
             let mask = 1u64 << u64(bit)
-            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "tcp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control" or name == "reserved_loot"
+            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "tcp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control" or name == "reserved_loot" or name == "ore_settings"
             let strict_allowed = if explicit_only {
                 g.grant.contains(name.copy()) and not g.deny.contains(name.copy())
             } else {
                 trusted or ((CAPS_GRANTED & mask) != 0 and not g.deny.contains(name.copy())) or g.grant.contains(name.copy())
             }
-            let allowed = if self.strict {
+            let allowed = if self.strict or name == "ore_settings" {
                 strict_allowed
             } else {
                 not g.deny.contains(name.copy())

@@ -358,7 +358,7 @@ Gracz otwiera pojemnik.
 | `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
 | `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwierany jeszcze pojemnik. Od wersji 1.62. Opcjonalne. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać losowania lub wznowienia zapisanego widoku. Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać `roll` (losowania) lub `resume` (wznowienia zapisanego widoku). Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.62. Opcjonalne. |
 | `info` | `nbt` | nie | Informacje o menu, które zwróci `menu_info`. Pole pomijane dla menu wirtualnego. Opcjonalne. |
 | `title` | `text` | tak | Tytuł widoczny dla gracza. Zmienić go może tylko plugin z `api_version` 1.90 lub nowszym. Opcjonalne. |

@@ -95,6 +95,7 @@ export interface StoreDict {
 		capabilities: string;
 		grant: string;
 		ownerGrant: string;
+		alwaysGrant: string;
 	};
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
@@ -491,6 +492,7 @@ export const STORE_EN: StoreDict = {
 		capabilities: 'Capabilities',
 		grant: '(needs a grant with require-trusted-plugins on, unless the plugin is trusted)',
 		ownerGrant: '(needs a grant with require-trusted-plugins on)',
+		alwaysGrant: '(always needs an explicit grant from the server owner)',
 	},
 	capabilities: {
 		events: 'Reacts to game events',
@@ -527,6 +529,7 @@ export const STORE_EN: StoreDict = {
 		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
 		web: 'Puts web pages from a program on this machine on the server’s address',
 		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
+		ore_settings: 'Changes the server’s ore hiding settings for the next start',
 		tcp_listen: 'Opens network ports of its own, for a web page or other programs to connect to',
 		world_files: 'Reads the files of every world, and so every player\'s inventory, ender chest and position',
 	},

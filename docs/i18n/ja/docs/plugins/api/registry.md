@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## registry_register
 
-プラグインの読み込み時にエントリを登録します。ワールドには名前空間付き ID が保存されます。`reconfigure` を有効にすると、同じプラグインがアイテムを再宣言し、ハンドルを維持したまま、互換性の範囲内でデフォルト値、`swings`、`breaks_blocks` を変更できます。
+プラグインの読み込み時にエントリを登録します。ワールドには名前空間付き ID が保存されます。`reconfigure` を有効にすると、同じプラグインがアイテムを再宣言し、ハンドルを維持したまま、互換性の範囲内でデフォルト値、`swings`、`breaks_blocks` を変更できます。バニラのアイテムをベースにした場合は、`reloadable:1b` で定義を置き換え、`{retired:1b}` で保存済みのスタック用に ID を確保できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 ## recipe_stream
 
-MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:example に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phaseを返します。
+Mod クライアント向けに、現在有効なレシピ一覧のレシピをエンコードします。読み込み済みデータパックのレシピと、対応するバニラのストリームコーデックが表現できるプラグイン宣言のレシピを含みます。独自のクラフトシリアライザーは `calcite:example` に検証済みの shaped または shapeless の表示例を指定できます。プレイヤー専用のレシピも含まれます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外されます。レシピの準備ができる前は `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 
 ## recipe_holders_stream
 
-MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:example に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phaseを返します。
+有効なレシピを、含まれているレシピ型とともにバニラのレシピホルダーとしてエンコードします。独自のクラフトシリアライザーは `calcite:example` に検証済みの shaped または shapeless の表示例を指定できます。プレイヤー専用のレシピも含まれます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外されます。レシピの準備ができる前は `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -157,7 +157,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 
 ## Berechtigungen {#capabilities}
 
-Ein Plugin fordert Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle außer denen, die der Operator in `plugins/capabilities.toml` unter `deny` aufführt. Bei `require-trusted-plugins=true` genügt für die auf Anfrage erteilten Berechtigungen weiterhin die Anfrage. Alle anderen muss der Operator dort freigeben. Bis auf sechs Ausnahmen genügt es auch, das Plugin unter `trusted-plugins` als vertrauenswürdig einzustufen (D15, D2514).
+Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle, die der Betreiber in `plugins/capabilities.toml` nicht verweigert. Für `ore_settings` ist dort immer eine ausdrückliche Freigabe nötig. Bei `require-trusted-plugins=true` genügt für die entsprechend gekennzeichneten Berechtigungen die Anforderung. Die anderen muss der Betreiber dort freigeben oder, soweit zulässig, das Plugin in `trusted-plugins` eintragen (D15, D2514).
 
 | Berechtigung | Bit | Auf Anfrage erteilt | Erlaubt |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ Ein Plugin fordert Berechtigungen in `plugin.toml` an. Standardmäßig erhält e
 | `live` | 31 | nein | Speicher zwischen Aufrufen behalten und auf dem Serverthread ohne Tick-Budget direkt auf alle Welten, Entitäten und Spieler schreibend zugreifen. Plugins mit dieser Berechtigung müssen nativ und mit SDK 1.22 oder neuer erstellt sein, sonst werden sie nicht geladen. |
 | `hold_tick` | 30 | nein | Bis zu 5 Sekunden für einen Tick beanspruchen, wie es bei Code für Paper vorkommen kann. Andere Plugins würden bereits beim Erreichen ihres Tick-Budgets gestoppt. Der Server wartet auf das Plugin und vermerkt solche Wartezeiten im Log. Bei `require-trusted-plugins=true` muss der Operator dies erlauben oder das Plugin als vertrauenswürdig einstufen. |
 | `data_folder` | 29 | nein | Den unter `data_folder` in `plugin.toml` angegebenen Ordner `plugins/<data_folder>/` mit synchronen Aufrufen lesen und beschreiben. Bei `require-trusted-plugins=true` muss der Operator dies erlauben oder das Plugin als vertrauenswürdig einstufen. |
-| `world_files` | 34 | nein | Mit `world_file_open` die Dateien aller Welten auf diesem Server lesen. Dazu gehören Inventar, Endertruhe und Position jedes Spielers. Bei `require-trusted-plugins=true` ist die Freigabe durch den Operator oder ein vertrauenswürdiges Plugin nötig. |
-| `tcp_listen` | 35 | nein | TCP-Ports öffnen und eingehende Verbindungen annehmen, soweit `listen` in `plugins/capabilities.toml` es erlaubt. Bei `require-trusted-plugins=true` ist selbst für vertrauenswürdige Plugins eine ausdrückliche Freigabe nötig. |
+| `world_files` | 61 | nein | Mit `world_file_open` die Dateien aller Welten auf diesem Server lesen. Dazu gehören Inventar, Endertruhe und Position jedes Spielers. Bei `require-trusted-plugins=true` ist die Freigabe durch den Operator oder ein vertrauenswürdiges Plugin nötig. |
+| `tcp_listen` | 60 | nein | TCP-Ports öffnen und eingehende Verbindungen annehmen, soweit `listen` in `plugins/capabilities.toml` es erlaubt. Bei `require-trusted-plugins=true` ist selbst für vertrauenswürdige Plugins eine ausdrückliche Freigabe nötig. |
 | `web` | 32 | nein | Webanfragen von außen an ein Programm auf diesem Rechner weiterleiten, das zuvor nur dieser Rechner erreichen konnte. |
 | `reserved_loot` | 33 | nein | Ungeöffnete Truhen und Fässer anhand ihrer Beutetabelle reservieren. Im strengen Modus brauchen selbst vertrauenswürdige Plugins eine ausdrückliche Freigabe. |
+| `ore_settings` | 34 | nein | Ändert vier Erzeinstellungen in `calcite.properties` für den nächsten Start. Der Betreiber muss dies ausdrücklich erlauben, auch bei vertrauenswürdigen Plugins mit `require-trusted-plugins=false`. |
 
 ### Importe nach Berechtigung {#imports-by-capability}
 
@@ -237,6 +238,7 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exporte {#exports}
 

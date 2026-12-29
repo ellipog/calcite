@@ -98,6 +98,7 @@ export const STORE_ZH: StoreDict = {
 		capabilities: '能力',
 		grant: '（启用 require-trusted-plugins 时需要授权，受信任的插件除外）',
 		ownerGrant: '（启用 require-trusted-plugins 时需要授权）',
+		alwaysGrant: '（始终需要服主明确授权）',
 	},
 	capabilities: {
 		events: '响应游戏事件',
@@ -134,6 +135,7 @@ export const STORE_ZH: StoreDict = {
 		hold_tick: '一次最多可让服务器等待 5 秒',
 		web: '在服务器的地址上提供本机程序的网页',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
+		ore_settings: '更改下次启动时生效的服务器矿石隐藏设置',
 		tcp_listen: '打开自己的网络端口，用于网页或供其他程序连接',
 		world_files: '读取所有世界的文件，因此也能读取每个玩家的物品栏、末影箱和位置',
 	},

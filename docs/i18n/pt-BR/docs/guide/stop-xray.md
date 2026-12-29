@@ -24,7 +24,7 @@ Os jogadores não instalam nada em nenhum desses casos, e quem joga limpo não p
    hide-ores=true
    ```
 
-2. Digite `restart` no console. O log então diz `Anti-xray: on`.
+2. Digite `restart` no console. O log então diz `Anti-xray: ligado; blocos extras: nenhum`.
 
 Minérios, baús e spawners com blocos sólidos nos seis lados agora são enviados como a pedra ao redor deles. Quando alguém quebra um bloco ao lado de um deles, o que estava oculto é enviado como é no mesmo tick.
 

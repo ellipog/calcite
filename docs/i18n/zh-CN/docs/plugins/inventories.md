@@ -107,6 +107,10 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 
 `put_data` 和 `put_tag` 将带命名空间的数据存入客户端可见的 `custom_data`。请勿依赖这些值判定剩余次数或所有权。私有组件只保留在服务器上，其他服务器插件也可读取。
 
+使用 `edit.bind_to(ctx, owner)` 将单个物品堆绑定到玩家的 UUID。用 `edit.bound_to(ctx)` 查看绑定，用 `edit.unbind(ctx)` 解除绑定。记得保存编辑后的物品堆。UUID 在 `minecraft:custom_data` 的 `calcite:soulbound` 字段中可见。不支持此功能的旧版服务器只会把它当作普通数据。
+
+所有者可以移动和装备物品，但不能丢弃物品或将它放入箱子。绑定的方块无法放置。绑定的船、矿车、盔甲架和画可以放置，被破坏后会变成普通物品。即使有消失诅咒，死亡后也能保留该物品。装有它的收纳袋和盒子同样受限，漏斗也无法移动它。绑定不会阻止消耗或耐久损失。管理员和有写入权限的插件仍可替换或移除物品。
+
 ### 按查看者显示说明 {#lore-per-viewer}
 
 `player_item_lore(player, rows)` 让某个玩家看到不同的物品说明，而不更改物品本身。使用 SDK 时，用 `put(ctx, key, lines)` 填充一个 `ViewerLore`，再在玩家所在区域调用 `send` 发送。每次发送都会替换插件之前向该玩家显示的全部说明，发送空的则全部清除。它一直有效，直到玩家断开连接或插件重载。

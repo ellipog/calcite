@@ -157,7 +157,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 
 ## Rettigheter {#capabilities}
 
-En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntatt dem operatøren har satt under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` får den fortsatt rettighetene som gis på forespørsel. Resten må operatøren gi i den filen. For alle unntatt seks av dem holder det også å klarere pluginen med `trusted-plugins` (D15, D2514).
+Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle som operatøren ikke har avslått i `plugins/capabilities.toml`, unntatt `ore_settings` som alltid krever uttrykkelig tillatelse der. Med `require-trusted-plugins=true` holder det å be om rettighetene som gis på forespørsel. De andre må operatøren gi der eller, hvis rettigheten tillater det, føre opp tillegget i `trusted-plugins` (D15, D2514).
 
 | Rettighet | Bit | Innvilges på forespørsel | Gir tilgang til |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `live` | 31 | nei | Ta vare på minne mellom kall, og endre alle verdener, entiteter og spillere med en gang, på servertråden og uten tick-budsjett. En plugin som får dette og ikke er native, eller er bygd med en SDK fra før 1.22, lastes ikke. |
 | `hold_tick` | 30 | nei | Bruke opptil 5 sekunder på en tick, slik kode skrevet for Paper kan, der en annen plugin ville blitt stoppet ved tickbudsjettet sitt. Serveren venter på den, og loggen sier fra når det skjedde. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
 | `data_folder` | 29 | nei | Lese og skrive mappen `data_folder` navngir i `plugin.toml`, `plugins/<data_folder>/`, med kall som svarer med én gang. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
-| `world_files` | 34 | nei | Lese filene til alle verdener på serveren med `world_file_open`. Det omfatter alle spilleres inventar, enderkiste og posisjon. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
-| `tcp_listen` | 35 | nei | Åpne TCP-porter og ta imot tilkoblingene som kommer, på det `listen` i `plugins/capabilities.toml` tillater. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `world_files` | 61 | nei | Lese filene til alle verdener på serveren med `world_file_open`. Det omfatter alle spilleres inventar, enderkiste og posisjon. Med `require-trusted-plugins=true` må driftsansvarlig gi rettigheten, eller pluginen må være klarert. |
+| `tcp_listen` | 60 | nei | Åpne TCP-porter og ta imot tilkoblingene som kommer, på det `listen` i `plugins/capabilities.toml` tillater. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `web` | 32 | nei | Sende nettforespørsler utenfra videre til et program på denne maskinen, som ellers bare kunne nås herfra. |
 | `reserved_loot` | 33 | nei | Reserver uåpnede kister og tønner etter hvilken loot-tabell de bruker. I streng modus må også klarerte plugins ha uttrykkelig tillatelse. |
+| `ore_settings` | 34 | nei | Endre fire malminnstillinger i `calcite.properties` for neste oppstart. Eieren må alltid gi uttrykkelig tillatelse, selv for klarerte tillegg med `require-trusted-plugins=false`. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -237,6 +238,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Eksporter {#exports}
 

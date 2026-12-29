@@ -74,6 +74,7 @@ import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ModListP
 import plugin.net_hooks.{ChannelUse, CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{REGISTRY_ENCHANTMENT}
 import plugin.abi_v1.{EVENT_INVENTORY_CLICK, LOOT_ACTION_ROLL}
+import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_BUCKET_USE, EVENT_CREATIVE_SLOT, EVENT_ITEM_CONSUMED, EVENT_LOCK_CHECK, EVENT_MAP_FILL, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
@@ -124,6 +125,8 @@ import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
 import server.access.{Ban, active_entry}
+import server.ore_settings.{validate as validate_ore_setting}
+import world.anti_xray.{KEY_EXTRA_BLOCKS}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
@@ -147,6 +150,7 @@ import world.item.{ItemStack, SentStack}
 import world.level_writer.{UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_NEIGHBORS, UPDATE_SKIP_REMOVAL}
 import world.crafting.{Input, find as find_recipe, made_by, remaining_by}
 import world.recipes.{Recipes}
+import world.item_binding.{allowed as binding_allows, bound as soulbound}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.uuids.{uuid_of}
@@ -1864,7 +1868,42 @@ fn replace_items(entries: List<Tag>, slots: mut List<Tag?>, codecs: Shared<ItemC
     return edited
 }
 
-fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, items: PlayerItems?, codecs: Shared<ItemCodecs>, transaction: bool = false, used: u32? = none) -> InventoryGrant ! i32 {
+// The player has already been resolved in this call's directory. Check the
+// recipient, who need not be the caller, before staging any part of the edit.
+fn can_receive(bindings: Bindings, player: u64, stack: Tag) -> bool {
+    if not soulbound(stack) { return true }
+    let directory = bindings.online else return false
+    for p in directory.value {
+        if p.info.player == player {
+            return binding_allows(stack, ProfileId.new(i64.wrap(p.info.uuid_most), i64.wrap(p.info.uuid_least)))
+        }
+    }
+    return false
+}
+
+// The events whose stack goes to the player they're about. What any other has ends up in a block, with a mob or on
+// the ground, where nothing bound may go (D2771).
+const TO_PLAYER: [u32; 9] = [EVENT_BOOK_EDIT, EVENT_BUCKET_USE, EVENT_CREATIVE_SLOT, EVENT_ITEM_CONSUMED, EVENT_LOCK_CHECK, EVENT_MAP_FILL, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS]
+
+// Whether a handler of `event`, whose fields are `fields`, may leave the stack `stack` in one of them.
+fn may_leave(bindings: Bindings, event: u32, fields: JavaHashMap<String, Tag>, stack: Tag) -> bool {
+    if not soulbound(stack) { return true }
+    if not TO_PLAYER[..].contains(event) { return false }
+    let Tag.Long(raw) = fields.find("player")?.copy() ?? Tag.End else return false
+    return can_receive(bindings, u64.wrap(raw), stack)
+}
+
+// The player `raw` names, by their own handle or their entity's, or 0.
+fn wearer(bindings: Bindings, raw: u64) -> u64 {
+    let directory = bindings.online else return 0
+    for p in directory.value {
+        if p.info.player == raw or p.entity == raw or p.snapshot.entity == raw { return p.info.player }
+    }
+    return 0
+}
+
+fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, items: PlayerItems?, bindings: Bindings, transaction: bool = false, used: u32? = none) -> InventoryGrant ! i32 {
+    let codecs = bindings.items else fail STATUS_WRONG_PHASE
     if payload.is_empty() or payload.len() > 262144 { fail STATUS_BAD_ARGUMENT }
     let ok(tag) = component_tag(payload) else fail STATUS_BAD_LAYOUT
     let held = items else fail STATUS_STALE_HANDLE
@@ -1928,7 +1967,7 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
         } else if after == none { continue }
         cost += EFFECT_OVERHEAD
         if let now = after {
-            if strict_error(codecs.value, now) != none { fail STATUS_BAD_ARGUMENT }
+            if not can_receive(bindings, player, now) or strict_error(codecs.value, now) != none { fail STATUS_BAD_ARGUMENT }
             var bytes = List<u8>()
             if let err(_) = now.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
             cost += bytes.len()
@@ -2730,6 +2769,8 @@ pub struct Effects {
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
     pub grant: InventoryGrant? = none
+    /// Up to four validated settings, committed together if the command succeeds.
+    pub ore_settings: List<(String, String)> = []
     pub container_slots: List<(usize, Tag?)> = []
     pub virtual_inventories: List<VirtualInventoryOpen> = []
     /// What the call did to menus and to inventories other than players' own, in call order (CAL-2835).
@@ -2857,7 +2898,7 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
     for item in items {
         let Tag.Compound(_) = item else fail STATUS_BAD_ARGUMENT
         let stack = codecs.value.copied_stack(item) else fail STATUS_BAD_ARGUMENT
-        if event == EVENT_BLOCK_BREAK and broken(stack, codecs.value) { fail STATUS_BAD_ARGUMENT }
+        if soulbound(stack) or (event == EVENT_BLOCK_BREAK and broken(stack, codecs.value)) { fail STATUS_BAD_ARGUMENT }
         // A saved item has one more enclosing compound than the event list.
         if not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
         drops.push(stack)
@@ -2880,6 +2921,7 @@ fn use_result(before: Tag, proposed: Tag, bindings: Bindings) -> Tag ! i32 {
         if edit.is_empty() { return proposed.copy() }
     }
     let stack = try checked_result(proposed, bindings, PLAYER_STACK_DEPTH)
+    if not can_receive(bindings, bindings.region_player, stack) { fail STATUS_BAD_ARGUMENT }
     if let Tag.Compound(b) = stack {
         if not a.contains("id") or not b.contains("id") or a["id"] != b["id"] { fail STATUS_BAD_ARGUMENT }
     } else { fail STATUS_BAD_ARGUMENT }
@@ -2908,7 +2950,7 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
         var next = proposed.copy()
         if bindings.legacy_enchantments { keep_levels(previous, mut next) }
         let stack = try checked_result(next, bindings, CONTAINER_STACK_DEPTH)
-        if count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
+        if soulbound(stack) or count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
         results.insert(slot.copy(), stack)
     }
     return Tag.Compound(results)
@@ -3092,6 +3134,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             // ground, including a partial shift-click's overflow.
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
+            if soulbound(stack) { fail STATUS_BAD_ARGUMENT }
             fields.insert(name.copy(), stack)
         } else if call.event == EVENT_PLAYER_USE_ITEM and name == "after_use" {
             let result = if let before = fields.find("item") { try use_result(before, tag, bindings) } else { fail STATUS_BAD_LAYOUT }
@@ -3100,7 +3143,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             // The table holds one, and gives it back on the ground where there's no room for it.
             let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
-            if count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
+            if soulbound(stack) or count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
             fields.insert(name.copy(), stack)
         } else if call.event == EVENT_ENCHANTING_APPLY and name == "enchantments" {
             fields.insert(name.copy(), Tag.Compound(try checked_enchantments(tag, bindings)))
@@ -3124,6 +3167,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            if info.ty == "item" and not (fields.contains(name) and tag.java_equals(fields[name])) and not may_leave(bindings, call.event, fields, tag) { fail STATUS_BAD_ARGUMENT }
             if (call.event == EVENT_ITEM_DROP or call.event == EVENT_ITEM_SPILL) and name == "nbt" and not same_entity(fields.find("nbt")?.copy() ?? Tag.End, tag) { fail STATUS_BAD_ARGUMENT }
             if (call.event == EVENT_ENTITY_DEATH or call.event == EVENT_PLAYER_DEATH) and (name == "sound_volume" or name == "sound_pitch") {
                 let Tag.Float(much) = tag else fail STATUS_BAD_ARGUMENT
@@ -3741,6 +3785,8 @@ pub struct Bindings {
     /// Where the players' inventories and NBT are read, as they are when the call asks.
     pub players: dyn LentPlayers? = none
     pub grant_command: (u32, i64)? = none
+    /// Only a command's own plugin can ask to change the next start's ore settings.
+    pub ore_command: (u32, i32)? = none
     /// The item codecs, once the world has its registries.
     pub items: Shared<ItemCodecs>? = none
     /// The address of the loader's `ServiceHost`, which serves data, config, permissions,
@@ -3801,6 +3847,8 @@ pub struct CallAside {
     region: u32
     region_world: u64
     region_player: u64
+    grant_command: (u32, i64)?
+    ore_command: (u32, i32)?
     unrouted: bool
     service_clock: u64
     whole: bool
@@ -3840,6 +3888,7 @@ impl Bindings {
             restoring: self.restoring.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
+            grant_command: self.grant_command.take(), ore_command: self.ore_command.take(),
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
             conn_snapshots: self.conn_snapshots.take(), event: self.event.take(), inventories: self.inventories.take(), players: self.players.take(),
             services: self.services, service_ctx: self.service_ctx, mob: self.mob.take(), region_entities: self.region_entities.take(), blocks: self.blocks.take(),
@@ -3885,6 +3934,8 @@ impl Bindings {
         self.region = held.region
         self.region_world = held.region_world
         self.region_player = held.region_player
+        self.grant_command = held.grant_command
+        self.ore_command = held.ore_command
         self.unrouted = held.unrouted
         self.service_clock = held.service_clock
         self.whole = held.whole
@@ -4525,6 +4576,8 @@ impl CoreState {
                 _ => none,
             }
             if let n = id {
+                // Retired item names still have a codec slot for saved stacks.
+                if b.custom.value.retired(registry, u32.wrap(n)) { return none }
                 return some(u32.wrap(n))
             }
         }
@@ -6378,6 +6431,26 @@ impl CoreHost {
         let at = s.value.bags.position(|b| b.handle == inventory)
         unsafe { _ = s.into_ptr() }
         return at
+    }
+
+    // Whether the stack `stack` may be put in `bag`: one that's bound only with its owner (D2771), or in what a plugin
+    // keeps itself, where a click takes it for nobody else.
+    fn bag_receives(self, bag: BagKey, stack: Tag) -> bool {
+        if not soulbound(stack) { return true }
+        let state = unsafe { state_at(self.state) }
+        var may = false
+        if let b = state.value.bindings {
+            may = match slots_of(bag) {
+                BagKey.Container(_, _, _) => true,
+                BagKey.Player(raw) => can_receive(b, raw, stack),
+                BagKey.Ender(raw) => can_receive(b, raw, stack),
+                BagKey.Menu(raw) => can_receive(b, raw, stack),
+                BagKey.Gear(raw) => can_receive(b, wearer(b, raw), stack),
+                _ => false,
+            }
+        }
+        unsafe { _ = state.into_ptr() }
+        return may
     }
 
     // A bag's slots, or one of them, with what this call put in them.
@@ -8617,7 +8690,7 @@ fn state_of(codec: StateCodec, text: String) -> u32? {
 // wouldn't fit in a dropped item (CAL-2537).
 fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
     let normal = codecs.copied_stack(stack) else return none
-    if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
+    if soulbound(normal) or not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
     return some(normal)
 }
 
@@ -9694,6 +9767,9 @@ impl HostV1 for CoreHost {
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
             let (read, stack, cost) = self.copied_slot(inventory, slot, item, self.item_codecs())
             if read != STATUS_OK { return read }
+            if let saved = stack {
+                if soulbound(saved) { return STATUS_BAD_ARGUMENT }
+            }
             var s = unsafe { state_at(self.state) }
             if not s.value.reserve(cost + 8) { return exhausted(s) }
             var e = s.value.changes()
@@ -9708,6 +9784,7 @@ impl HostV1 for CoreHost {
             if usize(slot) >= size { return STATUS_BAD_ARGUMENT }
             let (read, stack) = read_stack(item, self.item_codecs())
             if read != STATUS_OK { return read }
+            if let put = stack { if not self.bag_receives(bag, put) { return STATUS_BAD_ARGUMENT } }
             if let BagKey.Block(raw, x, y, z) = bag {
                 let world = AbiHandle { raw: raw }
                 let (parts, changed) = self.parts_of(world, BlockPos { x: x, y: y, z: z })
@@ -9725,6 +9802,11 @@ impl HostV1 for CoreHost {
             var s = unsafe { state_at(self.state) }
             var e = s.value.changes()
             var status = read
+            if let saved = stack {
+                if let view = e.value.virtual_inventories[index].tracked {
+                    if ((view.put | view.take) & (1u64 << u64(slot))) != 0 and soulbound(saved) { status = STATUS_BAD_ARGUMENT }
+                }
+            }
             if status == STATUS_OK and not s.value.reserve(cost) { status = STATUS_BUDGET_EXCEEDED }
             if status == STATUS_OK {
                 e.value.virtual_inventories[index].slots[usize(slot)] = stack
@@ -9746,6 +9828,9 @@ impl HostV1 for CoreHost {
         let reserved = if let b = s.value.bindings { b.reserved_player == player } else { false }
         let conflict = if let pending = e.value.grant { pending.player == player } else { false }
         if reserved or conflict { return leave(s, e, STATUS_CONFLICT) }
+        if let saved = stack {
+            if not can_receive(s.value.bindings!, player, saved) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        }
         if not s.value.reserve(cost) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         // A plugin that changes an item in its slot step by step only leaves the last of it there.
         let last = e.value.inventory.len()
@@ -10102,20 +10187,15 @@ impl HostV1 for CoreHost {
         if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
-        var held: PlayerItems? = none
-        var bound: Shared<ItemCodecs>? = none
-        if let b = s.value.bindings {
-            held = b.items_of(player.raw)
-            bound = b.items.copy()
-        }
-        let codecs = bound else return leave(s, e, STATUS_WRONG_PHASE)
+        if s.value.bindings == none or s.value.bindings!.items == none { return leave(s, e, STATUS_WRONG_PHASE) }
+        let held = s.value.bindings!.items_of(player.raw)
         let inventory = held else return leave(s, e, STATUS_STALE_HANDLE)
         let last = match item_sequence(inventory.receipts, s.value.id) {
             ok(n) => n,
             err(status) => return leave(s, e, status),
         }
         if sequence - 1 != last { return leave(s, e, STATUS_CONFLICT) }
-        let plan = match inventory_grant(player.raw, sequence, request, selected, held, codecs, true, used) {
+        let plan = match inventory_grant(player.raw, sequence, request, selected, held, s.value.bindings!, true, used) {
             ok(g) => g,
             err(status) => return leave(s, e, status),
         }
@@ -10139,16 +10219,9 @@ impl HostV1 for CoreHost {
         if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
-        var held: PlayerItems? = none
-        var bound: Shared<ItemCodecs>? = none
-        if let b = s.value.bindings {
-            if b.inventories != none {
-                held = b.items_of(player.raw)
-                bound = b.items.copy()
-            }
-        }
-        let codecs = bound else return leave(s, e, STATUS_WRONG_PHASE)
-        let plan = match inventory_grant(player.raw, sequence, items, selected, held, codecs) {
+        if s.value.bindings == none or s.value.bindings!.inventories == none { return leave(s, e, STATUS_WRONG_PHASE) }
+        let held = s.value.bindings!.items_of(player.raw)
+        let plan = match inventory_grant(player.raw, sequence, items, selected, held, s.value.bindings!) {
             ok(g) => g,
             err(status) => return leave(s, e, status),
         }
@@ -10227,6 +10300,19 @@ impl HostV1 for CoreHost {
             // An anvil's own rules make its result and charge for it.
             if e.value.virtual_inventories[i].menu == "minecraft:anvil" { return leave(s, e, STATUS_UNSUPPORTED) }
             if (put | take) >> u64(e.value.virtual_inventories[i].slots.len()) != 0 { return leave(s, e, STATUS_BAD_ARGUMENT) }
+            // A button can display an owner's item. Turning that slot into
+            // storage must apply the same rule as writing it afterwards.
+            var blocked = false
+            for (slot, value) in e.value.virtual_inventories[i].slots.enumerate() {
+                if ((put | take) & (1u64 << u64(slot))) == 0 { continue }
+                if let stack = value {
+                    if soulbound(stack) {
+                        blocked = true
+                        break
+                    }
+                }
+            }
+            if blocked { return leave(s, e, STATUS_BAD_ARGUMENT) }
             tracked.put = put
             tracked.take = take
             e.value.virtual_inventories[i].tracked = some(tracked)
@@ -15465,6 +15551,36 @@ impl HostV1 for CoreHost {
         let status = h.value.config_read(token, mut out)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn ore_setting(mut self, ctx: CtxToken, key: String, value: String) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        if let b = s.value.bindings {
+            if let (owner, allowed) = b.ore_command {
+                if owner == b.plugin and not b.serving and not b.lent and b.subject == none and b.mob == none and b.event == none {
+                    status = allowed
+                }
+            }
+        }
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        var e = s.value.changes()
+        let normalized = match validate_ore_setting(key, value) {
+            ok(text) => text,
+            err(_) => return leave(s, e, STATUS_BAD_ARGUMENT),
+        }
+        if e.value.ore_settings.any(|p| p.0 == key) { return leave(s, e, STATUS_CONFLICT) }
+        if key == KEY_EXTRA_BLOCKS and not normalized.is_empty() {
+            for name in normalized.split(",") {
+                if s.value.resolve(REGISTRY_BLOCK, name) == none { return leave(s, e, STATUS_NOT_FOUND) }
+            }
+        }
+        if not s.value.reserve(key.len() + normalized.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.ore_settings.push((key.copy(), normalized))
+        return leave(s, e, STATUS_OK)
     }
 
     fn config_write_default(mut self, ctx: CtxToken, toml: String) -> i32 {

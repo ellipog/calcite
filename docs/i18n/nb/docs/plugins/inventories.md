@@ -107,6 +107,10 @@ Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall ba
 
 `put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre plugins på serveren kan lese private komponenter. Klienten får dem ikke.
 
+Bind en stabel med `edit.bind_to(ctx, owner)`, der `owner` er spillerens UUID. Les bindingen med `edit.bound_to(ctx)` eller fjern den med `edit.unbind(ctx)`. Lagre den endrede stabelen. UUID-en er synlig i `minecraft:custom_data` under `calcite:soulbound`. Eldre servere uten støtte behandler den som vanlige data.
+
+Eieren kan flytte og utstyre seg med gjenstanden, men kan ikke kaste den eller legge den i en kiste. En bundet blokk kan ikke plasseres. En bundet båt, gruvevogn, et rustningsstativ eller maleri kan det, og blir en vanlig gjenstand når det ødelegges. Eieren beholder den ved død, selv med forsvinningsforbannelsen. Begrensningen gjelder også poser og bokser som inneholder den. Trakter kan ikke flytte den. Den kan fortsatt bli slitt eller brukt opp. Operatører og programtillegg med skrivetilgang kan erstatte eller fjerne den.
+
 ### Lore per spiller {#lore-per-viewer}
 
 `player_item_lore(player, rows)` viser én spiller en annen lore på items uten å endre selve itemene. I SDK-et fyller du en `ViewerLore` med `put(ctx, key, lines)` og sender den med `send` fra spillerens region. Hver sending erstatter alt pluginen har vist spilleren fra før, og en tom sending fjerner alt. Loren vises til spilleren kobler fra eller pluginen lastes inn på nytt.

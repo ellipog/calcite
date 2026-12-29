@@ -103,6 +103,7 @@ export const STORE_ES: StoreDict = {
 		capabilities: 'Capacidades',
 		grant: '(requiere una concesión con require-trusted-plugins activado, salvo que el plugin sea de confianza)',
 		ownerGrant: '(requiere una concesión con require-trusted-plugins activado)',
+		alwaysGrant: '(siempre requiere permiso explícito del propietario del servidor)',
 	},
 	capabilities: {
 		events: 'Reacciona a eventos del juego',
@@ -139,6 +140,7 @@ export const STORE_ES: StoreDict = {
 		hold_tick: 'Puede detener el servidor hasta 5 segundos seguidos',
 		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
+		ore_settings: 'Cambia cómo se ocultan los minerales en el servidor a partir del próximo inicio',
 		tcp_listen: 'Abre puertos de red propios, para una página web o para que se conecten otros programas',
 		world_files: 'Lee los archivos de todos los mundos, y con ellos el inventario, el cofre de ender y la posición de cada jugador',
 	},

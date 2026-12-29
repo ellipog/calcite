@@ -120,6 +120,16 @@ greeting = "Welcome back"
 | `config_read()` | 本游戏刻 `config.toml` 的文本。区域或全局实例。 | |
 | `config_write_default(toml)` | 如果还没有文件，将 `toml` 写为配置；否则补上文件缺少的键。文件在加载成功时写入。`@config` 会调用它。仅限全局实例的加载阶段。 | `toml` 不是 TOML 时返回 `bad_argument`。现有文件无法读取时返回 `io_error`。无法写入文件时会记录日志。加载之后调用返回 `wrong_phase`。 |
 
+## 服务器的矿石隐藏设置 {#server-ore-settings}
+
+在 `plugin.toml` (`api_version = "1.68"`) 中申请 `commands` 和 `ore_settings`，并请服主[显式授权](../guide/configuration.md#anti-xray)。请将命令限制为仅管理员可用。在区域、全局或服务器作用域的命令处理器中调用 `try ctx.ore_setting("hide-ores", "true")`。每条命令对每个键最多设置一次。
+
+`hide-ores` 和 `hide-ores-raycast` 接受 `true` 或 `false`。`hide-ores-decoys` 接受 `false`、`veins`、`true`（等同于 `veins`）或 `full`。`hide-ores-extra-blocks` 接受最多 64 个已注册的方块 ID，用逗号分隔，例如 `vault,trial_spawner`。空字符串会清空列表。含命名空间在内，列表最多 4096 字节。
+
+调用成功表示更改已排队。若命令处理器成功结束且未回复失败，Calcite 会在游戏刻线程之外一次写入所有更改，下次启动时生效。请查看日志中的新旧值或写入错误。
+
+重复设置同一个键或上次写入尚未结束都会返回 `conflict`。键或值无效时返回 `bad_argument`，方块未知时返回 `not_found`，在命令处理器之外（包括命令补全）调用时返回 `wrong_phase`。录制、回放、关服或禁止写入期间返回 `denied`。受环境变量控制的设置和文件中有歧义的条目会被拒绝。
+
 ## 数据文件夹 {#the-data-folder}
 
 原本是 Java 插件的插件，文件位于 `plugins/<Name>/`，并在代码执行过程中直接读写。在 Calcite 上也可以照旧。`plugin.toml` 中的 `data_folder` 指定 `plugins/` 中的一个文件夹，下面的调用在其中工作并即时返回结果，`on_load` 中也一样：

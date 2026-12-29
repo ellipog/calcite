@@ -157,7 +157,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 
 ## 権限 {#capabilities}
 
-プラグインは `plugin.toml` で権限を要求します。既定では、運用者が `plugins/capabilities.toml` の `deny` に挙げたものを除き、すべて付与されます。`require-trusted-plugins=true` の場合、要求だけで付与されるものは追加の手続きが不要です。それ以外は、運用者がそのファイルで付与するか、6 つを除いて、`trusted-plugins` でプラグインを信頼する必要があります（D15、D2514）。
+プラグインは `plugin.toml` で権限を要求します。既定では運営者が `plugins/capabilities.toml` で拒否していない権限が付与されますが、`ore_settings` は常にこのファイルで明示的に許可する必要があります。`require-trusted-plugins=true` の場合、要求時に付与される権限には他の操作は不要です。その他はこのファイルで明示的に許可するか、対象の権限が対応していれば `trusted-plugins` に登録します（D15、D2514）。
 
 | 権限 | ビット | 要求で付与 | 許可する操作 |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `live` | 31 | いいえ | 呼び出しの間もメモリを保持し、サーバースレッド上で、ティック予算の制限なしに、すべてのワールド、エンティティ、プレイヤーを即座に変更します。この権限を与えられていてもネイティブでないプラグインや、1.22 より前の SDK でビルドしたプラグインはロードされません。 |
 | `hold_tick` | 30 | いいえ | Paper 用に書かれたコードのように、1 ティックに最大 5 秒かけられます。ほかのプラグインならティックの予算で止められるところです。サーバーは待ち、待ったことをログに書きます。`require-trusted-plugins=true` では、管理者の許可か信頼済みのプラグインであることが必要です。 |
 | `data_folder` | 29 | いいえ | `plugin.toml` の `data_folder` で指定したフォルダー `plugins/<data_folder>/` を、その場で結果が返る呼び出しで読み書きします。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
-| `world_files` | 34 | いいえ | `world_file_open` で、サーバー上のすべてのワールドのファイルを読み取ります。全プレイヤーのインベントリ、エンダーチェスト、位置も含まれます。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
-| `tcp_listen` | 35 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
+| `world_files` | 61 | いいえ | `world_file_open` で、サーバー上のすべてのワールドのファイルを読み取ります。全プレイヤーのインベントリ、エンダーチェスト、位置も含まれます。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
+| `tcp_listen` | 60 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
 | `web` | 32 | いいえ | 外部からのウェブリクエストを、それまで同じマシンからしか届かなかったプログラムに渡します。 |
 | `reserved_loot` | 33 | いいえ | ルートテーブルに応じて未開封のチェストと樽を予約します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
+| `ore_settings` | 34 | いいえ | 次回起動時に使う `calcite.properties` の鉱石設定を 4 項目変更します。`require-trusted-plugins=false` でも、信頼済みのプラグインでも、所有者の明示的な許可が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -237,6 +238,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## エクスポート {#exports}
 

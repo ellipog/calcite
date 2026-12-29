@@ -46,6 +46,7 @@ export const CAPABILITIES = {
 	hold_tick: 'trusted',
 	web: 'trusted',
 	live: 'trusted',
+	ore_settings: 'owner',
 	tcp_listen: 'owner',
 	world_files: 'trusted',
 } as const;

@@ -57,7 +57,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `@command("name")` は関数に付け、プラグインの読み込み時にその関数を `/name` として登録します。パラメーターで実行のされ方が決まります：
 
-- 最初のパラメーターはコンテキストです。`ctx: RegionCtx` の場合、プレイヤーだけが実行でき、そのプレイヤーがいるリージョンで実行されます。`ctx: GlobalCtx` の場合はグローバルインスタンスで実行され、プレイヤーに加えてコンソールと RCON も実行できます。
+- 最初のパラメーターはコンテキストです。`ctx: RegionCtx` の場合、プレイヤーだけが実行でき、そのプレイヤーがいるリージョンで実行されます。`ctx: GlobalCtx` の場合はグローバルインスタンスで実行され、プレイヤーに加えてコンソールと RCON も実行できます。`ctx: ServerCtx` の場合は `whole_world` を持つプラグインでサーバースコープで実行され、プレイヤー、コンソール、RCON のいずれも実行できます。
 - 次の省略可能な `src: Source` は、誰が実行したかを表します：`Source.Player(p)`、`Source.Console`、`Source.Rcon`。プレイヤーが実行した場合、`src.player()` でそのプレイヤーが得られます。
 - 残りのパラメーターはコマンドの引数で、順番どおりです。型が省略可能（`Player?`）な引数や既定値を持つ引数は省略でき、その後に続く引数もすべて省略可能でなければなりません。
 - `requires: "node"` は必要なパーミッションノードを指定し、`aliases: "a, b"` は同じコマンドを別の名前でも登録します。
@@ -97,7 +97,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `need(value, name)` | 値。必須の引数がない場合は「missing argument」という失敗。 |
 | `reply(ctx, text, failure)` | 送信者に `text` を送ります。`failure` が true の場合は赤字です。 |
 | `suggest(ctx, options)` | 補完要求に応答します。先頭の 1000 個の候補が送られ、引数全体を置き換えます。`greedy` の引数の後ろの単語を補完するには、`options` と、その単語より前の UTF-16 単位の数 `from` を持つコンパウンドを出力に設定します。そこでは、候補をコンパウンドにすることもできます。中身は `text`、テキストコンポーネントの `tooltip`、並べ替えに使う `number` です。 |
-| `command_spec(path, args, optional_from, permission, scope)` | `command_register` が受け取る仕様を組み立てます。各引数は `arg_spec` で組み立てます。 |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | `command_register` が受け取る仕様を組み立てます。`replace` は省略可能で、true にすると下の仕様キーと同様にバニラの `/<name>` を取ります。各引数は `arg_spec` で組み立てます。 |
 
 `arg_` で始まるヘルパーは、指定されなかった引数には `none` を返し、その型として読み取れない引数には `Text` で失敗します。
 
@@ -247,6 +247,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Everyone`（既定値） | `everyone` | すべてのプレイヤー。 |
 | `default: Access.Op, level: n` | `op_level_1` から `op_level_4` | レベル `n` 以上の OP。`level` は指定しなければ 1 です。 |
 | `default: Access.Nobody` | `nobody` | パーミッションプロバイダーが付与するまで、誰も持ちません。 |
+| `permission_register` のみ | `not_op` | オペレーターではないすべてのプレイヤー。 |
 
 パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。Minecraft のコマンドを許可するプロバイダーは、`plugin.toml` で `session_op` を要求してください。
 
@@ -269,9 +270,9 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 バイトでない語、または空白、制御文字、`:`、`A` から `Z` の文字を含む語、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
-| `command_reply(text, failure)` | 現在のコマンドを実行した相手に応答します。`failure` が true の場合は赤字です。`text` は NBT のテキストコンポーネントです。応答は呼び出しが戻ったときに順番に送られ、呼び出しが失敗した場合は破棄されます。リージョンまたはグローバルインスタンス。 | `text` がテキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
-| `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。`"player_quit"` の中で求めたコマンドは、プレイヤーがまだいる間に実行され、プレイヤーへの変更は保存されます。グローバルインスタンス。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
+| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 バイトでない語、または空白、制御文字、`:`、`A` から `Z` の文字を含む語、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。`replace` が true で、プラグインに `whole_world` がない場合は `missing_capability`。読み込み後は `wrong_phase`。 |
+| `command_reply(text, failure)` | 現在のコマンドを実行した相手に応答します。`failure` が true の場合は赤字です。`text` は NBT のテキストコンポーネントです。応答は呼び出しが戻ったときに順番に送られ、呼び出しが失敗した場合は破棄されます。リージョン、グローバルインスタンス、server、live。 | `text` がテキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
+| `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。`"player_quit"` の中で求めたコマンドは、プレイヤーがまだいる間に実行され、プレイヤーへの変更は保存されます。グローバルインスタンス、server、live。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `command_add(spec)` | プラグインの読み込み後に、`command_register` と同じ仕様でコマンドを登録します。プレイヤーは遅くとも次のティックから使えます。失敗した呼び出しでは登録されません。グローバルインスタンス。 | `command_register` と同じ。コマンドが 4096 個を超えると `budget_exceeded`。 |
 | `command_remove(command)` | プラグインが登録したコマンドを取り消します。グローバルインスタンス。 | 持っていないコマンドなら `stale_handle`。 |
 | `argument_look(ask)` | サーバー自身のコマンドと同じように、[引数を 1 つだけ](#one-argument-by-itself)読み、補完し、探し、または判定します。何も変更しません。サーバースコープ専用です。 | 存在しない質問や種類、テキストの外の `at` には `bad_argument`。なくなったエンティティやワールドには `stale_handle`。32,767 UTF-16 単位を超えるテキストや、65,536 を超えるエンティティを選ぶセレクターには `budget_exceeded`。サーバーが何かの途中で周りを調べられないときは `wrong_phase`。ネイティブプラグインが `game_profile` の `find` を求めた場合は、Mojang への問い合わせが必要になりうるため `unsupported`。 |
@@ -281,10 +282,10 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `player_run_command_now(player, line)` | プレイヤーとして同じことをします。 | `player_run_command` と同じ。 |
 | `command_turn(number)` | コマンドの実行中に、順番が来たらプラグインを呼び返すよう、そのキューに頼みます。`CommandInput.turn` がその番号のコマンド呼び出しです。実行中のコマンドがなければ false。サーバースコープでのみ使えます。 | |
 | `command_check(from, line)` | 行の最初のコマンドを `from` の人が使えるかどうかを `known` で、行を読み取れない場合はどこがおかしいかを `fault` で返します。`from` は `command_run_now` と同じか、`player` を含みます。サーバースコープでのみ使えます。 | その人がもういない場合は `stale_handle`。 |
-| `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
+| `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 6 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_set_default(node, granted_to)` | プラグインの読み込み後に同じことをします。プレイヤーに見えるコマンドも含めてすぐに反映され、呼び出しが失敗すると元に戻ります。リージョン、グローバルインスタンス、ネット。 | `permission_register` と同じですが、`wrong_phase` にはなりません。サーバーのノードが 65536 個に達すると `budget_exceeded`。 |
-| `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
-| `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
+| `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 6 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
+| `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net、server、live。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `player_set_permissions(player, nodes)` | ほかの設定に関係なく、プレイヤーにノードを与えるか取り上げます。`nodes` はノードごとに 1 か 0 の byte を持つ NBT compound です。プラグインがそのプレイヤーについて前に指定したものをすべて置き換えるため、空の compound で取り消せます。プラグイン同士で食い違う場合は、最後の呼び出しが優先されます。プレイヤーが退出するか、プラグインが再読み込みされるまで有効です。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 無効なノードは `bad_argument`。4096 個を超えると `budget_exceeded`。すでにいないプレイヤーは `stale_handle`。 |
 | `permission_answers(on)` | `player_set_permissions` で何も指定していないノードについて、サーバーがプラグインに問い合わせるようにします。やめさせることもできます。以後、global または server スコープでの他のプラグインの `permission_check` は回答を待ちます。プラグインは、ターゲットが 0 の `provider` 種別の呼び出しで、パーミッションプロバイダーと同じ形で回答します。リージョンでのチェックは待ちません。回答は、プラグインがそのプレイヤーについて次に何かを指定するまで保持されます。複数のプラグインが呼び出した場合は、最後のものに問い合わせます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | |
 | `permission_nodes(seen)` | プラグインが登録したノードと、そのコマンドが必要とするノード。それぞれの `PermissionDefault` と、`version` が付きます。次にこれを `seen` として渡すと、変化がなければノードは省かれます。リージョン、グローバルインスタンス、net。 | |

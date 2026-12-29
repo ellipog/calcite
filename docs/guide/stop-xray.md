@@ -24,7 +24,7 @@ Players install nothing for any of these, and those who play fair notice nothing
    hide-ores=true
    ```
 
-2. Type `restart` in the console. The log then says `Anti-xray: on`.
+2. Type `restart` in the console. The log then says `Anti-xray: on; extra blocks: none`.
 
 Ores, chests and spawners with solid blocks on all six sides are now sent as the stone around them. When someone breaks a block next to one, it's sent as it is in the same tick.
 

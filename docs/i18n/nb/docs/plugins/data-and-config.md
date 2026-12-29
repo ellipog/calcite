@@ -120,6 +120,16 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 | `config_read()` | Henter teksten i `config.toml` for denne ticken. Regional eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurasjon hvis filen ikke finnes, ellers legges manglende nøkler til. Filen skrives når innlastingen lykkes. Kalles av `@config`. Bare i den globale instansen ved innlasting. | `bad_argument` hvis `toml` ikke er TOML. `io_error` hvis den eksisterende filen ikke kan leses. Skrivefeil logges. `wrong_phase` etter innlasting. |
 
+## Serverens innstillinger for å skjule malm {#server-ore-settings}
+
+Be om `commands` og `ore_settings` i `plugin.toml` (`api_version = "1.68"`), og be eieren om å [gi rettigheten uttrykkelig](../guide/configuration.md#anti-xray). La bare administratorer bruke kommandoen. Bruk `try ctx.ore_setting("hide-ores", "true")` i en kommandobehandler for en region, den globale instansen eller serveren. Oppgi hver nøkkel høyst én gang per kommando.
+
+`hide-ores` og `hide-ores-raycast` tar `true` eller `false`. `hide-ores-decoys` tar `false`, `veins`, `true` (samme som `veins`) eller `full`. `hide-ores-extra-blocks` tar opptil 64 registrerte blokk-ID-er skilt med komma, som `vault,trial_spawner`. En tom streng tømmer listen. Grensen er 4096 byte med navnerom.
+
+Et vellykket kall legger endringen i kø. Hvis behandleren fullfører uten feil eller feilsvar, lagrer Calcite endringene samlet utenfor tick-tråden til neste start. Sjekk loggen for gamle og nye verdier eller en skrivefeil.
+
+En gjentatt nøkkel eller en pågående skriving gir `conflict`. En ugyldig nøkkel eller verdi gir `bad_argument`, en ukjent blokk gir `not_found` og kall utenfor en kommando, også ved kommandoforslag, gir `wrong_phase`. Under opptak, avspilling og avslutning eller når skriving er slått av, får du `denied`. Serveren avviser innstillinger styrt av miljøvariabler og tvetydige oppføringer i filen.
+
 ## Datamappen {#the-data-folder}
 
 En plugin som var en Java-plugin, har filene sine i `plugins/<Name>/` og leser og skriver dem midt i koden sin. Den kan fortsette med begge deler. `data_folder` i `plugin.toml` navngir én mappe i `plugins/`, og kallene under virker i den og svarer med én gang, også i `on_load`:

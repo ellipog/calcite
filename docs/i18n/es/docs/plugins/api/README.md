@@ -157,7 +157,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 
 ## Capacidades {#capabilities}
 
-El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, salvo las que el operador incluya en `deny` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, el operador debe concederlas allí o, salvo en seis de ellas, confiar en el plugin con `trusted-plugins` (D15, D2514).
+El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el administrador no deniegue en `plugins/capabilities.toml`, salvo `ore_settings`, que siempre requiere una concesión explícita allí. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, concédelas allí o, si la capacidad lo permite, incluye el plugin en `trusted-plugins` (D15, D2514).
 
 | Capacidad | Bit | Concedida al solicitarla | Permite |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `live` | 31 | no | Conserva memoria entre llamadas y cambia al instante cualquier mundo, entidad y jugador, en el hilo del servidor y sin presupuesto de tick. Un plugin que la recibe y no es nativo, o está compilado con un SDK anterior a 1.22, no se carga. |
 | `hold_tick` | 30 | no | Tardar hasta 5 segundos en un tick, como puede hacer el código escrito para Paper, donde otro plugin se detendría al agotar su presupuesto de tick. El servidor lo espera, y el registro dice cuándo ocurrió. Con `require-trusted-plugins=true`, necesita la concesión del operador o un plugin de confianza. |
 | `data_folder` | 29 | no | Lee y escribe la carpeta que `data_folder` indica en `plugin.toml`, `plugins/<data_folder>/`, con llamadas que responden al momento. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
-| `world_files` | 34 | no | Lee los archivos de todos los mundos del servidor con `world_file_open`. Eso incluye el inventario, el cofre de ender y la posición de cada jugador. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
-| `tcp_listen` | 35 | no | Abrir puertos TCP y aceptar las conexiones que lleguen, en lo que permita `listen` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `world_files` | 61 | no | Lee los archivos de todos los mundos del servidor con `world_file_open`. Eso incluye el inventario, el cofre de ender y la posición de cada jugador. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
+| `tcp_listen` | 60 | no | Abrir puertos TCP y aceptar las conexiones que lleguen, en lo que permita `listen` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `web` | 32 | no | Pasar solicitudes web de fuera a un programa de esta máquina al que antes solo se llegaba desde ella. |
 | `reserved_loot` | 33 | no | Reserva cofres y barriles sin abrir según su tabla de botín. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
+| `ore_settings` | 34 | no | Cambia cuatro ajustes de minerales en `calcite.properties` para el próximo inicio. El propietario debe conceder este permiso explícitamente, incluso para plugins de confianza con `require-trusted-plugins=false`. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -237,6 +238,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exportaciones {#exports}
 

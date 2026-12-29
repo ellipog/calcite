@@ -94,7 +94,7 @@ pub fn roll(ctx: GlobalCtx) -> Text ! Text {
 在控制台输入 `restart`。日志会显示：
 
 ```text
-Loaded plugin greeter 0.1.0 (native)
+已加载插件 greeter 0.1.0（native）
 ```
 
 在控制台输入 `roll`，或在游戏中输入 `/roll`：

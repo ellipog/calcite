@@ -336,7 +336,7 @@ Resultat: `bytes`. Ett namnlöst NBT-compound med `origin:Long`, `count:Int`, `o
 
 ## block_decay_leaves
 
-Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma kontroller, budget och ordning som block_set. Ett lyckat anrop köar bara begäran. Ändrade tillstånd, andra block, löv med stöd, permanenta löv och skyddade platser hoppas över. Vanliga tickregler och föremålsdroppar gäller.
+Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma kontroller, budget och ordning som `block_set`. Ett lyckat anrop köar bara begäran. Ändrade tillstånd, andra block, löv med stöd, permanenta löv och skyddade platser hoppas över. Vanliga tickregler och föremålsdroppar gäller.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

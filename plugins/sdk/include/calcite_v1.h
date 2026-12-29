@@ -160,10 +160,11 @@ extern "C" {
 #define CALCITE_V1_CAP_LIVE 31u
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
-#define CALCITE_V1_CAP_WORLD_FILES 34u
-#define CALCITE_V1_CAP_TCP_LISTEN 35u
+#define CALCITE_V1_CAP_WORLD_FILES 61u
+#define CALCITE_V1_CAP_TCP_LISTEN 60u
 #define CALCITE_V1_CAP_WEB 32u
 #define CALCITE_V1_CAP_RESERVED_LOOT 33u
+#define CALCITE_V1_CAP_ORE_SETTINGS 34u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -2674,7 +2675,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
     int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
     int32_t (*live_chunk_pause)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
-    void* reserved_450[51];
+    int32_t (*ore_setting)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+    void* reserved_451[50];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -3203,7 +3205,8 @@ CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t c
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
  * same plugin may redeclare an item with compatible changes to its defaults, `swings` or
- * `breaks_blocks` and keep the handle. (ID 97)
+ * `breaks_blocks` and keep the handle. For an item with a vanilla base, use `reloadable:1b` to
+ * replace its definition or `{retired:1b}` to reserve its ID for saved stacks. (ID 97)
  */
 CALCITE_V1_IMPORT("registry_register") int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
 /* Gives a custom block its properties, which make its contiguous block-state IDs, with each
@@ -5046,6 +5049,14 @@ CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_e
  * end when the plugin is disabled or removed. (ID 449)
  */
 CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+/* Queues one setting from a command handler. A successful command with no failure reply saves its
+ * changes together off the tick. Check the server log for the old and new values or a write
+ * failure. Returns `wrong_phase` outside a command or in a `live` one, `denied` when writes are
+ * off, inputs are being recorded or replayed, or the server is shutting down or restarting,
+ * `conflict` for a repeated key or a pending write, `bad_argument` for an invalid key or value and
+ * `not_found` for an unknown block. (ID 450)
+ */
+CALCITE_V1_IMPORT("ore_setting") int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 501)

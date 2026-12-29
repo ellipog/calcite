@@ -157,7 +157,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 
 ## Behörigheter {#capabilities}
 
-En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom de som operatören listar under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` behöver de som ges på begäran inget mer. Resten kräver att operatören ger dem där eller, för alla utom sex, litar på pluginen med `trusted-plugins` (D15, D2514).
+Ett insticksprogram begär behörigheter i `plugin.toml`. Som standard får det alla som operatören inte nekat i `plugins/capabilities.toml`, utom `ore_settings` som alltid kräver uttryckligt tillstånd där. Med `require-trusted-plugins=true` räcker det att begära de behörigheter som ges på begäran. Övriga måste operatören ge där eller, om behörigheten tillåter det, lista insticksprogrammet i `trusted-plugins` (D15, D2514).
 
 | Behörighet | Bit | Ges på begäran | Tillåter |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `live` | 31 | nej | Behåll minne mellan anrop och ändra alla världar, entiteter och spelare direkt, på servertråden och utan tickbudget. En plugin som får detta och inte är native, eller är byggd med ett SDK från före 1.22, laddas inte. |
 | `hold_tick` | 30 | nej | Ta upp till 5 sekunder på en tick, som kod skriven för Paper kan, där ett annat plugin skulle stoppas vid sin tickbudget. Servern väntar på det, och loggen säger när det hände. Med `require-trusted-plugins=true` krävs operatörens beviljande eller ett betrott plugin. |
 | `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
-| `world_files` | 34 | nej | Läsa filerna i alla världar på servern med `world_file_open`. Det omfattar alla spelares inventarium, enderkista och position. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
-| `tcp_listen` | 35 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `world_files` | 61 | nej | Läsa filerna i alla världar på servern med `world_file_open`. Det omfattar alla spelares inventarium, enderkista och position. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
+| `tcp_listen` | 60 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `web` | 32 | nej | Skicka webbförfrågningar utifrån vidare till ett program på den här maskinen, som annars bara kunde nås härifrån. |
 | `reserved_loot` | 33 | nej | Reservera oöppnade kistor och tunnor efter vilken loot-tabell de använder. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
+| `ore_settings` | 34 | nej | Ändra fyra malminställningar i `calcite.properties` för nästa start. Ägaren måste alltid ge uttryckligt tillstånd, även för betrodda insticksprogram med `require-trusted-plugins=false`. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -237,6 +238,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exporter {#exports}
 

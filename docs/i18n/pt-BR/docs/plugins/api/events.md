@@ -358,7 +358,7 @@ Um jogador está abrindo um contêiner.
 | `pos` | `block_pos` | não | O bloco do contêiner. É omitido se não houver bloco, como no contêiner de uma entidade. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
 | `reserved_by` | `str` | não | O plugin que reservou este recipiente ainda fechado. Desde a versão 1.62. Opcional. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sim | Somente o proprietário pode pedir um novo sorteio ou retomar uma visualização salva. O valor `none` retira a solicitação. Desde a versão 1.62. Opcional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sim | Somente o proprietário pode pedir `roll` (um novo sorteio) ou `resume` (retomar uma visualização salva). O valor `none` retira a solicitação. Desde a versão 1.62. Opcional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | não | Somente o proprietário recebe o resultado. Com `resume`, o inventário fica vazio. Com `roll`, ele contém os novos itens. Desde a versão 1.62. Opcional. |
 | `info` | `nbt` | não | O que `menu_info` dirá do menu, omitido para um virtual. Opcional. |
 | `title` | `text` | sim | O título que o jogador vê. Só um plugin com `api_version` 1.90 ou posterior pode alterá-lo. Opcional. |

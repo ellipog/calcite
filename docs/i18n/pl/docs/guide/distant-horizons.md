@@ -25,7 +25,7 @@ Gracze bez moda mogą dołączyć do wszystkich trzech.
    plugin install ridgeline
    ```
 
-2. Wpisz `restart`. W dzienniku pojawi się `Loaded plugin ridgeline`.
+2. Wpisz `restart`. W dzienniku pojawi się `Wczytano wtyczkę ridgeline`.
 3. Jeśli [ukrywasz rudy przed X-ray](stop-xray.md), ustaw `anti_xray = 1` w `plugins/ridgeline/config.toml`, zanim połączą się gracze, i jeszcze raz wpisz `restart`. Ridgeline wysyła teren taki, jaki jest, więc `hide-ores` go nie obejmuje.
 
 ### Co robią gracze {#what-players-do}

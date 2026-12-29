@@ -157,7 +157,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 
 ## Capabilities
 
-A plugin requests capabilities in `plugin.toml`. By default it gets all of them, except those the operator lists under `deny` in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, those granted on request need nothing more. The rest need the operator to grant them there or, for all but six, to trust the plugin with `trusted-plugins` (D15, D2514).
+A plugin requests capabilities in `plugin.toml`. By default it gets those the operator has not denied in `plugins/capabilities.toml`, except `ore_settings`, which always needs an explicit grant there. With `require-trusted-plugins=true`, capabilities marked as granted on request need nothing more. For the rest, grant them there or, where the capability allows it, list the plugin in `trusted-plugins` (D15, D2514).
 
 | Capability | Bit | Granted on request | Allows |
 | --- | --- | --- | --- |
@@ -193,10 +193,11 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `live` | 31 | no | Keep memory between calls, and change every world, entity and player at once, on the server thread, with no tick budget. A plugin that's granted it and isn't native, or is built with an SDK before 1.22, isn't loaded. |
 | `hold_tick` | 30 | no | Take up to 5 seconds over a tick, as code written for Paper may, where another plugin would be stopped at its tick budget. The server waits for it, and the log says when it did. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
 | `data_folder` | 29 | no | Read and write the folder `data_folder` names in `plugin.toml`, `plugins/<data_folder>/`, with calls that answer at once. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
-| `world_files` | 34 | no | Read the files of every world on this server, with `world_file_open`. That includes every player's inventory, ender chest and position. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
-| `tcp_listen` | 35 | no | Open TCP ports and take the connections that come, on what `listen` in `plugins/capabilities.toml` allows. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `world_files` | 61 | no | Read the files of every world on this server, with `world_file_open`. That includes every player's inventory, ender chest and position. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
+| `tcp_listen` | 60 | no | Open TCP ports and take the connections that come, on what `listen` in `plugins/capabilities.toml` allows. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 | `web` | 32 | no | Pass web requests from outside on to a program on this machine, which only this machine could reach before. |
 | `reserved_loot` | 33 | no | Reserve unopened chests and barrels by loot table. Strict mode requires an explicit grant even for trusted plugins. |
+| `ore_settings` | 34 | no | Change four ore settings in `calcite.properties` for the next start. Only an explicit owner grant enables this, even for trusted plugins with `require-trusted-plugins=false`. |
 
 ### Imports by capability
 
@@ -237,6 +238,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `world_files` | `world_file_open`, `world_file_read`, `world_file_close` |
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exports
 
