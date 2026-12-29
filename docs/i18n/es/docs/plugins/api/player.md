@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | El destino absoluto. |
 
 Resultado: `i64`. Un número de solicitud positivo. Todavía no confirma la llegada.
+
+## player_reconfigure
+
+Solicita una nueva configuración para un jugador en partida. También requiere `modded_clients`. En la siguiente barrera del tick se atiende la primera solicitud de cada jugador. Tras sincronizar los registros, solo se ejecuta la tarea elegida de este plugin. Usa `config_task_finish` en su callback de red para reanudar el juego o rechazar al cliente. El éxito indica que la solicitud está en la cola. Devuelve `conflict` si el jugador está ocupado, `unsupported` si el cliente está traducido o pasa por una pasarela y durante una grabación, `denied` si la tarea es de otro plugin y `wrong_phase` si el jugador está muerto o ya se está configurando.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `task` | [`handle:config_task`](README.md#handles) | Una tarea de configuración registrada por este plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
