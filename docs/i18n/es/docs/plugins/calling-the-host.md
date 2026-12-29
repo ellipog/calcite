@@ -98,6 +98,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` incluye las caras de coordenadas mínimas y excluye las de coordenadas máximas. `ray_trace` devuelve la primera cara al alcance o la cara de salida si el rayo parte del interior. Si no llega a ninguna cara o la dirección es un vector nulo, devuelve `none`. Solo comprueba la caja indicada. Los bloques intermedios no detienen el rayo. `player_location` está a los pies del jugador, así que sube `y` hasta los ojos antes de apuntar: 1,62 bloques si el jugador está de pie.
 
+`block_path(start, end, limit)` recorre bloques enteros, incluidos los de ambos extremos. Una coordenada inválida o un recorrido de más de `limit` bloques da `none`. Recórrelo con `for` o llama a `next()` para obtener cada posición. `remaining()` indica cuántas quedan. Si la línea cruza varias caras a la vez, avanza por Z, luego por Y y por último por X. Un punto sobre una cara pertenece al bloque del lado con la coordenada mayor. Por eso, un recorrido que termina donde `live_clip` tocó una cara este, sur o superior no incluye el bloque tocado. No lee bloques ni carga chunks.
+
 ## Todo el mundo {#the-whole-world}
 
 Las llamadas de un plugin se ejecutan en una región, o en el ámbito global sin ninguna, y llegan al resto del servidor mediante [mensajes](tasks-and-messages.md#messages). El código escrito para un servidor de un solo hilo, como un plugin de Bukkit convertido, necesita llegar a cualquier jugador, bloque o entidad desde cualquier llamada. Para eso pide `whole_world` en `plugin.toml`:
