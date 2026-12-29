@@ -258,7 +258,10 @@ impl SaveCache {
     fn ensure_biome(mut self, format: ChunkFormat, v: u32) -> u8 {
         let vi = usize(v)
         if vi >= self.biome_tag.len() {
-            let cap = (vi + 1).max(256)
+            var cap = self.biome_tag.len().max(256)
+            while cap <= vi {
+                cap *= 2
+            }
             self.biome_tag.reserve(cap - self.biome_tag.len())
             self.biome_off.reserve(cap - self.biome_off.len())
             self.biome_len.reserve(cap - self.biome_len.len())
@@ -297,8 +300,11 @@ const LOAD_MAX_ARENA_BYTES: usize = 1048576
 const LOAD_MAX_INFLATE_KEEP: usize = 524288
 
 /// Per-worker cache for direct binary NBT chunk decoding (`ChunkData.parse_bytes` and
-/// `ChunkData.parse_proto_bytes`), caching raw NBT palette-entry byte slices to block state and
-/// biome IDs and reusing the inflate buffer across chunk reads (CAL-72).
+/// `ChunkData.parse_proto_bytes`), caching raw NBT palette-entry byte slices to block state,
+/// biome, and tick IDs and reusing the inflate buffer across chunk reads (CAL-72).
+///
+/// Must only be reused with a single `ChunkFormat` / registry set; reset or discard across
+/// registry reloads or dimensions with different registries.
 pub struct LoadCache {
     caching: bool = true
     inflate: List<u8>? = none
@@ -1065,14 +1071,12 @@ impl PackedRest {
         for t in rest.block_entities {
             t.write_unnamed(mut out)
         }
-        let struct_off = out.len()
         rest.structures.write_unnamed(mut out)
         put_blending(mut out, rest.blending)
         let any_ent = not rest.entities.is_empty()
         put_entities(mut out, rest.entities)
         let idx = StructureIndex.of(rest.structures)
         let cached_idx: StructureIndex? = if idx.is_empty() { none } else { some(idx) }
-        _ = struct_off
         return PackedRest { bytes: out, entities_off: ent_off, has_marks_cached: any_marks, has_be_cached: any_be, has_entities_cached: any_ent, meta_ready: true, cached_index: cached_idx }
     }
 
@@ -1126,7 +1130,7 @@ impl PackedRest {
         out.reserve(keep + 1)
         out.extend(self.bytes[0..keep])
         put_entities(mut out, entities)
-        return PackedRest { bytes: out, entities_off: self.entities_off, has_marks_cached: self.has_marks_cached, has_be_cached: self.has_be_cached, meta_ready: self.meta_ready, cached_index: self.cached_index.copy() }
+        return PackedRest { bytes: out, entities_off: self.entities_off, has_marks_cached: self.has_marks_cached, has_be_cached: self.has_be_cached, has_entities_cached: not entities.is_empty(), meta_ready: self.meta_ready, cached_index: self.cached_index.copy() }
     }
 
     /// The block entities it saved, as `RestStore.block_entities` gives a held chunk's.
@@ -1415,10 +1419,7 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
     }
     unsafe { _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize) }
     out.clear()
-    let cap_need = max_out + 16usize
-    if out.len() < cap_need {
-        out.reserve(cap_need)
-    }
+    out.reserve(max_out + 16usize)
     unsafe {
         let sp = src.as_ptr()
         let dp = out.as_mut_ptr()
@@ -1429,11 +1430,10 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
         dp.add(2usize).write(u8.wrap(n32 >> 16u32))
         dp.add(3usize).write(u8.wrap(n32 >> 24u32))
         var op = 4usize
-        var ip = 0usize
         var anchor = 0usize
         let mflimit = n - 12usize
         let matchlimit = n - 5usize
-        ip = 1usize
+        var ip = 1usize
         var step_miss: usize = 64usize
         while ip < mflimit {
             let v = rd_u32_raw(sp.add(ip))
@@ -1545,7 +1545,7 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
 }
 
 fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
-    if to - from < 4usize {
+    if to < from or to - from < 4usize {
         return List<u8>()
     }
     let raw_len = usize(u32(src[from]) | (u32(src[from + 1usize]) << 8u32) | (u32(src[from + 2usize]) << 16u32) | (u32(src[from + 3usize]) << 24u32))
@@ -1564,14 +1564,21 @@ fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
             ip += 1usize
             var lit_len = tok >> 4usize
             if lit_len == 15usize {
+                var lit_done = false
                 while ip < to {
                     let b = usize(sp.add(ip).read())
                     ip += 1usize
                     lit_len += b
-                    if b != 255usize { break }
+                    if b != 255usize {
+                        lit_done = true
+                        break
+                    }
+                }
+                if not lit_done {
+                    return List<u8>()
                 }
             }
-            if ip + lit_len > to or op + lit_len > raw_len {
+            if lit_len > to - ip or lit_len > raw_len - op {
                 return List<u8>()
             }
             if lit_len > 0usize {
@@ -1582,7 +1589,7 @@ fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
             if ip >= to {
                 break
             }
-            if ip + 2usize > to {
+            if to - ip < 2usize {
                 return List<u8>()
             }
             let dist = usize(sp.add(ip).read()) | (usize(sp.add(ip + 1usize).read()) << 8usize)
@@ -1592,14 +1599,21 @@ fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
             }
             var mlen = (tok & 15usize) + 4usize
             if (tok & 15usize) == 15usize {
+                var m_done = false
                 while ip < to {
                     let b = usize(sp.add(ip).read())
                     ip += 1usize
                     mlen += b
-                    if b != 255usize { break }
+                    if b != 255usize {
+                        m_done = true
+                        break
+                    }
+                }
+                if not m_done {
+                    return List<u8>()
                 }
             }
-            if op + mlen > raw_len {
+            if mlen > raw_len - op {
                 return List<u8>()
             }
             if dist >= mlen {
@@ -1661,6 +1675,58 @@ fn rest_lz4_roundtrip_edge_cases() {
         rnd.push(u8.wrap(st >> 56u64))
     }
     assert(not rest_lz4_compress(rnd, mut comp, mut tab, rnd.len() - 16usize), "random bytes should not claim savings")
+    // Truncated 0xFF match-length extension must be rejected even if op + mlen == raw_len.
+    let trunc_match: List<u8> = [20u8, 0u8, 0u8, 0u8, 0x1Fu8, 65u8, 1u8, 0u8, 255u8]
+    assert(rest_lz4_decompress(trunc_match, 0usize, trunc_match.len()).is_empty(), "truncated match extension must fail")
+    // Truncated 0xFF literal-length extension must be rejected.
+    let trunc_lit: List<u8> = [20u8, 0u8, 0u8, 0u8, 0xF0u8, 255u8]
+    assert(rest_lz4_decompress(trunc_lit, 0usize, trunc_lit.len()).is_empty(), "truncated literal extension must fail")
+    // Reversed slice bounds must be rejected.
+    assert(rest_lz4_decompress(trunc_lit, 4usize, 2usize).is_empty(), "reversed bounds must fail")
+}
+
+@test
+fn packed_rest_with_entities_sets_has_entities() {
+    var ent = JavaHashMap<String, Tag>()
+    ent.insert("id", Tag.Str(String("minecraft:pig")))
+    let packed = PackedRest.of(ChunkRest.empty(24)).with_entities([Tag.Compound(ent)])
+    var store = RestStore {}
+    store.put(123i64, packed)
+    assert(store.has_entities(123i64), "RestStore.has_entities must be true after PackedRest.with_entities")
+    let cleared = PackedRest.of(ChunkRest.empty(24)).with_entities([Tag.Compound(JavaHashMap<String, Tag>())]).with_entities([])
+    store.put(124i64, cleared)
+    assert(not store.has_entities(124i64), "RestStore.has_entities must be false after clearing entities")
+}
+
+@test
+fn fast_skip_payload_deep_nesting() {
+    // 100 nested compounds (> 64 fixed stack frames, <= MAX_DEPTH) must skip cleanly without recursion.
+    var deep = List<u8>()
+    for _ in 0..100 {
+        deep.push(10u8)
+        deep.push(0u8)
+        deep.push(1u8)
+        deep.push(97u8)
+    }
+    for _ in 0..101 {
+        deep.push(0u8)
+    }
+    var at = 0usize
+    assert(fast_skip_payload(10u8, deep, mut at, 1), "100-deep compound should skip cleanly")
+    assert(at == deep.len(), "100-deep compound should consume all bytes")
+    // Exceeding MAX_DEPTH (512) must be rejected.
+    var too_deep = List<u8>()
+    for _ in 0..513 {
+        too_deep.push(10u8)
+        too_deep.push(0u8)
+        too_deep.push(1u8)
+        too_deep.push(97u8)
+    }
+    for _ in 0..514 {
+        too_deep.push(0u8)
+    }
+    var at2 = 0usize
+    assert(not fast_skip_payload(10u8, too_deep, mut at2, 1), "513-deep compound must exceed MAX_DEPTH")
 }
 
 impl RestStore {
@@ -2954,6 +3020,8 @@ pub struct SectionData {
     /// Uniform 0-bit block state ID (`>= 0`) for allocation-free single-entry `write_bytes_cached`.
     single_block: i32 = -1
     /// Its light, 2,048 bytes of 4 bits each, if it's saved.
+    /// Note: `lit_for_save` and `lit_for_save_packed` populate the private `*_u8` buffers directly
+    /// for save serialization, leaving `block_light` and `sky_light` as `none`.
     pub block_light: List<i8>?
     pub sky_light: List<i8>?
     block_light_u8: List<u8>? = none
@@ -3066,7 +3134,7 @@ impl ChunkData {
                     blocks = some(chunk.section_blocks(i))
                 }
             }
-            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
         }
         let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
         var heightmaps = List<List<i64>?>()
@@ -3099,6 +3167,8 @@ impl ChunkData {
     }
 
     /// Like `lit`, using `generated_for_save` to avoid copying `PalettedContainer` when cached.
+    /// Stores light internally as raw `u8` slices for serialization (`SectionData.block_light` and
+    /// `sky_light` stay `none`).
     pub fn lit_for_save(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, sky: own List<List<u8>?>, block: own List<List<u8>?>) -> ChunkData {
         var data = ChunkData.generated_for_save(format, pos, chunk, rest)
         data.add_light_u8(sky, block)
@@ -3127,7 +3197,7 @@ impl ChunkData {
                     blocks = some(chunk.section_blocks(i))
                 }
             }
-            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
         }
         var heightmaps = List<List<i64>?>()
         heightmaps.reserve(6usize)
@@ -3160,6 +3230,8 @@ impl ChunkData {
     }
 
     /// Like `lit_for_save`, streaming `packed_rest` directly during `write_bytes_cached`.
+    /// Stores light internally as raw `u8` slices for serialization (`SectionData.block_light` and
+    /// `sky_light` stay `none`).
     pub fn lit_for_save_packed(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, upgrade: own Upgrade?, sky: own List<List<u8>?>, block: own List<List<u8>?>) -> ChunkData {
         var data = ChunkData.generated_for_save_packed(format, pos, chunk, packed_rest, upgrade)
         data.add_light_u8(sky, block)
@@ -6054,13 +6126,16 @@ fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
 }
 
 // Iterative structural skip for NBT payloads that will be parsed and validated immediately after.
-// Enforces `MAX_DEPTH` without re-running `is_plain_ascii` on inner keys/strings, and uses a small
-// fixed stack (64 frames) so debug stack depth stays flat (CAL-3925).
+// Enforces `MAX_DEPTH` without re-running `is_plain_ascii` on inner keys/strings, using a small
+// fixed stack (64 frames) with heap spillover past 64 so debug stack depth stays flat (CAL-3925).
 fn fast_skip_payload(kind0: u8, b: List<u8>, at: mut usize, depth0: i32) -> bool {
     let n = b.len()
     var stk_is_list: [u8; 64] = [0u8; 64]
     var stk_kind: [u8; 64] = [0u8; 64]
     var stk_rem: [usize; 64] = [0usize; 64]
+    var ovf_is_list = List<u8>()
+    var ovf_kind = List<u8>()
+    var ovf_rem = List<usize>()
     var sp = 0usize
     var kind = kind0
     var cur_depth = depth0
@@ -6126,9 +6201,10 @@ fn fast_skip_payload(kind0: u8, b: List<u8>, at: mut usize, depth0: i32) -> bool
                         sp += 1usize
                         cur_depth += 1
                     } else {
-                        for _ in 0usize..c {
-                            if not safe_skip_payload(item, b, mut at, cur_depth + 1) { return false }
-                        }
+                        ovf_is_list.push(1u8)
+                        ovf_kind.push(item)
+                        ovf_rem.push(c)
+                        cur_depth += 1
                     }
                 }
             },
@@ -6139,8 +6215,11 @@ fn fast_skip_payload(kind0: u8, b: List<u8>, at: mut usize, depth0: i32) -> bool
                     stk_rem[sp] = 0usize
                     sp += 1usize
                     cur_depth += 1
-                } else if not safe_skip_payload(10u8, b, mut at, cur_depth) {
-                    return false
+                } else {
+                    ovf_is_list.push(0u8)
+                    ovf_kind.push(0u8)
+                    ovf_rem.push(0usize)
+                    cur_depth += 1
                 }
             },
             11 => {
@@ -6156,6 +6235,37 @@ fn fast_skip_payload(kind0: u8, b: List<u8>, at: mut usize, depth0: i32) -> bool
             _ => return false,
         }
         loop {
+            if not ovf_is_list.is_empty() {
+                let otop = ovf_is_list.len() - 1usize
+                if ovf_is_list[otop] == 0u8 {
+                    if at >= n { return false }
+                    let k = b[at]
+                    at += 1usize
+                    if k == 0u8 {
+                        _ = ovf_is_list.pop()
+                        _ = ovf_kind.pop()
+                        _ = ovf_rem.pop()
+                        cur_depth -= 1
+                        continue
+                    }
+                    let klen = rd_u16_safe(b, mut at) else return false
+                    if n - at < klen { return false }
+                    at += klen
+                    kind = k
+                    break
+                } else {
+                    if ovf_rem[otop] == 0usize {
+                        _ = ovf_is_list.pop()
+                        _ = ovf_kind.pop()
+                        _ = ovf_rem.pop()
+                        cur_depth -= 1
+                        continue
+                    }
+                    ovf_rem[otop] -= 1usize
+                    kind = ovf_kind[otop]
+                    break
+                }
+            }
             if sp == 0usize {
                 return true
             }

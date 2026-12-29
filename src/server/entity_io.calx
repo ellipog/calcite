@@ -525,7 +525,23 @@ pub struct EntityIoState {
     comp_buf: List<u8> = List<u8>()
 }
 
+const SCRATCH_KEEP_MAX: usize = 262144
+
 impl EntityIoState {
+    fn cap_scratch(mut self) {
+        if self.nbt_buf.len() > SCRATCH_KEEP_MAX {
+            self.nbt_buf = List<u8>()
+        }
+        if self.comp_buf.len() > SCRATCH_KEEP_MAX {
+            self.comp_buf = List<u8>()
+        }
+    }
+
+    fn drop_scratch(mut self) {
+        self.nbt_buf = List<u8>()
+        self.comp_buf = List<u8>()
+    }
+
     pub fn now_ns(self) -> u64 {
         if let fixed = self.clock_override {
             return fixed
@@ -710,6 +726,7 @@ impl EntityIoState {
                 bytes = self.writes.list[i].encoded!.copy()
             } else if let tag = self.writes.list[i].tag.take() {
                 let enc = encode_tag_cached(tag, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
                 self.writes.list[i].tag = some(tag)
                 self.writes.list[i].encoded = some(enc.copy())
                 self.writes.list[i].encoded_comp = comp_id
@@ -796,7 +813,11 @@ impl EntityIoState {
                 most = t
             }
             let enc: List<u8>? = match tag {
-                some(tg) => some(encode_tag_cached(tg, self.compression, mut self.nbt_buf, mut self.comp_buf)),
+                some(tg) => {
+                    let b = encode_tag_cached(tg, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                    self.cap_scratch()
+                    some(b)
+                },
                 none => none,
             }
             if self.wal != none {
@@ -1145,17 +1166,23 @@ impl EntityIoState {
                     if let cached = w.encoded {
                         some(cached.copy())
                     } else {
-                        some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf))
+                        let b = encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                        self.cap_scratch()
+                        some(b)
                     }
                 } else {
-                    some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf))
+                    let b = encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                    self.cap_scratch()
+                    some(b)
                 },
                 none => if clears {
                     none
                 } else {
                     self.nbt_buf.clear()
                     write_empty_entities_bytes(w.pos, mut self.nbt_buf)
-                    some(encode_cached(self.nbt_buf, self.compression, mut self.comp_buf))
+                    let b = encode_cached(self.nbt_buf, self.compression, mut self.comp_buf)
+                    self.cap_scratch()
+                    some(b)
                 },
             }
             encoded.push((w.pos, bytes))
@@ -1204,7 +1231,8 @@ impl EntityIoState {
     fn holding(self) -> Holding {
         var out = Holding { why: self.retry.why.copy() }
         for w in self.writes.list {
-            out.bytes += HELD_ENTRY + if let tag = w.tag { tag_size(tag) } else { 0 }
+            let enc_bytes = if let enc = w.encoded { u64(enc.len()) } else { 0 }
+            out.bytes += HELD_ENTRY + enc_bytes + if let tag = w.tag { tag_size(tag) } else { 0 }
             if w.need == REFUSED { out.refused += 1 }
         }
         return out
@@ -1221,7 +1249,8 @@ impl EntityIoState {
         var all = self.writes.take_all()
         all.reverse()
         while let w = all.pop() {
-            let size = if let tag = w.tag { HELD_ENTRY + tag_size(tag) } else { 0 }
+            let enc_bytes = if let enc = w.encoded { u64(enc.len()) } else { 0 }
+            let size = if let tag = w.tag { HELD_ENTRY + enc_bytes + tag_size(tag) } else { 0 }
             if size == 0 or taken >= bytes or not self.gated or w.need <= self.durable {
                 kept.push(w)
                 continue
@@ -1292,22 +1321,6 @@ impl EntityIoState {
     fn read_one(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         if let idx = self.writes.place(key) {
-            if self.decode_entities and not self.keep_raw {
-                if self.writes.list[idx].tag == none {
-                    self.done.send(EntityDone.Decoded(pos, List<Entry>(), DecodedEntityChunk.Absent(List<Entry>()), none))
-                    return
-                }
-                let direct_m: JavaHashMap<String, Tag>? = match self.writes.list[idx].tag {
-                    some(Tag.Compound(m)) => some(m.copy()),
-                    _ => none,
-                }
-                if let m = direct_m {
-                    var elines = List<Entry>()
-                    let chunk = EntityChunk.read(pos, m, mut elines)
-                    self.done.send(EntityDone.Decoded(pos, List<Entry>(), DecodedEntityChunk.Chunk(elines, chunk), none))
-                    return
-                }
-            }
             let comp_id = self.compression.id()
             var mem = ChunkRead.Absent
             if self.writes.list[idx].encoded_comp == comp_id and self.writes.list[idx].encoded != none {
@@ -1316,7 +1329,10 @@ impl EntityIoState {
                 mem = ChunkRead.Stored(Stored { sectors: bytes, length: len, external: External.None })
             } else if let t = self.writes.list[idx].tag.take() {
                 let bytes = encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
                 self.writes.list[idx].tag = some(t)
+                self.writes.list[idx].encoded = some(bytes.copy())
+                self.writes.list[idx].encoded_comp = comp_id
                 let len = i64.wrap(bytes.len())
                 mem = ChunkRead.Stored(Stored { sectors: bytes, length: len, external: External.None })
             }
@@ -1788,6 +1804,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 got = unsafe { asks.wait_for(IDLE_TRIM_NANOS) }
                 if got == none {
                     s.dirty_mem = false
+                    s.drop_scratch()
                     unsafe { cx_alloc_idle() }
                     got = asks.wait()
                 }

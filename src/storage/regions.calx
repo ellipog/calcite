@@ -433,6 +433,7 @@ impl RegionStorage {
             ok(n) => n,
             err(_) => return,
         }
+        self.external_by_region.clear()
         self.external_scanned = true
         for name in names {
             if not name.starts_with("c.") or not name.ends_with(".mcc") {
@@ -465,6 +466,9 @@ impl RegionStorage {
     }
 
     fn sync_folder_externals(mut self, key: i64, file: mut RegionFile) {
+        if not self.external_scanned {
+            return
+        }
         if let updated = file.take_external_files_if_changed() {
             var any = false
             for w in 0usize..16usize {
@@ -578,29 +582,37 @@ impl RegionStorage {
     /// where something written may never reach the disk, `lost`.
     pub fn sync_all(mut self) ! FsError {
         // Submit all open files together so slow fsyncs don't stall idle worker threads,
-        // while preserving exact LRU order in `self.kept` and first-failure semantics.
+        // keeping `Kept.Missing` entries locally while preserving exact LRU order and
+        // first-failure semantics.
+        var order = List<(i64, bool)>()
         var batch = List<FileWork>()
-        batch.reserve(self.kept.len())
+        order.reserve(self.kept.len())
         while let (key, kept) = self.kept.pop_first() {
             match kept {
                 Kept.Open(file) => {
                     if let observer = mut self.sync_observer { observer.send(key) }
+                    order.push((key, true))
                     batch.push(FileWork { key: key, file: some(file) })
                 },
-                Kept.Missing => batch.push(FileWork { key: key, file: none }),
+                Kept.Missing => order.push((key, false)),
             }
         }
-        batch = self.run_together(batch)
+        if not batch.is_empty() {
+            batch = self.run_together(batch)
+        }
         batch.reverse()
         var failed: FsError? = none
-        while let popped = batch.pop() {
-            var done = popped
-            if let e = done.failed {
-                self.lose(e)
-                if failed == none { failed = some(e) }
+        for (key, is_open) in order {
+            if is_open {
+                var done = batch.pop()!
+                if let e = done.failed {
+                    self.lose(e)
+                    if failed == none { failed = some(e) }
+                }
+                self.kept.insert_last(key, Kept.Open(done.file.take()!))
+            } else {
+                self.kept.insert_last(key, Kept.Missing)
             }
-            let kept = if let file = done.file.take() { Kept.Open(file) } else { Kept.Missing }
-            self.kept.insert_last(done.key, kept)
         }
         if let e = self.lost { fail e }
         if let e = failed {

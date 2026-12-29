@@ -732,6 +732,9 @@ struct Saver {
 
 extern "C" fn cx_alloc_idle()
 
+/// Maximum retained size for `Saver`'s reusable `nbt_buf` / `comp_buf` scratch buffers.
+const SAVER_SCRATCH_KEEP_MAX: usize = 262144
+
 /// How long the saver waits after writing before dropping `save_cache` and trimming allocator
 /// slabs (CAL-1766).
 pub const SAVER_IDLE_NANOS: u64 = 2000000000
@@ -1267,7 +1270,18 @@ impl Saver {
         return true
     }
 
+    fn cap_scratch(mut self) {
+        if self.nbt_buf.len() > SAVER_SCRATCH_KEEP_MAX {
+            self.nbt_buf = List<u8>()
+        }
+        if self.comp_buf.len() > SAVER_SCRATCH_KEEP_MAX {
+            self.comp_buf = List<u8>()
+        }
+    }
+
     fn trim_idle(mut self) {
+        self.nbt_buf = List<u8>()
+        self.comp_buf = List<u8>()
         unsafe { cx_alloc_idle() }
         self.last_trim = some(unsafe { Instant.now() })
         self.trims += 1
@@ -2576,14 +2590,26 @@ impl Saver {
                 if encoded == none { fail why }
                 encoded
             },
-            Save.Entities(_, _, tag) => if let t = tag { some(encode_tag_cached(t, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)) } else { none },
+            Save.Entities(_, _, tag) => if let t = tag {
+                let b = encode_tag_cached(t, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
+                some(b)
+            } else {
+                none
+            },
             Save.EntitiesSnap(_, _, items) => {
                 let tags = materialize_deferred_entity_tags(items.value)
                 self.nbt_buf.clear()
                 write_entities_bytes(pos, tags, mut self.nbt_buf)
-                some(encode_cached(self.nbt_buf, Compression.Deflate, mut self.comp_buf))
+                let b = encode_cached(self.nbt_buf, Compression.Deflate, mut self.comp_buf)
+                self.cap_scratch()
+                some(b)
             },
-            Save.Poi(_, _, tag) => some(encode_tag_cached(tag, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)),
+            Save.Poi(_, _, tag) => {
+                let b = encode_tag_cached(tag, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
+                some(b)
+            },
             _ => return none,
         }
         return some(try checkpoint_contents(pos, bytes, mut self.notes))
@@ -2929,7 +2955,11 @@ impl Saver {
             },
             Save.Entities(folder, pos, tag) => {
                 let bytes = match tag {
-                    some(t) => encode_tag_cached(t, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf),
+                    some(t) => {
+                        let b = encode_tag_cached(t, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)
+                        self.cap_scratch()
+                        b
+                    },
                     none => List<u8>(),
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
@@ -2941,12 +2971,18 @@ impl Saver {
                 } else {
                     self.nbt_buf.clear()
                     write_entities_bytes(pos, tags, mut self.nbt_buf)
-                    encode_cached(self.nbt_buf, Compression.Deflate, mut self.comp_buf)
+                    let b = encode_cached(self.nbt_buf, Compression.Deflate, mut self.comp_buf)
+                    self.cap_scratch()
+                    b
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
             },
             Save.Plugin(key, bytes, _) => return some((key.copy(), tick, bytes.copy())),
-            Save.Poi(folder, pos, tag) => return some((spatial_key(folder, pos), tick, encode_tag_cached(tag, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf))),
+            Save.Poi(folder, pos, tag) => {
+                let b = encode_tag_cached(tag, Compression.Deflate, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
+                return some((spatial_key(folder, pos), tick, b))
+            },
         }
     }
 

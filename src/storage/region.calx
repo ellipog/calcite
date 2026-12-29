@@ -627,6 +627,8 @@ pub struct RegionFile {
     external_scanned: bool = false
     // Whether `external_files` changed since `set_external_files` / open.
     external_changed: bool = false
+    // Whether `external_files` fell back to all-1s after a failed directory scan (never sync back).
+    external_fallback: bool = false
     // Reusable 8 KiB header part so `write_header` allocates once per region file.
     header_parts: List<(u64, List<u8>)>? = none
     // Reusable staging buffer for coalescing contiguous sector-padded chunk writes
@@ -659,11 +661,12 @@ impl RegionFile {
         self.external_files = bits
         self.external_scanned = true
         self.external_changed = false
+        self.external_fallback = false
     }
 
     /// Returns updated `.mcc` presence bits if this file created or removed an external chunk.
     pub fn take_external_files_if_changed(mut self) -> [u64; 16]? {
-        if not self.external_changed {
+        if not self.external_changed or self.external_fallback {
             return none
         }
         self.external_changed = false
@@ -900,14 +903,14 @@ impl RegionFile {
         // goes then. A write that fails before that removes them, where vanilla leaves them: on a full
         // disk they'd take the room that what comes next needs (CAL-2940). From then on they may be the
         // chunk's only copy. What was written past the file's end goes too, for the same reason.
-        var moved: List<(String, String)> = []
+        var moved: List<(usize, String, String)> = []
         self.pointed = false
         let size = self.size
         match self.write_moving(mut pending, now, sync, mut moved, mut lines) {
             ok => {},
             err(e) => {
                 if not self.pointed {
-                    for (temporary, _) in moved {
+                    for (_, temporary, _) in moved {
                         match remove_file(temporary) {
                             ok => {},
                             err(_) => {},
@@ -920,7 +923,7 @@ impl RegionFile {
         }
     }
 
-    fn write_moving(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, moved: mut List<(String, String)>, lines: mut List<Entry>) ! FsError {
+    fn write_moving(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, moved: mut List<(usize, String, String)>, lines: mut List<Entry>) ! FsError {
         self.ensure_external_files()
         var raw_off = List<u64>()
         var raw_padded = List<usize>()
@@ -965,21 +968,18 @@ impl RegionFile {
                 // The header only names the last write. Put its bytes in the first move for
                 // this chunk in case a later move fails before the batch finishes.
                 var move_at = moved.len()
-                if self.has_external(i) {
-                    for j in 0usize..moved.len() {
-                        if moved[j].1 == external {
-                            move_at = j
-                            break
-                        }
+                for j in 0usize..moved.len() {
+                    if moved[j].2 == external {
+                        move_at = j
+                        break
                     }
                 }
                 if move_at == moved.len() {
-                    moved.push((temp_path("{self.folder}/tmp", ".tmp"), external))
+                    moved.push((i, temp_path("{self.folder}/tmp", ".tmp"), external))
                 }
-                let temporary = moved[move_at].0.copy()
+                let temporary = moved[move_at].1.copy()
                 try write(temporary, outside)
                 try write_parts(temporary, [], true)
-                self.set_external(i)
                 let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
                 let padded_len = usize.wrap(SECTOR)
                 let off = u64.wrap(i64(at) * SECTOR)
@@ -997,7 +997,7 @@ impl RegionFile {
                 raw_padded.push(padded_len)
                 raw_data.push(some(data))
                 self.grow(i64(at) * SECTOR + i64.wrap(dlen))
-                if self.has_external(i) {
+                if self.has_external(i) or moved.any(|m| m.0 == i) {
                     gone.push((i, at, self.external_path(pos)))
                 }
             }
@@ -1113,7 +1113,10 @@ impl RegionFile {
         }
         self.pointed = true
         try self.write_header(sync)
-        for (temporary, external) in moved { try rename_synced(temporary, external) }
+        for (mi, temporary, external) in moved {
+            try rename_synced(temporary, external)
+            self.set_external(mi)
+        }
         for (ei, at, external) in gone {
             // A later write of the same chunk may have put it back outside. No sector is
             // reused in a batch, so only the last write can still have its place in the header.
@@ -1330,6 +1333,7 @@ impl RegionFile {
         self.external_scanned = true
         let coords = region_coords_of(self.path) else {
             self.external_files = [0xFFFFFFFFFFFFFFFFu64; 16]
+            self.external_fallback = true
             return
         }
         let (rx, rz) = coords
@@ -1337,6 +1341,7 @@ impl RegionFile {
             ok(n) => n,
             err(_) => {
                 self.external_files = [0xFFFFFFFFFFFFFFFFu64; 16]
+                self.external_fallback = true
                 return
             },
         }
