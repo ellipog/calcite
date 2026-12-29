@@ -146,7 +146,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | --- | --- | --- |
 | `worldgen_random_next(bits)` | 特征随机数的后续 `bits` 位，即 `BitRandomSource.next`。 | 位数不在 1 到 32 之间时返回 `bad_argument`。 |
 | `worldgen_height(heightmap, x, z)` | 该列中高度图计入的最高方块再往上一格，即 `getHeight`。 | 高度图不存在时返回 `bad_argument`。超出正在装饰的区块周围 3×3 个区块时返回 `out_of_region`。 |
-| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 一个盒子内的状态，每个为小端序 `u32`，依次按 Y、Z、X 排列。特征不能写入的位置为最大的 `u32`。 | 每边超过 33 个方块时返回 `bad_argument`。 |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 一个盒子内的状态，每个为小端序 `u32`，依次按 Y、Z、X 排列。特征不能写入的位置为最大的 `u32`。 | 第二个角低于第一个角，或每边超过 33 个方块时返回 `bad_argument`。 |
 | `worldgen_blocks_write(blocks)` | 无。像矿石那样放下状态：不改变高度图和相邻方块，也不创建方块实体。 | 每个方块一行：X、Y、Z 和状态。字节数不是 16 字节的整数倍时返回 `bad_layout`。某行的方块状态未知时返回 `bad_argument`。特征不能写入的位置返回 `out_of_region`。 |
 
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。[方块的性质](worlds-and-blocks.md#what-a-block-is-like)中的 `block_info` 和 `block_shape` 也可用，但在 `init` 和 `shutdown` 中返回 `wrong_phase`。

@@ -146,7 +146,7 @@ Where a feature type places a feature:
 | --- | --- | --- |
 | `worldgen_random_next(bits)` | The next `bits` bits of the feature's random, `BitRandomSource.next`. | `bad_argument` for a number of bits other than 1 to 32. |
 | `worldgen_height(heightmap, x, z)` | One above the highest block the heightmap counts in the column, `getHeight`. | `bad_argument` for a heightmap there isn't. `out_of_region` past the 3 by 3 chunks around the one being decorated. |
-| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | The states of a box, a little-endian `u32` each, by Y, then Z, then X. The largest `u32` where the feature may not write. | `bad_argument` for more than 33 blocks a side. |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | The states of a box, a little-endian `u32` each, by Y, then Z, then X. The largest `u32` where the feature may not write. | `bad_argument` for a box whose second corner is below its first, or more than 33 blocks a side. |
 | `worldgen_blocks_write(blocks)` | Nothing. Puts states down as ores are: no heightmap or neighbour changes, and no block entity is made. | A row a block: X, Y, Z and the state. `bad_layout` if the bytes aren't a whole number of 16-byte rows. `bad_argument` for a row with an unknown block state. `out_of_region` where the feature may not write. |
 
 `world_name` also works in a worldgen call, for the world in `StageInfo`. So do `block_info` and `block_shape`, from [What a block is like](worlds-and-blocks.md#what-a-block-is-like), though not in `init` or `shutdown`, where they return `wrong_phase`.
