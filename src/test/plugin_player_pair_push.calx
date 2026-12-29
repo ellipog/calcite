@@ -1,0 +1,243 @@
+/// One decision covers both sides of a push. Record native and Wasm listeners
+/// and replay their decisions on one and four workers.
+module test.plugin_player_pair_push
+
+import plugin.abi_v1.{EVENT_PLAYER_PAIR_PUSH}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+
+const PUSHES: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_DENIED, Vec3}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+import calcite.player_pushes.{PairPush}
+
+@plugin(id: "pushes", api: "1.100")
+pub struct Pushes {
+    decide: Decide
+    seen: Seen
+}
+
+@on("player_pair_push")
+pub fn decide(ctx: RegionCtx, e: Event) ! AbiError {
+    let push = try PairPush.read(e)
+    assert(push.between(push.other, push.player) and push.between(push.player, push.other))
+    assert(not push.between(push.player, push.player))
+    let away = push.change_for(push.other) else fail AbiError { code: -1 }
+    let back = push.change_for(push.player) else fail AbiError { code: -2 }
+    assert(away.x == -back.x and away.z == -back.z and away.y == 0.0 and push.pushes_back)
+    var forward = push
+    forward.pushes_back = false
+    assert(forward.change_for(push.player) == none and forward.change_for(push.other) == some(away))
+    let here = try ctx.player_location(push.player)
+    let there = try ctx.player_location(push.other)
+    assert(here.world == push.world.raw and there.world == push.world.raw)
+    assert((there.x - here.x) * push.dx + (there.z - here.z) * push.dz > 0.0)
+    var changed = e.copy()
+    let err(denied) = changed.set(ctx, "other", push.player.raw) else fail AbiError { code: -3 }
+    assert(denied.code == STATUS_DENIED)
+    _ = changed.fields.remove("dx")
+    let err(layout) = PairPush.read(changed) else fail AbiError { code: -4 }
+    assert(layout.code == STATUS_BAD_LAYOUT)
+    changed.id = 0
+    let err(wrong) = PairPush.read(changed) else fail AbiError { code: -5 }
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+
+    let a = try ctx.player_name(push.player)
+    let b = try ctx.player_name(push.other)
+    if a == "Rae" {
+        // This order takes effect after the player's turn.
+        let me = try ctx.player_entity(push.player)
+        try ctx.entity_set_velocity(me, Vec3 { z: 0.25 })
+    }
+    if (a == "West" and b == "East") or (a == "East" and b == "West" and here.x > 10.0) {
+        try Event.cancel(ctx, true)
+    }
+}
+
+@on("player_pair_push", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let push = try PairPush.read(e)
+    let a = try ctx.player_name(push.player)
+    let b = try ctx.player_name(push.other)
+    let err(denied) = Event.cancel(ctx, false) else fail AbiError { code: -6 }
+    assert(denied.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "{a} {b} {try ctx.event_cancelled()}")
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("player pair push listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn place(rig: mut Rig, slot: usize, x: str) {
+    let name = rig.clients[slot].name.copy()
+    rig.console("tp {name} {x} -60 0.5")
+    rig.accept_pending(slot)
+}
+
+fn across(rig: Rig, slot: usize) -> (f64, f64) {
+    let (_, _, _, x, _, z) = rig.server.living_motion(0, rig.clients[slot].id)!
+    return (x, z)
+}
+
+fn scene(rig: mut Rig, active: bool) -> List<String> {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamerule spawn_radius 0")
+    let west = rig.join("West")
+    place(mut rig, west, "12.0")
+    let east = rig.join("East")
+    place(mut rig, east, "14.0")
+    let rae = rig.join("Rae")
+    place(mut rig, rae, "18.0")
+    rig.console("gamemode survival @a")
+    rig.tick_n(3)
+
+    // Coincident, below the threshold, blocked by a team and spectating.
+    place(mut rig, west, "3.0")
+    place(mut rig, east, "3.0")
+    rig.tick()
+    place(mut rig, east, "3.009")
+    rig.tick()
+    for c in ["team add quiet", "team modify quiet collisionRule never", "team join quiet East"] {
+        rig.console(String(c))
+    }
+    place(mut rig, east, "3.25")
+    rig.tick()
+    assert(across(rig, west) == (0.0, 0.0) and across(rig, east) == (0.0, 0.0))
+    rig.console("gamemode spectator East")
+    rig.console("team leave East")
+    rig.tick()
+    place(mut rig, east, "5.0")
+    rig.console("gamemode survival East")
+    rig.tick()
+
+    // West's turn is vetoed here. East's turn still pushes both players.
+    place(mut rig, west, "3.0")
+    place(mut rig, east, "3.25")
+    rig.tick()
+    assert(across(rig, west).0 < 0.0 and across(rig, east).0 > 0.0)
+    if active {
+        let once = f64(0.05f32) * 0.5
+        assert(across(rig, west).0 == -once and across(rig, east).0 == once)
+    }
+
+    // The same pair straddles a chunk edge. Both turns are vetoed.
+    place(mut rig, west, "15.875")
+    place(mut rig, east, "16.125")
+    rig.tick()
+    if active {
+        assert(across(rig, west) == (0.0, 0.0) and across(rig, east) == (0.0, 0.0))
+    } else {
+        assert(across(rig, west).0 < 0.0 and across(rig, east).0 > 0.0)
+    }
+
+    // Rae meets only West. An unrelated push still happens in each direction.
+    place(mut rig, west, "15.875")
+    place(mut rig, east, "16.125")
+    place(mut rig, rae, "15.475")
+    rig.tick()
+    if active {
+        assert(across(rig, west).0 > 0.0 and across(rig, east) == (0.0, 0.0))
+        assert(across(rig, rae) == (0.0, 0.25))
+    } else {
+        assert(across(rig, east).0 > 0.0 and across(rig, rae).0 < 0.0)
+    }
+    let driver = mut rig.server.driver.value else panic("missing driver")
+    let got = notices(mut driver.host)
+    if active {
+        assert(got.len() == 8, "pair decisions {got}")
+        assert(got[0] == "West East true" and got[1] == "East West false", "first pair {got}")
+        assert(got[2] == "West East true" and got[3] == "East West true", "reverse pair {got}")
+        // The section order of West's two peers is part of the replay.
+        assert((got[4] == "West East true" and got[5] == "West Rae false") or
+            (got[4] == "West Rae false" and got[5] == "West East true"), "three players {got}")
+        assert(got[6] == "East West true" and got[7] == "Rae West false", "other turns {got}")
+    } else {
+        assert(got.is_empty(), "quarantined listener {got}")
+    }
+    return got
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["pushes"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["pushes"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_PLAYER_PAIR_PUSH) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.reseed_levels(0, 1685)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(got.len() == 8 and got.join("\n") == read_text("{dir}/events")!!, "player pair push replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active)
+    assert(trace.len() == (if active { 8usize } else { 0usize }), "player pair pushes {trace}")
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PLAYER_PAIR_PUSH_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_PLAYER_PAIR_PUSH_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_PLAYER_PAIR_PUSH_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_PLAYER_PAIR_PUSH_FIXTURES")
+    let publish = "CALCITE_BUILD_PLAYER_PAIR_PUSH_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["pushes"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "pushes", String(PUSHES), "\"events\", \"world_write\"", runtime == "wasm", "1.100"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_player_pair_push", "CALCITE_PLAYER_PAIR_PUSH_CONTROL", dir.copy(), true)
+            run_child("plugin_player_pair_push", "CALCITE_PLAYER_PAIR_PUSH_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_player_pair_push", "CALCITE_PLAYER_PAIR_PUSH_REPLAY", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} player pair pushes and control, 1 and 4 worker replay passed")
+        }
+    }
+    println("ok")
+}

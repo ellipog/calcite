@@ -1695,3 +1695,35 @@ Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspr
 | `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
 | `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
 | `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |
+
+## mob_block_contact
+
+Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis ab, um die Wirkung dieses Blocks für diesen Durchgang zu überspringen. Andere Blöcke und Flüssigkeiten wirken weiterhin. Der Filter wählt den Mob aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |
+
+## player_pair_push
+
+Zwei Spieler überlappen sich und der Server will sie auseinanderschieben. Ein Abbruch verhindert beide Geschwindigkeitsänderungen in diesem Zug. Wenn der andere Spieler an der Reihe ist, kann das Ereignis in umgekehrter Reihenfolge erneut eintreten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 108 | 1.100 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der gerade an der Reihe ist. |
+| `other` | [`handle:player`](README.md#handles) | nein | Der Spieler, der weggeschoben werden soll. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der sich beide Spieler befinden. |
+| `dx` | `f64` | nein | Änderung der Geschwindigkeit des anderen Spielers entlang der X-Achse in Blöcken pro Tick. |
+| `dz` | `f64` | nein | Änderung der Geschwindigkeit des anderen Spielers entlang der Z-Achse in Blöcken pro Tick. |
+| `pushes_back` | `bool` | nein | Ob der Spieler, der an der Reihe ist, auch in die Gegenrichtung geschoben würde. |

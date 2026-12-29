@@ -152,7 +152,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 ## event_subscribe_filtered
 
-フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`entity_land`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`projectile_hit`、`projectile_enter_liquid`、`portal_use` で使え、ほかのイベントでは `bad_argument` を返します。どちらの飛翔体イベントでも、フィルターの対象は飛翔体そのものです。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
+フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`entity_land`、`mob_block_contact`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`projectile_hit`、`projectile_enter_liquid`、`portal_use` で使え、ほかのイベントでは `bad_argument` を返します。どちらの飛翔体イベントでも、フィルターの対象は飛翔体そのものです。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -1695,3 +1695,35 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `amplifier` | `i32` | não | O nível do efeito menos um. |
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
+
+## mob_block_contact
+
+Um mob tocou um bloco que pode afetá-lo. Cancele para ignorar o efeito desse bloco nesta passagem. Os outros blocos e os fluidos continuam agindo. O filtro seleciona o mob.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que o mob tocou. |
+| `state` | `u32` | não | O ID de execução do estado do bloco no momento do contato. |
+
+## player_pair_push
+
+Dois jogadores se sobrepõem e o servidor está prestes a separá-los. Cancelar impede as duas mudanças de velocidade neste turno. O evento pode ocorrer de novo na ordem inversa no turno do outro jogador.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.100 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador da vez. |
+| `other` | [`handle:player`](README.md#handles) | não | O jogador que vai receber o empurrão. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que os dois jogadores estão. |
+| `dx` | `f64` | não | Variação da velocidade do outro jogador no eixo X, em blocos por tick. |
+| `dz` | `f64` | não | Variação da velocidade do outro jogador no eixo Z, em blocos por tick. |
+| `pushes_back` | `bool` | não | Indica se o jogador da vez também receberia um empurrão no sentido oposto. |

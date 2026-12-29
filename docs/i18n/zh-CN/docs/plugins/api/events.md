@@ -1695,3 +1695,35 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `amplifier` | `i32` | 否 | 效果等级减一。 |
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## mob_block_contact
+
+生物接触了可能对其产生影响的方块。取消可在这次检查中跳过该方块的效果。其他方块和流体仍然生效。过滤器按生物筛选。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 接触方块的生物。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 生物接触的方块。 |
+| `state` | `u32` | 否 | 接触时方块状态的运行时 ID。 |
+
+## player_pair_push
+
+两名玩家相互重叠，服务器即将把他们推开。取消后，本次处理不会改变双方的速度。轮到另一名玩家时，可能交换双方再次触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.100 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 本次轮到的玩家。 |
+| `other` | [`handle:player`](README.md#handles) | 否 | 即将被推开的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 两名玩家所在的世界。 |
+| `dx` | `f64` | 否 | 另一名玩家沿 X 轴的速度变化量，单位为格每刻。 |
+| `dz` | `f64` | 否 | 另一名玩家沿 Z 轴的速度变化量，单位为格每刻。 |
+| `pushes_back` | `bool` | 否 | 当前玩家是否也会受到反向推力。 |

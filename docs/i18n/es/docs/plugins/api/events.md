@@ -1695,3 +1695,35 @@ Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción
 | `amplifier` | `i32` | no | El nivel del efecto menos uno. |
 | `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
 | `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
+## mob_block_contact
+
+Un mob ha tocado un bloque que puede afectarle. Cancela para omitir el efecto de ese bloque en esta pasada. Los demás bloques y los fluidos siguen actuando. El filtro selecciona al mob.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El mob. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que ha tocado el mob. |
+| `state` | `u32` | no | El identificador de ejecución del estado del bloque en el momento del contacto. |
+
+## player_pair_push
+
+Dos jugadores se solapan y el servidor está a punto de separarlos. Cancelar evita ambos cambios de velocidad durante este turno. El turno del otro jugador puede volver a activar el evento en orden inverso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 108 | 1.100 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador al que le toca el turno. |
+| `other` | [`handle:player`](README.md#handles) | no | El jugador que va a recibir el empujón. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que se encuentran ambos jugadores. |
+| `dx` | `f64` | no | Cambio en la velocidad del otro jugador en el eje X, en bloques por tick. |
+| `dz` | `f64` | no | Cambio en la velocidad del otro jugador en el eje Z, en bloques por tick. |
+| `pushes_back` | `bool` | no | Indica si el jugador de este turno recibiría el empujón opuesto. |
