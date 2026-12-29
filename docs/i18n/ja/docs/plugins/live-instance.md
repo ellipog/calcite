@@ -338,6 +338,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
+| `live_entity_sounds` | `calcite.sounds` の `EntitySounds.read(ctx, who)` は無音のエンティティでも設定された音を読み取ります。最後の引数にダメージの種類を渡すと被ダメージ音を調べられます。`fall(5)` は大きな落下音を選びます。抽選や足元のブロックにより実際の音は変わります。 |
 | `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 襲撃 ID を使う前に `raid_status` を確認してください。別の襲撃に参加するには先に離脱してください。近くの襲撃に再び参加させないようにするには、`live_raider_leave` に false を渡します。襲撃者の位置か襲撃の中心の保護ルールで変更が拒否されることがあります。 |

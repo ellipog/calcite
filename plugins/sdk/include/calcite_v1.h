@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 100u
-#define CALCITE_V1_ABI_VERSION 0x10064u
-#define CALCITE_V1_FN_COUNT 485u
+#define CALCITE_V1_ABI_MINOR 101u
+#define CALCITE_V1_ABI_VERSION 0x10065u
+#define CALCITE_V1_FN_COUNT 486u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2536,6 +2536,7 @@ typedef struct CalciteHostV1 {
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
     int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
+    int32_t (*live_entity_sounds)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4938,6 +4939,10 @@ CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint
  * player who is dead or already configuring. (ID 484)
  */
 CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+/* Read the entity’s sound choices without playing anything, rolling pitch or applying damage.
+ * (ID 485)
+ */
+CALCITE_V1_IMPORT("live_entity_sounds") int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

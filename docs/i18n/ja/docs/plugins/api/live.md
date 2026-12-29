@@ -2671,3 +2671,22 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
 
 結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。
+
+## live_entity_sounds
+
+音を鳴らしたり、音程を抽選したり、ダメージを与えたりせずにエンティティの音の設定を読みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ライブのエンティティ。 |
+| `damage` | `str` | プレイヤーの被ダメージ音の選択とオオカミの鎧の判定に使うダメージの種類。未知の種類では `not_found` を返します。 |
+
+結果: `bytes`. 音源、利用可能なサウンド ID、任意の Mob 設定を含む NBT 複合タグ。 `source` (int), `swim`, `splash`, `fast_splash`, [`small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`] (string), [`volume` (float), `interval` (int)].

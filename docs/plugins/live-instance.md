@@ -338,6 +338,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` in `calcite.sounds` reads the configured sounds even for a silent entity. Pass a damage type as the last argument to check its hurt sound. `fall(5)` chooses the larger fall sound. Random calls and the block underfoot can change what plays. |
 | `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Check `raid_status` before using the raid ID. Leave one raid before joining another. Pass false to `live_raider_leave` to keep a raid nearby from taking the raider back. A protection rule at the raider or the raid center can refuse the change. |

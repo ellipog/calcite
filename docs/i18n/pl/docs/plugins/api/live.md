@@ -2671,3 +2671,22 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
 
 Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.
+
+## live_entity_sounds
+
+Odczytuje dźwięki bytu bez ich odtwarzania, losowania wysokości tonu ani zadawania obrażeń.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Aktywny byt. |
+| `damage` | `str` | Typ obrażeń służący do wyboru dźwięku zranienia gracza i sprawdzenia zbroi wilka. Nieznany typ zwraca `not_found`. |
+
+Wynik: `bytes`. Znacznik NBT typu compound ze źródłem dźwięku, dostępnymi identyfikatorami dźwięków i opcjonalnymi ustawieniami stworzenia. `source` (int), `swim`, `splash`, `fast_splash`, [`small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`] (string), [`volume` (float), `interval` (int)].

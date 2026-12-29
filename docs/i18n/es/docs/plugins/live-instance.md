@@ -338,6 +338,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` de `calcite.sounds` lee la configuración incluso si la entidad está silenciada. Pasa el tipo de daño como último argumento para consultar el sonido al recibir daño. `fall(5)` elige el sonido de caída fuerte. El azar y el bloque bajo los pies pueden cambiar lo que suena. |
 | `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |

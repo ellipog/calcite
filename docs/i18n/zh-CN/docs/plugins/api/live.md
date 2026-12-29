@@ -2671,3 +2671,22 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
 
 结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_entity_sounds
+
+读取实体的音效设置，不播放声音、不随机选择音高，也不造成伤害。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实时实体。 |
+| `damage` | `str` | 用于选择玩家受伤音效和检查狼铠的伤害类型。未知类型返回 `not_found`。 |
+
+结果： `bytes`. 包含声音来源、可用音效 ID 和可选生物设置的 NBT 复合标签。 `source` (int), `swim`, `splash`, `fast_splash`, [`small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`] (string), [`volume` (float), `interval` (int)].
