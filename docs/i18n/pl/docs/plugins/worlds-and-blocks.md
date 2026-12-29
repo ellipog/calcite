@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## Odczytywanie tabliczek {#reading-signs}
 
-`Sign.read(ctx, world, pos)` odczytuje wczytaną tabliczkę zwykłą lub wiszącą w bieżącym regionie. W zakresie serwera wymaga `whole_world`. `Sign.decode(ctx, bytes)` odczytuje pojedynczy zapisany tag złożony o rozmiarze do 1 MiB. Migawka zawiera `hanging`, `waxed` i `allow_op_features`. Zarówno przód `front`, jak i tył `back` mają kolor barwnika `color`, stan świecenia `glowing`, cztery wiersze w `messages` i opcjonalne `filtered_messages`. Każdy wiersz zachowuje oryginalny komponent `component` i zwykły tekst `plain`.
+`Sign.read(ctx, world, pos)` odczytuje wczytaną tabliczkę zwykłą lub wiszącą w bieżącym regionie. W zakresie serwera wymaga `whole_world`. `Sign.decode(ctx, bytes)` odczytuje w dowolnym kontekście `Ctx` pojedynczy zapisany tag złożony o rozmiarze do 1 MiB. Migawka zawiera `hanging`, `waxed` i `allow_op_features`. Zarówno przód `front`, jak i tył `back` mają kolor barwnika `color`, stan świecenia `glowing`, cztery wiersze w `messages` i opcjonalne `filtered_messages`. Każdy wiersz zachowuje oryginalny komponent `component` i zwykły tekst `plain`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-W zdarzeniu `player_sign_command` wywołanie `SignView.for_command` ponownie odczytuje klikniętą stronę przed wykonaniem bieżącego polecenia. Wcześniejsze polecenia mogły zmienić tabliczkę. Zdarzenie nie udostępnia ustawień filtrowania gracza. `filtered_lines` zawiera wyłącznie zapisany oddzielnie przefiltrowany tekst lub `none`, jeśli go brakuje. Nigdy nie wysyłaj w zamian zwykłych wierszy. Zapisane flagi nie nadają uprawnień. Zmiana polecenia nadal wymaga `console`.
+W zdarzeniu `player_sign_command` wywołanie `SignView.for_command` ponownie odczytuje klikniętą stronę przed wykonaniem każdego polecenia. Wcześniejsze polecenie mogło zmienić tabliczkę. Jeśli ją usunęło, wywołanie zwraca `none`, a pozostałe polecenia nadal mogą się wykonać. Zdarzenie nie udostępnia ustawień filtrowania gracza. Zapisane flagi nie nadają uprawnień. Zmiana polecenia nadal wymaga `console`.
+
+`Sign.filtered_side(front)` udostępnia ten sam widok z migawki. Pole `filtered_lines` zawsze zawiera cztery wiersze. Pole `has_filtered_copy` ma wartość prawda tylko wtedy, gdy dana strona zawiera poprawną listę `filtered_messages`. Jeśli listy brakuje lub ma ona błędny format, wszystkie cztery wiersze pochodzą z `messages` po tej samej stronie.
 
 ## Ogniska {#campfires}
 

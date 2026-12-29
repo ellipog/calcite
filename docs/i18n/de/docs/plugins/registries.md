@@ -473,9 +473,9 @@ Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl be
 
 Lies geladene Blöcke in deiner Region oder verwende `whole_world` im Serverkontext. Lies den Block, bevor du Änderungen daran einreihst. `PlacedBanner.read` ermittelt die Grundfarbe aus dem Blockzustand und erhält die Formatierung des Namens und die Reihenfolge der Muster. `DecoratedPot.read` erfasst den Inhalt, ohne den Krug zu öffnen. Beide lesen gespeicherte Daten mit `decode(ctx, state, bytes)`.
 
-Die Seiten `back`, `left`, `right` und `front` richten sich nach der Blickrichtung des Krugs. Jede Seite kann eine `ItemEdit`-Vorlage enthalten. Eine fehlende Angabe bleibt von einem ausdrücklich gesetzten Ziegel unterscheidbar. Mit `pot_decorations(ctx, item)` liest du dieselben Seiten eines Gegenstands. Eine Vorlage erlaubt bis zu 99 Stück. Prüfe die Stapelgrenze mit `build`.
+Die Seiten `back`, `left`, `right` und `front` richten sich nach der Blickrichtung des Krugs. Jede Seite kann eine `ItemEdit`-Vorlage enthalten. Eine fehlende Angabe bleibt von einem ausdrücklich gesetzten Ziegel unterscheidbar. Mit `pot_decorations(ctx, item)` liest du dieselben Seiten eines Gegenstands. Die Verzierungen behalten inaktive Verzauberungen. Sowohl die Vorlagen der Seiten als auch der Stapel im Krug behalten gespeicherte Stückzahlen von 1 bis 99 bei, selbst wenn die aktuelle Stapelgrenze niedriger ist. Prüfe jeden Stapel vor dem Schreiben mit `build(ctx)`.
 
-`PotContents.Empty` steht für einen leeren Krug, `PotContents.Item` für einen gespeicherten Stapel und `PotContents.Loot` für eine noch nicht ausgewertete Beutetabelle mit ihrem Startwert. Fehlt der Startwert, wird er als null gelesen.
+`PotContents.Empty` steht für einen leeren Krug, `PotContents.Item` für einen gespeicherten Stapel und `PotContents.Loot` für eine noch nicht ausgewertete Beutetabelle mit ihrem Startwert. Ein numerischer Wert für `LootTableSeed` wird abgerundet. Fehlt er, gilt 0. Ohne `LootTable` wird der Startwert ignoriert.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

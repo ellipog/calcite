@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## Leer carteles {#reading-signs}
 
-`Sign.read(ctx, world, pos)` lee un cartel normal o colgante ya cargado en esta región. En el ámbito del servidor requiere `whole_world`. `Sign.decode(ctx, bytes)` lee una sola etiqueta compuesta guardada de hasta 1 MiB. La instantánea incluye `hanging`, `waxed` y `allow_op_features`. Tanto el anverso `front` como el reverso `back` indican el tinte `color`, el brillo `glowing`, las cuatro líneas de `messages` y, si existen, las de `filtered_messages`. Cada línea conserva el componente original `component` y el texto sin formato `plain`.
+`Sign.read(ctx, world, pos)` lee un cartel normal o colgante ya cargado en esta región. En el ámbito del servidor requiere `whole_world`. `Sign.decode(ctx, bytes)` lee una sola etiqueta compuesta guardada de hasta 1 MiB en cualquier `Ctx`. La instantánea incluye `hanging`, `waxed` y `allow_op_features`. Tanto el anverso `front` como el reverso `back` indican el tinte `color`, el brillo `glowing`, las cuatro líneas de `messages` y, si existen, las de `filtered_messages`. Cada línea conserva el componente original `component` y el texto sin formato `plain`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-En `player_sign_command`, `SignView.for_command` vuelve a leer la cara pulsada antes de ejecutar este comando. Un comando anterior puede haber cambiado el cartel. El evento omite la preferencia de filtrado del jugador. `filtered_lines` solo contiene el texto filtrado que se guardó por separado. Si falta, devuelve `none`. Nunca envíes las líneas normales en su lugar. Los indicadores guardados no conceden permisos. Para cambiar el comando sigue haciendo falta `console`.
+En `player_sign_command`, `SignView.for_command` vuelve a leer la cara pulsada antes de cada comando. Un comando anterior puede haber cambiado el cartel. Si lo ha eliminado, la llamada devuelve `none` y los demás comandos aún pueden ejecutarse. El evento omite la preferencia de filtrado del jugador. Los indicadores guardados no conceden permisos. Para cambiar el comando sigue haciendo falta `console`.
+
+`Sign.filtered_side(front)` da la misma vista a partir de una instantánea. `filtered_lines` siempre contiene cuatro líneas. `has_filtered_copy` solo es verdadero si esta cara tiene una lista `filtered_messages` válida. Si falta la lista o tiene un formato incorrecto, las cuatro líneas se toman de `messages` de esa misma cara.
 
 ## Hogueras {#campfires}
 

@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## 看板を読み取る {#reading-signs}
 
-`Sign.read(ctx, world, pos)` は現在のリージョンに読み込まれた看板や吊り看板を読み取ります。サーバースコープで使うには `whole_world` が必要です。`Sign.decode(ctx, bytes)` は保存済みの複合タグを 1 つ、最大 1 MiB まで読み取ります。スナップショットには `hanging`、`waxed`、`allow_op_features` が含まれます。表面 `front` と裏面 `back` ごとに、染料の色 `color`、発光状態 `glowing`、4 行の `messages`、任意の `filtered_messages` があり、各行は元のコンポーネント `component` とプレーンテキスト `plain` を保持します。
+`Sign.read(ctx, world, pos)` は現在のリージョンに読み込まれた看板や吊り看板を読み取ります。サーバースコープで使うには `whole_world` が必要です。`Sign.decode(ctx, bytes)` は任意の `Ctx` で保存済みの複合タグを 1 つ、最大 1 MiB まで読み取ります。スナップショットには `hanging`、`waxed`、`allow_op_features` が含まれます。表面 `front` と裏面 `back` ごとに、染料の色 `color`、発光状態 `glowing`、4 行の `messages`、任意の `filtered_messages` があり、各行は元のコンポーネント `component` とプレーンテキスト `plain` を保持します。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-`player_sign_command` で `SignView.for_command` を呼ぶと、このコマンドの実行前にクリックされた面を読み直します。先に実行されたコマンドで看板が変わっている場合があります。このイベントにプレイヤーのフィルター設定は含まれません。`filtered_lines` は別途保存されたフィルター済みの行だけを返し、なければ `none` になります。通常の行を代わりに送らないでください。保存済みのフラグで権限は付与されず、コマンドの変更には引き続き `console` が必要です。
+`player_sign_command` で `SignView.for_command` を呼ぶと、各コマンドの実行前にクリックされた面を読み直します。先に実行されたコマンドで看板が変わっている場合があります。看板が取り除かれていると `none` が返りますが、残りのコマンドは引き続き実行できます。このイベントにプレイヤーのフィルター設定は含まれません。保存済みのフラグで権限は付与されず、コマンドの変更には引き続き `console` が必要です。
+
+`Sign.filtered_side(front)` でスナップショットからも同じ表示内容を取得できます。`filtered_lines` は常に 4 行です。`has_filtered_copy` が真になるのは、対象の面に有効な `filtered_messages` リストがある場合だけです。リストがない場合や形式が正しくない場合は、同じ面の `messages` から 4 行すべてを取得します。
 
 ## 焚き火 {#campfires}
 

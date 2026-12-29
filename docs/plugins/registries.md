@@ -473,9 +473,9 @@ On an `ItemEdit`, `ArmorTrim.set` and `ArmorTrim.read` accept named and inline e
 
 Read loaded blocks in your region or use `whole_world` on the server. Read before queuing changes to the same block. `PlacedBanner.read` gets the base dye from the block state and keeps the styled name and ordered layers. `DecoratedPot.read` takes a snapshot without opening the pot. Both accept saved data through `decode(ctx, state, bytes)`.
 
-The pot's `back`, `left`, `right` and `front` follow its facing. Each side is an optional `ItemEdit` template. An absent side stays distinct from a brick. `pot_decorations(ctx, item)` reads the same sides on an item. A template can hold up to 99 items. Call `build` to check the stack limit.
+The pot's `back`, `left`, `right` and `front` follow its facing. Each side is an optional `ItemEdit` template. An absent side stays distinct from a brick. `pot_decorations(ctx, item)` reads the same sides on an item. Decorations retain inactive enchantments. Both the side templates and the stack inside the pot keep saved counts from 1 to 99 even when the current stack limit is lower. Check each stack with `build(ctx)` before writing.
 
-`PotContents.Empty`, `PotContents.Item` and `PotContents.Loot` distinguish an empty pot, a stored stack and a pending loot table with its seed. An omitted seed reads as zero.
+`PotContents.Empty`, `PotContents.Item` and `PotContents.Loot` distinguish an empty pot, a stored stack and a pending loot table with its seed. The reader rounds a numeric `LootTableSeed` down and uses 0 if it is missing. It ignores the seed when there is no `LootTable`.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

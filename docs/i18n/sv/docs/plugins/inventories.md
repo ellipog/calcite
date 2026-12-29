@@ -229,7 +229,7 @@ Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`.
 
 ## Spara platser i en behållare {#saving-container-slots}
 
-Skicka `Items`-listan från en enskild blockentitet till `ItemSlots.read_items`. Byten `Slot` läses utan tecken, så `-1b` betyder plats 255. För `minecraft:container` använder du `ItemSlots.read_container` med heltalet `slot` och det nästlade fältet `item`. Ange kapaciteten (0–256) varje gång så att tomma platser i slutet finns kvar. Båda läsarna avvisar felaktiga poster, dubbla platsnummer och index utanför intervallet. Hela listan måste hålla sig inom gränserna på 2 MiB för föremåls-NBT.
+Skicka `Items`-listan från en enskild blockentitet till `ItemSlots.read_items`. Kodeken omvandlar numeriska platsnummer till heltal. Om `Slot` saknas används 0. Bara de 8 lägsta bitarna räknas, så `-1b` betyder plats 255. För `minecraft:container` kräver `ItemSlots.read_container` ett numeriskt `slot` och ett nästlat `item`. Ange kapaciteten (0–256) varje gång så att tomma platser i slutet finns kvar. Båda läsarna avvisar felaktiga poster, dubbla platsnummer och index utanför intervallet. Hela listan måste hålla sig inom gränserna på 2 MiB för föremåls-NBT.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-Börja med `ItemSlots.empty(size)` eller en sparad lista. `get(slot)` ger en kopia eller `none`. `set(ctx, slot, stack)` kontrollerar först den nya stacken. Skicka `none` för att tömma platsen. `items(ctx)` och `container(ctx)` ger bara de upptagna platserna i nummerordning, utan att skriva till inventariet.
+Börja med `ItemSlots.empty(size)` eller en sparad lista. `get(slot)` ger en kopia eller `none`. Båda läsarna behåller det sparade antalet om det ligger mellan 1 och 99, även om föremålstypens nuvarande stapelgräns är lägre. Kontrollera stapeln med `build(ctx)` innan du skriver den. `set(ctx, slot, stack)` kontrollerar först den nya stacken. Skicka `none` för att tömma platsen. `items(ctx)` och `container(ctx)` kontrollerar varje stapel och ger bara de upptagna platserna i nummerordning, utan att skriva till inventariet.
 
 `edit.with_type(ctx, "iron_pickaxe")` skapar en kontrollerad kopia med samma antal, uttryckligen angivna värden och markeringar för borttagning. Övriga komponenter ärver den nya typens standardvärden. Originalet förblir oförändrat även om antalet överskrider den nya gränsen.
 

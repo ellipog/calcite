@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## Leitura de placas {#reading-signs}
 
-`Sign.read(ctx, world, pos)` lê uma placa comum ou suspensa já carregada nesta região. No escopo do servidor, exige `whole_world`. `Sign.decode(ctx, bytes)` lê uma única tag composta salva de até 1 MiB. O registro inclui `hanging`, `waxed` e `allow_op_features`. A frente `front` e o verso `back` guardam a cor do corante `color`, o brilho `glowing`, as quatro linhas de `messages` e, quando presentes, as de `filtered_messages`. Cada linha mantém o componente original `component` e o texto simples `plain`.
+`Sign.read(ctx, world, pos)` lê uma placa comum ou suspensa já carregada nesta região. No escopo do servidor, exige `whole_world`. `Sign.decode(ctx, bytes)` lê uma única tag composta salva de até 1 MiB em qualquer `Ctx`. O registro inclui `hanging`, `waxed` e `allow_op_features`. A frente `front` e o verso `back` guardam a cor do corante `color`, o brilho `glowing`, as quatro linhas de `messages` e, quando presentes, as de `filtered_messages`. Cada linha mantém o componente original `component` e o texto simples `plain`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-Em `player_sign_command`, `SignView.for_command` lê novamente o lado clicado antes da execução deste comando. Um comando anterior pode ter alterado a placa. O evento não informa a preferência de filtragem do jogador. `filtered_lines` contém somente o texto filtrado salvo à parte ou `none` se estiver ausente. Nunca envie as linhas comuns no lugar das filtradas. Os indicadores salvos não concedem permissões. Alterar o comando continua exigindo `console`.
+Em `player_sign_command`, `SignView.for_command` lê novamente o lado clicado antes de cada comando. Um comando anterior pode ter alterado a placa. Se ele a removeu, a chamada retorna `none` e os comandos restantes ainda podem ser executados. O evento não informa a preferência de filtragem do jogador. Os indicadores salvos não concedem permissões. Alterar o comando continua exigindo `console`.
+
+`Sign.filtered_side(front)` fornece a mesma visão a partir de um registro salvo. `filtered_lines` sempre contém quatro linhas. `has_filtered_copy` só é verdadeiro quando esse lado tem uma lista `filtered_messages` válida. Se a lista estiver ausente ou malformada, as quatro linhas vêm de `messages` desse mesmo lado.
 
 ## Fogueiras {#campfires}
 

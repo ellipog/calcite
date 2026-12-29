@@ -229,7 +229,7 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 ## 保存容器槽位 {#saving-container-slots}
 
-将单个方块实体的 `Items` 列表传给 `ItemSlots.read_items`。它把 `Slot` 字节按无符号数读取，所以 `-1b` 表示第 255 号槽位。对于 `minecraft:container`，请用 `ItemSlots.read_container` 读取整数 `slot` 和嵌套的 `item`。每次都要指定容量（0–256），这样才能保留末尾的空槽位。两种读取方式都会拒绝格式错误的条目、重复的槽位和越界的索引。整个列表必须符合物品 NBT 的 2 MiB 限制。
+将单个方块实体的 `Items` 列表传给 `ItemSlots.read_items`。编解码器会将数值型槽位编号转换为整数。缺少 `Slot` 时按 0 处理。只取低 8 位，因此 `-1b` 表示第 255 号槽位。对于 `minecraft:container`，`ItemSlots.read_container` 要求提供数值型 `slot` 和嵌套的 `item`。每次都要指定容量（0–256），这样才能保留末尾的空槽位。两种读取方式都会拒绝格式错误的条目、重复的槽位和越界的索引。整个列表必须符合物品 NBT 的 2 MiB 限制。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-可以从 `ItemSlots.empty(size)` 或已保存的列表开始。`get(slot)` 返回副本或 `none`。`set(ctx, slot, stack)` 先检查要放入的物品，传入 `none` 即可清空槽位。`items(ctx)` 和 `container(ctx)` 只按顺序输出非空槽位，都不会写入物品栏。
+可以从 `ItemSlots.empty(size)` 或已保存的列表开始。`get(slot)` 返回副本或 `none`。两种读取方式都会保留 1 到 99 之间的已存数量，即使该物品类型当前的堆叠上限更低。写入前，请调用 `build(ctx)` 验证物品堆。`set(ctx, slot, stack)` 先检查要放入的物品，传入 `none` 即可清空槽位。`items(ctx)` 和 `container(ctx)` 会验证每个物品堆，仅按编号升序输出非空槽位，都不会写入物品栏。
 
 用 `edit.with_type(ctx, "iron_pickaxe")` 创建经过校验的副本，保留数量、显式设置的值和移除标记。其余组件继承新类型的默认值。即使数量超出新类型的堆叠上限，原件也不会改变。
 

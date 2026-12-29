@@ -19,7 +19,7 @@ import world.pos.{BlockPos}
 
 const READER: str = #"
 import calcite.abi
-import calcite.{AbiError, BlockPos, EVENT_FLAG_CANCELLABLE, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY}
+import calcite.{AbiError, BlockPos, EVENT_FLAG_CANCELLABLE, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import calcite.signs.{Sign, SignView}
@@ -27,12 +27,14 @@ import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "sign_reader", api: "1.76")
 pub struct SignReader {
+    saved: Saved
     read: Read
     late: Late
     ordinary: Ordinary
 }
 
-fn saved_signs(ctx: RegionCtx, e: Event) ! AbiError {
+@on("server_started")
+pub fn saved(ctx: GlobalCtx, _e: Event) ! AbiError {
     let text = "\{id:'minecraft:hanging_sign',is_waxed:1b,front_text:\{messages:[\{text:'A',extra:['B']\},['C','D'],'','last'],filtered_messages:['safe','','',''],color:'light_blue',has_glowing_text:1b\}\}"
     var bytes = to_bytes(parse_snbt(text)!)
     let sign = try Sign.decode(ctx, bytes)
@@ -41,9 +43,11 @@ fn saved_signs(ctx: RegionCtx, e: Event) ! AbiError {
     assert(sign.front.messages[3].component == Tag.String("last"))
     assert(sign.front.color == "light_blue" and sign.front.glowing)
     assert(sign.back.messages[0].plain.is_empty() and sign.back.color == "black" and not sign.back.glowing)
-    let filtered = sign.filtered_side(true).filtered_lines else fail AbiError { code: -1 }
-    assert(filtered[0] == "safe" and filtered[3].is_empty())
-    assert(sign.filtered_side(false).filtered_lines == none)
+    let front = sign.filtered_side(true)
+    assert(front.has_filtered_copy and front.filtered_lines[0] == "safe")
+    assert(front.filtered_lines[1].is_empty() and front.filtered_lines[3].is_empty())
+    let back = sign.filtered_side(false)
+    assert(not back.has_filtered_copy and back.filtered_lines[0].is_empty() and back.filtered_lines[3].is_empty())
     bytes.push(0)
     let err(extra) = Sign.decode(ctx, bytes) else panic("accepted trailing data")
     assert(extra.code == STATUS_BAD_LAYOUT)
@@ -57,18 +61,36 @@ fn saved_signs(ctx: RegionCtx, e: Event) ! AbiError {
         "messages:[[],'','','']",
         "messages:['','','',''],color:'unknown'",
         "messages:['','','',''],has_glowing_text:2b",
-        "messages:['raw','','',''],filtered_messages:'bad'",
-        "messages:['raw','','',''],filtered_messages:['short']",
-        "messages:['raw','','',''],filtered_messages:[\{text:'bad',extra:[]\},'','','']",
     ] {
         let tag = parse_snbt("\{id:'minecraft:sign',front_text:\{{bad}\}\}")!
         let err(layout) = Sign.decode(ctx, to_bytes(tag)) else panic("accepted malformed sign text")
         assert(layout.code == STATUS_BAD_LAYOUT)
     }
+    // A broken optional copy falls back as a whole, even with valid lines before the fault.
+    for bad in ["'bad'", "['short']", "['a','b','c','d','e']", "['a','b',\{text:'bad',extra:[]\},'d']"] {
+        let tag = parse_snbt("\{id:'minecraft:sign',back_text:\{messages:['one','two','three','four'],filtered_messages:{bad}\}\}")!
+        let fallback = try Sign.decode(ctx, to_bytes(tag))
+        assert(fallback.back.filtered_messages == none)
+        let side = fallback.filtered_side(false)
+        assert(not side.has_filtered_copy and not side.front)
+        assert(side.filtered_lines[0] == "one" and side.filtered_lines[1] == "two")
+        assert(side.filtered_lines[2] == "three" and side.filtered_lines[3] == "four")
+    }
+    try ctx.log(LOG_LEVEL_INFO, "sign saved")
+}
+
+fn check_fields(ctx: RegionCtx, e: Event) ! AbiError {
+    for key in ["player", "world", "pos", "front", "command"] {
+        var broken = e.copy()
+        _ = broken.fields.remove(String(key))
+        let err(missing) = SignView.for_command(ctx, broken) else panic("accepted a missing {key}")
+        assert(missing.code == STATUS_BAD_LAYOUT)
+    }
     var wrong = e.copy()
-    _ = wrong.fields.remove("front")
-    let err(missing) = SignView.for_command(ctx, wrong) else panic("accepted a missing side")
-    assert(missing.code == STATUS_BAD_LAYOUT)
+    wrong.fields.insert("pos", Tag.IntArray([0, 4096, 2]))
+    let err(height) = SignView.for_command(ctx, wrong) else panic("ignored a bad position")
+    assert(height.code == STATUS_BAD_ARGUMENT, "bad height gave {height.code}")
+    wrong = e.copy()
     wrong.fields.insert("front", Tag.Byte(2))
     let err(face) = SignView.for_command(ctx, wrong) else panic("accepted a bad side")
     assert(face.code == STATUS_BAD_LAYOUT)
@@ -92,19 +114,32 @@ pub fn read(ctx: RegionCtx, e: Event) ! AbiError {
     let world = try ctx.world_by_name("minecraft:overworld")
     assert(e.get<u64>("world") == some(world.raw))
     let pos = e.get<BlockPos>("pos")!
-    assert(pos.x == 0 and pos.y == -60 and pos.z == 2 and (try ctx.block_get(world, pos)) != 0)
-    let view = try SignView.for_command(ctx, e)
+    assert(pos.x == 0 and pos.y == -60 and pos.z == 2)
+    let current = try SignView.for_command(ctx, e)
+    let Tag.String(line) = e.fields["command"] else fail AbiError { code: -1 }
+    if line == "setblock ~ ~ ~ minecraft:chest" or line == "setblock ~ ~ ~10 minecraft:lapis_block" {
+        assert(current == none, "a previous line removed the sign")
+        return
+    }
+    assert((try ctx.block_get(world, pos)) != 0)
+    let view = current else fail AbiError { code: -1 }
     assert(view.front == e.get<bool>("front")! and not view.hanging)
     assert(view.color == (if view.front { "blue" } else { "red" }) and view.glowing == view.front)
-    assert(view.filtered_lines == none, "ordinary command text leaked into a filtered view")
-    if e.fields["command"] == Tag.String("setblock ~ ~ ~2 minecraft:gold_block") {
-        assert(view.waxed)
+    assert(view.filtered_lines[0] == (if view.front { "Front0" } else { "Back0" }), "wrong ordinary text {view.filtered_lines[0]}")
+    assert(view.filtered_lines[3].is_empty())
+    assert(not view.has_filtered_copy, "the command sign only has ordinary messages")
+    if line == "setblock ~ ~ ~2 minecraft:gold_block" or line == "setblock ~ ~ ~3 minecraft:iron_block" {
+        assert(view.waxed and view.filtered_lines[1] == "Front1")
+    }
+    if line == "setblock ~ ~ ~2 minecraft:gold_block" {
         let sign = try Sign.read(ctx, world, BlockPos { x: 2, y: -60, z: 2 })
         assert(sign.waxed and not sign.hanging and not sign.allow_op_features)
         assert(sign.front.messages[0].plain == "stored" and sign.back.messages[3].plain == "back")
-        let filtered = sign.filtered_side(true).filtered_lines else fail AbiError { code: -1 }
-        assert(filtered[0] == "masked" and sign.filtered_side(false).filtered_lines == none)
-        try saved_signs(ctx, e)
+        let front = sign.filtered_side(true)
+        let back = sign.filtered_side(false)
+        assert(front.has_filtered_copy and front.filtered_lines[0] == "masked" and front.filtered_lines[3].is_empty())
+        assert(not back.has_filtered_copy and back.filtered_lines[0].is_empty() and back.filtered_lines[3] == "back")
+        try check_fields(ctx, e)
     }
     assert((try ctx.event_flags()) == EVENT_FLAG_CANCELLABLE)
     let attempt = to_bytes(Tag.String("setblock ~ ~ ~9 minecraft:iron_block"))
@@ -175,8 +210,14 @@ pub fn change(ctx: RegionCtx, e: Event) ! AbiError {
 @on("player_sign_command", priority: Priority.Observe)
 pub fn see(ctx: RegionCtx, e: Event) ! AbiError {
     let front = e.get<bool>("front")!
-    assert((try SignView.for_command(ctx, e)).front == front)
     let Tag.String(line) = e.fields["command"] else fail AbiError { code: -1 }
+    let view = try SignView.for_command(ctx, e)
+    if line == "setblock ~ ~ ~ minecraft:chest" or line == "setblock ~ ~ ~10 minecraft:lapis_block" {
+        assert(view == none)
+    } else {
+        let side = view else fail AbiError { code: -1 }
+        assert(side.front == front)
+    }
     assert(abi.event_cancel(ctx.token, false) == STATUS_DENIED)
     assert(abi.event_set_field(ctx.token, "command", to_bytes(Tag.String("say late"))) == STATUS_DENIED)
     try ctx.log(LOG_LEVEL_INFO, "sign {front} {try ctx.event_cancelled()} {line}")
@@ -197,19 +238,25 @@ fn check_calls(notices: List<Notice>) {
     }
     assert(failed == 1, "expected one deliberate failure, got {failed}")
     assert(trace == [
+        String("sign saved"),
         String("sign true false setblock ~ ~ ~2 minecraft:gold_block"),
         String("sign true false setblock ~ ~ ~3 minecraft:emerald_block"),
         String("sign false false setblock ~ ~ ~4 minecraft:diamond_block"),
         String("sign false true setblock ~ ~ ~5 minecraft:redstone_block"),
+        String("sign true false setblock ~ ~ ~ minecraft:air"),
+        String("sign true false setblock ~ ~ ~ minecraft:chest"),
+        String("sign true false setblock ~ ~ ~10 minecraft:lapis_block"),
         String("sign true false /setblock ~ ~ ~7 minecraft:gold_block"),
         String("sign true true setblock ~ ~ ~8 minecraft:copper_block"),
     ], "sign command order {trace}")
 }
 
 fn click(rig: mut Rig, alex: usize, sequence: i32, front: bool, waxed: bool, allowed: bool, commands: List<String>) {
+    let label = if front { "Front" } else { "Back" }
     var lines = List<String>()
     for command in commands {
-        lines.push("\{text:\"Go\",click_event:\{action:\"run_command\",command:\"{command}\"\}\}")
+        let index = lines.len()
+        lines.push("\{text:\"{label}{index}\",click_event:\{action:\"run_command\",command:\"{command}\"\}\}")
     }
     while lines.len() < 4 { lines.push(String("\"\"")) }
     let side = if front { "front_text" } else { "back_text" }
@@ -227,12 +274,20 @@ fn click(rig: mut Rig, alex: usize, sequence: i32, front: bool, waxed: bool, all
 
 fn expect(rig: mut Rig, z: i32, block: str) {
     let actual = answer(mut rig, "execute if block 0 -60 {z} minecraft:{block}")
-    assert(actual.contains("Test passed"), "expected {block} at {z}, got {actual}")
+    if not actual.contains("Test passed") {
+        if let d = mut rig.server.driver.value {
+            for notice in d.host.take_notices() {
+                if let Notice.Faulted(f) = notice { panic("{f.plugin} {f.handler}: {f.message}") }
+            }
+        }
+        panic("expected {block} at {z}, got {actual}")
+    }
 }
 
 fn record(dir: String) {
     let wasm = exists("{dir}/plugins/sign_writer.wasm")
     var rig = recorded_server(dir.copy(), ["sign_reader", "sign_writer"], load_vanilla_data(), join(dir.copy(), "world"), wasm)
+    rig.server.server_started()
     let alex = rig.join("Alex")
     // A sign without operator features never reaches a command handler.
     click(mut rig, alex, 1, true, false, false, ["/setblock ~ ~ ~7 minecraft:redstone_block"])
@@ -260,9 +315,17 @@ fn record(dir: String) {
     assert(answer(mut rig, "clear Alex minecraft:honeycomb 0").contains(" 1 "))
     assert(answer(mut rig, "execute if block 0 -60 2 minecraft:oak_sign\{is_waxed:1b\}").contains("Test passed"))
     rig.console("clear Alex minecraft:honeycomb")
+    // The click already captured all three commands. The second sees air, the third a chest.
+    click(mut rig, alex, 4, true, true, true, [
+        "/setblock ~ ~ ~ minecraft:air",
+        "setblock ~ ~ ~ minecraft:chest",
+        "setblock ~ ~ ~10 minecraft:lapis_block",
+    ])
+    expect(mut rig, 2, "chest")
+    expect(mut rig, 12, "lapis_block")
     // Neither an invalid command rewrite nor a failed handler may run the original.
-    click(mut rig, alex, 4, true, false, true, ["/setblock ~ ~ ~7 minecraft:gold_block"])
-    click(mut rig, alex, 5, true, false, true, ["/setblock ~ ~ ~8 minecraft:copper_block"])
+    click(mut rig, alex, 5, true, false, true, ["/setblock ~ ~ ~7 minecraft:gold_block"])
+    click(mut rig, alex, 6, true, false, true, ["/setblock ~ ~ ~8 minecraft:copper_block"])
     for z in [9, 10, 11] { expect(mut rig, z, "air") }
     if let d = mut rig.server.driver.value {
         check_calls(d.host.take_notices())
@@ -280,6 +343,7 @@ fn replay(dir: String) {
     let host = plugin_host(dir.copy(), ["sign_reader", "sign_writer"], replays: true, wasm: wasm)
     var server = open_server_on(load_vanilla_data(), Link.replay(read("{dir}/inputs")!)!, "{dir}/world-{workers}", true, false)
     server.install_plugins(host)
+    server.server_started()
     let report = server.replay_all()
     assert(report.same() and report.compared > 0, report.to_string())
     let d = mut server.driver.value else panic("missing replay host")

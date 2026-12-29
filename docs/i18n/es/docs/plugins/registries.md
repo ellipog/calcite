@@ -473,9 +473,9 @@ En un `ItemEdit`, `ArmorTrim.set` y `ArmorTrim.read` admiten entradas por nombre
 
 Lee los bloques cargados de tu región o usa `whole_world` en el servidor. Hazlo antes de poner cambios en cola para el mismo bloque. `PlacedBanner.read` obtiene el color de fondo del estado del bloque y conserva el formato del nombre y el orden de las capas. `DecoratedPot.read` toma una instantánea sin abrir la vasija. Ambos admiten datos guardados mediante `decode(ctx, state, bytes)`.
 
-Los lados `back`, `left`, `right` y `front` dependen de la orientación de la vasija. Cada lado admite una plantilla `ItemEdit` opcional. Un lado sin especificar se distingue de uno con un ladrillo. Usa `pot_decorations(ctx, item)` para leer los mismos lados en un objeto. Una plantilla admite hasta 99 unidades. Llama a `build` para comprobar el límite de la pila.
+Los lados `back`, `left`, `right` y `front` dependen de la orientación de la vasija. Cada lado admite una plantilla `ItemEdit` opcional. Un lado sin especificar se distingue de uno con un ladrillo. Usa `pot_decorations(ctx, item)` para leer los mismos lados en un objeto. Las decoraciones conservan los encantamientos inactivos. Tanto las plantillas de los lados como la pila dentro de la vasija conservan las cantidades guardadas de 1 a 99 aunque el límite actual de la pila sea menor. Comprueba cada pila con `build(ctx)` antes de escribirla.
 
-`PotContents.Empty` indica una vasija vacía, `PotContents.Item` una pila guardada y `PotContents.Loot` una tabla de botín pendiente con su semilla. Si se omite la semilla, se lee como cero.
+`PotContents.Empty` indica una vasija vacía, `PotContents.Item` una pila guardada y `PotContents.Loot` una tabla de botín pendiente con su semilla. El lector redondea hacia abajo el valor numérico de `LootTableSeed` y usa 0 si falta. Si no hay `LootTable`, ignora la semilla.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

@@ -229,7 +229,7 @@ Lag en stjerne med `FireworkExplosion` og en `FireworkShape`. Listene `colors` o
 
 ## Lagre plassene i en beholder {#saving-container-slots}
 
-Send `Items`-listen fra én blokkenhet til `ItemSlots.read_items`. Byten `Slot` leses uten fortegn, så `-1b` betyr plass 255. For `minecraft:container` bruker du `ItemSlots.read_container` med heltallet `slot` og det nøstede feltet `item`. Oppgi kapasiteten (0–256) hver gang for å beholde tomme plasser på slutten. Begge leserne avviser ugyldige oppføringer, duplikater og indekser utenfor området. Hele listen må overholde grensene på 2 MiB for gjenstandens NBT.
+Send `Items`-listen fra én blokkenhet til `ItemSlots.read_items`. Kodeken gjør numeriske plassnumre om til heltall. Hvis `Slot` mangler, brukes 0. Bare de 8 laveste bitene teller, så `-1b` betyr plass 255. For `minecraft:container` krever `ItemSlots.read_container` et tall i `slot` og et nøstet `item`. Oppgi kapasiteten (0–256) hver gang for å beholde tomme plasser på slutten. Begge leserne avviser ugyldige oppføringer, duplikater og indekser utenfor området. Hele listen må overholde grensene på 2 MiB for gjenstandens NBT.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-Begynn med `ItemSlots.empty(size)` eller en lagret liste. `get(slot)` gir en kopi eller `none`. `set(ctx, slot, stack)` sjekker den nye stabelen først. Send `none` for å tømme plassen. `items(ctx)` og `container(ctx)` gir bare de opptatte plassene i nummerrekkefølge, uten å skrive til inventaret.
+Begynn med `ItemSlots.empty(size)` eller en lagret liste. `get(slot)` gir en kopi eller `none`. Begge leserne beholder det lagrede antallet hvis det er mellom 1 og 99, selv når gjenstandstypen nå har en lavere stabelgrense. Kontroller stabelen med `build(ctx)` før du skriver den. `set(ctx, slot, stack)` sjekker den nye stabelen først. Send `none` for å tømme plassen. `items(ctx)` og `container(ctx)` kontrollerer hver stabel og gir bare de opptatte plassene i nummerrekkefølge, uten å skrive til inventaret.
 
 `edit.with_type(ctx, "iron_pickaxe")` lager en kontrollert kopi med samme antall, uttrykkelig angitte verdier og markeringer for fjerning. Andre komponenter arver standardverdiene fra den nye typen. Originalen forblir uendret selv om antallet overskrider den nye grensen.
 

@@ -473,9 +473,9 @@ På en `ItemEdit` stöder `ArmorTrim.set` och `ArmorTrim.read` både namngivna o
 
 Läs inlästa block i din region eller använd `whole_world` på servern. Läs innan du köar ändringar för samma block. `PlacedBanner.read` hämtar grundfärgen från blockets tillstånd och behåller namnets formatering och mönsterlagrens ordning. `DecoratedPot.read` tar en ögonblicksbild utan att öppna krukan. Båda kan läsa sparade data med `decode(ctx, state, bytes)`.
 
-Sidorna `back`, `left`, `right` och `front` utgår från krukans riktning. Varje sida kan ha en `ItemEdit`-mall. En sida utan värde skiljer sig från en sida med en tegelsten. Använd `pot_decorations(ctx, item)` för att läsa samma sidor på ett föremål. En mall kan ange upp till 99 föremål. Anropa `build` för att kontrollera gränsen för stapeln.
+Sidorna `back`, `left`, `right` och `front` utgår från krukans riktning. Varje sida kan ha en `ItemEdit`-mall. En sida utan värde skiljer sig från en sida med en tegelsten. Använd `pot_decorations(ctx, item)` för att läsa samma sidor på ett föremål. Dekorationerna behåller inaktiva förtrollningar. Både sidornas mallar och stapeln i krukan behåller det sparade antalet om det ligger mellan 1 och 99, även om den nuvarande stapelgränsen är lägre. Kontrollera varje stapel med `build(ctx)` innan du skriver den.
 
-`PotContents.Empty` anger en tom kruka, `PotContents.Item` en lagrad stapel och `PotContents.Loot` en tabell för byte med tillhörande frö innan bytet har lottats fram. Ett utelämnat frö läses som noll.
+`PotContents.Empty` anger en tom kruka, `PotContents.Item` en lagrad stapel och `PotContents.Loot` en tabell för byte med tillhörande frö innan bytet har lottats fram. Läsaren avrundar det numeriska värdet i `LootTableSeed` nedåt och använder 0 om det saknas. Om `LootTable` saknas ignoreras fröet.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

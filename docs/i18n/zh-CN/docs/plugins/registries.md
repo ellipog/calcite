@@ -473,9 +473,9 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 可以读取所在区域内已加载的方块，也可以在服务器作用域中使用 `whole_world`。请先读取，再将同一方块的更改加入队列。`PlacedBanner.read` 从方块状态获取底色，保留名称的文本样式和图案层的顺序。`DecoratedPot.read` 无需打开陶罐即可获取快照。两者都可以通过 `decode(ctx, state, bytes)` 读取已保存的数据。
 
-`back`、`left`、`right` 和 `front` 以陶罐的朝向为准。每一面都可以有一个 `ItemEdit` 模板。未指定的面与明确指定砖的面有区别。使用 `pot_decorations(ctx, item)` 可以从物品读取相同的四个面。模板最多可以包含 99 个物品。调用 `build` 检查堆叠上限。
+`back`、`left`、`right` 和 `front` 以陶罐的朝向为准。每一面都可以有一个 `ItemEdit` 模板。未指定的面与明确指定砖的面有区别。使用 `pot_decorations(ctx, item)` 可以从物品读取相同的四个面。装饰会保留未激活的附魔。各面的模板和陶罐内的物品堆都会保留 1 到 99 之间的已存数量，即使当前堆叠上限更低。写入前，请用 `build(ctx)` 验证每个物品堆。
 
-`PotContents.Empty`、`PotContents.Item` 和 `PotContents.Loot` 分别表示空罐、已存放的物品堆和待生成战利品的战利品表及其种子。省略种子时读到的值为零。
+`PotContents.Empty`、`PotContents.Item` 和 `PotContents.Loot` 分别表示空罐、已存放的物品堆和待生成战利品的战利品表及其种子。读取器会将 `LootTableSeed` 的数值向下取整，缺省时使用 0。没有 `LootTable` 时会忽略种子。
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

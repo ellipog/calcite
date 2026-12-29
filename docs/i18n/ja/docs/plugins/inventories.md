@@ -229,7 +229,7 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 ## コンテナのスロットを保存する {#saving-container-slots}
 
-1 つのブロックエンティティの `Items` リストを `ItemSlots.read_items` に渡します。`Slot` は符号なしバイトとして読むため、`-1b` はスロット 255 を表します。`minecraft:container` では、`ItemSlots.read_container` を使って整数の `slot` と入れ子の `item` を読みます。末尾の空きスロットを残すには、毎回容量（0～256）を指定します。どちらも不正な行、スロットの重複、範囲外の番号を拒否します。リスト全体がアイテム NBT の 2 MiB 制限に収まる必要があります。
+1 つのブロックエンティティの `Items` リストを `ItemSlots.read_items` に渡します。コーデックはスロット番号の数値を整数に変換します。`Slot` を省略すると 0 になります。下位 8 ビットだけを使うため、`-1b` はスロット 255 を表します。`minecraft:container` を `ItemSlots.read_container` で読み取るには、数値の `slot` と入れ子の `item` が必要です。末尾の空きスロットを残すには、毎回容量（0～256）を指定します。どちらも不正な行、スロットの重複、範囲外の番号を拒否します。リスト全体がアイテム NBT の 2 MiB 制限に収まる必要があります。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-`ItemSlots.empty(size)` か保存済みのリストから始めます。`get(slot)` はコピーまたは `none` を返します。`set(ctx, slot, stack)` は置き換える前にスタックを検証します。空にするには `none` を渡します。`items(ctx)` と `container(ctx)` は中身のあるスロットだけを番号順に出力し、インベントリには書き込みません。
+`ItemSlots.empty(size)` か保存済みのリストから始めます。`get(slot)` はコピーまたは `none` を返します。どちらの方法でも、保存済みの数量が 1～99 個なら、そのアイテムの現在のスタック上限を超えていてもそのまま読み取ります。書き込む前に `build(ctx)` でスタックを検証してください。`set(ctx, slot, stack)` は置き換える前にスタックを検証します。空にするには `none` を渡します。`items(ctx)` と `container(ctx)` は各スタックを検証してから、中身のあるスロットだけを番号順に出力します。インベントリには書き込みません。
 
 `edit.with_type(ctx, "iron_pickaxe")` は個数、明示した値、削除指定を保った検証済みのコピーを作ります。他のコンポーネントは新しい種類の既定値を継承します。個数が新しい上限を超えて失敗しても、元のスタックは変わりません。
 

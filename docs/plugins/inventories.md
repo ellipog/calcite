@@ -229,7 +229,7 @@ Create a star with `FireworkExplosion` and a `FireworkShape`. Its `colors` and `
 
 ## Saving container slots
 
-Pass the `Items` list of one block entity to `ItemSlots.read_items`. Its `Slot` byte is unsigned, so `-1b` means slot 255. For `minecraft:container` use `ItemSlots.read_container` with integer `slot` and nested `item`. Supply the capacity (0–256) each time to keep trailing empty slots. Both readers reject malformed rows, duplicate slots and out-of-range indices. The whole list must fit the 2 MiB item NBT limits.
+Pass the `Items` list of one block entity to `ItemSlots.read_items`. The codec converts numeric slot values to integers. A missing `Slot` means 0. Only the low 8 bits count, so `-1b` means slot 255. For `minecraft:container`, `ItemSlots.read_container` requires a numeric `slot` and a nested `item`. Supply the capacity (0–256) each time to keep trailing empty slots. Both readers reject malformed rows, duplicate slots and out-of-range indices. The whole list must fit the 2 MiB item NBT limits.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-Start with `ItemSlots.empty(size)` or a saved list. `get(slot)` returns a copy or `none`. `set(ctx, slot, stack)` checks the replacement first. Pass `none` to clear it. `items(ctx)` and `container(ctx)` emit only occupied slots, in order. Neither writes to an inventory.
+Start with `ItemSlots.empty(size)` or a saved list. `get(slot)` returns a copy or `none`. Both readers preserve saved counts from 1 to 99 even when the item type’s current stack limit is lower. Use `build(ctx)` to check a stack before writing. `set(ctx, slot, stack)` checks the replacement first. Pass `none` to clear it. `items(ctx)` and `container(ctx)` check each stack and emit only occupied slots in ascending order. Neither writes to an inventory.
 
 Use `edit.with_type(ctx, "iron_pickaxe")` for a checked copy with the same count, explicit values and removals. Other components inherit the new type’s defaults. The original stays intact even if the new count limit rejects the copy.
 

@@ -229,7 +229,7 @@ Crea una estrella con `FireworkExplosion` y una forma `FireworkShape`. Las lista
 
 ## Guardar las ranuras de un contenedor {#saving-container-slots}
 
-Pasa la lista `Items` de una sola entidad de bloque a `ItemSlots.read_items`. El byte `Slot` se lee sin signo, así que `-1b` indica la ranura 255. Para `minecraft:container` usa `ItemSlots.read_container` con el entero `slot` y el `item` anidado. Indica siempre la capacidad (0–256) para conservar las ranuras vacías del final. Ambos lectores rechazan entradas mal formadas, ranuras duplicadas e índices fuera de rango. La lista completa debe respetar los límites de 2 MiB del NBT de objetos.
+Pasa la lista `Items` de una sola entidad de bloque a `ItemSlots.read_items`. El códec convierte los valores numéricos de las ranuras en enteros. Si falta `Slot`, se usa 0. Solo cuentan los 8 bits menos significativos, así que `-1b` indica la ranura 255. Para `minecraft:container`, `ItemSlots.read_container` requiere un campo numérico `slot` y un `item` anidado. Indica siempre la capacidad (0–256) para conservar las ranuras vacías del final. Ambos lectores rechazan entradas mal formadas, ranuras duplicadas e índices fuera de rango. La lista completa debe respetar los límites de 2 MiB del NBT de objetos.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-Empieza con `ItemSlots.empty(size)` o una lista guardada. `get(slot)` devuelve una copia o `none`. `set(ctx, slot, stack)` valida el reemplazo antes de aplicarlo. Pasa `none` para vaciar la ranura. `items(ctx)` y `container(ctx)` devuelven solo las ranuras ocupadas, en orden, sin escribir en el inventario.
+Empieza con `ItemSlots.empty(size)` o una lista guardada. `get(slot)` devuelve una copia o `none`. Ambos lectores conservan las cantidades guardadas de 1 a 99 aunque el límite de pila actual del tipo de objeto sea menor. Comprueba la pila con `build(ctx)` antes de escribirla. `set(ctx, slot, stack)` valida el reemplazo antes de aplicarlo. Pasa `none` para vaciar la ranura. `items(ctx)` y `container(ctx)` validan cada pila y devuelven solo las ranuras ocupadas en orden ascendente, sin escribir en el inventario.
 
 `edit.with_type(ctx, "iron_pickaxe")` crea una copia validada con la misma cantidad, los valores explícitos y las marcas de eliminación. Los demás componentes heredan los valores predeterminados del nuevo tipo. El original queda intacto aunque la cantidad supere el nuevo límite.
 

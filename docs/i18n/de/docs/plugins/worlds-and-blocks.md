@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## Schilder lesen {#reading-signs}
 
-`Sign.read(ctx, world, pos)` liest ein geladenes Schild oder Hängeschild in dieser Region. Im Serverkontext ist dafür `whole_world` erforderlich. `Sign.decode(ctx, bytes)` liest ein einzelnes gespeichertes Compound-Tag bis 1 MiB. Die Momentaufnahme enthält `hanging`, `waxed` und `allow_op_features`. Vorderseite `front` und Rückseite `back` enthalten jeweils die Färbung `color`, den Leuchtstatus `glowing`, vier Zeilen in `messages` und gegebenenfalls `filtered_messages`. Jede Zeile behält die ursprüngliche Komponente `component` und den Klartext `plain`.
+`Sign.read(ctx, world, pos)` liest ein geladenes Schild oder Hängeschild in dieser Region. Im Serverkontext ist dafür `whole_world` erforderlich. `Sign.decode(ctx, bytes)` liest in jedem `Ctx` ein einzelnes gespeichertes Compound-Tag bis 1 MiB. Die Momentaufnahme enthält `hanging`, `waxed` und `allow_op_features`. Vorderseite `front` und Rückseite `back` enthalten jeweils die Färbung `color`, den Leuchtstatus `glowing`, vier Zeilen in `messages` und gegebenenfalls `filtered_messages`. Jede Zeile behält die ursprüngliche Komponente `component` und den Klartext `plain`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-In `player_sign_command` liest `SignView.for_command` vor diesem Befehl die angeklickte Seite erneut. Frühere Befehle können das Schild bereits geändert haben. Das Ereignis enthält keine Filtereinstellung des Spielers. `filtered_lines` enthält nur den separat gespeicherten gefilterten Text oder `none`, falls dieser fehlt. Sende niemals ersatzweise die ungefilterten Zeilen. Die gespeicherten Flags erteilen keine Rechte. Für das Ändern des Befehls ist weiterhin `console` erforderlich.
+In `player_sign_command` liest `SignView.for_command` die angeklickte Seite vor jedem Befehl erneut. Ein früherer Befehl kann das Schild geändert haben. Hat er es entfernt, gibt der Aufruf `none` zurück und die übrigen Befehle können weiterhin ausgeführt werden. Das Ereignis enthält keine Filtereinstellung des Spielers. Die gespeicherten Flags erteilen keine Rechte. Für das Ändern des Befehls ist weiterhin `console` erforderlich.
+
+`Sign.filtered_side(front)` liefert dieselbe Ansicht aus einer Momentaufnahme. `filtered_lines` enthält immer vier Zeilen. `has_filtered_copy` ist nur wahr, wenn diese Seite eine gültige Liste `filtered_messages` hat. Fehlt die Liste oder ist sie fehlerhaft, stammen alle vier Zeilen aus `messages` auf dieser Seite.
 
 ## Lagerfeuer {#campfires}
 

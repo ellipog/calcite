@@ -229,7 +229,7 @@ Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkSha
 
 ## Zapisywanie miejsc w pojemniku {#saving-container-slots}
 
-Przekaż listę `Items` pojedynczej encji bloku do `ItemSlots.read_items`. Bajt `Slot` jest odczytywany bez znaku, więc `-1b` oznacza miejsce 255. Dla `minecraft:container` użyj `ItemSlots.read_container` z polem całkowitym `slot` i zagnieżdżonym polem `item`. Za każdym razem podaj pojemność (0–256), aby zachować puste miejsca na końcu. Obie funkcje odrzucają błędne wpisy, powtórzone miejsca i indeksy spoza zakresu. Cała lista musi mieścić się w limitach 2 MiB dla danych NBT przedmiotu.
+Przekaż listę `Items` pojedynczej encji bloku do `ItemSlots.read_items`. Kodek zamienia liczbowe indeksy miejsc na liczby całkowite. Jeśli brakuje pola `Slot`, przyjmuje wartość 0. Liczy się tylko 8 najmniej znaczących bitów, więc `-1b` oznacza miejsce 255. Dla `minecraft:container` funkcja `ItemSlots.read_container` wymaga liczbowego pola `slot` i zagnieżdżonego pola `item`. Za każdym razem podaj pojemność (0–256), aby zachować puste miejsca na końcu. Obie funkcje odrzucają błędne wpisy, powtórzone miejsca i indeksy spoza zakresu. Cała lista musi mieścić się w limitach 2 MiB dla danych NBT przedmiotu.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -245,7 +245,7 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 }
 ```
 
-Zacznij od `ItemSlots.empty(size)` lub zapisanej listy. `get(slot)` zwraca kopię albo `none`. `set(ctx, slot, stack)` sprawdza nowy stos przed zastąpieniem starego. Przekaż `none`, aby opróżnić miejsce. `items(ctx)` i `container(ctx)` zwracają tylko zajęte miejsca w kolejności rosnącej, bez zapisu do ekwipunku.
+Zacznij od `ItemSlots.empty(size)` lub zapisanej listy. `get(slot)` zwraca kopię albo `none`. Obie funkcje zachowują zapisaną liczbę przedmiotów od 1 do 99, nawet jeśli bieżący limit stosu dla tego typu przedmiotu jest niższy. Przed zapisem sprawdź stos za pomocą `build(ctx)`. `set(ctx, slot, stack)` sprawdza nowy stos przed zastąpieniem starego. Przekaż `none`, aby opróżnić miejsce. `items(ctx)` i `container(ctx)` sprawdzają każdy stos i zwracają tylko zajęte miejsca w kolejności rosnącej, bez zapisu do ekwipunku.
 
 `edit.with_type(ctx, "iron_pickaxe")` tworzy sprawdzoną kopię z tą samą liczbą przedmiotów, jawnie ustawionymi wartościami i oznaczeniami usunięcia. Pozostałe komponenty dziedziczą wartości domyślne nowego typu. Oryginał pozostaje bez zmian, nawet jeśli liczba przedmiotów przekracza nowy limit.
 

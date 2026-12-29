@@ -4,8 +4,9 @@ module artwork
 
 import block_data.{BlockCtx, BlockData}
 import calcite.{AbiError, BlockPos, LiveCtx, RegionCtx, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
-import item_nbt.{item_bytes, item_size}
-import items.{ItemEdit, edit_item, new_item}
+import item_nbt.{item_size}
+import item_slots.{saved_item}
+import items.{ItemEdit, new_item}
 import kit.{Ctx, one_tag, to_bytes}
 import pack_entries.{bad_entry, json_component, json_field, json_optional, json_whole, pack_value, resource_key, tag_component, tag_field}
 import std.json.{Json}
@@ -434,28 +435,10 @@ pub struct PotDecorations {
     pub front: ItemEdit? = none
 }
 
-// The component codec has checked every template and expanded bare IDs.
-// Keep the patch without applying the stack size limit to a template.
-fn pot_side(sides: LinkedMap<String, Tag>, key: str) -> ItemEdit? ! AbiError {
+// Keep all the stack fields, including inactive enchantments outside the patch.
+fn pot_side<C: Ctx>(ctx: C, sides: LinkedMap<String, Tag>, key: str) -> ItemEdit? ! AbiError {
     let value = sides.find(String(key)) else return none
-    let Tag.Compound(fields) = value else fail bad_entry()
-    let Tag.String(id) = fields.find("id") else fail bad_entry()
-    var item = try new_item(id.copy())
-    if let amount = fields.find("count") {
-        let Tag.Int(count) = amount else fail bad_entry()
-        item.set_amount(count)
-    }
-    if let patch = fields.find("components") {
-        let Tag.Compound(parts) = patch else fail bad_entry()
-        for (name, part) in parts {
-            if name.starts_with("!") {
-                try item.unset(name[1..])
-            } else {
-                try item.set(name.copy(), part)
-            }
-        }
-    }
-    return some(item)
+    return some(try saved_item(ctx, value))
 }
 
 /// The item's effective pot decorations, or none if it has no such component.
@@ -463,10 +446,10 @@ pub fn pot_decorations<C: Ctx>(ctx: C, item: ItemEdit) -> PotDecorations? ! AbiE
     let value = try item.component(ctx, "pot_decorations") else return none
     let Tag.Compound(sides) = value else fail bad_entry()
     return some(PotDecorations {
-        back: try pot_side(sides, "back"),
-        left: try pot_side(sides, "left"),
-        right: try pot_side(sides, "right"),
-        front: try pot_side(sides, "front"),
+        back: try pot_side(ctx, sides, "back"),
+        left: try pot_side(ctx, sides, "left"),
+        right: try pot_side(ctx, sides, "right"),
+        front: try pot_side(ctx, sides, "front"),
     })
 }
 
@@ -490,8 +473,8 @@ impl DecoratedPot {
         return try DecoratedPot.decode(region, state, try region.block_entity_nbt_read(world, pos))
     }
 
-    /// A complete saved snapshot. A side is an item template, but the item
-    /// inside is a stack and must pass the host's stack checks.
+    /// A complete saved snapshot. Both a side and the stack inside can
+    /// exceed their current stack limits. Use build to check before writing.
     pub fn decode<C: Ctx>(ctx: C, state: BlockData, bytes: List<u8>) -> DecoratedPot ! AbiError {
         if state.name() != "minecraft:decorated_pot" { fail bad_entry() }
         let data = try artwork_data(bytes, "minecraft:decorated_pot")
@@ -507,18 +490,22 @@ impl DecoratedPot {
             let checked = try pot_decorations(ctx, check) else fail bad
             decorations = checked
         }
-        if data.contains("LootTableSeed") and not data.contains("LootTable") { fail bad }
         var contents = PotContents.Empty
         if let table = data.find("LootTable") {
             let Tag.String(key) = table else fail bad
             var seed = 0i64
             if let field = data.find("LootTableSeed") {
-                let Tag.Long(n) = field else fail bad
-                seed = n
+                // Block entities read the seed with getLongOr, which rounds down.
+                if let n = field.as_int() {
+                    seed = n
+                } else {
+                    let number = field.as_float() else fail bad
+                    seed = i64.saturate(number.floor())
+                }
             }
             contents = PotContents.Loot(try resource_key(key), seed)
         } else if let stack = data.find("item") {
-            contents = PotContents.Item(try edit_item(ctx, try item_bytes(stack)))
+            contents = PotContents.Item(try saved_item(ctx, stack))
         }
         return DecoratedPot { state: state.copy(), decorations, contents }
     }

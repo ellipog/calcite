@@ -473,9 +473,9 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 自分のリージョン内で読み込み済みのブロックを参照できます。サーバースコープでは `whole_world` を使います。同じブロックの変更をキューに入れる前に読み取ってください。`PlacedBanner.read` はブロック状態から地色を取得し、名前の書式と模様の重なり順を保持します。`DecoratedPot.read` は壺を開かずにスナップショットを取得します。どちらも `decode(ctx, state, bytes)` で保存済みデータを読み取れます。
 
-`back`、`left`、`right`、`front` は壺の向きを基準にします。各面には省略可能な `ItemEdit` テンプレートがあり、未指定の面とレンガを指定した面は区別されます。アイテムから同じ四面を読み取るには `pot_decorations(ctx, item)` を使います。テンプレートでは最大 99 個まで指定できます。スタックの上限は `build` で確認してください。
+`back`、`left`、`right`、`front` は壺の向きを基準にします。各面には省略可能な `ItemEdit` テンプレートがあり、未指定の面とレンガを指定した面は区別されます。アイテムから同じ四面を読み取るには `pot_decorations(ctx, item)` を使います。装飾には無効になっているエンチャントも残ります。各面のテンプレートと壺の中のスタックは、現在のスタック上限が低くても、保存済みの数量が 1～99 個ならそのまま保持します。書き込む前に `build(ctx)` で各スタックを検証してください。
 
-`PotContents.Empty` は空の壺、`PotContents.Item` は中のスタック、`PotContents.Loot` は抽選前のルートテーブルとそのシードを表します。シードを省略した場合はゼロになります。
+`PotContents.Empty` は空の壺、`PotContents.Item` は中のスタック、`PotContents.Loot` は抽選前のルートテーブルとそのシードを表します。`LootTableSeed` の数値は小数点以下を切り下げ、省略時は 0 とします。`LootTable` がなければシードは無視されます。
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

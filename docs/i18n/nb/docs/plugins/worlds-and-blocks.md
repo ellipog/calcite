@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## Lese skilt {#reading-signs}
 
-`Sign.read(ctx, world, pos)` leser et innlastet skilt eller hengeskilt i denne regionen. På servernivå kreves `whole_world`. `Sign.decode(ctx, bytes)` leser én lagret sammensatt tagg på opptil 1 MiB. Øyeblikksbildet inneholder `hanging`, `waxed` og `allow_op_features`. Både forsiden `front` og baksiden `back` har fargen `color`, glødestatusen `glowing`, fire linjer i `messages` og eventuelt `filtered_messages`. Hver linje beholder den opprinnelige komponenten `component` og ren tekst i `plain`.
+`Sign.read(ctx, world, pos)` leser et innlastet skilt eller hengeskilt i denne regionen. På servernivå kreves `whole_world`. `Sign.decode(ctx, bytes)` leser én lagret sammensatt tagg på opptil 1 MiB i enhver `Ctx`. Øyeblikksbildet inneholder `hanging`, `waxed` og `allow_op_features`. Både forsiden `front` og baksiden `back` har fargen `color`, glødestatusen `glowing`, fire linjer i `messages` og eventuelt `filtered_messages`. Hver linje beholder den opprinnelige komponenten `component` og ren tekst i `plain`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-I `player_sign_command` leser `SignView.for_command` siden spilleren klikket på, på nytt før kommandoen kjøres. Tidligere kommandoer kan ha endret skiltet. Hendelsen oppgir ikke spillerens filterinnstilling. `filtered_lines` inneholder bare filtrert tekst som er lagret separat, eller `none` hvis den mangler. Send aldri de vanlige linjene i stedet. De lagrede flaggene gir ingen rettigheter. Det kreves fortsatt `console` for å endre kommandoen.
+I `player_sign_command` leser `SignView.for_command` den valgte siden på nytt før hver kommando. En tidligere kommando kan ha endret skiltet. Har den fjernet skiltet, returnerer kallet `none` og resten av kommandoene kan fortsatt kjøres. Hendelsen oppgir ikke spillerens filterinnstilling. De lagrede flaggene gir ingen rettigheter. Det kreves fortsatt `console` for å endre kommandoen.
+
+`Sign.filtered_side(front)` gir samme visning fra et øyeblikksbilde. `filtered_lines` har alltid fire linjer. `has_filtered_copy` er bare sann når denne siden har en gyldig liste i `filtered_messages`. Hvis listen mangler eller har feil format, hentes alle fire linjene fra `messages` på samme side.
 
 ## Bål {#campfires}
 

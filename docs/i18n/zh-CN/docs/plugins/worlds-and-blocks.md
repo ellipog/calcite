@@ -354,7 +354,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 ## 读取告示牌 {#reading-signs}
 
-`Sign.read(ctx, world, pos)` 可读取当前区域内已加载的告示牌或悬挂式告示牌。在服务器作用域中需要 `whole_world`。`Sign.decode(ctx, bytes)` 读取单个已保存的复合标签，大小上限为 1 MiB。快照包含 `hanging`、`waxed` 和 `allow_op_features`。正面 `front` 和背面 `back` 分别提供染料颜色 `color`、发光状态 `glowing`、四行 `messages` 以及可选的 `filtered_messages`。每行都保留原始组件 `component` 和纯文本 `plain`。
+`Sign.read(ctx, world, pos)` 可读取当前区域内已加载的告示牌或悬挂式告示牌。在服务器作用域中需要 `whole_world`。`Sign.decode(ctx, bytes)` 可在任何 `Ctx` 中读取单个已保存的复合标签，大小上限为 1 MiB。快照包含 `hanging`、`waxed` 和 `allow_op_features`。正面 `front` 和背面 `back` 分别提供染料颜色 `color`、发光状态 `glowing`、四行 `messages` 以及可选的 `filtered_messages`。每行都保留原始组件 `component` 和纯文本 `plain`。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -362,13 +362,14 @@ import calcite.kit.{Event}
 import calcite.signs.{SignView}
 
 pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
-    let side = try SignView.for_command(ctx, e)
-    let lines = side.filtered_lines else return none
-    return some(lines[0].copy())
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
 }
 ```
 
-在 `player_sign_command` 中，`SignView.for_command` 会在执行本条命令前重新读取玩家点击的一面。先前的命令可能已更改告示牌。事件不包含玩家的文本过滤偏好。`filtered_lines` 只包含单独保存的过滤文本，缺失时为 `none`。请勿用普通文本代替并发送给玩家。保存的标志不会授予权限，修改命令仍需 `console`。
+在 `player_sign_command` 中，`SignView.for_command` 会在执行每条命令前重新读取玩家点击的一面。先前的命令可能已更改告示牌。如果告示牌已被移除，调用会返回 `none`，其余命令仍可继续执行。事件不包含玩家的文本过滤偏好。保存的标志不会授予权限，修改命令仍需 `console`。
+
+`Sign.filtered_side(front)` 可从快照中取得同样的视图。`filtered_lines` 始终包含四行。`has_filtered_copy` 仅在这一面存在有效的 `filtered_messages` 列表时为真。如果列表缺失或格式有误，四行文本都取自这一面的 `messages`。
 
 ## 营火 {#campfires}
 

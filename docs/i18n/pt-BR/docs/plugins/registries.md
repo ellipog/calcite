@@ -473,9 +473,9 @@ Em um `ItemEdit`, `ArmorTrim.set` e `ArmorTrim.read` aceitam entradas por nome o
 
 Leia os blocos carregados na sua região ou use `whole_world` no servidor. Faça isso antes de enfileirar alterações para o mesmo bloco. `PlacedBanner.read` obtém a cor de fundo do estado do bloco e mantém a formatação do nome e a ordem das camadas. `DecoratedPot.read` cria uma cópia dos dados sem abrir o vaso. Ambos aceitam dados salvos por meio de `decode(ctx, state, bytes)`.
 
-Os lados `back`, `left`, `right` e `front` seguem a orientação do vaso. Cada lado aceita um modelo `ItemEdit` opcional. Um lado sem valor é diferente de um lado com um tijolo. Use `pot_decorations(ctx, item)` para ler os mesmos lados em um item. O modelo aceita até 99 unidades. Chame `build` para conferir o limite da pilha.
+Os lados `back`, `left`, `right` e `front` seguem a orientação do vaso. Cada lado aceita um modelo `ItemEdit` opcional. Um lado sem valor é diferente de um lado com um tijolo. Use `pot_decorations(ctx, item)` para ler os mesmos lados em um item. As decorações preservam os encantamentos inativos. Tanto os modelos dos lados quanto a pilha dentro do vaso mantêm as quantidades salvas de 1 a 99 mesmo quando o limite atual da pilha é menor. Valide cada pilha com `build(ctx)` antes de gravá-la.
 
-`PotContents.Empty` indica um vaso vazio, `PotContents.Item` uma pilha guardada e `PotContents.Loot` uma tabela de saque ainda não sorteada com a respectiva semente. Se a semente for omitida, o valor lido será zero.
+`PotContents.Empty` indica um vaso vazio, `PotContents.Item` uma pilha guardada e `PotContents.Loot` uma tabela de saque ainda não sorteada com a respectiva semente. O leitor arredonda o valor numérico de `LootTableSeed` para baixo e usa 0 se o campo estiver ausente. Sem `LootTable`, ele ignora a semente.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
