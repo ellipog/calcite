@@ -411,12 +411,17 @@ unsafe fn packed_longs_ptr(bits: i32, vp: *const u32, n: usize) -> List<i64> {
     return out
 }
 
-unsafe fn packed_longs_u16_ptr(bits: i32, vp: *const u16, n: usize) -> List<i64> {
+unsafe fn packed_longs_u8_ptr(bits: i32, vp: *const u8, n: usize) -> List<i64> {
     let per_long = usize.wrap(64 / bits)
     let nlongs = (n + per_long - 1usize) / per_long
     var out = List<i64>()
     out.reserve(nlongs)
     unsafe {
+        if bits == 8 and host_is_le() and n == (nlongs << 3) {
+            _ = memcpy(out.as_mut_ptr().cast<u8>(), vp, n)
+            out.set_len(nlongs)
+            return out
+        }
         let dp = out.as_mut_ptr()
         var wi = 0usize
         var i = 0usize
@@ -952,13 +957,13 @@ impl MultiBiomes {
             // Single-pass distinct collection + remapping using stack hash table (512 slots).
             var slots: [u16; 512] = [0u16; 512]
             var pal: [u32; 256] = [0u32; 256]
-            var mapped: [u16; 4096] = [0u16; 4096]
+            var mapped: [u8; 4096] = [0u8; 4096]
             pal[0usize] = first
             let h0 = usize((first * 0x9E3779B9u32) >> 23)
             slots[h0] = 1u16
             var k: usize = 1usize
             var last = first
-            var last_id: u16 = 0u16
+            var last_id: u8 = 0u8
             var is_global = false
             var i: usize = 0usize
             while i < BIOME_ENTRIES {
@@ -981,7 +986,7 @@ impl MultiBiomes {
                     }
                     let idx = usize(e) - 1usize
                     if pal[idx] == v {
-                        last_id = u16.wrap(idx)
+                        last_id = u8.wrap(idx)
                         found = true
                         break
                     }
@@ -991,7 +996,7 @@ impl MultiBiomes {
                     if k < 256usize {
                         pal[k] = v
                         slots[h] = u16.wrap(k + 1usize)
-                        last_id = u16.wrap(k)
+                        last_id = u8.wrap(k)
                         k += 1usize
                     } else {
                         is_global = true
@@ -1031,7 +1036,7 @@ impl MultiBiomes {
                 entries.set_len(k)
             }
             let shift = if bits <= 4 { 0 } else { 31 - bits }
-            let longs = unsafe { packed_longs_u16_ptr(bits, mapped.as_ptr(), BIOME_ENTRIES) }
+            let longs = unsafe { packed_longs_u8_ptr(bits, mapped.as_ptr(), BIOME_ENTRIES) }
             return MultiBiomes {
                 registry: registry,
                 global_bits: u8.wrap(global_bits),
@@ -1144,14 +1149,14 @@ impl MultiBiomes {
             self.fill(value)
             return
         }
+        if u32.wrap(x0 | y0 | z0 | x1 | y1 | z1) >= 16u32 {
+            panic("({x0}..{x1}, {y0}..{y1}, {z0}..{z1}) is outside a 16x16x16 biome container")
+        }
         if value >= self.registry {
             panic("{value} is past the end of a biome registry of {self.registry}")
         }
         if x0 > x1 or y0 > y1 or z0 > z1 {
             return
-        }
-        if u32.wrap(x0 | y0 | z0 | x1 | y1 | z1) >= 16u32 {
-            panic("({x0}..{x1}, {y0}..{y1}, {z0}..{z1}) is outside a 16x16x16 biome container")
         }
         self.compact = false
         let id = self.id_for(value)
@@ -1456,6 +1461,9 @@ impl MultiBiomes {
         let global_bits = ceil_log2(usize(registry))
         let config = config_for(global_bits, raw_bits)
         if config.memory == 0 {
+            if config.global {
+                return MultiBiomes.new(0u32, registry)
+            }
             let v = try read_varint(data, mut pos)
             if v >= registry {
                 fail "biome id {v} out of range for registry of {registry}"
@@ -1479,7 +1487,7 @@ impl MultiBiomes {
         }
         let per_long = usize.wrap(64 / config.memory)
         let long_count = (BIOME_ENTRIES + per_long - 1) / per_long
-        if pos + long_count * 8 > data.len() {
+        if data.len() - pos < long_count * 8 {
             fail String("truncated biome container longs")
         }
         var longs = List<i64>()
@@ -1561,20 +1569,34 @@ impl MultiBiomes {
             return Packed { palette: self.palette.entries.copy(), data: some(self.storage.longs()) }
         }
         var palette = BiomePalette.new(self.storage.bits())
-        var remap: List<u32> = [u32.MAX; entries]
-        var values = self.storage.values()
-        for i in 0usize..BIOME_ENTRIES {
-            let old = usize(values[i])
-            if remap[old] == u32.MAX {
-                remap[old] = palette.find_or_add(self.palette.entries[old])
+        var remap: [u32; 256] = [u32.MAX; 256]
+        var mapped: [u8; 4096] = [0u8; 4096]
+        let old_w = i32(self.storage.width)
+        let old_mask = u64(self.storage.mask)
+        let old_per = usize(self.storage.per_long)
+        let old_nwords = self.storage.data.len()
+        var done = 0usize
+        for wi in 0usize..old_nwords {
+            var x = u64.wrap(self.storage.data[wi])
+            let rem = BIOME_ENTRIES - done
+            let take = if rem < old_per { rem } else { old_per }
+            for _ in 0usize..take {
+                let old = usize(u32.wrap(x & old_mask))
+                var id = remap[old]
+                if id == u32.MAX {
+                    id = palette.find_or_add(self.palette.entries[old])
+                    remap[old] = id
+                }
+                mapped[done] = u8.wrap(id)
+                done += 1usize
+                x = x >> old_w
             }
-            values[i] = remap[old]
         }
         let stored = config_for(i32(self.global_bits), ceil_log2(palette.entries.len())).stored
         if stored == 0 {
             return Packed { palette: palette.entries, data: none }
         }
-        return Packed { palette: palette.entries, data: some(packed_longs(stored, values)) }
+        return Packed { palette: palette.entries, data: some(unsafe { packed_longs_u8_ptr(stored, mapped.as_ptr(), BIOME_ENTRIES) }) }
     }
 
     /// Like `pack`, preserving the in-memory `palette` order when already paletted (non-global,
@@ -1613,7 +1635,7 @@ impl MultiBiomes {
         }
         let global_bits = ceil_log2(usize(registry))
         let config = config_for(global_bits, ceil_log2(count))
-        if config.memory == 0 {
+        if not config.global and config.memory == 0 {
             return MultiBiomes.new(p.palette[0], registry)
         }
         let data = p.data.take() else fail Error.MissingData
@@ -1657,6 +1679,9 @@ impl MultiBiomes {
                 fail Error.Index { at: i, index: index }
             }
             mapped[i] = p.palette[usize(index)]
+        }
+        if config.memory == 0 {
+            return MultiBiomes.new(0u32, registry)
         }
         let storage = BiomeBits.of_longs(config.memory, packed_longs(config.memory, mapped))
         return MultiBiomes {
@@ -2009,7 +2034,7 @@ impl BiomeContainer {
 
     @track_caller
     pub fn fill_region(mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, value: u32) {
-        if x0 < 0 or y0 < 0 or z0 < 0 or x1 > 15 or y1 > 15 or z1 > 15 {
+        if u32.wrap(x0 | y0 | z0 | x1 | y1 | z1) >= 16u32 {
             panic("({x0}..{x1}, {y0}..{y1}, {z0}..{z1}) is outside a 16x16x16 biome container")
         }
         if value >= self.registry {
