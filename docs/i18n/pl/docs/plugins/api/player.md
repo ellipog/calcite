@@ -1499,3 +1499,41 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Zadanie konfiguracji zarejestrowane przez tę wtyczkę. |
 
 W razie powodzenia zwraca 0.
+
+## player_profile_by_name
+
+Kolejkuje wyszukanie profilu po nazwie konta. Najpierw zasubskrybuj `player_profile_result`. Zapytania są niedostępne w dostawcach, obsłudze usług, podpowiedziach poleceń i `server_stopping` oraz podczas wyładowywania wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | global, server, live | `net_http` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Od jednego do szesnastu znaków ASCII, tylko litery, cyfry i podkreślenia. Wyszukiwanie po nazwie może odczytać ważne powiązanie z UUID. Nie tworzy tożsamości offline ani nie zmienia zapisanych użytkowników czy ich kolejności według ostatniego użycia. |
+| `cache_only` | `bool` | Sprawdź tylko pamięć podręczną. Nie wysyłaj żądania sieciowego. |
+
+Wynik: `i64`. Dodatni numer zwrócony przez zapytanie.
+
+## player_profile_by_uuid
+
+Kolejkuje wyszukanie profilu po UUID. Najpierw zasubskrybuj `player_profile_result`. Zapytania są niedostępne w dostawcach, obsłudze usług, podpowiedziach poleceń i `server_stopping` oraz podczas wyładowywania wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | global, server, live | `net_http` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID konta. |
+| `cache_only` | `bool` | Sprawdź tylko pamięć podręczną. Nie wysyłaj żądania sieciowego. |
+
+Wynik: `i64`. Dodatni numer zwrócony przez zapytanie.

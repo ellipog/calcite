@@ -67,6 +67,52 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 オフラインでも以前に見たことのあるプレイヤーのハンドルは、`player_name`、`player_uuid`、`player_online` でのみ使えます。
 
+## アカウントのプロフィール {#account-profiles}
+
+API 1.112 以降、`player_profile_by_name` と `player_profile_by_uuid` で照会をキューに入れられるのは、`GlobalCtx` または `ServerCtx` からだけです。後者には `whole_world` が必要です。先に `events` と `net_http` を要求し、`"player_profile_result"` を購読してください。名前には ASCII の英数字とアンダースコアを 1～16 文字使えます。
+
+プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。コマンドがエラーを返すと、そのコマンドがキューに入れた照会は破棄されます。
+
+受け付けた照会ごとに正の `i64` が返り、イベントの `request` と一致します。サーバーは 1 ティックに最大 4 件をキューから取り出します。照会は結果の配信が終わるまで、プラグインごとに 8 件、サーバー全体で 64 件の上限に数えられます。キューが満杯の場合は `budget_exceeded` が返ります。
+
+プラグインを再読み込みまたは無効化すると、結果の配信が止まります。開始済みのサービス呼び出しは、サーバーが応答を回収するまで枠を使います。
+
+照会では `/fetchprofile` と同じ容量制限付きのプロフィールキャッシュを使います。名前による照会では、有効期限内の UUID との対応を読み取れます。オフライン用のユーザーは作成せず、保存済みのユーザーや最終使用順も変更しません。`cache_only: true` を指定するとネットワークへの問い合わせは発生しません。
+
+イベントは `ProfileResult.read(e)` で読み取ります。`ok` の場合、`profile` には UUID、名前、プロパティと、提供された署名が入ります。プロパティはイベント内の順序で並び、サービスからの応答順と異なる場合があります。該当なしの結果がキャッシュにある場合も `cached` は真です。キャッシュミス、サービスの障害、UUID の不一致により、既存のアカウントでも `not_found` が返ることがあります。イベントの `budget_exceeded` はプロフィールが大きすぎて送信できなかったことを示します。
+
+この例では `commands` も必要です。コマンドを実行した人に照会番号を返し、プロパティの数または結果のステータスをサーバーのログに記録します。
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.112")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## プレイヤーの読み取り {#reading-a-player}
 
 | 呼び出し | 戻り値 | 失敗するステータス |

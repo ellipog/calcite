@@ -69,7 +69,7 @@ import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATUR
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, CAP_MODDED_CLIENTS, FEATURE_LIVE, LIVE_CALL_START, REGISTRY_RECIPE_SERIALIZER}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WORLD_WRITE, EVENT_PLAYER_PROFILE_RESULT, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -81,7 +81,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, event_quota, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
+import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, ProfileQuery, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
@@ -4458,6 +4458,10 @@ pub struct PluginHost {
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
+    // Admission includes results waiting for callback time and requests still in flight.
+    profile_owners: List<usize> = []
+    pub profile_queries: List<(usize, u64, ProfileQuery)> = []
+    pub profile_results: List<(usize, u64, List<u8>, u32?)> = []
     // One place per accepted trip, including when it is in progress or a
     // priority has yet to hear its result. A handler may queue another.
     pub trips: List<Trip> = []
@@ -4641,7 +4645,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_TICK_START | EVENT_TICK_END | EVENT_EXPERIENCE_ORB_RULES => true,
         // What went as entities ticked is told once they have (CAL-2896).
         EVENT_ENTITY_REMOVE => true,
-        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_PLAYER_PROFILE_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
         EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
     }
@@ -7021,6 +7025,17 @@ impl PluginHost {
             let room = if waiting < 256 { 256usize - waiting } else { 0usize }
             self.bindings.restoring = some((id.copy(), room))
         }
+        let stopping = kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_SERVER_STOPPING
+        if (fired_in == SCOPE_GLOBAL or whole) and kind != CALL_KIND_PROVIDER and slot != SLOT_SUGGEST and
+            not stopping and not self.unload_prepared and self.plugins[i].granted & (1u64 << CAP_NET_HTTP) != 0 and self.subscribed_to(i, EVENT_PLAYER_PROFILE_RESULT) {
+            var left = 8usize
+            for p in self.profile_owners {
+                if p == i and left > 0 { left -= 1 }
+            }
+            let total = self.profile_owners.len()
+            let room = if total < 64 { left.min(64usize - total) } else { 0usize }
+            self.bindings.resolving = some((id.copy(), room))
+        }
         self.bindings.edit_serial = 0
         if self.plugins[i].granted & (1u64 << CAP_WORLD_WRITE) != 0 and (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL) and kind != CALL_KIND_PROVIDER {
             self.bindings.edit_serial = self.edit_serial
@@ -7079,6 +7094,7 @@ impl PluginHost {
         self.bindings.mining = none
         self.bindings.batch_mining = none
         self.bindings.restoring = none
+        self.bindings.resolving = none
         self.bindings.travelling = none
         if let start = since {
             let (wall, held) = self.held_since(start, out.nanos)
@@ -7129,6 +7145,12 @@ impl PluginHost {
                 for (player, to, number) in out.effects.trips {
                     self.trips.push(Trip { owner: i, epoch: self.plugins[i].reload_epoch, player: player, to: to, request: number })
                     self.trip_count += 1
+                }
+            }
+            if not out.effects.profile_queries.is_empty() and out.effects.replies.position(|r| r.1) == none {
+                for query in out.effects.profile_queries {
+                    self.profile_queries.push((i, self.plugins[i].reload_epoch, query.copy()))
+                    self.profile_owners.push(i)
                 }
             }
             for request in out.effects.restores {
@@ -7557,6 +7579,16 @@ impl PluginHost {
             if let at = out.position(|w| w.0 == trip.player) { out[at] = (trip.player, out[at].1 + 1) } else { out.push((trip.player, 1)) }
         }
         return out
+    }
+
+    pub fn profile_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled and
+            self.plugins[owner].granted & (1u64 << CAP_NET_HTTP) != 0 and self.subscribed_to(owner, EVENT_PLAYER_PROFILE_RESULT)
+    }
+
+    pub fn profile_done(mut self, owner: usize) {
+        if let at = self.profile_owners.position(|p| p == owner) { _ = self.profile_owners.remove(at) }
     }
 
     pub fn trip_owner_live(self, owner: usize, epoch: u64) -> bool {

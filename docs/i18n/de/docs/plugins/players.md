@@ -67,6 +67,52 @@ Die meisten Aufrufe funktionieren nur für Spieler in der aufrufenden Region. Be
 
 Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player_name`, `player_uuid` und `player_online` verwenden.
 
+## Kontoprofile {#account-profiles}
+
+Ab API 1.112 kannst du `player_profile_by_name` und `player_profile_by_uuid` nur in `GlobalCtx` oder in `ServerCtx` mit `whole_world` aufrufen. Fordere zuerst `events` und `net_http` an und abonniere `"player_profile_result"`. Namen bestehen aus 1 bis 16 ASCII-Buchstaben, Ziffern oder Unterstrichen.
+
+In Providern, Diensthandlern, der Befehlsvervollständigung, `server_stopping` und beim Entladen sind keine Abfragen möglich. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen.
+
+Für jede angenommene Anfrage erhältst du einen positiven `i64`-Wert, der `request` im Ereignis entspricht. Der Server nimmt pro Tick bis zu 4 Anfragen aus der Warteschlange. Bis zum Ende der Zustellung zählt jede Anfrage für die Grenzen von 8 pro Plugin und 64 pro Server. Bei voller Warteschlange erhältst du `budget_exceeded`.
+
+Neuladen oder Deaktivieren beendet die Zustellung. Laufende Dienstaufrufe belegen ihren Platz, bis der Server die Antworten abgeholt hat.
+
+Die Abfragen nutzen denselben größenbegrenzten Profilcache wie `/fetchprofile`. Die Namenssuche kann eine gültige UUID-Zuordnung lesen. Sie erzeugt keine Offline-Identitäten und ändert weder gespeicherte Benutzer noch deren Reihenfolge nach letzter Nutzung. Mit `cache_only: true` vermeidest du Netzwerkanfragen.
+
+Lies das Ereignis mit `ProfileResult.read(e)`. Bei `ok` enthält `profile` die UUID, den Namen und die Eigenschaften mit optionalen Signaturen. Die Reihenfolge der Eigenschaften im Ereignis kann von der Dienstantwort abweichen. `cached` gilt auch für gespeicherte negative Antworten. Ein fehlender Cacheeintrag, ein Dienstfehler oder eine abweichende UUID kann auch bei einem vorhandenen Konto `not_found` ergeben. Im Ereignis bedeutet `budget_exceeded`, dass das Profil zum Senden zu groß war.
+
+Dieses Beispiel braucht außerdem `commands`. Wer den Befehl ausführt, erhält die Anfragenummer. Der Server protokolliert die Anzahl der Eigenschaften oder den Ergebnisstatus.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.112")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Spielerdaten abfragen {#reading-a-player}
 
 | Aufruf | Rückgabewert | Fehler |

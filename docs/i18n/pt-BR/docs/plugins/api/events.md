@@ -1715,3 +1715,18 @@ Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
 | `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## player_profile_result
+
+Resultado para a instância do plugin que fez a consulta. Requer `net_http`. Recarregar ou desativar o plugin interrompe a entrega. As chamadas em andamento ocupam suas vagas até o servidor recolher as respostas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.112 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo retornado pela consulta. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou. |
+| `cached` | `bool` | não | Resultado encontrado no cache de perfis compartilhado e de tamanho limitado, inclusive se a resposta salva for negativa. |
+| `status` | `i32` | não | `ok` se houver um perfil, `not_found` se não houver resposta válida ou o UUID não corresponder, `budget_exceeded` se o perfil for grande demais. |
+| `profile` | `nbt` | não | UUID, nome e propriedades com assinaturas opcionais. O servidor pode agrupar as propriedades por nome ao montar o evento. Opcional. |

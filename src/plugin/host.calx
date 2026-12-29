@@ -29,7 +29,7 @@ import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANT
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{contents_color, effect_id as gear_effect_id, effect_names, potion_effects}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_NET_HTTP, EVENT_PLAYER_PROFILE_RESULT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
@@ -1787,6 +1787,14 @@ pub struct BanFrame {
     pub pending: Set<String> = Set<String>()
 }
 
+/// One name or UUID. The plugin's own request number goes back with the answer.
+pub struct ProfileQuery {
+    pub number: i64
+    pub name: String
+    pub id: ProfileId?
+    pub cache_only: bool
+}
+
 pub struct Effects {
     pub world_changes: List<(u64, WorldChange)> = []
     pub ban_changes: List<BanChange> = []
@@ -1845,6 +1853,7 @@ pub struct Effects {
     pub trips: List<(u64, Location, i64)> = []
     /// The restores the call queued, in call order (CAL-2537).
     pub restores: List<RestoreRequest> = []
+    pub profile_queries: List<ProfileQuery> = []
     /// What the call set of the worlds its plugin watches and guards, and how far it has read.
     pub watches: List<(u64, u32)> = []
     pub changes_read: List<(u64, i64)> = []
@@ -2530,6 +2539,7 @@ pub struct Bindings {
     // How many more restores the plugin owning this top-level call may queue, none where it may
     // queue none (CAL-2537).
     pub restoring: (String, usize)? = none
+    pub resolving: (String, usize)? = none
     // The owner, room and first number for teleports with an answer, and how many wait by player.
     pub travelling: (String, usize, i64, List<(u64, usize)>)? = none
     /// The number of the first edit this top-level call may queue; 0 where it may queue none.
@@ -2723,6 +2733,7 @@ pub struct CallAside {
     mining: (String, usize)?
     batch_mining: (String, usize, i64)?
     restoring: (String, usize)?
+    resolving: (String, usize)?
     travelling: (String, usize, i64, List<(u64, usize)>)?
     edit_serial: i64
     edits_waiting: List<(u64, usize)>
@@ -2772,7 +2783,7 @@ impl Bindings {
         self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
-            restoring: self.restoring.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
+            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
@@ -2808,6 +2819,7 @@ impl Bindings {
         self.mining = held.mining
         self.batch_mining = held.batch_mining
         self.restoring = held.restoring
+        self.resolving = held.resolving
         self.travelling = held.travelling
         self.edit_serial = held.edit_serial
         self.edits_waiting = held.edits_waiting
@@ -3105,6 +3117,7 @@ pub struct CoreState {
     last_mine_request: i64 = 0
     mine_batches: Map<i64, MineBatch> = Map<i64, MineBatch>()
     last_restore_request: i64 = 0
+    last_profile_request: i64 = 0
     id: String = String()
     native: bool = false
     reload_epoch: u64 = 0
@@ -4972,6 +4985,28 @@ impl CoreHost {
         return got
     }
 
+    fn queue_profile(self, name: String, id: ProfileId?, cache_only: bool, out: mut i64) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var available: usize? = none
+        if let b = s.value.bindings {
+            if let (owner, room) = b.resolving {
+                if owner == s.value.id and not b.lent and not b.serving { available = some(room) }
+            }
+        }
+        let left = available else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        if e.value.profile_queries.len() >= left or s.value.last_profile_request == i64.MAX or not s.value.reserve(64) {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        s.value.last_profile_request += 1
+        out = s.value.last_profile_request
+        e.value.profile_queries.push(ProfileQuery { number: out, name: name.copy(), id: id, cache_only: cache_only })
+        return leave(s, e, STATUS_OK)
+    }
+
     fn async_allowed(self, ctx: CtxToken) -> bool {
         if ctx.scope() != SCOPE_NET { return true }
         let s = unsafe { state_at(self.state) }
@@ -6434,6 +6469,7 @@ impl CoreHost {
             return STATUS_MISSING_CAPABILITY
         }
         if event == EVENT_PLAYER_TELEPORT_RESULT and self.has_capability(ctx, CAP_WORLD_WRITE) == 0 { return STATUS_MISSING_CAPABILITY }
+        if event == EVENT_PLAYER_PROFILE_RESULT and self.has_capability(ctx, CAP_NET_HTTP) == 0 { return STATUS_MISSING_CAPABILITY }
         if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
             event == EVENT_WORLD_RESTORE_RESULT {
             // Observers also receive the full record.
@@ -6845,6 +6881,23 @@ impl HostV1 for CoreHost {
         let index = profiles.value.names.get(name.to_lower_root()) else return STATUS_NOT_FOUND
         out = AbiHandle.make(HANDLE_PLAYER, index, 1)
         return STATUS_OK
+    }
+
+    fn player_profile_by_name(mut self, ctx: CtxToken, name: String, cache_only: bool, out: mut i64) -> i32 {
+        // The name can be a path segment at the server's profile service.
+        if name.is_empty() or name.len() > 16 { return STATUS_BAD_ARGUMENT }
+        for i in 0..name.len() {
+            let c = name.byte_at(i)
+            if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95) {
+                return STATUS_BAD_ARGUMENT
+            }
+        }
+        return self.queue_profile(name, none, cache_only, mut out)
+    }
+
+    fn player_profile_by_uuid(mut self, ctx: CtxToken, uuid: Uuid, cache_only: bool, out: mut i64) -> i32 {
+        let id = ProfileId.new(i64.wrap(uuid.most), i64.wrap(uuid.least))
+        return self.queue_profile(String(), some(id), cache_only, mut out)
     }
 
     fn player_by_uuid(mut self, ctx: CtxToken, uuid: Uuid, out: mut AbiHandle) -> i32 {

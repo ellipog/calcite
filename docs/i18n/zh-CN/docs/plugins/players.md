@@ -67,6 +67,52 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 对于已离线但服务器以前见过的玩家，其句柄只能用于 `player_name`、`player_uuid` 和 `player_online`。
 
+## 账户档案 {#account-profiles}
+
+从 API 1.112 起，`player_profile_by_name` 和 `player_profile_by_uuid` 只能在 `GlobalCtx` 或 `ServerCtx` 中将查询加入队列。后者需要 `whole_world`。请先申请 `events` 和 `net_http`，再订阅 `"player_profile_result"`。名称长度为 1 到 16 个字符，只能使用 ASCII 字母、数字和下划线。
+
+提供程序、服务处理函数和命令补全处理函数不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。如果命令返回错误，服务器会丢弃该命令加入队列的查询。
+
+每个获准入队的请求都会返回一个正 `i64` 值，与事件中的 `request` 对应。服务器每个游戏刻最多从队列中取出 4 个请求。在结果送达之前，每个请求都会占用一个名额。每个插件最多 8 个，整个服务器最多 64 个。队列已满时，调用会返回 `budget_exceeded`。
+
+重载或禁用插件会停止投递结果。已发出的服务请求仍会占用名额，直到服务器收取响应。
+
+查询与 `/fetchprofile` 共用容量有限的档案缓存。按名称查询时，可以读取尚未过期的名称与 UUID 映射。查询不会创建离线身份，也不会更改已保存的用户或其最近使用顺序。设置 `cache_only: true` 即可避免网络请求。
+
+使用 `ProfileResult.read(e)` 读取事件。状态为 `ok` 时，`profile` 包含 UUID、名称、属性及可选签名。属性按事件中的顺序排列，可能与服务响应中的顺序不同。命中缓存中的未找到结果时，`cached` 也为真。即使账户存在，缓存中没有记录、服务出错或 UUID 不匹配时也可能返回 `not_found`。事件中的 `budget_exceeded` 表示档案过大，无法发送。
+
+此示例还需要 `commands`。执行命令的人会收到请求编号。服务器会记录属性数量或结果状态。
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.112")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## 读取玩家 {#reading-a-player}
 
 | 调用 | 返回 | 失败情况 |

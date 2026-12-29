@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 111u
-#define CALCITE_V1_ABI_VERSION 0x1006fu
-#define CALCITE_V1_FN_COUNT 493u
+#define CALCITE_V1_ABI_MINOR 112u
+#define CALCITE_V1_ABI_VERSION 0x10070u
+#define CALCITE_V1_FN_COUNT 495u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -842,6 +842,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PHANTOM_SPAWN 105u
 #define CALCITE_V1_EVENT_ENTITY_EFFECT_TICK 106u
 #define CALCITE_V1_EVENT_FISHING_HOOK_PROGRESS 107u
+#define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 108u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2556,6 +2557,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_sign_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_sign_editor_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
     int32_t (*synced_entry_name)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_profile_by_name)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+    int32_t (*player_profile_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2841,7 +2844,7 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
  * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
- * `world_write`. (ID 74)
+ * `world_write`. `player_profile_result` also needs `net_http`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
@@ -5004,6 +5007,16 @@ CALCITE_V1_IMPORT("live_sign_editor_set") int32_t calcite_v1_live_sign_editor_se
  * registry outside that set. (ID 492)
  */
 CALCITE_V1_IMPORT("synced_entry_name") int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers,
+ * service handlers and command completion handlers cannot queue lookups. This also applies during
+ * `server_stopping` and unload. (ID 493)
+ */
+CALCITE_V1_IMPORT("player_profile_by_name") int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+/* Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service
+ * handlers and command completion handlers cannot queue lookups. This also applies during
+ * `server_stopping` and unload. (ID 494)
+ */
+CALCITE_V1_IMPORT("player_profile_by_uuid") int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

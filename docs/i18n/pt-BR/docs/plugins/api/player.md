@@ -1499,3 +1499,41 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Uma tarefa de configuração registrada por este plugin. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_profile_by_name
+
+Enfileira uma consulta de perfil por nome de conta. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços e sugestões de comandos não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | global, server, live | `net_http` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | De um a dezesseis caracteres ASCII, apenas letras, dígitos e sublinhados. A busca por nome pode ler um vínculo ainda válido com um UUID. Ela não cria identidades offline nem altera os usuários salvos ou a ordem de uso recente. |
+| `cache_only` | `bool` | Consultar apenas o cache. Nunca iniciar uma solicitação de rede. |
+
+Resultado: `i64`. O número positivo retornado pela consulta.
+
+## player_profile_by_uuid
+
+Enfileira uma consulta de perfil por UUID. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços e sugestões de comandos não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | global, server, live | `net_http` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID da conta. |
+| `cache_only` | `bool` | Consultar apenas o cache. Nunca iniciar uma solicitação de rede. |
+
+Resultado: `i64`. O número positivo retornado pela consulta.

@@ -1499,3 +1499,41 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | 由本插件注册的配置任务。 |
 
 成功时返回 0。
+
+## player_profile_by_name
+
+按账号名将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数和命令补全处理函数不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | global, server, live | `net_http` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 1 到 16 个 ASCII 字母、数字或下划线。按名称查询时，可以读取尚未过期的名称与 UUID 映射。查询不会创建离线身份，也不会更改已保存的用户或其最近使用顺序。 |
+| `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
+
+结果： `i64`. 查询返回的正数编号。
+
+## player_profile_by_uuid
+
+按 UUID 将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数和命令补全处理函数不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | global, server, live | `net_http` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 账号的 UUID。 |
+| `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
+
+结果： `i64`. 查询返回的正数编号。

@@ -1715,3 +1715,18 @@ Ein Fisch nähert sich, hat angebissen oder ist entkommen. Diese Meldung lässt 
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nein | Was gerade am Haken passiert ist. |
 | `ticks` | `i32` | nein | Der neue Zähler für die Annäherung oder den Biss, bei einem verpassten Biss null. Regen und Überdachung beeinflussen die Geschwindigkeit der Annäherung. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Angel, falls er noch in dieser Welt ist. Optional. |
+
+## player_profile_result
+
+Ergebnis für die anfragende Plugin-Instanz. Erfordert `net_http`. Neuladen oder Deaktivieren beendet die Zustellung. Laufende Dienstaufrufe belegen ihren Platz, bis der Server die Antworten abgeholt hat.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 108 | 1.112 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die die Abfrage zurückgibt. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen. |
+| `cached` | `bool` | nein | Treffer im gemeinsamen, größenbegrenzten Profilcache, auch bei einem gespeicherten negativen Ergebnis. |
+| `status` | `i32` | nein | `ok` bei Erfolg, `not_found` bei fehlender oder unbrauchbarer Antwort oder abweichender UUID, `budget_exceeded` bei einem zu großen Profil. |
+| `profile` | `nbt` | nein | UUID, Name und Eigenschaften mit optionalen Signaturen. Der Server kann Eigenschaften im Ereignis nach Namen gruppieren. Optional. |

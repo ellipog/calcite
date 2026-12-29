@@ -1499,3 +1499,41 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | En konfigureringsoppgave registrert av dette programtillegget. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_profile_by_name
+
+Legger et profiloppslag etter kontonavn i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere og kommandoforslag kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | global, server, live | `net_http` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Én til seksten ASCII-bokstaver, sifre eller understreker. Et navneoppslag kan lese en gyldig kobling til en UUID. Det oppretter ingen frakoblede identiteter og endrer verken lagrede brukere eller rekkefølgen etter siste bruk. |
+| `cache_only` | `bool` | Sjekk bare mellomlageret. Ikke start en nettverksforespørsel. |
+
+Resultat: `i64`. Det positive nummeret som oppslaget ga tilbake.
+
+## player_profile_by_uuid
+
+Legger et profiloppslag etter UUID i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere og kommandoforslag kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | global, server, live | `net_http` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Kontoens UUID. |
+| `cache_only` | `bool` | Sjekk bare mellomlageret. Ikke start en nettverksforespørsel. |
+
+Resultat: `i64`. Det positive nummeret som oppslaget ga tilbake.

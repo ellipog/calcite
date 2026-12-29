@@ -11,7 +11,7 @@ Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendel
 
 ## event_subscribe
 
-Lar pluginen abonnere på en hendelse. Hosten sender bare ut hendelser som minst én plugin abonnerer på, så ubrukte hendelser koster ingenting. Noen hendelser krever en rettighet i tillegg til `events`, og gir `missing_capability` uten den: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` og `world_restore_result`, `protect_mining` for `player_break_check` med en prioritet under `observe`, `mine_as_player` for `player_mined` og `player_break_result`, og `virtual` for `virtual_menu`. `player_teleport_result` krever også `world_write`.
+Lar pluginen abonnere på en hendelse. Hosten sender bare ut hendelser som minst én plugin abonnerer på, så ubrukte hendelser koster ingenting. Noen hendelser krever en rettighet i tillegg til `events`, og gir `missing_capability` uten den: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` og `world_restore_result`, `protect_mining` for `player_break_check` med en prioritet under `observe`, `mine_as_player` for `player_mined` og `player_break_result`, og `virtual` for `virtual_menu`. `player_teleport_result` krever også `world_write`. `player_profile_result` trenger også `net_http`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

@@ -67,6 +67,52 @@ De fleste kall virker bare på spillere i regionen kallet kommer fra. For andre 
 
 Et handle for en frakoblet spiller som serveren har sett før, virker bare med `player_name`, `player_uuid` og `player_online`.
 
+## Kontoprofiler {#account-profiles}
+
+Fra API 1.112 kan du bare legge oppslag med `player_profile_by_name` eller `player_profile_by_uuid` i kø fra `GlobalCtx` eller fra `ServerCtx` med `whole_world`. Be først om `events` og `net_http` og abonner på `"player_profile_result"`. Navn kan bestå av 1 til 16 ASCII-bokstaver, sifre eller understreker.
+
+Leverandører, tjenestebehandlere og kommandoforslag kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø.
+
+Hvert oppslag som blir godkjent, gir en positiv `i64`-verdi som svarer til `request` i hendelsen. Serveren tar høyst 4 forespørsler fra køen per tick. Hver forespørsel teller med i grensene på 8 per programtillegg og 64 for hele serveren frem til resultatet er ferdig levert. En full kø gir `budget_exceeded`.
+
+Leveringen stopper når programtillegget lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
+
+Oppslagene deler et mellomlager for profiler med `/fetchprofile`. Det har begrenset plass. Et navneoppslag kan lese en gyldig kobling til en UUID. Det oppretter ingen frakoblede identiteter og endrer verken lagrede brukere eller rekkefølgen etter siste bruk. Bruk `cache_only: true` for å unngå nettverkskall.
+
+Les hendelsen med `ProfileResult.read(e)`. Ved `ok` inneholder `profile` UUID, navn og egenskaper med eventuelle signaturer. Egenskapene følger rekkefølgen i hendelsen, som kan avvike fra svaret fra tjenesten. `cached` gjelder også for lagrede negative svar. Manglende cacheoppføring, tjenestefeil eller feil UUID kan gi `not_found` selv om kontoen finnes. I hendelsen betyr `budget_exceeded` at profilen var for stor til å sendes.
+
+Dette eksemplet trenger også `commands`. Den som kjører kommandoen, får nummeret på forespørselen. Serveren logger antall egenskaper eller statusen for resultatet.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.112")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Les spillerdata {#reading-a-player}
 
 | Kall | Resultat | Mulige feil |

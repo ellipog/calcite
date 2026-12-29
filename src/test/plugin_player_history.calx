@@ -1,8 +1,9 @@
-/// Read the player's history twice, before and after a change of mode and spawn.
+/// Check player history across a change of mode and spawn, then queue profile lookups with the account services offline.
 module test.plugin_player_history
 
+import plugin.loader.{Notice}
 import std.env.{variable}
-import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, stopped}
@@ -11,15 +12,23 @@ import test.support.plugin_fixture.{
 }
 
 const CODE: str = #"
-import calcite.{GAME_MODE_CREATIVE, RegionCtx}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text, one_tag}
+import calcite.{
+    AbiError, EVENT_PLAYER_PROFILE_RESULT, EVENT_TICK_START, GAME_MODE_CREATIVE, GlobalCtx, LOG_LEVEL_INFO,
+    RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE, Uuid,
+}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, one_tag}
 import calcite.player_history.{PlayerHistory}
+import calcite.profiles.{ProfileResult}
 import std.nbt.{Tag}
 
-@plugin(id: "history", api: "1.72")
+@plugin(id: "history", api: "1.112")
 pub struct History {
     inspect: Inspect
+    lookups: Lookups
+    decline_lookup: DeclineLookup
+    halted: Halted
+    profile_arrived: ProfileArrived
 }
 
 @command("inspect")
@@ -79,7 +88,147 @@ pub fn inspect(ctx: RegionCtx, src: Source, step: String) -> Text ! Text {
     }
     return Text.plain("checked {step}")
 }
+
+fn malformed(e: Event) {
+    let err(reason) = ProfileResult.read(e) else panic("accepted malformed profile result")
+    assert(reason.code == STATUS_BAD_LAYOUT)
+}
+
+fn samples() ! AbiError {
+    var e = Event { id: EVENT_PLAYER_PROFILE_RESULT, fields: LinkedMap<String, Tag>() }
+    e.fields.insert("request", Tag.Long(4294967297i64))
+    e.fields.insert("cached", Tag.Byte(1))
+    e.fields.insert("status", Tag.Int(STATUS_NOT_FOUND))
+    let miss = try ProfileResult.read(e)
+    assert(miss.request == 4294967297i64 and miss.cached and miss.status == STATUS_NOT_FOUND and miss.profile == none)
+    e.fields.insert("status", Tag.Int(STATUS_BUDGET_EXCEEDED))
+    let oversized = try ProfileResult.read(e)
+    assert(oversized.status == STATUS_BUDGET_EXCEEDED and oversized.profile == none)
+    e.fields.insert("cached", Tag.Byte(2))
+    malformed(e)
+    e.fields.insert("cached", Tag.Byte(0))
+    e.fields.insert("request", Tag.Int(1))
+    malformed(e)
+    e.fields.insert("request", Tag.Long(0))
+    malformed(e)
+    e.fields.insert("request", Tag.Long(1))
+    e.fields.insert("status", Tag.Byte(0))
+    malformed(e)
+    e.fields.insert("status", Tag.Int(STATUS_OK))
+    malformed(e)
+
+    var data = LinkedMap<String, Tag>()
+    data.insert("name", Tag.String("Alex"))
+    data.insert("id", Tag.IntArray([0, 1, 2]))
+    e.fields.insert("profile", Tag.Compound(data.copy()))
+    malformed(e)
+    data.insert("id", Tag.IntArray([-1, -1, 0, 9]))
+    e.fields.insert("profile", Tag.Compound(data.copy()))
+    let plain = try ProfileResult.read(e)
+    let no_props = plain.profile else panic("missing plain profile")
+    assert(not plain.cached and plain.status == STATUS_OK and no_props.properties.is_empty())
+    assert(no_props.id.most == u64.MAX and no_props.id.least == 9 and no_props.name == "Alex")
+
+    var property = LinkedMap<String, Tag>()
+    property.insert("name", Tag.String("textures"))
+    property.insert("value", Tag.String("one"))
+    property.insert("signature", Tag.Int(1))
+    data.insert("properties", Tag.List([Tag.Compound(property.copy())]))
+    e.fields.insert("profile", Tag.Compound(data.copy()))
+    malformed(e)
+    property.insert("signature", Tag.String("signed"))
+    let first = Tag.Compound(property.copy())
+    _ = property.remove("signature")
+    property.insert("value", Tag.String("two"))
+    data.insert("properties", Tag.List([first, Tag.Compound(property)]))
+    e.fields.insert("profile", Tag.Compound(data))
+    let found = try ProfileResult.read(e)
+    let profile = found.profile else panic("missing properties")
+    assert(profile.properties.len() == 2)
+    assert(profile.properties[0].name == "textures" and profile.properties[0].value == "one")
+    assert(profile.properties[0].signature == some(String("signed")))
+    assert(profile.properties[1].value == "two" and profile.properties[1].signature == none)
+    e.fields.insert("status", Tag.Int(STATUS_NOT_FOUND))
+    malformed(e)
+    e.id = EVENT_TICK_START
+    let err(wrong) = ProfileResult.read(e) else panic("accepted another event")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+}
+
+@command("decline_lookup")
+pub fn decline_lookup(ctx: GlobalCtx) -> Text ! Text {
+    _ = try ctx.player_profile_by_name("Discard", cache_only: false)
+    fail Text.plain("discard the lookup")
+}
+
+@on("server_stopping")
+pub fn halted(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let err(late) = ctx.player_profile_by_name("Late", cache_only: true) else fail AbiError { code: -1 }
+    assert(late.code == STATUS_WRONG_PHASE)
+    try ctx.log(LOG_LEVEL_INFO, "profile stopped")
+}
+
+@command("lookups")
+pub fn lookups(ctx: GlobalCtx) -> Text ! Text {
+    try samples()
+    for name in ["", "0123456789abcdefg", "two words", "a/b", "é"] {
+        let err(bad) = ctx.player_profile_by_name(String(name), cache_only: true) else fail Text.plain("accepted an invalid name")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    var requests = List<i64>()
+    for name in ["A", "0123456789ABCDE_", "History_1", "History_2"] {
+        requests.push(try ctx.player_profile_by_name(String(name), cache_only: name != "History_2"))
+    }
+    for n in 1..5 {
+        requests.push(try ctx.player_profile_by_uuid(Uuid { most: 7, least: u64.wrap(n) }, cache_only: n != 4))
+    }
+    let err(full) = ctx.player_profile_by_name("Ninth", cache_only: true) else fail Text.plain("queued a ninth profile")
+    assert(full.code == STATUS_BUDGET_EXCEEDED)
+    for number in requests {
+        assert(number > 0)
+        try ctx.log(LOG_LEVEL_INFO, "profile {number}")
+    }
+    return Text.plain("queued eight")
+}
+
+@on("player_profile_result")
+pub fn profile_arrived(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    assert(result.status == STATUS_NOT_FOUND and not result.cached and result.profile == none)
+    try ctx.log(LOG_LEVEL_INFO, "profile {result.request}")
+}
 "#
+
+// Match the request numbers returned to the command against the later callbacks.
+// Neither guest needs to retain memory between invocations.
+fn profile_numbers(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("fault in {f.plugin}") }
+            if let Notice.Log(_, _, text) = n {
+                if text.starts_with("profile ") {
+                    assert(not lines.contains(text), "duplicate {text}")
+                    lines.push(text.copy())
+                }
+            }
+        }
+    }
+    return lines
+}
+
+fn profiles(rig: mut Rig) {
+    let reply = answer(mut rig, "history:lookups")
+    assert(reply.contains("queued eight"), reply)
+    let asked = profile_numbers(mut rig)
+    assert(asked.len() == 8, "expected just the requests before a tick, got {asked}")
+    rig.tick_n(5)
+    let delivered = profile_numbers(mut rig)
+    assert(delivered.len() == asked.len(), "expected {asked}, got {delivered}")
+    for number in asked {
+        assert(delivered.contains(number), "missing {number} in {delivered}")
+    }
+}
 
 fn scene(rig: mut Rig) {
     let alex = rig.join("Alex")
@@ -92,6 +241,13 @@ fn scene(rig: mut Rig) {
     rig.tick()
     let later = typed(mut rig, alex, "history:inspect later")
     assert(later.contains("checked later"), later)
+    let declined = answer(mut rig, "history:decline_lookup")
+    assert(declined.contains("discard the lookup"), declined)
+    assert(rig.server.driver.value!.host.profile_queries.is_empty())
+    // No charge for the failed command. The next eight fit, and the
+    // same capacity is available once all their callbacks have run.
+    profiles(mut rig)
+    profiles(mut rig)
 }
 
 pub fn main() {
@@ -99,8 +255,11 @@ pub fn main() {
         set_workers(case_workers())
         let (start, _) = recorded_with_data(dir.copy(), ["history"], join(dir.copy(), "world"), exists("{dir}/plugins/history.wasm"))
         var rig = start
+        rig.server.server_started()
         scene(mut rig)
         stopped(mut rig)
+        let messages = profile_numbers(mut rig)
+        assert(messages == [String("profile stopped")], "profile shutdown: {messages}")
         _ = rig.server.take_logs()
         write(join(dir, "inputs"), rig.server.take_log())!
         return
@@ -109,6 +268,7 @@ pub fn main() {
         let workers = case_workers()
         set_workers(workers)
         var server = replayed_with_data(dir.copy(), ["history"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/history.wasm"))
+        server.server_started()
         let report = server.replay_all()
         assert(report.same() and report.compared > 0, report.to_string())
         return
@@ -120,15 +280,16 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "history", String(CODE), "\"commands\"", runtime == "wasm", "1.72"))
+            assert(build_plugin(dir.copy(), "history", String(CODE), "\"commands\", \"events\", \"net_http\"", runtime == "wasm", "1.112"))
         }
         if published(dir.copy(), publish, runtime) { continue }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.history]\ngrant = [\"net_http\"]\n")!
         run_child_on("plugin_player_history", "CALCITE_HISTORY_RECORD", dir.copy(), 1, true)
         for workers in [1usize, 4usize] {
             run_child_on("plugin_player_history", "CALCITE_HISTORY_REPLAY", dir.copy(), workers, true)
         }
         remove_dir_all(dir)!
-        println("{runtime} player history and 1 and 4 worker replay")
+        println("{runtime} player history, offline profiles and 1 and 4 worker replay")
     }
     println("ok")
 }

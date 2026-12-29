@@ -1715,3 +1715,18 @@ A fish has started approaching, bitten or escaped. This notice cannot be cancell
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
 | `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
 | `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
+## player_profile_result
+
+Result for the plugin instance that asked. Requires `net_http`. Reloading or disabling the plugin stops delivery. Pending service calls keep their slots until the server collects the replies.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.112 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by the lookup. If a command replies with an error, the server drops the lookups it queued. |
+| `cached` | `bool` | no | True for a hit in the shared, size-limited profile cache, including a cached miss. |
+| `status` | `i32` | no | `ok` for a profile, `not_found` for no usable answer or a UUID mismatch, `budget_exceeded` if the profile did not fit. |
+| `profile` | `nbt` | no | UUID, name and properties with optional signatures. The server may group properties by name when preparing the event. Optional. |

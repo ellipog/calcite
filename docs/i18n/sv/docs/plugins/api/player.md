@@ -1499,3 +1499,41 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | En konfigurationsuppgift registrerad av detta plugin. |
 
 Returnerar 0 vid framgång.
+
+## player_profile_by_name
+
+Köar en profilsökning med kontonamnet. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare eller kod för kommandoförslag, vid `server_stopping` eller när tillägget laddas ur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | global, server, live | `net_http` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | En till sexton ASCII-bokstäver, siffror eller understreck. Ett namnuppslag kan läsa en giltig koppling till ett UUID. Det skapar inga offlineidentiteter och ändrar varken sparade användare eller deras ordning efter senaste användning. |
+| `cache_only` | `bool` | Kontrollera bara cachen. Skicka ingen nätverksbegäran. |
+
+Resultat: `i64`. Det positiva nummer som uppslaget gav tillbaka.
+
+## player_profile_by_uuid
+
+Köar en profilsökning med UUID. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare eller kod för kommandoförslag, vid `server_stopping` eller när tillägget laddas ur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | global, server, live | `net_http` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Kontots UUID. |
+| `cache_only` | `bool` | Kontrollera bara cachen. Skicka ingen nätverksbegäran. |
+
+Resultat: `i64`. Det positiva nummer som uppslaget gav tillbaka.
