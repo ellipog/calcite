@@ -190,12 +190,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Gwiazdki pirotechniczne i rakiety {#firework-stars-and-rockets}
+
+`copy_star` dodaje efekt gwiazdki na końcu listy efektów rakiety. Zawartość obu slotów pozostaje bez zmian. Jeśli brakuje któregoś komponentu lub jest on zamaskowany, funkcja zwraca `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkShape`. Listy `colors` i `fade_colors` zachowują liczby całkowite ze znakiem, powtórzenia i kolejność. Opcje `has_trail` i `has_twinkle` ustawiaj niezależnie. Rakieta może mieć do 256 efektów. Parametr `flight_duration` przyjmuje wartości od 0 do 255. Zwykła rakieta dziedziczy wartość 1. Pusty komponent `Fireworks` używa wartości 0.
+
 ## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Tworzy stos zawierający `count` sztuk przedmiotu wskazanego przez wpis rejestru `item`. W parametrze `components` przekaż tag złożony ze zmianami komponentów danych w takim samym formacie jak w polu `components` stosu. Znak `!` przed identyfikatorem usuwa dany komponent. Jeśli nie ma zmian, przekaż pusty ciąg bajtów. Funkcja zwraca stos w formacie NBT akceptowanym przez `inventory_set`. Sprawdza go tak samo jak standardowy Minecraft sprawdza stos utworzony na podstawie argumentu polecenia. Każdy komponent musi być zgodny ze swoim kodekiem, a liczba sztuk musi mieścić się w zakresie od 1 do maksymalnego rozmiaru stosu danego przedmiotu. | `bad_handle`, jeśli wpis nie wskazuje przedmiotu. `bad_argument`, jeśli podano powietrze, liczbę sztuk spoza zakresu od 1 do maksymalnego rozmiaru stosu, nieistniejący typ komponentu, wartość odrzucaną przez kodek lub komponent wtyczki, który jest wysyłany, ale nigdy nie jest zapisywany. Ten sam błąd występuje, gdy `custom_data` ustawia `"calcite:item"`, stos zajmuje ponad 2 MiB w formacie NBT lub `components` nie jest tagiem złożonym. `bad_layout`, jeśli `components` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`. |
 | `item_component(stack, component)` | Na podstawie wpisu typu komponentu w rejestrze zwraca jeden komponent danych stosu w formacie NBT. Zwraca wartość ze stosu, a jeśli jej nie ma, domyślną wartość przedmiotu. Jeśli brakuje obu wartości lub stos jest pusty, zwraca pusty ciąg bajtów. | `bad_handle`, jeśli wpis nie wskazuje typu komponentu. `bad_argument`, jeśli z danych nie można odczytać stosu. `bad_layout`, jeśli `stack` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne. |
+| `item_crafting_remainder(item)` | Zwraca przedmiot, który zwykle pozostaje w siatce wytwarzania po zużyciu jednej sztuki składnika. Pozostaje jedna sztuka z domyślnymi komponentami. | `not_found`, gdy nic nie pozostaje lub pozostały przedmiot jest niedostępny. `bad_handle`, gdy wpis jest nieprawidłowy, przedmiot został wycofany lub wpis pochodzi z innego rejestru. `wrong_phase` podczas ładowania lub zanim rejestry przedmiotów będą gotowe. |
+
+Po użyciu wiadra wody zostaje puste wiadro. W przypadku własnego przedmiotu przed rejestracją ustaw `ItemType.crafting_remainder` na przykład na `some(String("minecraft:bowl"))`. Receptura może samodzielnie określać, co pozostaje, jak przy kopiowaniu książki. Komponent `minecraft:use_remainder` dotyczy używania przedmiotu.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -335,6 +361,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowanie użycia lub dowolny inny zapis w ekwipunku tego gracza nadal może spowodować odrzucenie planu bez powiadomienia. Sama teleportacja go nie odrzuca. Po udanym użyciu czas odnowienia dotyczy pierwotnego przedmiotu.
 
 Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
+
+### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
+
+Przekaż do `StoragePlan.of` niezmienione wyniki `inventory_get` dla jednego gracza. Wybierz różne sloty od 0 do 35 w kolejności użycia. Pomiń zarezerwowane sloty. Przykład próbuje umieścić 80 jabłek w zaledwie trzech slotach.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` najpierw uzupełnia zgodne stosy, a następnie zajmuje puste sloty. Obowiązuje mniejsza z dwóch wartości, `max_stack_size` przedmiotu lub opcjonalny limit slotu (od 1 do 99, domyślnie 99). `remove` pobiera pasujące przedmioty we wskazanej kolejności. Obie operacje używają żądanej liczby, pomijają liczbę we wzorcu i zwracają liczbę przeniesionych przedmiotów. Dane prywatne, liczby w zagnieżdżonych stosach i nieaktywne zaklęcia muszą się zgadzać. `stack(slot)` odczytuje planowany wynik.
+
+Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`. W przeciwnym razie zbuduj żądanie i przekaż je do `player_item_transaction` dla tego samego gracza. Serwer porównuje ze stanem początkowym tylko zmienione sloty. Każda migawka może zajmować do 262144 bajtów. Całe żądanie wciąż podlega powyższemu limitowi.
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 

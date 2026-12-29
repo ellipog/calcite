@@ -313,9 +313,10 @@ Mit `agent-tools=true` können KI-Agenten wie Claude Code und Codex den Server �
 2. Gib `agents add <name> <level>` in der Konsole ein. Der Schlüssel wird in `agents/<name>.key` geschrieben.
 3. Gib dem Agenten die Adresse und den Schlüssel als Bearer-Token: `Authorization: Bearer <key>`.
 
-Die Stufe ist `look`, `play` oder `full`. Jede hat auch die Werkzeuge der Stufen davor, und `play` hat noch keine eigenen.
+Die Stufe ist `look`, `play` oder `full`. Jede hat auch die Werkzeuge der Stufen davor.
 
 - **`look`** zeigt, wie es dem Server geht und wer online ist, Tickzeiten, Speicher und was jedes Plugin kostet, das Log und die Einstellungen sowie die Blöcke, die Entitäten und eine Karte eines Bereichs. Es ändert nichts.
+- **`play`** hat außerdem einen eigenen Spieler namens `AI-<name>`, der beitritt, sich umsieht, läuft, chattet, Blöcke abbaut und setzt, Gegenstände benutzt, kämpft, Behälter öffnet und Dinge herstellt. Er braucht kein Minecraft-Konto und wird nicht mit der Whitelist abgeglichen, aber du kannst ihn kicken und sperren. Er nimmt keinem Spieler den Platz weg, und zum Schlafen wird nicht auf ihn gewartet. Höchstens 8 spielen gleichzeitig. Er geht, wenn sein Agent ihn 10 Minuten nicht benutzt hat und wenn der Server neu startet oder zu einem Moment zurückkehrt. Der Spieler sieht nicht durch Wände, die Werkzeuge von `look` aber schon.
 - **`full`** führt Befehle wie die Konsole aus, ändert Einstellungen und lässt Ticks laufen. Gib es nur einem Agenten, dem du auch die Konsole anvertrauen würdest. Operatoren erfahren, was seine Befehle tun. `/agents` kann er nicht verwenden. Wie über RCON kann er Calcite nur mit `restart-into-from-rcon=true` aktualisieren und Plugins ändern. Außerdem kann er [einen Moment](#moments) des Servers speichern und zu ihm zurückkehren.
 
 - **Wer sich verbinden kann:** Nur Programme auf diesem Rechner. Für andere setzt du `management-server-host` auf eine Adresse, die sie erreichen, und `management-server-tls-keystore` auf dein Zertifikat. Ohne TLS können sich Agenten dort nicht verbinden.

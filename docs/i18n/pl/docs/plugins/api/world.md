@@ -745,7 +745,7 @@ Sprawdza, czy chunk jest w pełni wczytany i jego byty są gotowe. Wstrzymany lu
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.83 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 482 | 1.94 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);

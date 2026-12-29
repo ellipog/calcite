@@ -329,6 +329,8 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | --- | --- |
 | `live_entities`, `live_entity` | Liefern die nach `LIVE_ENTITIES_*` gefilterten Entitäten in einem Quader oder eine einzelne Entität als `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Suchen eine Entität anhand ihrer UUID oder der Netzwerk-ID aus einem Clientpaket. |
+| `live_player_hook`, `live_hook_pull` | Suche den Haken des Spielers und ziehe an der Leine, ohne sie einzuholen. Ohne Fang ergibt das false. |
+| `live_hook_retrieve` | Hole diesen Wurf mit der Angel in Hand 0 oder 1 ein. Der Aufruf verarbeitet den Fang und gibt den Haltbarkeitsverlust zurück. Wende die Abnutzung bei Bedarf selbst an. Es wird nie neu ausgeworfen. Dabei wird kein Geräusch abgespielt. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
@@ -338,7 +340,8 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
 | `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
-| `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Vor der Verwendung der Überfall-ID `raid_status` prüfen. Vor einem Wechsel erst den bisherigen Überfall verlassen. Mit false bei `live_raider_leave` holt ein naher Überfall den Angreifer nicht zurück. Eine Schutzregel beim Angreifer oder im Zentrum des Überfalls kann die Änderung verhindern. |
+| `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. `LIVE_SLOT_ITEM` liest oder ersetzt den ganzen Stapel samt Komponenten. Ein Rahmen oder ein kleiner oder großer Feuerball nimmt einen Gegenstand an. Beim Leeren bekommt ein Feuerball wieder eine Feuerkugel. Bei einem Pfeil oder Dreizack wird der aufhebbare Stapel auf den Standard zurückgesetzt. Bei einer Gegenstandsanzeige bleiben die anderen Einstellungen erhalten. Dieser Platz öffnet kein Fahrzeuginventar. Vor 1.93 erreichte er nur fallengelassene Gegenstände und Plugin-Typen. Alle anderen ergeben `bad_argument`, auch andere geworfene Gegenstände. Ein Dreizack im Flug behält die Treue und den Glanz, mit denen er geworfen wurde. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Bestimmen, was Clients über die Entität erfahren. Dazu gehören synchronisierte Werte, Daten beim ersten Sichtkontakt, ein eigenes Spawn-Paket der Mod und synchronisierte Werte für fremde Entitäten. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Betreffen den Begrenzungsquader, einen Block, den die Entität durchquert, und die Wirkung der Blöcke, in denen sie sich befindet. |
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
@@ -393,6 +396,7 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
 | `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
+| `live_craft_preview` | Übergib die Live-Stapel zeilenweise an `calcite.crafting.preview(ctx, world, width, height, grid)`. Du erhältst `recipe`, `result`, das Feld `matrix` nach einer Herstellung und `overflow` für Rückgaben, die keinen Platz hatten, jeweils mit ihrem `slot`. Der Aufruf bewegt keine Gegenstände und löst keine Spielerereignisse aus. Er steht für eine Herstellung im Feld eines Spielers oder an einer Werkbank: Ein Werker wirft alles aus, was ein Rezept zurückgibt, und stellt nie ein mit `player_only` markiertes Rezept her. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |
 
 Damit Trichter, Spender und Werker auf deinen Block zugreifen können, muss seine Definition `container: 1b` enthalten und die Instanz drei Aufrufe verarbeiten. Antworte auf `container_read` mit dem Byte 1 und den von dieser Seite erreichbaren Slots. Gib bei `container_may` an, ob der Stapel eingelegt oder entnommen werden darf. Bei `container_set` übernimmst du den neuen Stapel des Slots. Antworte auch auf `container_fits` mit dem Byte 1 und allen Slots, in die der Stapel gelegt werden darf und in denen dafür Platz ist. So genügt ein Aufruf für alle Slots anstelle eines eigenen `container_may` pro Slot. Ein Trichter über einem vollen Behälter benötigt nur diesen einen Aufruf. Die Live-Instanz eines anderen Plugins erreicht ihn nur, wenn die Definition zusätzlich `container_shared: 1b` hat; ohne diesen Schlüssel geben ihre Aufrufe `not_found` und ihre Instanz wird nicht gefragt, während Trichter weiter funktionieren.
@@ -459,6 +463,7 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_light`, `live_biome` | Ermitteln Licht und Biom an einer Position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Übermitteln Spielern in der Nähe Geräusche, Partikel, Weltereignisse und Abbaurisse. |
 | `live_game_event`, `live_explode` | Benachrichtigen Sculk-Sensoren oder lösen eine Explosion aus. |
+| `live_minecart_explode` | Lässt eine TNT-Lore explodieren. Der Schaden wird `igniter` zugerechnet, bei `none` dem, der die Lore gezündet hat. `speed` gibt Blöcke pro Tick an, `-1.0` steht für die eigene horizontale Geschwindigkeit der Lore. Ist `tnt_explodes` aus, gibt der Aufruf false zurück und entfernt nur gezündete Loren. Schadenshandler können laufen. Ein verschachteltes `explosion`-Ereignis wird nicht ausgelöst. |
 | `live_loot` | Ermittelt zufällige Beute anhand einer Beutetabelle. |
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |
@@ -538,6 +543,7 @@ Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Varia
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Auch ein mit `command_run_console` ausgeführter Befehl läuft erst nach Ende des Aufrufs. Seine Wirkung kannst du daher im selben Aufruf noch nicht auslesen.
 
@@ -614,7 +620,7 @@ Die meisten dieser Probleme traten bei der Umsetzung der Create-Mod als Plugin a
 - **Clients können das Plugin dazu bringen, zu viele Daten zu speichern.** Nutzdaten können beliebige Positionen, Spieler oder Zahlen enthalten. Begrenze die gespeicherte Datenmenge pro Spieler und lösche sie bei `player_leave`.
 - **Ein Handle ist veraltet.** Nach einem Weltwechsel hat eine Entität ein anderes Handle. Speichere für dauerhafte Verweise die UUID und schlage die Entität mit `live_entity_by_uuid` nach.
 - **Die Antwort auf `craft` hängt von mehr als dem Inhalt des Handwerksfelds ab.** Der Server speichert jede Antwort zwischen.
-- **Du verwendest `live_craft` für ein im Plugin programmiertes Rezept.** Live-Aufrufe lassen sich nicht verschachteln. Deshalb fragt `live_craft` den Callback `craft` nicht ab und findet keine Rezepte, deren `recipe_serializer` die Angabe `crafting` enthält. Ein Plugin, das selbst Gegenstände herstellt, muss auch diese Rezepte prüfen. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
+- **Rezepte mit einem `craft`-Handler.** Beide Aufrufe verwenden die vom Server gespeicherten Antworten. `live_craft` überspringt unbeantwortete Rezepte. `live_craft_preview` hält beim ersten davon an und liefert `pending`. Die normale Herstellung liefert die Antwort. Bis jemand dieses Feld ausprobiert, kann es daher bei `pending` bleiben. Live-Aufrufe lassen sich nicht verschachteln. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
 - **Das Plugin läuft als Debug-Build.** Siehe [Grenzwerte](#limits).
 
 ## Tests {#testing}

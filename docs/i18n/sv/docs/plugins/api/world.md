@@ -745,7 +745,7 @@ Om chunken är helt laddad och dess entiteter är redo. Även en pausad eller to
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.83 | region, global, server, live | ingen | `core` | versionstålig |
+| 482 | 1.94 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);

@@ -745,7 +745,7 @@ Indica se o chunk está totalmente carregado e suas entidades estão prontas. Um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.83 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 482 | 1.94 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);

@@ -296,6 +296,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
 
+### 流体の高さ {#fluid-height}
+
+`FluidState.of(info)` はサーバーを呼び出さずに `BlockInfo` を読み取ります。流体のないブロックでは `entry` は `none`、`amount` は 0 です。流体源（`source`）も落下中の流体も量は 8 です。落下中かどうかは `is_falling()` で確認できます。
+
+`own_height()` は流体の量を 1 ブロックの 9 分の 1 単位で高さに換算します。`height(above)` は真上のブロックに同じ流体があれば 1 を、それ以外ではそのブロック自体の流体の高さを返します。流体源とそこから流れる流体は同じレジストリエントリを使います。水没したブロック内の水も水として扱います。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -894,6 +913,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
+
+リージョンまたは `whole_world` の呼び出しでは、`calcite.chunk_view.ChunkView` で読み込み済みチャンクのコピーを保持できます。1 セクションだけなら `sy = y >> 4` として `ChunkView.section(ctx, world, cx, sy, cz)` を使います。`ChunkView.capture(ctx, world, cx, cz)` は全セクションを順に読み取ります。どちらも地形をロードしません。途中で読み取りに失敗すると取得全体が失敗します。
+
+`state(x, y, z)` と `biome(x, y, z)` は 0 から 15 のローカル X、Z 座標とワールドの Y 座標を取ります。コピーの範囲外なら `none` を返します。`section_non_air(sy)` はセクション内の空気以外のブロック数を返します。`contains_state` と `contains_biome` はコピーを検索します。これらの操作でワールドを再度読み取ることはありません。
+
+列の高さが必要なら `capture` の最後の引数に `some(HEIGHTMAP_WORLD_SURFACE)` を渡します。読み取りが 256 回増えます。`top_y(x, z)` は条件に合う最も高いブロックの 1 つ上の Y 座標を返します。高さマップがない場合やチャンクの範囲外では `none` を返します。
 
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 

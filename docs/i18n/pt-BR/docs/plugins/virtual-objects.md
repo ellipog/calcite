@@ -139,6 +139,10 @@ Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos,
 
 `mode: team` também aceita `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) e os booleanos do tipo byte NBT `friendly_fire` e `see_friendly_invisibles` (`0b` ou `1b`). O padrão é `always` para as regras e `0b` para os dois sinalizadores. Essas opções só são enviadas ao jogador que vê a sobreposição e não mudam as colisões nem o combate no servidor.
 
+Use `calcite.scoreboards` para montar um placar. Escolha `Sidebar.plain` para linhas simples ou `SidebarRows.Entries` para definir a pontuação e o formato numérico de cada entrada. Use `ScoreView` com `ScoreSlot.PlayerList` ou `ScoreSlot.BelowName` para exibir pontuações junto aos nomes dos jogadores.
+
+Para criar uma equipe, comece com `var team = TeamView.named("Blue")` e defina `team.members = some(["Alex"])`. Passe `VIRTUAL_KIND_SCOREBOARD` e `try team.spec()` para `virtual_create`. Mostre a equipe a um jogador com `virtual_show`. Para ocultar as etiquetas de nome, defina `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` e passe o identificador e `try patch.spec()` para `virtual_update`. Se você omitir `members`, Alex continua na equipe. Use `members: some(List<String>())` para remover todos os membros da equipe virtual.
+
 `mode: hidden_players` recebe `players`, uma lista de até 64 UUIDs distintos de jogadores em formato de texto. Cada UUID fica fora da lista desse jogador enquanto algum objeto visível o ocultar, mesmo se o jogador ocultado se reconectar. Isso não remove o perfil nem afeta a entidade ou a skin. A entrada volta ao ocultar ou destruir o último objeto que a esconde, ou ao recarregar seu plugin. Uma reinicialização a quente mantém as ocultações dos plugins carregados e restaura as entradas ocultas apenas por plugins que não foram carregados.
 
 ## Blocos falsos {#fake-blocks}

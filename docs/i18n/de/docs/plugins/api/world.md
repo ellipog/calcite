@@ -745,7 +745,7 @@ Prüft, ob der Chunk vollständig geladen ist und seine Entitäten bereitstehen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.83 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 482 | 1.94 | region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);

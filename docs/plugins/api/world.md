@@ -745,7 +745,7 @@ Whether the chunk is fully loaded and its entities are ready. A paused chunk can
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.83 | region, global, server, live | none | `core` | version-resilient |
+| 482 | 1.94 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);

@@ -996,7 +996,7 @@ Onde uma entidade tem uma pilha.
 | `head` | 5 | Sua cabeça. |
 | `body` | 6 | Seu corpo, como a armadura de um cavalo. |
 | `saddle` | 7 | Sua sela. |
-| `item` | 8 | A pilha que uma entidade de item é, ou o primeiro `item` no `data` de um dos tipos do plugin. |
+| `item` | 8 | Um item solto, o item de um mostrador ou de uma moldura, a pilha recolhida de uma flecha ou de um tridente, a de uma bola de fogo pequena ou grande ou o primeiro campo `item` de um tipo do plugin. Antes de 1.93, só o item solto e o tipo do plugin: os demais davam `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,28 @@ O que o jogador está prestes a fazer com o item.
 | --- | --- | --- |
 | `load` | 0 | Carregar uma besta. |
 | `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
+
+### FishingHookState
+
+O estado do anzol.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | O anzol está no ar. |
+| `hooked` | 1 | O anzol fisgou uma entidade. |
+| `bobbing` | 2 | O anzol está boiando. |
+
+### LiveRaidStatus
+
+A situação da invasão de um invasor.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Fora de uma invasão. |
+| `ongoing` | 1 | Ainda em andamento. |
+| `victory` | 2 | Os jogadores venceram. |
+| `loss` | 3 | Os invasores venceram. |
+| `stopped` | 4 | Cancelada. |
 
 ## Layouts {#layouts}
 
@@ -1870,3 +1892,17 @@ Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, co
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Raio em blocos usado para encontrar seções com ouvintes. Cada ouvinte também verifica o próprio alcance. |
 | `frequency` | `i32` | 4 | Frequência de vibração de 1 a 15, ou 0 para um evento sem frequência de vibração. |
+
+### LiveRaider
+
+Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo no qual o ID da invasão é válido. |
+| `raid` | `i32` | 8 | O ID da invasão. Verifique `raid_status` primeiro, pois zero também pode ser um ID. |
+| `wave` | `i32` | 12 | A onda à qual o invasor se juntou, ou zero fora de uma invasão. |
+| `raid_status` | `u32` | 16 | Um `LiveRaidStatus`. É `none` se nenhuma invasão contar com esse invasor. |
+| `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
+| `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
+| `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |

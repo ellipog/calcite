@@ -745,7 +745,7 @@ Om chunken er helt lastet og entitetene er klare. En chunk som er satt på pause
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 470 | 1.83 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 482 | 1.94 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
