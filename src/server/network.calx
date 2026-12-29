@@ -338,7 +338,7 @@ import std.bytes.{from_hex, hex as bytes_hex, i64_le, put_f32_le, put_f64_le, pu
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
-import std.pool.{Pool, workers}
+import std.pool.{Pool, set_workers, workers}
 import std.env.{arch, args as program_args, os, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
@@ -8449,6 +8449,28 @@ fn made_and_asked(es: LevelEntities) -> List<i64> {
 }
 
 impl LevelEntities {
+    // Copy the original tag of an entity Calcite keeps as read. A live root saves
+    // its whole passenger tree.
+    fn saved_root(self, id: i32) -> Tag {
+        if id < 0 { return self.kept[id].copy() }
+        return self.list.saved(id)
+    }
+
+    // Only build the tags in parallel. Keep the chunk's own order, after any entities
+    // made during generation, and finish reading the live entities before unloading any.
+    fn append_saved_roots(self, roots: List<i32>, tags: mut List<Tag>) {
+        tags.reserve(roots.len())
+        if roots.len() < 128usize or unsafe { workers() } == 1usize {
+            for id in roots { tags.push(self.saved_root(id)) }
+            return
+        }
+        let first = tags.len()
+        for _ in 0..roots.len() { tags.push(Tag.End) }
+        parallel for i in first..tags.len() {
+            tags[i] = self.saved_root(roots[i - first])
+        }
+    }
+
     // The players the owner `k`'s turns are given, `now` where its own are.
     fn owner_players(mut self, k: usize, now: List<Follower>) -> List<Follower> {
         var regions = self.regions.take() else {
@@ -102427,6 +102449,7 @@ impl Network {
         let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
         let found = es.list.in_chunk(pos)
         var ids = List<i32>()
+        var roots = List<i32>()
         var tags = if fresh { List<Tag>() } else { take_made(mut es, k) }
         let made = not tags.is_empty()
         var counted = 0
@@ -102434,7 +102457,7 @@ impl Network {
             if id < 0 {
                 ids.push(id)
                 if es.kept.contains(id) {
-                    tags.push(es.kept[id].copy())
+                    roots.push(id)
                     counted += 1
                 }
             } else if es.list.saved_by_itself(id) {
@@ -102445,7 +102468,7 @@ impl Network {
                 if not es.list.one_player_rides(id) and not es.list.unsaved(id) {
                     counted += 1
                     if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) {
-                        tags.push(es.list.saved(id))
+                        roots.push(id)
                     }
                 }
             }
@@ -102484,6 +102507,7 @@ impl Network {
         // wait for the journal's batch, nor take a place in it from a chunk that has to.
         let alone = counted == 0 and es.empty.contains(k) and not es.journal_unloaded.contains(k) and not es.journal_reloaded.contains(k)
         es.empty.remove(k)
+        es.append_saved_roots(roots, mut tags)
         let encoded = write_entities(pos, some(tags))
         if shared {
             if self.journal_every > 0 {
@@ -191911,6 +191935,54 @@ fn a_chunk_that_comes_twice_draws_once_for_an_entity() {
     let again = uuids_in(entities_of(server.fresh_ids(1, pos, Loaded.Saved(made_chunk(made, false)))))
     assert(server.generated_ids == 10 and again[1] == whole[1])
     for i in [0usize, 2, 3] { assert(not further.contains(again[i])) }
+}
+
+// A generated entity comes first, an entity Calcite keeps as read stays between
+// its neighbors, and a passenger is saved with its vehicle but unloaded first.
+@test
+fn crowded_chunk_keeps_save_and_unload_order() {
+    let original = unsafe { workers() }
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    server.journal_every = 1
+    let pos = ChunkPos { x: 2, z: 0 }
+    let k = pos.pack()
+    var es = LevelEntities { shared_checkpoint: true }
+    es.loads.insert(k, true)
+    var tags: List<Tag> = [made_entity("shulker")]
+    var ids = List<i32>()
+    for id in 1..=160 {
+        var orb = ExperienceOrb.new(id, i64(id), 33.5, 80.0, 7.5, id)
+        if id == 42 {
+            var item = ItemEntity.new(201, 17, 33.5, 81.0, 7.5, item_stack(String("minecraft:sand")))
+            item.body.vehicle = some(id)
+            orb.body.passengers.push(201)
+            es.list.add(item)
+            ids.push(201)
+        }
+        es.list.add_orb(orb)
+        tags.push(es.list.saved(id))
+        ids.push(id)
+        if id == 93 {
+            es.list.place_kept(-1, 33.5, 80.0, 7.5)
+            es.kept.insert(-1, made_entity("ghast"))
+            tags.push(es.kept[-1].copy())
+            ids.push(-1)
+        }
+    }
+    var expected = List<u8>()
+    write_entities(pos, some(tags))!.write_unnamed(mut expected)
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        es.generated.insert(k, [made_entity("shulker")])
+        let (unload, ask) = server.store_entity_chunk_in(mut es, k, true)
+        assert(ask == none and unload! == ids)
+        var bytes = List<u8>()
+        es.journal_unloaded[k].1!.write_unnamed(mut bytes)
+        assert(bytes == expected, "different save with {threads} workers")
+    }
+    end_server(server)
+    set_workers(original)
 }
 
 // CAL-2837: an entity its chunk was saved with, part-way, keeps the UUID it was saved with and
