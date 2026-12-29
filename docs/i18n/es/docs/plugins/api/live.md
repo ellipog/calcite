@@ -2478,3 +2478,22 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_entity_get
+
+Lee uno de los números de una entidad que cambia `live_entity_set`. Por ahora solo `fishing_max_distance`, y cualquier otro devuelve `unsupported`. Devuelve `bad_argument` para una entidad que no tiene ese número y para un número que no existe, y `stale_handle` para una entidad que ya no está.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Cuál. |
+
+Resultado: `f64`. El número, 0 o 1 para uno que es verdadero o falso.

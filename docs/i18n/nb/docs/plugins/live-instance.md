@@ -332,6 +332,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
+| `live_entity_get` | Leser ett tall for den, etter en `LIVE_FIELD_*`. Foreløpig er det bare `LIVE_FIELD_FISHING_MAX_DISTANCE`, hvor langt en fiskekrok kan være fra eieren. De fleste andre får du fra `live_entity` og `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | De lagrede dataene, lest og flettet slik `/data` gjør. Tregere enn de andre. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egne data på en hvilken som helst entitet, lagret sammen med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |

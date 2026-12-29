@@ -1287,6 +1287,7 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 | `item` | `str` | nie | Identyfikator w rejestrze przedmiotu będącego pociskiem lub stosu, z którego pocisk powstał, np. `minecraft:arrow`. Brak w przypadku haczyka wędki. Opcjonalne. |
 | `pos` | `vec3` | nie | Miejsce wystrzelenia, w blokach. |
 | `velocity` | `vec3` | tak | Prędkość początkowa w blokach na tick. Każda zmieniona składowa musi być skończoną liczbą od -10 do 10 włącznie. |
+| `fishing_max_distance` | `f64` | tak | Tylko przy zarzucaniu wędki. Jak daleko od właściciela może być haczyk, w blokach, początkowo 32. Handler może ustawić wartość powyżej 0 i do 512 i nie może jej usunąć. Opcjonalne. |
 
 ## recipe_book_place
 
