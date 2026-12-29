@@ -1658,3 +1658,19 @@ Wynik trafia tylko do instancji wtyczki, która wywołała `player_teleport_requ
 | `position` | `vec3` | nie | Położenie stóp po przekierowaniach. Opcjonalne. |
 | `yaw` | `f32` | nie | Końcowy kąt obrotu w poziomie w stopniach. Opcjonalne. |
 | `pitch` | `f32` | nie | Końcowy kąt nachylenia w stopniach. Opcjonalne. |
+
+## fishing_hook_progress
+
+Ryba zaczęła się zbliżać, chwyciła przynętę lub uciekła. Tego powiadomienia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 105 | 1.90 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nie | Co właśnie stało się przy haczyku. |
+| `ticks` | `i32` | nie | Nowa wartość licznika zbliżania się ryby lub brania, a po utracie ryby zero. Deszcz i zadaszenie wpływają na tempo zbliżania się ryby. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |

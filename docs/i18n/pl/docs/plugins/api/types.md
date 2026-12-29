@@ -1074,6 +1074,16 @@ Stan haczyka wędki.
 | `hooked` | 1 | Haczyk zaczepił się o byt. |
 | `bobbing` | 2 | Haczyk unosi się na wodzie. |
 
+### FishingHookProgress
+
+Zmiana podczas unoszenia się haczyka na wodzie.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `lured` | 0 | Ryba zaczyna się zbliżać do haczyka. |
+| `bite` | 1 | Ryba bierze. Gracz może ją wyciągnąć. |
+| `missed` | 2 | Ryba uciekła, zanim gracz zwinął żyłkę. |
+
 ### LiveRaidStatus
 
 Stan najazdu, w którym bierze udział najeźdźca.

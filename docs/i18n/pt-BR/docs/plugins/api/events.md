@@ -1658,3 +1658,19 @@ Só a instância do plugin que chamou `player_teleport_request` recebe o resulta
 | `position` | `vec3` | não | A posição dos pés após redirecionamentos. Opcional. |
 | `yaw` | `f32` | não | O ângulo horizontal final em graus. Opcional. |
 | `pitch` | `f32` | não | A inclinação final em graus. Opcional. |
+
+## fishing_hook_progress
+
+Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 105 | 1.90 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
+| `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |

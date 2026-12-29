@@ -1074,6 +1074,16 @@ Was der Angelhaken gerade tut.
 | `hooked` | 1 | Der Haken hängt an einer Entität. |
 | `bobbing` | 2 | Der Haken schwimmt im Wasser. |
 
+### FishingHookProgress
+
+Eine Änderung, während der Angelhaken im Wasser schwimmt.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `lured` | 0 | Ein Fisch nähert sich dem Haken. |
+| `bite` | 1 | Ein Fisch beißt an. Der Angler kann ihn einholen. |
+| `missed` | 2 | Der Fisch hat vor dem Einholen losgelassen. |
+
 ### LiveRaidStatus
 
 Wie es um den Überfall eines Angreifers steht.

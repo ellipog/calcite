@@ -1074,6 +1074,16 @@ What a fishing hook is doing.
 | `hooked` | 1 | The hook is attached to an entity. |
 | `bobbing` | 2 | The hook is bobbing. |
 
+### FishingHookProgress
+
+A change while a fishing hook bobs in water.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
+
 ### LiveRaidStatus
 
 What has become of a raider's raid.

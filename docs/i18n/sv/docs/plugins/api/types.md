@@ -1074,6 +1074,16 @@ Vad fiskekroken gör.
 | `hooked` | 1 | Kroken har fastnat i en entitet. |
 | `bobbing` | 2 | Kroken guppar i vattnet. |
 
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
 ### LiveRaidStatus
 
 Hur det står till med en angripares räd.

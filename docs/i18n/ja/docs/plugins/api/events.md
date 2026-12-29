@@ -1658,3 +1658,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `position` | `vec3` | いいえ | 転送先の変更を反映した足元の位置。 省略できます。 |
 | `yaw` | `f32` | いいえ | 移動後のヨー角（度）。 省略できます。 |
 | `pitch` | `f32` | いいえ | 移動後のピッチ角（度）。 省略できます。 |
+
+## fishing_hook_progress
+
+魚が近づき始めた、食いついた、または逃げたことを示す通知。キャンセルはできない。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 105 | 1.90 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | いいえ | 釣り針。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 釣り針があるワールド。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | いいえ | 釣り針で起きた変化。 |
+| `ticks` | `i32` | いいえ | 魚が近づく間または食いついている間のカウンターの初期値。逃げた場合は 0。雨や空を遮るブロックで近づく速さが変わる。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |

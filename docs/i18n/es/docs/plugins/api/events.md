@@ -1658,3 +1658,19 @@ Solo la instancia del plugin que llamó a `player_teleport_request` recibe el re
 | `position` | `vec3` | no | La posición de los pies tras las redirecciones. Opcional. |
 | `yaw` | `f32` | no | El giro horizontal final en grados. Opcional. |
 | `pitch` | `f32` | no | La inclinación final en grados. Opcional. |
+
+## fishing_hook_progress
+
+Un pez ha empezado a acercarse, ha picado o se ha escapado. Este aviso no se puede cancelar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 105 | 1.90 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del anzuelo. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | Lo que acaba de ocurrir en el anzuelo. |
+| `ticks` | `i32` | no | El nuevo contador de acercamiento o picada, o cero si el pez escapó. La lluvia y la cubierta afectan al ritmo de acercamiento. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |

@@ -1074,6 +1074,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hooked` | 1 | 釣り針がエンティティに引っかかっている。 |
 | `bobbing` | 2 | 浮きが水に浮かんでいる。 |
 
+### FishingHookProgress
+
+釣り針が水に浮いている間の変化。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `lured` | 0 | 魚が釣り針に近づき始めた。 |
+| `bite` | 1 | 魚が食いついた。今なら釣り上げられる。 |
+| `missed` | 2 | 釣り上げる前に魚が逃げた。 |
+
 ### LiveRaidStatus
 
 襲撃者が参加している襲撃の状態。

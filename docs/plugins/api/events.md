@@ -1658,3 +1658,19 @@ The result of `player_teleport_request`, sent only to the plugin load that asked
 | `position` | `vec3` | no | The player's feet after redirects. Optional. |
 | `yaw` | `f32` | no | The resulting yaw in degrees. Optional. |
 | `pitch` | `f32` | no | The resulting pitch in degrees. Optional. |
+
+## fishing_hook_progress
+
+A fish has started approaching, bitten or escaped. This notice cannot be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 105 | 1.90 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
+| `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |

@@ -1074,6 +1074,16 @@ Lo que hace el anzuelo.
 | `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
 | `bobbing` | 2 | El anzuelo está flotando. |
 
+### FishingHookProgress
+
+Un cambio mientras el anzuelo flota en el agua.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Un pez comienza a acercarse al anzuelo. |
+| `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
+| `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
+
 ### LiveRaidStatus
 
 En qué ha quedado la incursión de un asaltante.

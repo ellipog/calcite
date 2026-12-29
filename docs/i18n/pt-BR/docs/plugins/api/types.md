@@ -1074,6 +1074,16 @@ O estado do anzol.
 | `hooked` | 1 | O anzol fisgou uma entidade. |
 | `bobbing` | 2 | O anzol está boiando. |
 
+### FishingHookProgress
+
+Uma mudança enquanto o anzol boia na água.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
+| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
+| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
+
 ### LiveRaidStatus
 
 A situação da invasão de um invasor.
