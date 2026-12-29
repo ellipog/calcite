@@ -656,13 +656,70 @@ struct WaveInteriorCtx {
     slot_hi: i64
     wrote_any: bool
     marks_out: u32
-    face_flags: u32
+    ym_z0: u32
+    ym_z15: u32
+    ym_x0: u32
+    ym_x15: u32
     lit_count: i32
 }
 
+// Cold outlined shaped-target directional occlusion handler for one 64-voxel word `(y, q)`.
+// Keeping this `@noinline` eliminates ~24 live registers and the `List.push` call from the hot AVX2 loop.
+@noinline
+unsafe fn wave_expand_shaped_word(
+    gp: *u8, f_p: *const u64, ym: u32, y: usize, q: usize,
+    hit_s_in: u64, reach_u8: u8, bp_addr: usize, one: usize,
+    occ_empty_p: *const u8, slot_hi: i64, shaped_entry_lo: i64,
+    shaped_out: mut List<i64>, push: bool
+) -> (u64, i32) {
+    unsafe {
+        let not_x0: u64 = 0xFFFEFFFEFFFEFFFEu64
+        let not_x15: u64 = 0x7FFF7FFF7FFF7FFFu64
+        let ybit = 1u32 << u32.wrap(y)
+        let yb = y << 2
+        let yq = yb + q
+        let fq = if (ym & ybit) != 0u32 { f_p.read_at(yq) } else { 0u64 }
+        let up_q = if y < 15usize and (ym & (ybit << 1)) != 0u32 { f_p.read_at(yq + 4usize) } else { 0u64 }
+        let dn_q = if y > 0usize and (ym & (ybit >> 1)) != 0u32 { f_p.read_at(yq - 4usize) } else { 0u64 }
+        let f_prev = if q > 0usize and (ym & ybit) != 0u32 { f_p.read_at(yq - 1usize) } else { 0u64 }
+        let f_next = if q < 3usize and (ym & ybit) != 0u32 { f_p.read_at(yq + 1usize) } else { 0u64 }
+        let mn_q = (fq >> 16) | (f_next << 48)
+        let ms_q = (fq << 16) | (f_prev >> 48)
+        let mw_q = (fq >> 1) & not_x15
+        let me_q = (fq << 1) & not_x0
+        let off = (y << 8) + (q << 6)
+        var hit_s = hit_s_in
+        var lit_mask = 0u64
+        var lit_cnt = 0
+        while hit_s != 0u64 {
+            let b = usize.wrap(hit_s.trailing_zeros())
+            hit_s &= hit_s - 1u64
+            let ti = off + b
+            let tb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(ti)) } else { one }
+            let unocc = (~u32(occ_empty_p.read_at(tb))) & 63u32
+            let bu = u64(b)
+            let unoccluded = ((unocc & 1u32) != 0u32 and ((up_q >> bu) & 1u64) != 0u64) or
+                ((unocc & 2u32) != 0u32 and ((dn_q >> bu) & 1u64) != 0u64) or
+                ((unocc & 4u32) != 0u32 and ((mn_q >> bu) & 1u64) != 0u64) or
+                ((unocc & 8u32) != 0u32 and ((ms_q >> bu) & 1u64) != 0u64) or
+                ((unocc & 16u32) != 0u32 and ((mw_q >> bu) & 1u64) != 0u64) or
+                ((unocc & 32u32) != 0u32 and ((me_q >> bu) & 1u64) != 0u64)
+            if unoccluded {
+                gp.write_at(ti, 0x10u8 | reach_u8)
+                lit_cnt += 1
+                lit_mask |= 1u64 << bu
+                if push {
+                    shaped_out.push(slot_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                }
+            }
+        }
+        return (lit_mask, lit_cnt)
+    }
+}
+
 // Hybrid u64[64] bitboard + AVX2 u8x32 interior wave step for one section at fixed level `L`.
-// All bits in `f_p` are empty-shape all-6-dir sources at level `L`.
-// Expands 64 voxels at a time with ~12 ALU ops + 2 AVX2 compares and writes only hit lanes.
+// Zero-spill design: computes one 64-voxel word at a time, folds y==0/y==15 marks immediately,
+// and outlines rare shaped targets to `@noinline wave_expand_shaped_word`.
 @inline
 unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>, comptime_noting: bool, comptime_push: bool) {
     unsafe {
@@ -688,21 +745,15 @@ unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>
 
         var wrote_any = false
         var lit_count = 0
-        var y0_0 = 0u64
-        var y0_1 = 0u64
-        var y0_2 = 0u64
-        var y0_3 = 0u64
+        var marks_acc = 0u32
         var mid0 = 0u64
         var mid1 = 0u64
         var mid2 = 0u64
         var mid3 = 0u64
-        var y15_0 = 0u64
-        var y15_1 = 0u64
-        var y15_2 = 0u64
-        var y15_3 = 0u64
-        var any_z0 = 0u64
-        var any_z15 = 0u64
-        var any_x = 0u64
+        var ym_z0 = 0u32
+        var ym_z15 = 0u32
+        var ym_x0 = 0u32
+        var ym_x15 = 0u32
 
         let not_x0: u64 = 0xFFFEFFFEFFFEFFFEu64
         let not_x15: u64 = 0x7FFF7FFF7FFF7FFFu64
@@ -712,66 +763,25 @@ unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>
             active_y &= active_y - 1u32
             let ybit = 1u32 << u32.wrap(y)
             let yb = y << 2
+            let has_cur = (ym & ybit) != 0u32
+            let has_dn = y > 0usize and (ym & (ybit >> 1)) != 0u32
+            let has_up = y < 15usize and (ym & (ybit << 1)) != 0u32
 
             var f0 = 0u64
             var f1 = 0u64
             var f2 = 0u64
             var f3 = 0u64
-            if (ym & ybit) != 0u32 {
+            if has_cur {
                 f0 = f_p.read_at(yb)
                 f1 = f_p.read_at(yb + 1usize)
                 f2 = f_p.read_at(yb + 2usize)
                 f3 = f_p.read_at(yb + 3usize)
-                any_z0 |= f0
-                any_z15 |= f3
-                any_x |= f0 | f1 | f2 | f3
+                if (f0 & 0xFFFFu64) != 0u64 { ym_z0 |= ybit }
+                if (f3 >> 48) != 0u64 { ym_z15 |= ybit }
+                let fall = f0 | f1 | f2 | f3
+                if (fall & 0x0001000100010001u64) != 0u64 { ym_x0 |= ybit }
+                if (fall & 0x8000800080008000u64) != 0u64 { ym_x15 |= ybit }
             }
-            var dn0 = 0u64
-            var dn1 = 0u64
-            var dn2 = 0u64
-            var dn3 = 0u64
-            if y > 0usize and (ym & (ybit >> 1)) != 0u32 {
-                let db = yb - 4usize
-                dn0 = f_p.read_at(db)
-                dn1 = f_p.read_at(db + 1usize)
-                dn2 = f_p.read_at(db + 2usize)
-                dn3 = f_p.read_at(db + 3usize)
-            }
-            var up0 = 0u64
-            var up1 = 0u64
-            var up2 = 0u64
-            var up3 = 0u64
-            if y < 15usize and (ym & (ybit << 1)) != 0u32 {
-                let ub = yb + 4usize
-                up0 = f_p.read_at(ub)
-                up1 = f_p.read_at(ub + 1usize)
-                up2 = f_p.read_at(ub + 2usize)
-                up3 = f_p.read_at(ub + 3usize)
-            }
-
-            let e0 = (f0 << 1) & not_x0
-            let w0 = (f0 >> 1) & not_x15
-            let s0 = f0 << 16
-            let n0 = (f0 >> 16) | (f1 << 48)
-            let c0 = dn0 | up0 | e0 | w0 | s0 | n0
-
-            let e1 = (f1 << 1) & not_x0
-            let w1 = (f1 >> 1) & not_x15
-            let s1 = (f1 << 16) | (f0 >> 48)
-            let n1 = (f1 >> 16) | (f2 << 48)
-            let c1 = dn1 | up1 | e1 | w1 | s1 | n1
-
-            let e2 = (f2 << 1) & not_x0
-            let w2 = (f2 >> 1) & not_x15
-            let s2 = (f2 << 16) | (f1 >> 48)
-            let n2 = (f2 >> 16) | (f3 << 48)
-            let c2 = dn2 | up2 | e2 | w2 | s2 | n2
-
-            let e3 = (f3 << 1) & not_x0
-            let w3 = (f3 >> 1) & not_x15
-            let s3 = (f3 << 16) | (f2 >> 48)
-            let n3 = f3 >> 16
-            let c3 = dn3 | up3 | e3 | w3 | s3 | n3
 
             var h0 = 0u64
             var h1 = 0u64
@@ -781,7 +791,22 @@ unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>
             let y_w8 = y << 5
 
             for q in 0..4usize {
-                let cand = if q == 0usize { c0 } else if q == 1usize { c1 } else if q == 2usize { c2 } else { c3 }
+                let fq = if q == 0usize { f0 } else if q == 1usize { f1 } else if q == 2usize { f2 } else { f3 }
+                var cand = ((fq << 1) & not_x0) | ((fq >> 1) & not_x15) | (fq << 16) | (fq >> 16)
+                if q > 0usize {
+                    let fp = if q == 1usize { f0 } else if q == 2usize { f1 } else { f2 }
+                    cand |= fp >> 48
+                }
+                if q < 3usize {
+                    let fnx = if q == 0usize { f1 } else if q == 1usize { f2 } else { f3 }
+                    cand |= fnx << 48
+                }
+                if has_dn {
+                    cand |= f_p.read_at(yb - 4usize + q)
+                }
+                if has_up {
+                    cand |= f_p.read_at(yb + 4usize + q)
+                }
                 if cand == 0u64 {
                     continue
                 }
@@ -804,36 +829,13 @@ unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>
                 if has_shaped {
                     let open_s = u64((g_lo.gt(v15) & g_lo.lt(v_s_reach)).movemask()) |
                         (u64((g_hi.gt(v15) & g_hi.lt(v_s_reach)).movemask()) << 32)
-                    var hit_s = cand & open_s
-                    if hit_s != 0u64 {
-                        let up_q = if q == 0usize { up0 } else if q == 1usize { up1 } else if q == 2usize { up2 } else { up3 }
-                        let dn_q = if q == 0usize { dn0 } else if q == 1usize { dn1 } else if q == 2usize { dn2 } else { dn3 }
-                        let mn_q = if q == 0usize { n0 } else if q == 1usize { n1 } else if q == 2usize { n2 } else { n3 }
-                        let ms_q = if q == 0usize { s0 } else if q == 1usize { s1 } else if q == 2usize { s2 } else { s3 }
-                        let mw_q = if q == 0usize { w0 } else if q == 1usize { w1 } else if q == 2usize { w2 } else { w3 }
-                        let me_q = if q == 0usize { e0 } else if q == 1usize { e1 } else if q == 2usize { e2 } else { e3 }
-                        while hit_s != 0u64 {
-                            let b = usize.wrap(hit_s.trailing_zeros())
-                            hit_s &= hit_s - 1u64
-                            let ti = off + b
-                            let tb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(ti)) } else { one }
-                            let unocc = (~u32(occ_empty_p.read_at(tb))) & 63u32
-                            let bu = u64(b)
-                            let unoccluded = ((unocc & 1u32) != 0u32 and ((up_q >> bu) & 1u64) != 0u64) or
-                                ((unocc & 2u32) != 0u32 and ((dn_q >> bu) & 1u64) != 0u64) or
-                                ((unocc & 4u32) != 0u32 and ((mn_q >> bu) & 1u64) != 0u64) or
-                                ((unocc & 8u32) != 0u32 and ((ms_q >> bu) & 1u64) != 0u64) or
-                                ((unocc & 16u32) != 0u32 and ((mw_q >> bu) & 1u64) != 0u64) or
-                                ((unocc & 32u32) != 0u32 and ((me_q >> bu) & 1u64) != 0u64)
-                            if unoccluded {
-                                gp.write_at(ti, 0x10u8 | reach_u8)
-                                wrote_any = true
-                                lit_count += 1
-                                hq |= 1u64 << bu
-                                if comptime_push {
-                                    shaped_out.push(slot_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
-                                }
-                            }
+                    let hit_s = cand & open_s
+                    if unlikely(hit_s != 0u64) {
+                        let (sh_mask, sh_cnt) = wave_expand_shaped_word(gp, f_p, ym, y, q, hit_s, reach_u8, bp_addr, one, occ_empty_p, slot_hi, shaped_entry_lo, mut shaped_out, comptime_push)
+                        if sh_cnt != 0 {
+                            wrote_any = true
+                            lit_count += sh_cnt
+                            hq |= sh_mask
                         }
                     }
                 }
@@ -843,15 +845,9 @@ unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>
             }
             if comptime_noting and (h0 | h1 | h2 | h3) != 0u64 {
                 if y == 0usize {
-                    y0_0 = h0
-                    y0_1 = h1
-                    y0_2 = h2
-                    y0_3 = h3
+                    marks_acc |= bitboard_slice_marks(h0, h1, h2, h3, 9u32)
                 } else if y == 15usize {
-                    y15_0 = h0
-                    y15_1 = h1
-                    y15_2 = h2
-                    y15_3 = h3
+                    marks_acc |= bitboard_slice_marks(h0, h1, h2, h3, 72u32)
                 } else {
                     mid0 |= h0
                     mid1 |= h1
@@ -860,21 +856,15 @@ unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>
                 }
             }
         }
-        var face_flags = 0u32
-        if (ym & 1u32) != 0u32 { face_flags |= 1u32 }
-        if (ym & 32768u32) != 0u32 { face_flags |= 2u32 }
-        if (any_z0 & 0xFFFFu64) != 0u64 { face_flags |= 4u32 }
-        if (any_z15 >> 48) != 0u64 { face_flags |= 8u32 }
-        if (any_x & 0x0001000100010001u64) != 0u64 { face_flags |= 16u32 }
-        if (any_x & 0x8000800080008000u64) != 0u64 { face_flags |= 32u32 }
         g.dst_ym = dst_ym
         g.wrote_any = wrote_any
-        g.face_flags = face_flags
+        g.ym_z0 = ym_z0
+        g.ym_z15 = ym_z15
+        g.ym_x0 = ym_x0
+        g.ym_x15 = ym_x15
         g.lit_count = lit_count
         if comptime_noting {
-            g.marks_out = bitboard_slice_marks(y0_0, y0_1, y0_2, y0_3, 9u32) |
-                bitboard_slice_marks(mid0, mid1, mid2, mid3, 8u32) |
-                bitboard_slice_marks(y15_0, y15_1, y15_2, y15_3, 72u32)
+            g.marks_out = marks_acc | bitboard_slice_marks(mid0, mid1, mid2, mid3, 8u32)
         }
     }
 }
@@ -895,33 +885,30 @@ unsafe fn wave_expand_interior_noting_leaf(g: mut WaveInteriorCtx, shaped_out: m
     unsafe { wave_expand_interior(mut g, mut shaped_out, true, false) }
 }
 
-// Computes the 6-bit face presence mask of `f_p` for RO uniform slots that skip interior expansion.
-unsafe fn wave_face_flags_only(f_p: *const u64, ym: u32) -> u32 {
+// Computes per-face Y-slice presence masks of `f_p` for RO uniform slots that skip interior expansion.
+unsafe fn wave_face_ymasks_only(f_p: *const u64, ym: u32) -> (u32, u32, u32, u32) {
     unsafe {
-        var face_flags = 0u32
-        if (ym & 1u32) != 0u32 { face_flags |= 1u32 }
-        if (ym & 32768u32) != 0u32 { face_flags |= 2u32 }
-        var any_z0 = 0u64
-        var any_z15 = 0u64
-        var any_x = 0u64
+        var ym_z0 = 0u32
+        var ym_z15 = 0u32
+        var ym_x0 = 0u32
+        var ym_x15 = 0u32
         var rem = ym
         while rem != 0u32 {
             let y = usize.wrap(rem.trailing_zeros())
             rem &= rem - 1u32
+            let ybit = 1u32 << u32.wrap(y)
             let yb = y << 2
             let f0 = f_p.read_at(yb)
             let f1 = f_p.read_at(yb + 1usize)
             let f2 = f_p.read_at(yb + 2usize)
             let f3 = f_p.read_at(yb + 3usize)
-            any_z0 |= f0
-            any_z15 |= f3
-            any_x |= f0 | f1 | f2 | f3
+            if (f0 & 0xFFFFu64) != 0u64 { ym_z0 |= ybit }
+            if (f3 >> 48) != 0u64 { ym_z15 |= ybit }
+            let fall = f0 | f1 | f2 | f3
+            if (fall & 0x0001000100010001u64) != 0u64 { ym_x0 |= ybit }
+            if (fall & 0x8000800080008000u64) != 0u64 { ym_x15 |= ybit }
         }
-        if (any_z0 & 0xFFFFu64) != 0u64 { face_flags |= 4u32 }
-        if (any_z15 >> 48) != 0u64 { face_flags |= 8u32 }
-        if (any_x & 0x0001000100010001u64) != 0u64 { face_flags |= 16u32 }
-        if (any_x & 0x8000800080008000u64) != 0u64 { face_flags |= 32u32 }
-        return face_flags
+        return (ym_z0, ym_z15, ym_x0, ym_x15)
     }
 }
 
@@ -5625,11 +5612,13 @@ impl Engine {
                 let d_west = y < west
                 let d_east = y < east
                 if not check_useful or self.sky_source_useful_fast(s, lp_s, fill_s, bp_s, one_s, nb_s, nb_lp, nb_fill, x, y, z, min_y, d_down, d_north, d_south, d_west, d_east) {
-                    let entry = sky_source_in_directions(d_down, d_north, d_south, d_west, d_east)
                     let idx = index_in(x, y, z)
                     if self.dial {
+                        let no_excl_border = (x > 0 or d_west) and (x < 15 or d_east) and (z > 0 or d_north) and (z < 15 or d_south)
+                        let entry = if no_excl_border { 1008i64 | 15i64 } else { sky_source_in_directions(d_down, d_north, d_south, d_west, d_east) }
                         self.dial_push(s, idx, entry)
                     } else {
+                        let entry = sky_source_in_directions(d_down, d_north, d_south, d_west, d_east)
                         self.spreading.push(spread_entry(s, idx, entry))
                     }
                 }
@@ -5641,11 +5630,13 @@ impl Engine {
             let d_west = lowest < west
             let d_east = lowest < east
             if not check_useful or self.sky_source_useful_fast(s, lp_s, fill_s, bp_s, one_s, nb_s, nb_lp, nb_fill, x, lowest, z, min_y, true, d_north, d_south, d_west, d_east) {
-                let entry = sky_source_in_directions(true, d_north, d_south, d_west, d_east)
                 let idx = index_in(x, lowest, z)
                 if self.dial {
+                    let no_excl_border = (x > 0 or d_west) and (x < 15 or d_east) and (z > 0 or d_north) and (z < 15 or d_south)
+                    let entry = if no_excl_border { 1008i64 | 15i64 } else { sky_source_in_directions(true, d_north, d_south, d_west, d_east) }
                     self.dial_push(s, idx, entry)
                 } else {
+                    let entry = sky_source_in_directions(true, d_north, d_south, d_west, d_east)
                     self.spreading.push(spread_entry(s, idx, entry))
                 }
             }
@@ -6309,6 +6300,9 @@ impl Engine {
             let v_reach = u8x32.splat(reach_u8)
             let v15 = u8x32.splat(15u8)
             let v_s_reach = u8x32.splat(s_reach_u8)
+            let v16_reach = u8x16.splat(reach_u8)
+            let v16_15 = u8x16.splat(15u8)
+            let v16_s_reach = u8x16.splat(s_reach_u8)
             let shaped_entry_lo = 1008i64 | i64(reach)
 
             // Phase A: ingest initial seeds from `dial_buckets[active_b]` into `wave_sets[c_idx]` or `wave_special[c_idx]`.
@@ -6347,10 +6341,35 @@ impl Engine {
                     let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
                     let from_empty = (e & FROM_EMPTY_SHAPE) != 0 or cur < 16u8
                     if from_empty {
-                        let full_ok = ways == 63 or (ways == 61 and index < 3840 and (unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(iu + 256usize) } & 15u8) >= reach_u8)
-                        if full_ok {
+                        if ways == 63 or (ways == 61 and index < 3840 and (unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(iu + 256usize) } & 15u8) >= reach_u8) {
                             self.wave_sets[c_idx].set_bit(slot, index)
                             continue
+                        }
+                        // Fast 1-hop resolution for `increase_only_one` decrease re-lights (`popcount(ways) == 1`).
+                        if ways != 0 and (ways & (ways - 1)) == 0 {
+                            let edges = i32(self.edge_bits[iu] & 63u16)
+                            if (ways & edges) == 0 {
+                                let dir = usize.wrap(u32.wrap(ways).trailing_zeros())
+                                let ti_i = index + LIGHT_DELTAS[dir]
+                                let ti = usize.wrap(ti_i)
+                                let tc = unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(ti) }
+                                if tc >= 0x20u8 or (tc & 15u8) >= reach_u8 {
+                                    continue
+                                }
+                                if tc < 0x10u8 {
+                                    if self.grid_dirty_at[slot] != self.reads {
+                                        self.touch_grid_slot(slot)
+                                    }
+                                    unsafe { self.grid_ptrs[slot].to_ptr<u8>().write_at(ti, reach_u8) }
+                                    if noting {
+                                        self.storage.marks[slot] |= around_mask_of(ti_i)
+                                    }
+                                    if use_push {
+                                        self.wave_sets[n_idx].set_bit(slot, ti_i)
+                                    }
+                                    continue
+                                }
+                            }
                         }
                     }
                     self.wave_special[c_idx].push(e & ~FROM_EMISSION)
@@ -6419,9 +6438,16 @@ impl Engine {
                 }
 
                 // Step B1: Interior 3D bitboard + AVX2 expansion inside `slot`.
-                var face_flags = 0u32
+                var ym_z0 = 0u32
+                var ym_z15 = 0u32
+                var ym_x0 = 0u32
+                var ym_x15 = 0u32
                 if self.grid_buf_idx[slot] >= GRID_RO_SKY15 {
-                    face_flags = unsafe { wave_face_flags_only(self.wave_sets[c_idx].words.as_ptr().add(f_base), ym) }
+                    let (z0m, z15m, x0m, x15m) = unsafe { wave_face_ymasks_only(self.wave_sets[c_idx].words.as_ptr().add(f_base), ym) }
+                    ym_z0 = z0m
+                    ym_z15 = z15m
+                    ym_x0 = x0m
+                    ym_x15 = x15m
                 } else {
                     let has_shaped = self.grid_has_shaped[slot] != 0u8
                     var bp_addr = 0usize
@@ -6463,7 +6489,10 @@ impl Engine {
                         slot_hi: i64.wrap(slot) << 24,
                         wrote_any: false,
                         marks_out: 0u32,
-                        face_flags: 0u32,
+                        ym_z0: 0u32,
+                        ym_z15: 0u32,
+                        ym_x0: 0u32,
+                        ym_x15: 0u32,
                         lit_count: 0,
                     }
                     unsafe {
@@ -6479,7 +6508,10 @@ impl Engine {
                             wave_expand_interior_plain_leaf(mut g, mut self.wave_special[n_idx])
                         }
                     }
-                    face_flags = g.face_flags
+                    ym_z0 = g.ym_z0
+                    ym_z15 = g.ym_z15
+                    ym_x0 = g.ym_x0
+                    ym_x15 = g.ym_x15
                     count += g.lit_count
                     if g.wrote_any {
                         if self.grid_dirty_at[slot] != self.reads {
@@ -6499,6 +6531,13 @@ impl Engine {
                 }
 
                 // Step B2: Direct 6-face cross-section bitboard transfer.
+                var face_flags = 0u32
+                if (ym & 1u32) != 0u32 { face_flags |= 1u32 }
+                if (ym & 32768u32) != 0u32 { face_flags |= 2u32 }
+                if ym_z0 != 0u32 { face_flags |= 4u32 }
+                if ym_z15 != 0u32 { face_flags |= 8u32 }
+                if ym_x0 != 0u32 { face_flags |= 16u32 }
+                if ym_x15 != 0u32 { face_flags |= 32u32 }
                 if face_flags == 0u32 {
                     continue
                 }
@@ -6621,47 +6660,63 @@ impl Engine {
                             ts_marks = bitboard_slice_marks(h0, h1, h2, h3, if dir == 0usize { 72u32 } else { 9u32 })
                         }
                     } else if dir <= 3usize {
-                        // -Z (dir=2: z=0 -> z=15) or +Z (dir=3: z=15 -> z=0)
+                        // -Z (dir=2: z=0 -> z=15) or +Z (dir=3: z=15 -> z=0), SIMD u8x16 per active Y.
                         let is_north = dir == 2usize
                         let mz = if is_north { 6u32 } else { 3u32 }
                         var tbid = NO_SLOT
-                        var rem_y = ym
+                        var rem_y = if is_north { ym_z0 } else { ym_z15 }
                         while rem_y != 0u32 {
                             let y = usize.wrap(rem_y.trailing_zeros())
                             rem_y &= rem_y - 1u32
-                            var row = unsafe {
+                            let row = unsafe {
                                 let f_p = f_addr.to_ptr<u64>()
                                 if is_north { f_p.read_at(y << 2) & 0xFFFFu64 } else { f_p.read_at((y << 2) + 3usize) >> 48 }
-                            }
-                            if row == 0u64 {
-                                continue
                             }
                             let base = (y << 8) + (if is_north { 240usize } else { 0usize })
                             var e_row = 0u64
                             var h_row = 0u64
                             unsafe {
                                 let tgp = tgp_addr.to_ptr<u8>()
-                                let occ_empty_p = occ_empty_addr.to_ptr<u8>()
-                                while row != 0u64 {
-                                    let x = usize.wrap(row.trailing_zeros())
-                                    row &= row - 1u64
-                                    let ti = base + x
-                                    let tc = tgp.read_at(ti)
-                                    if tc < reach_u8 {
-                                        tgp.write_at(ti, reach_u8)
-                                        ts_wrote = true
-                                        count += 1
-                                        e_row |= 1u64 << u64(x)
-                                        h_row |= 1u64 << u64(x)
-                                    } else if ts_has_shaped and tc >= 16u8 and tc < s_reach_u8 {
-                                        let tb = if ts_bp_addr != 0usize { usize(ts_bp_addr.to_ptr<u8>().read_at(ti)) } else { ts_one }
-                                        if (occ_empty_p.read_at(tb) & dbit_u8) == 0u8 {
-                                            tgp.write_at(ti, 0x10u8 | reach_u8)
-                                            ts_wrote = true
-                                            count += 1
-                                            h_row |= 1u64 << u64(x)
-                                            if use_push {
-                                                self.wave_special[n_idx].push(ts_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                                let g16 = u8x16.load(tgp.add(base))
+                                let hit_e = row & u64(g16.lt(v16_reach).movemask())
+                                e_row = hit_e
+                                h_row = hit_e
+                                if hit_e != 0u64 {
+                                    let tgp64 = tgp.cast<u64>()
+                                    let bm64_p = bm64_addr.to_ptr<u64>()
+                                    let w8 = base >> 3
+                                    let lo_b = usize.wrap(hit_e & 255u64)
+                                    if lo_b != 0usize {
+                                        let m = bm64_p.read_at(lo_b)
+                                        let cur = tgp64.read_at(w8)
+                                        tgp64.write_at(w8, (cur & ~m) | (reach64 & m))
+                                    }
+                                    let hi_b = usize.wrap((hit_e >> 8) & 255u64)
+                                    if hi_b != 0usize {
+                                        let m = bm64_p.read_at(hi_b)
+                                        let cur = tgp64.read_at(w8 + 1usize)
+                                        tgp64.write_at(w8 + 1usize, (cur & ~m) | (reach64 & m))
+                                    }
+                                    ts_wrote = true
+                                    count += hit_e.count_ones()
+                                }
+                                if ts_has_shaped {
+                                    var hit_s = row & u64((g16.gt(v16_15) & g16.lt(v16_s_reach)).movemask())
+                                    if hit_s != 0u64 {
+                                        let occ_empty_p = occ_empty_addr.to_ptr<u8>()
+                                        while hit_s != 0u64 {
+                                            let x = usize.wrap(hit_s.trailing_zeros())
+                                            hit_s &= hit_s - 1u64
+                                            let ti = base + x
+                                            let tb = if ts_bp_addr != 0usize { usize(ts_bp_addr.to_ptr<u8>().read_at(ti)) } else { ts_one }
+                                            if (occ_empty_p.read_at(tb) & dbit_u8) == 0u8 {
+                                                tgp.write_at(ti, 0x10u8 | reach_u8)
+                                                ts_wrote = true
+                                                count += 1
+                                                h_row |= 1u64 << u64(x)
+                                                if use_push {
+                                                    self.wave_special[n_idx].push(ts_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                                                }
                                             }
                                         }
                                     }
@@ -6697,13 +6752,15 @@ impl Engine {
                         // -X (dir=4: x=0 -> x=15) or +X (dir=5: x=15 -> x=0)
                         let is_west = dir == 4usize
                         let x_mask = if is_west { 0x0001000100010001u64 } else { 0x8000800080008000u64 }
+                        let mx_x = if is_west { 512u32 | 262144u32 } else { 512u32 | 1u32 }
                         var tbid = NO_SLOT
-                        var rem_y = ym
+                        var rem_y = if is_west { ym_x0 } else { ym_x15 }
                         while rem_y != 0u32 {
                             let y = usize.wrap(rem_y.trailing_zeros())
                             rem_y &= rem_y - 1u32
                             let yb = y << 2
                             let y_off = y << 8
+                            var mz_y = 0u32
                             for q in 0..4usize {
                                 var bits = unsafe { f_addr.to_ptr<u64>().read_at(yb + q) } & x_mask
                                 if bits == 0u64 {
@@ -6711,6 +6768,7 @@ impl Engine {
                                 }
                                 let q_off = y_off + (q << 6)
                                 var e_bits = 0u64
+                                var h_bits = 0u64
                                 unsafe {
                                     let tgp = tgp_addr.to_ptr<u8>()
                                     let occ_empty_p = occ_empty_addr.to_ptr<u8>()
@@ -6725,24 +6783,25 @@ impl Engine {
                                             ts_wrote = true
                                             count += 1
                                             e_bits |= 1u64 << u64(tb_bit)
-                                            if noting {
-                                                ts_marks |= around_mask_of(i32.wrap(ti))
-                                            }
+                                            h_bits |= 1u64 << u64(tb_bit)
                                         } else if ts_has_shaped and tc >= 16u8 and tc < s_reach_u8 {
                                             let tb = if ts_bp_addr != 0usize { usize(ts_bp_addr.to_ptr<u8>().read_at(ti)) } else { ts_one }
                                             if (occ_empty_p.read_at(tb) & dbit_u8) == 0u8 {
                                                 tgp.write_at(ti, 0x10u8 | reach_u8)
                                                 ts_wrote = true
                                                 count += 1
-                                                if noting {
-                                                    ts_marks |= around_mask_of(i32.wrap(ti))
-                                                }
+                                                h_bits |= 1u64 << u64(tb_bit)
                                                 if use_push {
                                                     self.wave_special[n_idx].push(ts_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
                                                 }
                                             }
                                         }
                                     }
+                                }
+                                if noting and h_bits != 0u64 {
+                                    mz_y |= 2u32
+                                    if q == 0usize and (h_bits & 0xFFFFu64) != 0u64 { mz_y |= 1u32 }
+                                    if q == 3usize and (h_bits >> 48) != 0u64 { mz_y |= 4u32 }
                                 }
                                 if use_push and e_bits != 0u64 {
                                     if tbid == NO_SLOT {
@@ -6757,6 +6816,10 @@ impl Engine {
                                         self.wave_sets[n_idx].y_masks[bi] |= u16.wrap(1u32 << u32.wrap(y))
                                     }
                                 }
+                            }
+                            if noting and mz_y != 0u32 {
+                                let my = if y == 0usize { 9u32 } else if y == 15usize { 72u32 } else { 8u32 }
+                                ts_marks |= mx_x * (mz_y * my)
                             }
                         }
                     }
