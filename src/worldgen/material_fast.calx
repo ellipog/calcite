@@ -92,6 +92,51 @@ struct SurfCtx {
     n3_inline_lo: *i32
     n3_inline_hi: *i32
     level_height: i32
+    b_bits: *const i32
+    b_val: *const i32
+    b_longs: *const usize
+    b_pal: *const usize
+    b_nsec: i32
+    b_min_y: i32
+    b_height: i32
+    col_biomes_mut: *i32
+    lx: i32
+    lz: i32
+    col_min_bot: i32
+    col_max_top: i32
+}
+
+@inline
+unsafe fn surf_ensure_biomes(sc: mut SurfCtx, rlo: i32, rhi: i32) -> bool {
+    if sc.bio_covers_all or (sc.bio_lo <= sc.bio_hi and rlo >= sc.bio_lo and rhi <= sc.bio_hi) {
+        return true
+    }
+    if sc.b_nsec <= 0 {
+        unsafe {
+            sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
+            sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
+        }
+        return false
+    }
+    unsafe {
+        if sc.bio_lo > sc.bio_hi {
+            sc.n_uniq = 0
+            surf_fill_biomes(sc.b_bits, sc.b_val, sc.b_longs, sc.b_pal, sc.b_nsec, sc.b_min_y, sc.b_height, sc.lx, sc.lz, sc.base, rlo, rhi, sc.col_biomes_mut, mut sc.uniq_biomes, mut sc.n_uniq)
+            sc.bio_lo = rlo
+            sc.bio_hi = rhi
+        } else {
+            if rlo < sc.bio_lo {
+                surf_fill_biomes(sc.b_bits, sc.b_val, sc.b_longs, sc.b_pal, sc.b_nsec, sc.b_min_y, sc.b_height, sc.lx, sc.lz, sc.base, rlo, sc.bio_lo - 1, sc.col_biomes_mut, mut sc.uniq_biomes, mut sc.n_uniq)
+                sc.bio_lo = rlo
+            }
+            if rhi > sc.bio_hi {
+                surf_fill_biomes(sc.b_bits, sc.b_val, sc.b_longs, sc.b_pal, sc.b_nsec, sc.b_min_y, sc.b_height, sc.lx, sc.lz, sc.base, sc.bio_hi + 1, rhi, sc.col_biomes_mut, mut sc.uniq_biomes, mut sc.n_uniq)
+                sc.bio_hi = rhi
+            }
+        }
+        sc.bio_covers_all = sc.bio_lo <= sc.bio_hi and sc.bio_lo <= sc.col_min_bot and sc.bio_hi >= sc.col_max_top
+    }
+    return true
 }
 
 @inline
@@ -142,15 +187,14 @@ unsafe fn row_all_eq_u16(row: *const u16, val: u16) -> bool {
     unsafe {
         let v = u16x16.splat(val)
         let vz = u16x16.splat(0u16)
-        var acc = vz
         var k = 0usize
         while k < 256usize {
             let a = u16x16.load(row.add(k)) ^ v
             let b = u16x16.load(row.add(k + 16usize)) ^ v
-            acc = acc | (a | b)
+            if (a | b).ne(vz).any() { return false }
             k += 32usize
         }
-        return not acc.ne(vz).any()
+        return true
     }
 }
 
@@ -859,7 +903,7 @@ unsafe fn surf_push_span(dst: *SurfSpan, cnt: mut i32, run: i32, top: i32, bot: 
 }
 
 unsafe fn surf_split(
-    sc: SurfCtx, ci: u32,
+    sc: mut SurfCtx, ci: u32,
     spans: *const SurfSpan, n_spans: i32,
     yes: *SurfSpan, n_yes: mut i32,
     no: *SurfSpan, n_no: mut i32
@@ -894,7 +938,8 @@ unsafe fn surf_split(
             return 0
         }
         if cop == 2u8 {
-            return surf_split(sc, sc.c_a.read_at(cu), spans, n_spans, no, mut n_no, yes, mut n_yes)
+            let sub_ci = sc.c_a.read_at(cu)
+            return surf_split(mut sc, sub_ci, spans, n_spans, no, mut n_no, yes, mut n_yes)
         }
         if cop == 3u8 {
             let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
@@ -1049,19 +1094,48 @@ unsafe fn surf_split(
             return 0
         }
         if cop == 9u8 {
-            var rlo = i32.MAX
-            var rhi = i32.MIN
-            for i in 0..usize.wrap(n_spans) {
-                let sp = spans.read_at(i)
-                if sp.bot < rlo { rlo = sp.bot }
-                if sp.top > rhi { rhi = sp.top }
-            }
-            if rlo < sc.bio_lo or rhi > sc.bio_hi {
-                sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
-                sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
-                return -3
+            if not sc.bio_covers_all {
+                var rlo = spans.read_at(0usize).bot
+                var rhi = spans.read_at(0usize).top
+                for i in 1..usize.wrap(n_spans) {
+                    let sp = spans.read_at(i)
+                    if sp.bot < rlo { rlo = sp.bot }
+                    if sp.top > rhi { rhi = sp.top }
+                }
+                if not surf_ensure_biomes(mut sc, rlo, rhi) { return -3 }
             }
             let bset = sc.biome_sets.add(usize(sc.c_a.read_at(cu)))
+            if sc.n_uniq > 0 {
+                if sc.n_uniq == 1 {
+                    if biome_bit_set(bset, sc.uniq_biomes[0usize]) {
+                        if n_yes + n_spans > SURF_MAX_SPANS { return -4 }
+                        yes.add(usize.wrap(n_yes)).copy_from(spans, usize.wrap(n_spans))
+                        n_yes += n_spans
+                    } else {
+                        if n_no + n_spans > SURF_MAX_SPANS { return -4 }
+                        no.add(usize.wrap(n_no)).copy_from(spans, usize.wrap(n_spans))
+                        n_no += n_spans
+                    }
+                    return 0
+                }
+                var any_y = false
+                var any_n = false
+                for k in 0..usize.wrap(sc.n_uniq) {
+                    if biome_bit_set(bset, sc.uniq_biomes[k]) { any_y = true } else { any_n = true }
+                }
+                if not any_y {
+                    if n_no + n_spans > SURF_MAX_SPANS { return -4 }
+                    no.add(usize.wrap(n_no)).copy_from(spans, usize.wrap(n_spans))
+                    n_no += n_spans
+                    return 0
+                }
+                if not any_n {
+                    if n_yes + n_spans > SURF_MAX_SPANS { return -4 }
+                    yes.add(usize.wrap(n_yes)).copy_from(spans, usize.wrap(n_spans))
+                    n_yes += n_spans
+                    return 0
+                }
+            }
             for i in 0..usize.wrap(n_spans) {
                 let sp = spans.read_at(i)
                 var start = sp.top
@@ -1089,20 +1163,34 @@ unsafe fn surf_split(
             return 0
         }
         if cop == 10u8 {
-            var rlo = i32.MAX
-            var rhi = i32.MIN
-            for i in 0..usize.wrap(n_spans) {
+            var rlo = spans.read_at(0usize).bot
+            var rhi = spans.read_at(0usize).top
+            for i in 1..usize.wrap(n_spans) {
                 let sp = spans.read_at(i)
                 if sp.bot < rlo { rlo = sp.bot }
                 if sp.top > rhi { rhi = sp.top }
             }
-            if rlo < sc.bio_lo or rhi > sc.bio_hi {
-                sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
-                sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
-                return -3
-            }
+            if not surf_ensure_biomes(mut sc, rlo, rhi) { return -3 }
             if rhi > sc.snow_y and not sc.has_temp_v { return -6 }
             let snow_y = sc.snow_y
+            if rhi <= snow_y and sc.n_uniq == 1 {
+                let b0 = usize.wrap(sc.uniq_biomes[0usize])
+                var t0 = sc.bio_temp.read_at(b0)
+                if sc.bio_frozen.read_at(b0) != 0u8 {
+                    if not sc.has_frozen { return -7 }
+                    if sc.col_frozen_warm != 0 { t0 = 0.2f32 }
+                }
+                if not (t0 >= 0.15f32) {
+                    if n_yes + n_spans > SURF_MAX_SPANS { return -4 }
+                    yes.add(usize.wrap(n_yes)).copy_from(spans, usize.wrap(n_spans))
+                    n_yes += n_spans
+                } else {
+                    if n_no + n_spans > SURF_MAX_SPANS { return -4 }
+                    no.add(usize.wrap(n_no)).copy_from(spans, usize.wrap(n_spans))
+                    n_no += n_spans
+                }
+                return 0
+            }
             let snow_f = f32.nearest(snow_y)
             let tv = sc.col_temp_v
             for i in 0..usize.wrap(n_spans) {
@@ -1291,6 +1379,7 @@ unsafe fn surf_apply_ore_inline(p: Program, ctx: mut Context, sc: SurfCtx, k: u3
             let top = if sp.top < pv_y1 - 1 { sp.top } else { pv_y1 - 1 }
             let bot = if sp.bot > pv_y0 { sp.bot } else { pv_y0 }
             var any_sp = false
+            var rtop = sp.top
             if top >= bot and surf_ore_any_pos(col_dv.add(usize.wrap(bot - pv_y0)), top - bot + 1) {
                 var y = top
                 while y >= bot {
@@ -1322,6 +1411,12 @@ unsafe fn surf_apply_ore_inline(p: Program, ctx: mut Context, sc: SurfCtx, k: u3
                                 }
                             }
                             sc.made.write_at(usize.wrap(y - sc.base), placed)
+                            if rtop >= y + 1 {
+                                if n_out >= SURF_MAX_SPANS { return -4 }
+                                out_buf.write_at(usize.wrap(n_out), SurfSpan { run: sp.run, top: rtop, bot: y + 1 })
+                                n_out += 1
+                            }
+                            rtop = y - 1
                             any_sp = true
                         }
                     }
@@ -1334,18 +1429,9 @@ unsafe fn surf_apply_ore_inline(p: Program, ctx: mut Context, sc: SurfCtx, k: u3
                 n_out += 1
             } else {
                 any_col = true
-                var uy = sp.top
-                while uy >= sp.bot {
-                    while uy >= sp.bot and sc.made.read_at(usize.wrap(uy - sc.base)) != 0xFFFFFFFFu32 {
-                        uy -= 1
-                    }
-                    if uy < sp.bot { break }
-                    let rtop = uy
-                    while uy >= sp.bot and sc.made.read_at(usize.wrap(uy - sc.base)) == 0xFFFFFFFFu32 {
-                        uy -= 1
-                    }
+                if rtop >= sp.bot {
                     if n_out >= SURF_MAX_SPANS { return -4 }
-                    out_buf.write_at(usize.wrap(n_out), SurfSpan { run: sp.run, top: rtop, bot: uy + 1 })
+                    out_buf.write_at(usize.wrap(n_out), SurfSpan { run: sp.run, top: rtop, bot: sp.bot })
                     n_out += 1
                 }
             }
@@ -1392,7 +1478,7 @@ unsafe fn surf_apply_ore(sc: SurfCtx, k: u32, spans: *SurfSpan, n_spans: i32) ->
 }
 
 @inline
-unsafe fn surf_apply_if_block(sc: SurfCtx, ci: u32, cop: u8, state: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 {
+unsafe fn surf_apply_if_block(sc: mut SurfCtx, ci: u32, cop: u8, state: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 {
     unsafe {
         let pmark = sc.pool_top
         if pmark + SURF_MAX_SPANS > sc.pool_cap { return -4 }
@@ -1570,13 +1656,35 @@ unsafe fn surf_apply_if_block(sc: SurfCtx, ci: u32, cop: u8, state: u32, spans: 
                     if sp.bot < rlo { rlo = sp.bot }
                     if sp.top > rhi { rhi = sp.top }
                 }
-                if rlo < sc.bio_lo or rhi > sc.bio_hi {
-                    sc.req_y_io.write_at(0usize, if sc.bio_lo <= sc.bio_hi and sc.bio_lo < rlo { sc.bio_lo } else { rlo })
-                    sc.req_y_io.write_at(1usize, if sc.bio_lo <= sc.bio_hi and sc.bio_hi > rhi { sc.bio_hi } else { rhi })
-                    return -3
-                }
+                if not surf_ensure_biomes(mut sc, rlo, rhi) { return -3 }
             }
             let bset = sc.biome_sets.add(usize(sc.c_a.read_at(cu)))
+            if sc.n_uniq > 0 {
+                if sc.n_uniq == 1 {
+                    if biome_bit_set(bset, sc.uniq_biomes[0usize]) {
+                        for i in 0..usize.wrap(n_spans) {
+                            let sp = spans.read_at(i)
+                            surf_fill_u32(sc.made, sc.base, sp.bot, sp.top, state)
+                        }
+                        n_spans = 0
+                    }
+                    return 0
+                }
+                var any_y = false
+                var any_n = false
+                for k in 0..usize.wrap(sc.n_uniq) {
+                    if biome_bit_set(bset, sc.uniq_biomes[k]) { any_y = true } else { any_n = true }
+                }
+                if not any_y { return 0 }
+                if not any_n {
+                    for i in 0..usize.wrap(n_spans) {
+                        let sp = spans.read_at(i)
+                        surf_fill_u32(sc.made, sc.base, sp.bot, sp.top, state)
+                    }
+                    n_spans = 0
+                    return 0
+                }
+            }
             for i in 0..usize.wrap(n_spans) {
                 let sp = spans.read_at(i)
                 var fstart = i32.MIN
@@ -1614,7 +1722,7 @@ unsafe fn surf_apply_if_split_inline(p: Program, ctx: mut Context, sc: mut SurfC
         let yes_tmp = sc.pool.add(usize.wrap(pmark + SURF_MAX_SPANS))
         var n_yes = 0
         var n_no = 0
-        var st = surf_split(sc, ci, spans, n_spans, yes_tmp, mut n_yes, no_buf, mut n_no)
+        var st = surf_split(mut sc, ci, spans, n_spans, yes_tmp, mut n_yes, no_buf, mut n_no)
         if st < 0 { return st }
         if n_yes == 0 { return 0 }
         if n_no == 0 { return try surf_apply_rec_inline(p, mut ctx, mut sc, then_r, spans, mut n_spans) }
@@ -1650,12 +1758,78 @@ unsafe fn surf_apply_rec_inline(p: Program, ctx: mut Context, sc: mut SurfCtx, r
             if op == 2u8 {
                 let ci = sc.r_a.read_at(riu)
                 let then_r = sc.r_b.read_at(riu)
-                if sc.r_op.read_at(usize(then_r)) == 0u8 {
-                    let cop = sc.c_op.read_at(usize(ci))
-                    if cop == 3u8 or cop == 4u8 or cop == 5u8 or cop == 6u8 or cop == 7u8 or cop == 8u8 or cop == 9u8 {
-                        let st = surf_apply_if_block(sc, ci, cop, sc.r_a.read_at(usize(then_r)), spans, mut n_spans)
-                        if st <= 0 { return st }
+                let cu = usize(ci)
+                let cop = sc.c_op.read_at(cu)
+                if cop <= 2u8 or cop == 7u8 {
+                    let u = surf_uniform(sc, ci)
+                    if u <= 0 { return u }
+                    if u == 1 { ri = then_r; continue }
+                } else if cop == 3u8 and sc.c_a.read_at(cu) == 0u32 {
+                    let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
+                    var rlo = spans.read_at(0usize).bot
+                    var rhi = spans.read_at(0usize).top
+                    for i in 1..usize.wrap(ns) {
+                        let sp = spans.read_at(i)
+                        if sp.bot < rlo { rlo = sp.bot }
+                        if sp.top > rhi { rhi = sp.top }
                     }
+                    if rhi < level { return 0 }
+                    if rlo >= level { ri = then_r; continue }
+                } else if cop == 6u8 {
+                    let t = sc.c_i0.read_at(cu)
+                    let f = sc.c_i1.read_at(cu)
+                    var rlo = spans.read_at(0usize).bot
+                    var rhi = spans.read_at(0usize).top
+                    for i in 1..usize.wrap(ns) {
+                        let sp = spans.read_at(i)
+                        if sp.bot < rlo { rlo = sp.bot }
+                        if sp.top > rhi { rhi = sp.top }
+                    }
+                    let tf = if t + 1 > f { t + 1 } else { f }
+                    if rlo >= tf { return 0 }
+                    if rhi <= t { ri = then_r; continue }
+                } else if cop == 8u8 and sc.has_prelim {
+                    let level = floor_i32(f64(sc.prelim_grid.read_at(usize.wrap(sc.prelim_idx)))) + sc.depth - 8
+                    var rlo = spans.read_at(0usize).bot
+                    var rhi = spans.read_at(0usize).top
+                    for i in 1..usize.wrap(ns) {
+                        let sp = spans.read_at(i)
+                        if sp.bot < rlo { rlo = sp.bot }
+                        if sp.top > rhi { rhi = sp.top }
+                    }
+                    if rhi < level { return 0 }
+                    if rlo >= level { ri = then_r; continue }
+                } else if cop == 9u8 {
+                    if not sc.bio_covers_all {
+                        var rlo = spans.read_at(0usize).bot
+                        var rhi = spans.read_at(0usize).top
+                        for i in 1..usize.wrap(ns) {
+                            let sp = spans.read_at(i)
+                            if sp.bot < rlo { rlo = sp.bot }
+                            if sp.top > rhi { rhi = sp.top }
+                        }
+                        if not surf_ensure_biomes(mut sc, rlo, rhi) { return -3 }
+                    }
+                    if sc.n_uniq > 0 {
+                        let bset = sc.biome_sets.add(usize(sc.c_a.read_at(cu)))
+                        if sc.n_uniq == 1 {
+                            if not biome_bit_set(bset, sc.uniq_biomes[0usize]) { return 0 }
+                            ri = then_r
+                            continue
+                        }
+                        var any_y = false
+                        var any_n = false
+                        for k in 0..usize.wrap(sc.n_uniq) {
+                            if biome_bit_set(bset, sc.uniq_biomes[k]) { any_y = true } else { any_n = true }
+                        }
+                        if not any_y { return 0 }
+                        if not any_n { ri = then_r; continue }
+                    }
+                }
+                if sc.r_op.read_at(usize(then_r)) == 0u8 and (cop == 6u8 or cop == 5u8 or (cop == 3u8 and sc.c_a.read_at(cu) == 0u32) or cop == 8u8 or cop == 9u8) {
+                    let st_val = sc.r_a.read_at(usize(then_r))
+                    let st = surf_apply_if_block(mut sc, ci, cop, st_val, spans, mut n_spans)
+                    if st <= 0 { return st }
                 }
                 return try surf_apply_if_split_inline(p, mut ctx, mut sc, ci, then_r, spans, mut n_spans)
             }
@@ -1719,6 +1893,33 @@ unsafe fn surf_apply_rec_inline(p: Program, ctx: mut Context, sc: mut SurfCtx, r
                             n_spans = 0
                             return 0
                         }
+                    } else {
+                        var skip = false
+                        while sc.r_op.read_at(usize(kid)) == 2u8 {
+                            let ci = sc.r_a.read_at(usize(kid))
+                            let cu = usize(ci)
+                            let cop = sc.c_op.read_at(cu)
+                            if cop == 7u8 {
+                                let gi = sc.c_a.read_at(cu)
+                                let ptr = sc.t2d_ptrs.read_at(usize(gi))
+                                if ptr == 0usize { break }
+                                let v = f64(ptr.to_ptr<f32>().read_at(usize.wrap(sc.col_xz_idx)))
+                                if not (v >= sc.c_d0.read_at(cu) and v <= sc.c_d1.read_at(cu)) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 9u8 and sc.n_uniq == 1 and sc.bio_covers_all {
+                                if not biome_bit_set(sc.biome_sets.add(usize(sc.c_a.read_at(cu))), sc.uniq_biomes[0usize]) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 0u8 {
+                                if sc.depth > 0 { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 1u8 {
+                                if not (sc.gx <= -4 or sc.gz >= 4) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else {
+                                break
+                            }
+                        }
+                        if skip { continue }
                     }
                     if k + 1usize == len {
                         ri = kid
@@ -1756,7 +1957,7 @@ unsafe fn surf_apply_if_split(sc: mut SurfCtx, ci: u32, then_r: u32, spans: *Sur
         let yes_tmp = sc.pool.add(usize.wrap(pmark + SURF_MAX_SPANS))
         var n_yes = 0
         var n_no = 0
-        var st = surf_split(sc, ci, spans, n_spans, yes_tmp, mut n_yes, no_buf, mut n_no)
+        var st = surf_split(mut sc, ci, spans, n_spans, yes_tmp, mut n_yes, no_buf, mut n_no)
         if st < 0 { return st }
         if n_yes == 0 { return 0 }
         if n_no == 0 { return surf_apply_rec(mut sc, then_r, spans, mut n_spans) }
@@ -1857,7 +2058,8 @@ unsafe fn surf_apply_rec(sc: mut SurfCtx, ri_in: u32, spans: *SurfSpan, n_spans:
                     }
                 }
                 if sc.r_op.read_at(usize(then_r)) == 0u8 and (cop == 6u8 or cop == 5u8 or (cop == 3u8 and sc.c_a.read_at(cu) == 0u32) or cop == 8u8 or cop == 9u8) {
-                    return surf_apply_if_block(sc, ci, cop, sc.r_a.read_at(usize(then_r)), spans, mut n_spans)
+                    let st_val = sc.r_a.read_at(usize(then_r))
+                    return surf_apply_if_block(mut sc, ci, cop, st_val, spans, mut n_spans)
                 }
                 return surf_apply_if_split(mut sc, ci, then_r, spans, mut n_spans)
             }
@@ -2059,6 +2261,18 @@ pub unsafe fn apply_surface_col(
             n3_inline_lo: 0usize.to_ptr<i32>(),
             n3_inline_hi: 0usize.to_ptr<i32>(),
             level_height: 0,
+            b_bits: 0usize.to_ptr<i32>(),
+            b_val: 0usize.to_ptr<i32>(),
+            b_longs: 0usize.to_ptr<usize>(),
+            b_pal: 0usize.to_ptr<usize>(),
+            b_nsec: 0,
+            b_min_y: 0,
+            b_height: 0,
+            col_biomes_mut: 0usize.to_ptr<i32>(),
+            lx: 0,
+            lz: 0,
+            col_min_bot: 0,
+            col_max_top: 0,
         }
         if bio_lo <= bio_hi {
             let bp = col_biomes.add(usize.wrap(bio_lo - base))
@@ -2169,7 +2383,18 @@ unsafe fn surf_fill_biomes(
                 let cnt = usize.wrap(ly1 - ly0 + 1)
                 if bits == 0 {
                     surf_add_uniq(mut uniq, mut nu, mut last_b, val)
-                    for k in 0..cnt { op.write_at(k, val) }
+                    var k = 0usize
+                    if cnt >= 8usize {
+                        let vv = i32x8.splat(val)
+                        while k + 8usize <= cnt {
+                            vv.store(op.add(k))
+                            k += 8usize
+                        }
+                    }
+                    while k < cnt {
+                        op.write_at(k, val)
+                        k += 1usize
+                    }
                 } else if bits == 4 and val == 0 {
                     let longs = b_longs.read_at(su).to_ptr<u64>()
                     let pal = b_pal.read_at(su).to_ptr<u32>()
@@ -2426,6 +2651,18 @@ pub unsafe fn build_surface_chunk(
             n3_inline_lo: n3_inline_lo.as_mut_ptr(),
             n3_inline_hi: n3_inline_hi.as_mut_ptr(),
             level_height: level_height,
+            b_bits: b_bits,
+            b_val: b_val,
+            b_longs: b_longs,
+            b_pal: b_pal,
+            b_nsec: b_nsec,
+            b_min_y: b_min_y,
+            b_height: b_height,
+            col_biomes_mut: col_biomes,
+            lx: 0,
+            lz: 0,
+            col_min_bot: 0,
+            col_max_top: 0,
         }
 
         var step = io_state.read_at(0usize)
@@ -2506,15 +2743,19 @@ pub unsafe fn build_surface_chunk(
                 var bio_lo = i32.MAX
                 var bio_hi = i32.MIN
                 var nu = 0
+                sc.lx = x
+                sc.lz = z
+                sc.col_min_bot = col_min_bot
+                sc.col_max_top = col_max_top
                 if uses_biomes {
                     let c_hi = run_top[0usize]
                     let c_lo = if run_bot[0usize] > c_hi - 15 { run_bot[0usize] } else { c_hi - 15 }
                     surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, c_lo, c_hi, col_biomes, mut sc.uniq_biomes, mut nu)
                     bio_lo = c_lo; bio_hi = c_hi
                 }
+                sc.bio_lo = bio_lo; sc.bio_hi = bio_hi; sc.n_uniq = nu
+                sc.bio_covers_all = bio_lo <= bio_hi and bio_lo <= col_min_bot and bio_hi >= col_max_top
                 loop {
-                    sc.bio_lo = bio_lo; sc.bio_hi = bio_hi; sc.n_uniq = nu
-                    sc.bio_covers_all = bio_lo <= bio_hi and bio_lo <= col_min_bot and bio_hi >= col_max_top
                     sc.pool_top = 0
                     var ns = n_runs
                     let st = try surf_apply_rec_inline(p, mut ctx, mut sc, root_r, spans.as_mut_ptr(), mut ns)
@@ -2527,22 +2768,7 @@ pub unsafe fn build_surface_chunk(
                     if st == -3 {
                         let want_lo = req_y[0usize]
                         let want_hi = req_y[1usize]
-                        let had_bio = bio_lo <= bio_hi
-                        if not had_bio {
-                            nu = 0
-                            surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, want_lo, want_hi, col_biomes, mut sc.uniq_biomes, mut nu)
-                            bio_lo = want_lo
-                            bio_hi = want_hi
-                        } else {
-                            if want_lo < bio_lo {
-                                surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, want_lo, bio_lo - 1, col_biomes, mut sc.uniq_biomes, mut nu)
-                                bio_lo = want_lo
-                            }
-                            if want_hi > bio_hi {
-                                surf_fill_biomes(b_bits, b_val, b_longs, b_pal, b_nsec, b_min_y, b_height, x, z, level_min, bio_hi + 1, want_hi, col_biomes, mut sc.uniq_biomes, mut nu)
-                                bio_hi = want_hi
-                            }
-                        }
+                        _ = surf_ensure_biomes(mut sc, want_lo, want_hi)
                         for i in 0..usize.wrap(n_runs) {
                             spans[i] = SurfSpan { run: i32.wrap(i), top: run_top[i], bot: run_bot[i] }
                         }
