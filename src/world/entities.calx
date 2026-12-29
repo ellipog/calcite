@@ -2491,126 +2491,16 @@ pub struct Enchanted {
 // What mobs keep of a list of players: where those who are no spectators stand, in order of x, and
 // about them all; where in the list each is by ID, and their boxes that may be pushed; and what a
 // villager reads of each. `same_place` compares what goes into it.
-struct PlayerTreeNode {
-    split: f64
-    // 0 = split on X, 1 = split on Z, 2 = leaf over rows[left..right]
-    axis: u8
-    left: u16
-    right: u16
-}
-
-struct PlayerTree {
-    nodes: List<PlayerTreeNode> = List<PlayerTreeNode>()
-    rows: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
-}
-
-fn build_player_tree_node(nodes: mut List<PlayerTreeNode>, rows: mut List<(f64, f64, f64)>, lo: usize, hi: usize, depth: i32) -> u16 {
-    let idx = u16.wrap(nodes.len())
-    let count = hi - lo
-    if count <= 8usize {
-        nodes.push(PlayerTreeNode { split: 0.0, axis: 2u8, left: u16.wrap(lo), right: u16.wrap(hi) })
-        return idx
-    }
-    let axis = u8.wrap(depth & 1)
-    let mid = lo + (count >> 1usize)
-    // Insertion sort on the small sub-slice [lo..hi) along `axis` (count <= a few hundred).
-    var i = lo + 1usize
-    while i < hi {
-        let cur = rows[i]
-        let key = if axis == 0u8 { cur.0 } else { cur.2 }
-        var j = i
-        while j > lo {
-            let prev = rows[j - 1usize]
-            let pk = if axis == 0u8 { prev.0 } else { prev.2 }
-            if pk <= key {
-                break
-            }
-            rows[j] = prev
-            j -= 1usize
-        }
-        rows[j] = cur
-        i += 1usize
-    }
-    let split = if axis == 0u8 { rows[mid].0 } else { rows[mid].2 }
-    nodes.push(PlayerTreeNode { split: split, axis: axis, left: 0u16, right: 0u16 })
-    let l = build_player_tree_node(mut nodes, mut rows, lo, mid, depth + 1)
-    let r = build_player_tree_node(mut nodes, mut rows, mid, hi, depth + 1)
-    nodes[usize(idx)].left = l
-    nodes[usize(idx)].right = r
-    return idx
-}
-
-impl PlayerTree {
-    fn build(order: PlayerOrder) -> PlayerTree {
-        let n = order.rows.len()
-        var rows = List<(f64, f64, f64)>()
-        rows.reserve(n)
-        for (px, py, pz, _) in order.rows {
-            rows.push((px, py, pz))
-        }
-        var nodes = List<PlayerTreeNode>()
-        if n > 0usize {
-            nodes.reserve(n)
-            _ = build_player_tree_node(mut nodes, mut rows, 0usize, n, 0)
-        }
-        return PlayerTree { nodes: nodes, rows: rows }
-    }
-
-    fn nearest_sq(self, mx: f64, my: f64, mz: f64) -> f64? {
-        if self.nodes.is_empty() {
-            return none
-        }
-        var stack_n: [u16; 64] = [0u16; 64]
-        var stack_d: [f64; 64] = [0.0; 64]
-        var sp = 1usize
-        var best = 1.0e300
-        var has_best = false
-        unsafe {
-            let nptr = self.nodes.as_ptr()
-            let rptr = self.rows.as_ptr()
-            while sp > 0usize {
-                sp -= 1usize
-                if has_best and stack_d[sp] >= best {
-                    continue
-                }
-                let node = nptr.add(usize(stack_n[sp])).read()
-                if node.axis == 2u8 {
-                    var i = usize(node.left)
-                    let end = usize(node.right)
-                    while i < end {
-                        let row = rptr.add(i).read()
-                        let dx = mx - row.0
-                        let dy = my - row.1
-                        let dz = mz - row.2
-                        let d = dx * dx + dy * dy + dz * dz
-                        if not has_best or d < best {
-                            best = d
-                            has_best = true
-                        }
-                        i += 1usize
-                    }
-                } else {
-                    let diff = if node.axis == 0u8 { mx - node.split } else { mz - node.split }
-                    let d2 = diff * diff
-                    let (near_c, far_c) = if diff < 0.0 { (node.left, node.right) } else { (node.right, node.left) }
-                    if not has_best or d2 < best {
-                        stack_n[sp] = far_c
-                        stack_d[sp] = d2
-                        sp += 1usize
-                    }
-                    stack_n[sp] = near_c
-                    stack_d[sp] = 0.0
-                    sp += 1usize
-                }
-            }
-        }
-        return if has_best { some(best) } else { none }
-    }
+fn pack_cell32(x: f64, z: f64) -> i64 {
+    let cx = i32.saturate(x.floor()) >> 5
+    let cz = i32.saturate(z.floor()) >> 5
+    return (i64(cx) << 32) | i64(u32.wrap(cz))
 }
 
 struct PlayerPlaces {
     near_players: Shared<PlayerOrder>? = none
-    near_tree: Shared<PlayerTree>? = none
+    near_xyz: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
+    near_32_cells: OpenHashSet<i64> = OpenHashSet<i64>()
     near_span_wide: bool = false
     near_min_x: f64 = 0.0
     near_max_x: f64 = 0.0
@@ -2631,7 +2521,10 @@ struct PlayerPlaces {
 impl PlayerPlaces {
     fn forget(mut self) {
         self.near_players = none
-        self.near_tree = none
+        self.near_xyz.clear()
+        if not self.near_32_cells.is_empty() {
+            self.near_32_cells.clear()
+        }
         self.near_span_wide = false
         self.player_idx_ready = false
         self.villager_player_nears_ready = false
@@ -2805,6 +2698,8 @@ pub struct Entities {
     non_thrown_slots: OpenHashMap<i64, List<usize>> = OpenHashMap<i64, List<usize>>()
     thrown_in_section: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     removed_since_prune: bool = false
+    // Per-handle cached index into `players` for sound upper-bound despawn checks.
+    near_hint: List<u16> = List<u16>()
     np_section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     np_section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -5108,6 +5003,7 @@ impl Entities {
         self.offset.truncate(w)
         self.hot.truncate(w)
         self.nav_place.truncate(w)
+        self.near_hint.clear()
         self.empty = 0
         self.stores = next
         self.width = size
@@ -5255,7 +5151,7 @@ impl Entities {
         }
         if let Entity.Mob(__mb13) = mut row.value {
             let a = mut __mb13.value else panic("empty mob")
-            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players, true) != none {
+            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players, true, some(i)) != none {
                 panic("unready mob turn")
             }
         } else {
@@ -21433,7 +21329,7 @@ impl Entities {
                                 let holds = m_ref.living.equipment.len() > 1 and (m_ref.living.equipment[0] != none or m_ref.living.equipment[1] != none)
                                 let needs_tp_boxes = self.any_boats and (m_ref.species == ENDERMAN or m_ref.species == CAT or m_ref.species == FOX or holds)
                                 if not taping and m_ref.living.body.others.is_empty() and m_ref.living.teleport_boxes.is_empty() and not needs_tp_boxes and m_ref.owner_found == none and self.owner_found_for(m_ref, players) == none {
-                                    if m_ref.check_despawn_noop(self.peaceful, self.nearest_for_despawn_cached(m_ref, players)) {
+                                    if m_ref.check_despawn_noop(self.peaceful, self.nearest_for_despawn_cached_at(ci, m_ref, players)) {
                                         can_skip = true
                                     }
                                 }
@@ -22181,7 +22077,6 @@ impl Entities {
             fast_lava: fast_lava,
             profile: profile,
             near_players: self.places[0].near_players.copy(),
-            near_tree: self.places[0].near_tree.copy(),
         }
         if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
@@ -22759,7 +22654,7 @@ impl Entities {
                         let holds = mob_view.living.equipment.len() > 1 and (mob_view.living.equipment[0] != none or mob_view.living.equipment[1] != none)
                         let needs_tp_boxes = self.any_boats and (mob_view.species == ENDERMAN or mob_view.species == CAT or mob_view.species == FOX or holds)
                         if not taping and mob_view.living.body.others.is_empty() and mob_view.living.teleport_boxes.is_empty() and not needs_tp_boxes and mob_view.owner_found == none and self.owner_found_for(mob_view, players) == none {
-                            if mob_view.check_despawn_readonly(self.peaceful, self.nearest_for_despawn_cached(mob_view, players)) == 0 {
+                            if mob_view.check_despawn_readonly(self.peaceful, self.nearest_for_despawn_cached_at(i, mob_view, players)) == 0 {
                                 skip_tick = true
                             }
                         }
@@ -29982,8 +29877,21 @@ impl Entities {
     fn ensure_near_players_cache(mut self, players: List<Follower>) {
         if self.places[0].near_players != none { return }
         let order = PlayerOrder.build(players)
+        self.places[0].near_xyz.clear()
+        self.places[0].near_xyz.reserve(order.rows.len())
+        if not self.places[0].near_32_cells.is_empty() {
+            self.places[0].near_32_cells.clear()
+        }
         var first = true
         for (px, py, pz, _) in order.rows {
+            self.places[0].near_xyz.push((px, py, pz))
+            let cx = i32.saturate(px.floor()) >> 5
+            let cz = i32.saturate(pz.floor()) >> 5
+            for dcx in -1..2 {
+                for dcz in -1..2 {
+                    self.places[0].near_32_cells.insert((i64(cx + dcx) << 32) | i64(u32.wrap(cz + dcz)))
+                }
+            }
             if first {
                 self.places[0].near_min_x = px
                 self.places[0].near_max_x = px
@@ -30002,21 +29910,123 @@ impl Entities {
             }
         }
         self.places[0].near_span_wide = (self.places[0].near_max_x - self.places[0].near_min_x) >= 64.0 or (self.places[0].near_max_y - self.places[0].near_min_y) >= 64.0 or (self.places[0].near_max_z - self.places[0].near_min_z) >= 64.0
-        self.places[0].near_tree = if order.rows.len() > 12usize { some(Shared(PlayerTree.build(order))) } else { none }
         self.places[0].near_players = some(Shared(order))
     }
 
-    fn nearest_for_despawn(mut self, a: Mob, players: List<Follower>) -> f64? {
+    fn nearest_for_despawn_hint_ok(self, row_idx: usize, a: Mob) -> f64? {
+        if row_idx < self.near_hint.len() {
+            let hint = usize(self.near_hint[row_idx])
+            if hint < self.places[0].near_xyz.len() {
+                let (px, py, pz) = self.places[0].near_xyz[hint]
+                let ax = a.living.body.x
+                let az = a.living.body.z
+                let dx = ax - px
+                let dy = a.living.body.y - py
+                let dz = az - pz
+                let d = dx * dx + dy * dy + dz * dz
+                if d < 1024.0 {
+                    return some(d)
+                }
+                let far = despawn_distance(a.category)
+                if d <= f64(far * far) {
+                    if a.no_action_time == 0 {
+                        return some(d)
+                    }
+                    // If mob's 32x32 cell is not within 1 cell of any player, true_min_d > 1024.0
+                    // strictly, so 1024.0 < true_min_d <= d <= far^2 gives identical checkDespawn.
+                    if not self.places[0].near_32_cells.contains(pack_cell32(ax, az)) {
+                        return some(d)
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    fn nearest_for_despawn_cached_at(self, row_idx: usize, a: Mob, players: List<Follower>) -> f64? {
+        let sp = a.species
+        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.peaceful_ok) {
+            return none
+        }
+        if a.no_action_time == 0 and (a.persistence_required or a.custom_persistence()) {
+            return none
+        }
+        if players.len() > 12 and self.places[0].near_players != none {
+            if let d = self.nearest_for_despawn_hint_ok(row_idx, a) {
+                return some(d)
+            }
+        }
+        return self.nearest_for_despawn_cached(a, players)
+    }
+
+    fn nearest_for_despawn_at(mut self, row_idx: usize?, a: Mob, players: List<Follower>) -> f64? {
         if let e = self.enchanted {
             if e.id == a.living.body.id {
                 return e.nearest
             }
         }
+        let sp = a.species
+        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.peaceful_ok) {
+            return none
+        }
+        if a.no_action_time == 0 and (a.persistence_required or a.custom_persistence()) {
+            return none
+        }
         if players.len() <= 12 {
             return nearest_to(a, players)
         }
         self.ensure_near_players_cache(players)
-        return self.nearest_for_despawn_cached(a, players)
+        let ridx = row_idx ?? self.at.get(a.living.body.id)
+        if let ri = ridx {
+            if let d = self.nearest_for_despawn_hint_ok(ri, a) {
+                return some(d)
+            }
+        }
+        if self.places[0].near_players!.value.rows.is_empty() {
+            return none
+        }
+        let ax = a.living.body.x
+        let ay = a.living.body.y
+        let az = a.living.body.z
+        let dx_lo = if ax < self.places[0].near_min_x { self.places[0].near_min_x - ax } else if ax > self.places[0].near_max_x { ax - self.places[0].near_max_x } else { 0.0 }
+        let dy_lo = if ay < self.places[0].near_min_y { self.places[0].near_min_y - ay } else if ay > self.places[0].near_max_y { ay - self.places[0].near_max_y } else { 0.0 }
+        let dz_lo = if az < self.places[0].near_min_z { self.places[0].near_min_z - az } else if az > self.places[0].near_max_z { az - self.places[0].near_max_z } else { 0.0 }
+        let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
+        if lb != 0.0 or not self.places[0].near_span_wide {
+            let far = despawn_distance(a.category)
+            let far2 = f64(far * far)
+            let raider_cut = if far2 < 16384.0 { 16384.0 } else { far2 }
+            if lb > raider_cut and lb > 1024.0 {
+                return some(lb)
+            }
+            if not self.places[0].near_span_wide {
+                let dx_hi = (ax - self.places[0].near_min_x).abs().max((ax - self.places[0].near_max_x).abs())
+                let dy_hi = (ay - self.places[0].near_min_y).abs().max((ay - self.places[0].near_max_y).abs())
+                let dz_hi = (az - self.places[0].near_min_z).abs().max((az - self.places[0].near_max_z).abs())
+                let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
+                if ub < 1024.0 {
+                    return some(lb)
+                }
+                if lb > 1024.0 and ub <= far2 and (ub <= 16384.0 or lb > 16384.0) {
+                    return some(lb)
+                }
+            }
+        }
+        let got = nearest_player_sq_idx(ax, ay, az, self.places[0].near_players!)
+        if let (d, pidx) = got {
+            if let ri = ridx {
+                while self.near_hint.len() <= ri {
+                    self.near_hint.push(u16.MAX)
+                }
+                self.near_hint[ri] = pidx
+            }
+            return some(d)
+        }
+        return none
+    }
+
+    fn nearest_for_despawn(mut self, a: Mob, players: List<Follower>) -> f64? {
+        return self.nearest_for_despawn_at(none, a, players)
     }
 
     fn nearest_for_despawn_cached(self, a: Mob, players: List<Follower>) -> f64? {
@@ -30062,13 +30072,10 @@ impl Entities {
     }
 
     fn nearest_xyz_cached(self, ax: f64, ay: f64, az: f64, players: List<Follower>) -> f64? {
-        if let tree = self.places[0].near_tree {
-            return tree.value.nearest_sq(ax, ay, az)
-        }
         return nearest_player_sq(ax, ay, az, self.places[0].near_players, players)
     }
 
-    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>, on_worker: bool = false) -> MobPause? {
+    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>, on_worker: bool = false, row_idx: usize? = none) -> MobPause? {
         let id = a.living.body.id
         if not after_despawn {
             var is_taping = false
@@ -30082,7 +30089,7 @@ impl Entities {
                     self.level_random = some(r)
                 }
             }
-            let nearest = self.nearest_for_despawn(a, players)
+            let nearest = self.nearest_for_despawn_at(row_idx, a, players)
             if a.check_despawn(self.peaceful, nearest) {
                 a.living.body.removed = true
                 if not ticks {
@@ -37770,6 +37777,7 @@ impl Entities {
         self.offset.truncate(w)
         self.hot.truncate(w)
         self.nav_place.truncate(w)
+        self.near_hint.clear()
         self.empty = 0
         self.refresh_non_player_section_indices()
     }
@@ -42302,7 +42310,6 @@ pub struct IsoMobConfig {
     pub fast_lava: bool
     pub profile: bool
     pub near_players: Shared<PlayerOrder>?
-    near_tree: Shared<PlayerTree>? = none
 }
 
 pub struct IsoMobJob {
@@ -42360,17 +42367,34 @@ fn nearest_player_sq_ro(mx: f64, my: f64, mz: f64, players: List<Follower>) -> f
     return if found { some(best) } else { none }
 }
 
-fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, players: List<Follower>) -> f64? {
-    if let sorted = order {
-        let n = sorted.value.rows.len()
-        let lo = sorted.value.first(mx)
-        var best = 1.0e300
-        var has_best = false
-        var r = lo
-        while r < n {
+fn nearest_player_sq_idx(mx: f64, my: f64, mz: f64, sorted: Shared<PlayerOrder>) -> (f64, u16)? {
+    let n = sorted.value.rows.len()
+    if n == 0usize {
+        return none
+    }
+    let lo = sorted.value.first(mx)
+    var best = 1.0e300
+    var best_idx = u16.MAX
+    var has_best = false
+    var l = lo
+    var r = lo
+    // Expand outward from `lo` (ping-pong) so `best` tightens immediately on both sides of `mx`.
+    loop {
+        let has_l = l > 0usize
+        let has_r = r < n
+        if not has_l and not has_r {
+            break
+        }
+        let go_right = if has_r and has_l {
+            (sorted.value.rows[r].0 - mx) <= (mx - sorted.value.rows[l - 1usize].0)
+        } else {
+            has_r
+        }
+        if go_right {
             let dx = sorted.value.rows[r].0 - mx
             let dx2 = dx * dx
             if has_best and dx2 >= best {
+                // Both sides are now >= best because right <= left.
                 break
             }
             let dy = sorted.value.rows[r].1 - my
@@ -42378,13 +42402,12 @@ fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, pla
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
+                best_idx = if r < 65535usize { u16.wrap(r) } else { u16.MAX }
                 has_best = true
             }
-            r += 1
-        }
-        var l = lo
-        while l > 0 {
-            l -= 1
+            r += 1usize
+        } else {
+            l -= 1usize
             let dx = mx - sorted.value.rows[l].0
             let dx2 = dx * dx
             if has_best and dx2 >= best {
@@ -42395,10 +42418,20 @@ fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, pla
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
+                best_idx = if l < 65535usize { u16.wrap(l) } else { u16.MAX }
                 has_best = true
             }
         }
-        return if has_best { some(best) } else { none }
+    }
+    return if has_best { some((best, best_idx)) } else { none }
+}
+
+fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, players: List<Follower>) -> f64? {
+    if let sorted = order {
+        if let (d, _) = nearest_player_sq_idx(mx, my, mz, sorted) {
+            return some(d)
+        }
+        return none
     }
     return nearest_player_sq_ro(mx, my, mz, players)
 }
@@ -42424,11 +42457,7 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
                 if let Entity.Mob(__mb512) = mut ev {
                     let a = mut __mb512.value else panic("empty mob")
                     let despawned = if a.species == SLIME {
-                        let nearest = if let tree = cfg.near_tree {
-                            tree.value.nearest_sq(a.living.body.x, a.living.body.y, a.living.body.z)
-                        } else {
-                            nearest_player_sq(a.living.body.x, a.living.body.y, a.living.body.z, cfg.near_players, players)
-                        }
+                        let nearest = nearest_player_sq(a.living.body.x, a.living.body.y, a.living.body.z, cfg.near_players, players)
                         a.check_despawn(cfg.peaceful, nearest)
                     } else {
                         false
