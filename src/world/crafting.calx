@@ -67,6 +67,7 @@ impl Input {
         let w = right - left + 1
         let h = bottom - top + 1
         var items = List<Tag?>()
+        items.reserve(w * h)
         for y in 0..h {
             for x in 0..w {
                 items.push(grid[x + left + (y + top) * width].copy())
@@ -78,15 +79,6 @@ impl Input {
     /// The stack at `x`, `y`.
     pub fn at(self, x: usize, y: usize) -> Tag? {
         return self.items[x + y * self.width].copy()
-    }
-
-    // A shapeless recipe must be able to use this item somewhere, even on a grid
-    // whose upper left slot is empty.
-    fn first_item(self) -> String {
-        for stack in self.items {
-            if stack != none { return item_of(stack) }
-        }
-        return String()
     }
 
     /// How many of its slots have something, `ingredientCount`.
@@ -178,8 +170,28 @@ fn claims_said(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> R
 
 // The first match without the claims. A recipe that only they match isn't one.
 fn unclaimed(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool, stops: bool) -> Found {
-    let input_count = input.count()
-    let first = input.first_item()
+    var input_count: usize = 0
+    var first = String()
+    var grid_ids = List<String>()
+    grid_ids.reserve(input.items.len())
+    var occ = List<usize>()
+    for idx in 0..input.items.len() {
+        if let stack = input.items[idx] {
+            let id = tag_item_of(stack)
+            if input_count == 0 {
+                first = id.copy()
+            }
+            input_count += 1
+            occ.push(idx)
+            grid_ids.push(id)
+        } else {
+            grid_ids.push(String())
+        }
+    }
+    if input_count == 0 {
+        return Found()
+    }
+    var match_slots = List<MatchSlot>()
     for i in 0..recipes.crafting.len() {
         // An ineligible recipe must not hide the next valid match.
         if automated and recipes.crafting[i].player_only { continue }
@@ -192,7 +204,7 @@ fn unclaimed(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List
             }
             continue
         }
-        if matches(recipes, recipes.crafting[i], input, input_count, first, items, mut warned) {
+        if matches_pre(recipes, recipes.crafting[i], input, input_count, first, occ, grid_ids, mut match_slots, items, mut warned) {
             return Found { at: some(i) }
         }
     }
@@ -280,6 +292,7 @@ impl RecipeCache {
         if seen.unknown != none { return find(recipes, input, items, mut warned, automated: true) }
         let found = seen.at
         var key = List<Tag?>()
+        key.reserve(input.items.len())
         for stack in input.items {
             key.push(with_count(stack, 1))
         }
@@ -327,7 +340,18 @@ pub fn made_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs, warn
     if let said = claims_said(recipes, i, input, items) {
         if let stack = said.made { return some(stack.copy()) }
     }
-    return assemble(recipes.crafting[i], recipes.all[recipes.crafting[i].at].tag(), input, items, mut warned)
+    let at = recipes.crafting[i].at
+    if recipes.crafting[i].asked == none {
+        if recipes.crafting[i].kind == "minecraft:crafting_shaped" or recipes.crafting[i].kind == "minecraft:crafting_shapeless" {
+            if let Tag.Compound(m) = recipes.all[at].value {
+                if let given = m.find("result") {
+                    return created(given, items, mut warned)
+                }
+                return none
+            }
+        }
+    }
+    return assemble(recipes.crafting[i], recipes.all[at].tag(), input, items, mut warned)
 }
 
 /// What's left in each of `input`'s slots once its result's taken, `ResultSlot.getRemainingItems`:
@@ -340,8 +364,13 @@ pub fn remaining(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut 
     let seen = look(recipes, input, items, mut warned)
     var known: usize? = none
     if seen.unknown != none {
-        for i in 0..recipes.crafting.len() {
-            if known == none and some(recipes.all[recipes.crafting[i].at].id.to_string()) == used { known = some(i) }
+        if let wanted_id = used {
+            for i in 0..recipes.crafting.len() {
+                if recipes.all[recipes.crafting[i].at].id.is_named(wanted_id) {
+                    known = some(i)
+                    break
+                }
+            }
         }
     }
     let i = known ?? seen.unknown ?? seen.at else return (input.items.copy(), true)
@@ -361,21 +390,23 @@ pub fn remaining_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs)
 
 // The same without what the claims said.
 fn left_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> List<Tag?> {
-    let kind = recipes.crafting[i].kind.copy()
+    let is_banner_dup = recipes.crafting[i].kind == "minecraft:crafting_special_bannerduplicate"
+    let is_book_clone = recipes.crafting[i].kind == "minecraft:crafting_special_bookcloning"
     var out = List<Tag?>()
+    out.reserve(input.items.len())
     var cloned = false
     for stack in input.items {
         // `BookCloningRecipe.getRemainingItems` stops at the first written book, so each slot
         // after it is left empty, one whose item leaves something too (CAL-711).
-        if cloned {
+        if cloned or stack == none {
             out.push(none)
             continue
         }
         var left = crafting_remainder(stack, items)
-        if left == none and stack != none {
-            if kind == "minecraft:crafting_special_bannerduplicate" and patterns(stack, items) > 0 {
+        if left == none {
+            if is_banner_dup and patterns(stack, items) > 0 {
                 left = with_count(stack, 1)
-            } else if kind == "minecraft:crafting_special_bookcloning" and has(stack, "minecraft:written_book_content", items) {
+            } else if is_book_clone and has(stack, "minecraft:written_book_content", items) {
                 left = with_count(stack, 1)
                 cloned = true
             }
@@ -389,7 +420,10 @@ fn left_by(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> List<
 /// lava or of milk, and a glass bottle for a honey bottle or dragon's breath; and what a plugin's
 /// item says it leaves, its `crafting_remainder` (CAL-2676).
 pub fn crafting_remainder(stack: Tag?, items: ItemCodecs) -> Tag? {
-    let left = crafting_remainder_item(item_of(stack), items) else return none
+    let s = stack else return none
+    let Tag.Compound(m) = s else return none
+    let Tag.Str(id) = m.find("id") else return none
+    let left = crafting_remainder_item(id, items) else return none
     return some(plain(left, 1))
 }
 
@@ -406,22 +440,22 @@ pub fn crafting_remainder_item(item: String, items: ItemCodecs) -> String? {
 }
 
 // Whether `input` matches the recipe `c`, as its class's `matches` has it.
-fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, first: String, items: ItemCodecs, warned: mut List<String>) -> bool {
+fn matches_pre(recipes: Recipes, c: Crafting, input: Input, input_count: usize, first: String, occ: List<usize>, grid_ids: List<String>, match_slots: mut List<MatchSlot>, items: ItemCodecs, warned: mut List<String>) -> bool {
     if c.asked != none { return asked_makes(c, input, items) != none }
     if c.kind == "minecraft:crafting_shaped" {
-        return shaped(c, input, input_count, items)
+        return shaped(c, input, input_count, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_shapeless" {
-        return shapeless(c, input, input_count, first, items)
+        return shapeless(c, input, input_count, first, occ, grid_ids, mut match_slots, items)
     }
     if c.kind == "minecraft:crafting_transmute" {
-        return transmutes(recipes, c, input, input_count, items, mut warned)
+        return transmutes(recipes, c, input, input_count, grid_ids, items, mut warned)
     }
     if c.kind == "minecraft:crafting_dye" {
-        return dyes(c, input, items)
+        return dyes(c, input, input_count, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_special_firework_star_fade" {
-        return fades(c, input, items)
+        return fades(c, input, input_count, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_imbue" {
         if input.width != 3 or input.height != 3 or input_count != 9 {
@@ -430,7 +464,7 @@ fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, firs
         for y in 0..3usize {
             for x in 0..3usize {
                 let name = if x == 1 and y == 1 { "source" } else { "material" }
-                if not c.tests(name, input.items[x + y * input.width]) {
+                if not part_accepts_id(c, name, grid_ids[x + y * input.width]) {
                     return false
                 }
             }
@@ -441,28 +475,47 @@ fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, firs
         if input.width != 3 or input.height != 3 or input_count != 4 {
             return false
         }
-        return c.tests("back", input.items[1]) and c.tests("left", input.items[input.width]) and c.tests("right", input.items[2 + input.width]) and c.tests("front", input.items[1 + 2 * input.width])
+        return part_accepts_id(c, "back", grid_ids[1]) and part_accepts_id(c, "left", grid_ids[input.width]) and part_accepts_id(c, "right", grid_ids[2 + input.width]) and part_accepts_id(c, "front", grid_ids[1 + 2 * input.width])
     }
     if c.kind == "minecraft:crafting_special_bookcloning" {
-        return clones(recipes, c, input, items)
+        return clones(recipes, c, input, input_count, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_special_firework_rocket" {
-        return rocket(c, input)
+        return rocket(c, input_count, occ, grid_ids)
     }
     if c.kind == "minecraft:crafting_special_firework_star" {
-        return star(c, input, items)
+        return star(c, input, input_count, occ, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_special_bannerduplicate" {
-        return copies_banner(c, input, items)
+        return copies_banner(c, input, input_count, occ, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_special_shielddecoration" {
-        return decorates_shield(c, input, items)
+        return decorates_shield(c, input, input_count, occ, grid_ids, items)
     }
     if c.kind == "minecraft:crafting_special_repairitem" {
-        return repaired(input, items) != none
+        return repaired(input, input_count, items) != none
     }
     if c.kind == "minecraft:crafting_special_mapextending" {
-        return extends_map(c, input)
+        return extends_map(c, input, input_count, grid_ids)
+    }
+    return false
+}
+
+fn part_accepts_id(c: Crafting, part: str, id: String) -> bool {
+    if id.is_empty() { return false }
+    for (name, ingredient) in c.parts {
+        if name == part {
+            return ingredient.items.contains(id)
+        }
+    }
+    return false
+}
+
+// The same for `stack`, of the item `id`, where a plugin's recipe can take whole stacks (CAL-2835).
+fn part_takes(c: Crafting, part: str, stack: Tag?, id: String) -> bool {
+    if not part_accepts_id(c, part, id) { return false }
+    for (name, ingredient) in c.parts {
+        if name == part { return ingredient.exact == none or ingredient.test(stack) }
     }
     return false
 }
@@ -470,8 +523,9 @@ fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, firs
 // Match against the effective value, including defaults and explicit removals.
 // A check belongs to an ingredient, not a fixed grid position. It must move
 // with a mirrored shape and with a reassigned shapeless ingredient.
-fn accepts(c: Crafting, i: usize, candidate: Tag?, items: ItemCodecs) -> bool {
-    if not c.ingredients[i].test(candidate) { return false }
+fn accepts_id(c: Crafting, i: usize, candidate: Tag?, id: String, items: ItemCodecs) -> bool {
+    if id.is_empty() or not c.ingredients[i].items.contains(id) { return false }
+    if c.ingredients[i].exact != none and not c.ingredients[i].test(candidate) { return false }
     let required = c.required else return true
     let check = required.value.find(i) else return true
     let Tag.Compound(parts) = check else return false
@@ -483,9 +537,25 @@ fn accepts(c: Crafting, i: usize, candidate: Tag?, items: ItemCodecs) -> bool {
     return true
 }
 
+fn shaped_symmetric(c: Crafting) -> bool {
+    if c.width <= 1 {
+        return true
+    }
+    let half = c.width / 2
+    for y in 0..c.height {
+        let row = y * c.width
+        for x in 0..half {
+            if c.cells[row + x] != c.cells[row + c.width - 1 - x] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
 // `ShapedRecipePattern.matches`: as many stacks as the pattern has symbols, in a grid its size,
 // each its cell's, mirrored or not.
-fn shaped(c: Crafting, input: Input, input_count: usize, items: ItemCodecs) -> bool {
+fn shaped(c: Crafting, input: Input, input_count: usize, grid_ids: List<String>, items: ItemCodecs) -> bool {
     if input.width != c.width or input.height != c.height {
         return false
     }
@@ -498,19 +568,26 @@ fn shaped(c: Crafting, input: Input, input_count: usize, items: ItemCodecs) -> b
     if input_count != symbols {
         return false
     }
-    return shaped_as(c, input, true, items) or shaped_as(c, input, false, items)
+    if shaped_as(c, input, grid_ids, false, items) {
+        return true
+    }
+    if shaped_symmetric(c) {
+        return false
+    }
+    return shaped_as(c, input, grid_ids, true, items)
 }
 
-fn shaped_as(c: Crafting, input: Input, flipped: bool, items: ItemCodecs) -> bool {
+fn shaped_as(c: Crafting, input: Input, grid_ids: List<String>, flipped: bool, items: ItemCodecs) -> bool {
     for y in 0..c.height {
+        let row = y * c.width
         for x in 0..c.width {
-            let cell = if flipped { c.cells[c.width - x - 1 + y * c.width] } else { c.cells[x + y * c.width] }
-            let idx = x + y * input.width
+            let cell = if flipped { c.cells[row + c.width - x - 1] } else { c.cells[row + x] }
+            let idx = row + x
             if cell < 0 {
                 if input.items[idx] != none {
                     return false
                 }
-            } else if not accepts(c, usize.wrap(cell), input.items[idx], items) {
+            } else if not accepts_id(c, usize.wrap(cell), input.items[idx], grid_ids[idx], items) {
                 return false
             }
         }
@@ -521,7 +598,7 @@ fn shaped_as(c: Crafting, input: Input, flipped: bool, items: ItemCodecs) -> boo
 // `ShapelessRecipe.matches`: as many stacks as ingredients, and each ingredient to a stack of its
 // own, as `StackedItemContents.canCraft` finds one where there is, a stack of one alone tested
 // by the one ingredient. An ingredient of no items can't be placed, so it never matches.
-fn shapeless(c: Crafting, input: Input, input_count: usize, first: String, items: ItemCodecs) -> bool {
+fn shapeless(c: Crafting, input: Input, input_count: usize, first: String, occ: List<usize>, grid_ids: List<String>, slots: mut List<MatchSlot>, items: ItemCodecs) -> bool {
     if input_count != c.ingredients.len() {
         return false
     }
@@ -533,18 +610,26 @@ fn shapeless(c: Crafting, input: Input, input_count: usize, first: String, items
         if not takes_first and ingredient.items.contains(first) { takes_first = true }
     }
     if not takes_first { return false }
-    if input.items.len() == 1 {
-        return accepts(c, 0, input.items[0], items)
+    if input_count == 1 {
+        let a = occ[0]
+        return accepts_id(c, 0, input.items[a], grid_ids[a], items)
+    }
+    if input_count == 2 {
+        let a = occ[0]
+        let b = occ[1]
+        if accepts_id(c, 0, input.items[a], grid_ids[a], items) and accepts_id(c, 1, input.items[b], grid_ids[b], items) {
+            return true
+        }
+        return accepts_id(c, 0, input.items[b], grid_ids[b], items) and accepts_id(c, 1, input.items[a], grid_ids[a], items)
     }
     // Keep the occupied slots in grid order. Plugin grids can have large gaps that
     // would otherwise be visited on every attempt to move an ingredient.
-    var slots = List<MatchSlot>()
-    slots.reserve(input_count)
-    for at in 0..input.items.len() {
-        if input.items[at] != none { slots.push(MatchSlot { at: at }) }
+    slots.clear()
+    for at in occ {
+        slots.push(MatchSlot { at: at })
     }
     for i in 0..c.ingredients.len() {
-        if not assign(c, input.items, i, mut slots, i + 1, items) {
+        if not assign(c, input.items, grid_ids, i, mut slots, i + 1, items) {
             return false
         }
     }
@@ -559,14 +644,15 @@ struct MatchSlot {
 
 // Each ingredient starts a new search. Its recursive moves share the same mark
 // so they can't revisit a stack. Keep the old assignment until a move succeeds.
-fn assign(c: Crafting, stacks: List<Tag?>, i: usize, slots: mut List<MatchSlot>, search: usize, items: ItemCodecs) -> bool {
+fn assign(c: Crafting, stacks: List<Tag?>, grid_ids: List<String>, i: usize, slots: mut List<MatchSlot>, search: usize, items: ItemCodecs) -> bool {
     for s in 0..slots.len() {
-        if slots[s].seen == search or not accepts(c, i, stacks[slots[s].at], items) {
+        let at = slots[s].at
+        if slots[s].seen == search or not accepts_id(c, i, stacks[at], grid_ids[at], items) {
             continue
         }
         slots[s].seen = search
         if let held = slots[s].owner {
-            if not assign(c, stacks, held, mut slots, search, items) { continue }
+            if not assign(c, stacks, grid_ids, held, mut slots, search, items) { continue }
         }
         slots[s].owner = some(i)
         return true
@@ -577,7 +663,7 @@ fn assign(c: Crafting, stacks: List<Tag?>, i: usize, slots: mut List<MatchSlot>,
 // `TransmuteRecipe.matches`: one input and between the least and most materials, each stack one
 // or the other, and a result that isn't the input as it was, made, `computeResult`, where it's
 // of 1.
-fn transmutes(recipes: Recipes, c: Crafting, input: Input, input_count: usize, items: ItemCodecs, warned: mut List<String>) -> bool {
+fn transmutes(recipes: Recipes, c: Crafting, input: Input, input_count: usize, grid_ids: List<String>, items: ItemCodecs, warned: mut List<String>) -> bool {
     // The codec allows one input and one to eight materials, even on a larger plugin grid.
     if input_count < 2 or input_count > 9 { return false }
     var found_idx: usize? = none
@@ -585,12 +671,12 @@ fn transmutes(recipes: Recipes, c: Crafting, input: Input, input_count: usize, i
         if input.items[idx] == none {
             continue
         }
-        if c.tests("input", input.items[idx]) {
+        if part_takes(c, "input", input.items[idx], grid_ids[idx]) {
             if found_idx != none {
                 return false
             }
             found_idx = some(idx)
-        } else if not c.tests("material", input.items[idx]) {
+        } else if not part_takes(c, "material", input.items[idx], grid_ids[idx]) {
             return false
         }
     }
@@ -612,17 +698,25 @@ fn transmutes(recipes: Recipes, c: Crafting, input: Input, input_count: usize, i
 
 // The ends of a transmute's `material_count`, either left out.
 fn material_counts(value: Tag) -> (i32?, i32?) {
-    return match field(value, "material_count") {
+    let Tag.Compound(m) = value else return (some(1), some(1))
+    let mc = m.find("material_count") else return (some(1), some(1))
+    return match mc {
         Tag.Int(n) => (some(n), some(n)),
-        Tag.Compound(_) => (int_of(field(field(value, "material_count"), "min")), int_of(field(field(value, "material_count"), "max"))),
+        Tag.Compound(sub) => (if let lo = sub.find("min") { int_of(lo) } else { none }, if let hi = sub.find("max") { int_of(hi) } else { none }),
         _ => (some(1), some(1)),
     }
 }
 
 // `computeResultSize`: the result's count, with the materials where it adds them.
 fn result_count(value: Tag, materials: i32) -> i32 {
-    let base = int_of(field(field(value, "result"), "count")) ?? 1
-    return if flag(field(value, "add_material_count_to_result")) { materials + base } else { base }
+    let Tag.Compound(m) = value else return 1
+    let base = if let Tag.Compound(res) = m.find("result") {
+        if let c = res.find("count") { int_of(c) ?? 1 } else { 1 }
+    } else {
+        1
+    }
+    let adds = if let f = m.find("add_material_count_to_result") { flag(f) } else { false }
+    return if adds { materials + base } else { base }
 }
 
 // `computeResult`: the transmute's result for its input `input`, the input's item where it names
@@ -707,23 +801,23 @@ pub fn with_original(template: Tag, count: i32, input: Tag?, items: ItemCodecs, 
 }
 
 // `DyeRecipe.matches`: two or more stacks, one the target and the rest dyes, each with its `dye`.
-fn dyes(c: Crafting, input: Input, items: ItemCodecs) -> bool {
-    if input.count() < 2 {
+fn dyes(c: Crafting, input: Input, input_count: usize, grid_ids: List<String>, items: ItemCodecs) -> bool {
+    if input_count < 2 {
         return false
     }
     var target = false
     var dyed = false
-    for stack in input.items {
-        if stack == none {
+    for idx in 0..input.items.len() {
+        if input.items[idx] == none {
             continue
         }
-        if c.tests("target", stack) {
+        if part_accepts_id(c, "target", grid_ids[idx]) {
             if target {
                 return false
             }
             target = true
         } else {
-            if not c.tests("dye", stack) or not has(stack, "minecraft:dye", items) {
+            if not part_accepts_id(c, "dye", grid_ids[idx]) or not has(input.items[idx], "minecraft:dye", items) {
                 return false
             }
             dyed = true
@@ -733,20 +827,20 @@ fn dyes(c: Crafting, input: Input, items: ItemCodecs) -> bool {
 }
 
 // `FireworkStarFadeRecipe.matches`: as a dye's, the dyes tested first.
-fn fades(c: Crafting, input: Input, items: ItemCodecs) -> bool {
-    if input.count() < 2 {
+fn fades(c: Crafting, input: Input, input_count: usize, grid_ids: List<String>, items: ItemCodecs) -> bool {
+    if input_count < 2 {
         return false
     }
     var target = false
     var dyed = false
-    for stack in input.items {
-        if stack == none {
+    for idx in 0..input.items.len() {
+        if input.items[idx] == none {
             continue
         }
-        if c.tests("dye", stack) and has(stack, "minecraft:dye", items) {
+        if part_accepts_id(c, "dye", grid_ids[idx]) and has(input.items[idx], "minecraft:dye", items) {
             dyed = true
         } else {
-            if not c.tests("target", stack) or target {
+            if not part_accepts_id(c, "target", grid_ids[idx]) or target {
                 return false
             }
             target = true
@@ -757,19 +851,17 @@ fn fades(c: Crafting, input: Input, items: ItemCodecs) -> bool {
 
 // `BookCloningRecipe.matches`: one written book whose generation may be copied, and one or more
 // books to copy it into.
-fn clones(recipes: Recipes, c: Crafting, input: Input, items: ItemCodecs) -> bool {
-    if input.count() < 2 {
+fn clones(recipes: Recipes, c: Crafting, input: Input, input_count: usize, grid_ids: List<String>, items: ItemCodecs) -> bool {
+    if input_count < 2 {
         return false
     }
     var material = false
     var source = false
-    for stack in input.items {
-        if stack == none {
-            continue
-        }
-        if c.tests("source", stack) {
+    for idx in 0..input.items.len() {
+        let stack = input.items[idx] else continue
+        if part_accepts_id(c, "source", grid_ids[idx]) {
             if source { return false }
-            let content = items.component(stack.copy() ?? Tag.End, String("minecraft:written_book_content")) else return false
+            let content = items.component(stack, String("minecraft:written_book_content")) else return false
             let generation = int_of(field(content, "generation")) ?? 0
             let (low, high) = generations(recipes.all[c.at].tag())
             if (low != none and generation < (low ?? 0)) or (high != none and generation > (high ?? 0)) {
@@ -777,7 +869,7 @@ fn clones(recipes: Recipes, c: Crafting, input: Input, items: ItemCodecs) -> boo
             }
             source = true
         } else {
-            if not c.tests("material", stack) {
+            if not part_accepts_id(c, "material", grid_ids[idx]) {
                 return false
             }
             material = true
@@ -788,35 +880,34 @@ fn clones(recipes: Recipes, c: Crafting, input: Input, items: ItemCodecs) -> boo
 
 // A book clone's `allowed_generations`, 0 to 1 where it's left out.
 fn generations(value: Tag) -> (i32?, i32?) {
-    return match field(value, "allowed_generations") {
+    let Tag.Compound(m) = value else return (some(0), some(1))
+    let g = m.find("allowed_generations") else return (some(0), some(1))
+    return match g {
         Tag.Int(n) => (some(n), some(n)),
-        Tag.Compound(_) => (int_of(field(field(value, "allowed_generations"), "min")), int_of(field(field(value, "allowed_generations"), "max"))),
+        Tag.Compound(sub) => (if let lo = sub.find("min") { int_of(lo) } else { none }, if let hi = sub.find("max") { int_of(hi) } else { none }),
         _ => (some(0), some(1)),
     }
 }
 
 // `FireworkRocketRecipe.matches`: one shell, one to three fuel, and stars.
-fn rocket(c: Crafting, input: Input) -> bool {
-    if input.count() < 2 {
+fn rocket(c: Crafting, input_count: usize, occ: List<usize>, grid_ids: List<String>) -> bool {
+    if input_count < 2 {
         return false
     }
     var shell = false
     var fuel: i32 = 0
-    for stack in input.items {
-        if stack == none {
-            continue
-        }
-        if c.tests("shell", stack) {
+    for idx in occ {
+        if part_accepts_id(c, "shell", grid_ids[idx]) {
             if shell {
                 return false
             }
             shell = true
-        } else if c.tests("fuel", stack) {
+        } else if part_accepts_id(c, "fuel", grid_ids[idx]) {
             fuel += 1
             if fuel > 3 {
                 return false
             }
-        } else if not c.tests("star", stack) {
+        } else if not part_accepts_id(c, "star", grid_ids[idx]) {
             return false
         }
     }
@@ -824,8 +915,8 @@ fn rocket(c: Crafting, input: Input) -> bool {
 }
 
 // `FireworkStarRecipe.matches`: one fuel, dyes, and at most one twinkle, trail and shape each.
-fn star(c: Crafting, input: Input, items: ItemCodecs) -> bool {
-    if input.count() < 2 {
+fn star(c: Crafting, input: Input, input_count: usize, occ: List<usize>, grid_ids: List<String>, items: ItemCodecs) -> bool {
+    if input_count < 2 {
         return false
     }
     var fuel = false
@@ -833,29 +924,26 @@ fn star(c: Crafting, input: Input, items: ItemCodecs) -> bool {
     var shape = false
     var trail = false
     var twinkle = false
-    for stack in input.items {
-        if stack == none {
-            continue
-        }
-        if c.tests("twinkle", stack) {
+    for idx in occ {
+        if part_accepts_id(c, "twinkle", grid_ids[idx]) {
             if twinkle {
                 return false
             }
             twinkle = true
-        } else if c.tests("trail", stack) {
+        } else if part_accepts_id(c, "trail", grid_ids[idx]) {
             if trail {
                 return false
             }
             trail = true
-        } else if c.tests("fuel", stack) {
+        } else if part_accepts_id(c, "fuel", grid_ids[idx]) {
             if fuel {
                 return false
             }
             fuel = true
-        } else if c.tests("dye", stack) and has(stack, "minecraft:dye", items) {
+        } else if part_accepts_id(c, "dye", grid_ids[idx]) and has(input.items[idx], "minecraft:dye", items) {
             dyed = true
         } else {
-            if shape_of(c, stack) == "" {
+            if not has_shape_id(c, grid_ids[idx]) {
                 return false
             }
             if shape {
@@ -865,6 +953,16 @@ fn star(c: Crafting, input: Input, items: ItemCodecs) -> bool {
         }
     }
     return fuel and dyed
+}
+
+fn has_shape_id(c: Crafting, id: String) -> bool {
+    if id.is_empty() { return false }
+    for (name, ingredient) in c.parts {
+        if name.starts_with("shape:") and ingredient.items.contains(id) {
+            return true
+        }
+    }
+    return false
 }
 
 // The shape a firework star's ingredient gives, `findShape`, or nothing.
@@ -879,27 +977,27 @@ fn shape_of(c: Crafting, stack: Tag?) -> String {
 
 // `BannerDuplicateRecipe.matches`: two banners of one color, one with up to 6 patterns and one
 // with none.
-fn copies_banner(c: Crafting, input: Input, items: ItemCodecs) -> bool {
-    if input.count() != 2 {
+fn copies_banner(c: Crafting, input: Input, input_count: usize, occ: List<usize>, grid_ids: List<String>, items: ItemCodecs) -> bool {
+    if input_count != 2 {
         return false
     }
-    var color = String()
+    var color: str = ""
     var target = false
     var source = false
-    for stack in input.items {
-        if stack == none {
-            continue
+    for idx in occ {
+        if not part_accepts_id(c, "banner", grid_ids[idx]) {
+            return false
         }
-        let this_color = banner_color(stack)
-        if not c.tests("banner", stack) or this_color == "" {
+        let this_color = banner_color_str(grid_ids[idx])
+        if this_color == "" {
             return false
         }
         if color == "" {
-            color = this_color.copy()
+            color = this_color
         } else if color != this_color {
             return false
         }
-        let n = patterns(stack, items)
+        let n = patterns(input.items[idx], items)
         if n > 6 {
             return false
         }
@@ -919,29 +1017,26 @@ fn copies_banner(c: Crafting, input: Input, items: ItemCodecs) -> bool {
 }
 
 // `ShieldDecorationRecipe.matches`: a banner and a shield with no patterns.
-fn decorates_shield(c: Crafting, input: Input, items: ItemCodecs) -> bool {
-    if input.count() != 2 {
+fn decorates_shield(c: Crafting, input: Input, input_count: usize, occ: List<usize>, grid_ids: List<String>, items: ItemCodecs) -> bool {
+    if input_count != 2 {
         return false
     }
     var target = false
     var banner = false
-    for stack in input.items {
-        if stack == none {
-            continue
-        }
-        if c.tests("banner", stack) and banner_color(stack) != "" {
+    for idx in occ {
+        if part_accepts_id(c, "banner", grid_ids[idx]) and banner_color_str(grid_ids[idx]) != "" {
             if banner {
                 return false
             }
             banner = true
         } else {
-            if not c.tests("target", stack) {
+            if not part_accepts_id(c, "target", grid_ids[idx]) {
                 return false
             }
             if target {
                 return false
             }
-            if patterns(stack, items) > 0 {
+            if patterns(input.items[idx], items) > 0 {
                 return false
             }
             target = true
@@ -952,24 +1047,21 @@ fn decorates_shield(c: Crafting, input: Input, items: ItemCodecs) -> bool {
 
 // `RepairItemRecipe.getItemsToCombine`: two stacks of one item, one of each, both with a maximum
 // damage and a damage.
-fn repaired(input: Input, items: ItemCodecs) -> (Tag, Tag)? {
-    if input.count() != 2 {
+fn repaired(input: Input, input_count: usize, items: ItemCodecs) -> (Tag, Tag)? {
+    if input_count != 2 {
         return none
     }
-    var first: Tag? = none
-    for stack in input.items {
-        if stack == none {
-            continue
-        }
-        if let f = first {
-            let s = stack.copy() ?? Tag.End
-            let combines = item_of(stack) == item_of(some(f.copy())) and count_of(some(f.copy())) == 1 and count_of(stack) == 1 and has(some(f.copy()), "minecraft:max_damage", items) and has(stack, "minecraft:max_damage", items) and has(some(f.copy()), "minecraft:damage", items) and has(stack, "minecraft:damage", items)
-            if combines {
-                return some((f.copy(), s))
+    var first_idx: usize? = none
+    for idx in 0..input.items.len() {
+        let second = input.items[idx] else continue
+        if let fi = first_idx {
+            let first = input.items[fi] else return none
+            if same_tag_id(first, second) and tag_count(first) == 1 and tag_count(second) == 1 and items.component(first, String("minecraft:max_damage")) != none and items.component(second, String("minecraft:max_damage")) != none and items.component(first, String("minecraft:damage")) != none and items.component(second, String("minecraft:damage")) != none {
+                return some((first.copy(), second.copy()))
             }
             return none
         }
-        first = stack.copy()
+        first_idx = some(idx)
     }
     return none
 }
@@ -1200,14 +1292,17 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
         var color = String("white")
         var target: Tag? = none
         for stack in input.items {
-            if stack == none {
-                continue
+            let s = stack else continue
+            if c.tests("banner", stack) {
+                let bcolor = banner_color_str(tag_item_of(s))
+                if bcolor != "" {
+                    layers = items.component(s, String("minecraft:banner_patterns"))
+                    color = String(bcolor)
+                    continue
+                }
             }
-            if c.tests("banner", stack) and banner_color(stack) != "" {
-                layers = items.component(stack.copy() ?? Tag.End, String("minecraft:banner_patterns"))
-                color = banner_color(stack)
-            } else if c.tests("target", stack) {
-                target = stack.copy()
+            if c.tests("target", stack) {
+                target = some(s.copy())
             }
         }
         let shield = with_original(given, result_count_of(given), target, items, mut warned) else return none
@@ -1218,7 +1313,7 @@ fn assemble(c: Crafting, value: Tag, input: Input, items: ItemCodecs, warned: mu
         return some(set_component(patterned, "minecraft:base_color", Tag.Str(color), items))
     }
     if kind == "minecraft:crafting_special_repairitem" {
-        let (first, second) = repaired(input, items) else return none
+        let (first, second) = repaired(input, input.count(), items) else return none
         let most = int_of(items.component(first.copy(), String("minecraft:max_damage")) ?? Tag.End) ?? 0
         let other = int_of(items.component(second.copy(), String("minecraft:max_damage")) ?? Tag.End) ?? 0
         let durability = most.max(other)
@@ -1251,25 +1346,29 @@ fn damage_value(items: ItemCodecs, stack: Tag, most: i32) -> i32 {
     return d.max(0).min(most)
 }
 
+fn add_curses(stack: Tag, key: String, items: ItemCodecs, out: mut JavaHashMap<String, Tag>) {
+    match items.component(stack, key) {
+        some(Tag.Compound(m)) => {
+            for (enchantment, level) in m {
+                if not items.is_curse(enchantment) {
+                    continue
+                }
+                let n = int_of(level) ?? 0
+                let had = if let prev = out.find(enchantment) { int_of(prev) ?? 0 } else { 0 }
+                out.insert(enchantment.copy(), Tag.Int(n.max(had)))
+            }
+        },
+        _ => {},
+    }
+}
+
 // The curses `first` and `second` have of the enchantments component `name`, each at the higher
 // of their levels, as `RepairItemRecipe.assemble` keeps them.
 fn curses_of(first: Tag, second: Tag, name: str, items: ItemCodecs) -> JavaHashMap<String, Tag> {
     var out = JavaHashMap<String, Tag>()
-    for stack in [first.copy(), second.copy()] {
-        match items.component(stack, String(name)) {
-            some(Tag.Compound(m)) => {
-                for (enchantment, level) in m {
-                    if not items.is_curse(enchantment) {
-                        continue
-                    }
-                    let n = int_of(level.copy()) ?? 0
-                    let had = if out.contains(enchantment.copy()) { int_of(out[enchantment.copy()].copy()) ?? 0 } else { 0 }
-                    out.insert(enchantment.copy(), Tag.Int(n.max(had)))
-                }
-            },
-            _ => {},
-        }
-    }
+    let key = String(name)
+    add_curses(first, key, items, mut out)
+    add_curses(second, key, items, mut out)
     return out
 }
 
@@ -1281,16 +1380,20 @@ pub fn mixed_dyes(current: Tag?, added: List<String>) -> i32 {
     var blue: i32 = 0
     var intensity: i32 = 0
     var n: i32 = 0
-    var colors = List<i32>()
     if let c = current {
         if let rgb = int_of(c) {
-            colors.push(rgb)
+            let r = (rgb >> 16) & 255
+            let g = (rgb >> 8) & 255
+            let b = rgb & 255
+            intensity += r.max(g.max(b))
+            red += r
+            green += g
+            blue += b
+            n += 1
         }
     }
     for dye in added {
-        colors.push(texture_color(dye))
-    }
-    for color in colors {
+        let color = texture_color(dye)
         let r = (color >> 16) & 255
         let g = (color >> 8) & 255
         let b = color & 255
@@ -1314,79 +1417,131 @@ pub fn mixed_dyes(current: Tag?, added: List<String>) -> i32 {
 /// The name of the dye `index` in `DyeColor`'s order, `VALUES`, as `white`; white's where there's
 /// none (D523).
 pub fn dye_name(index: i32) -> String {
-    let table = dye_table()
-    if index < 0 or usize.wrap(index) >= table.len() {
-        return String("white")
+    let name: str = match index {
+        0 => "white",
+        1 => "orange",
+        2 => "magenta",
+        3 => "light_blue",
+        4 => "yellow",
+        5 => "lime",
+        6 => "pink",
+        7 => "gray",
+        8 => "light_gray",
+        9 => "cyan",
+        10 => "purple",
+        11 => "blue",
+        12 => "brown",
+        13 => "green",
+        14 => "red",
+        15 => "black",
+        _ => "white",
     }
-    let (name, _, _) = table[usize.wrap(index)]
     return String(name)
-}
-
-// The 16 dyes, in `DyeColor`'s order, each with its texture's color and its firework's.
-fn dye_table() -> List<(str, i32, i32)> {
-    return [
-        ("white", 16383998, 15790320), ("orange", 16351261, 15435844), ("magenta", 13061821, 12801229),
-        ("light_blue", 3847130, 6719955), ("yellow", 16701501, 14602026), ("lime", 8439583, 4312372),
-        ("pink", 15961002, 14188952), ("gray", 4673362, 4408131), ("light_gray", 10329495, 11250603),
-        ("cyan", 1481884, 2651799), ("purple", 8991416, 8073150), ("blue", 3949738, 2437522),
-        ("brown", 8606770, 5320730), ("green", 6192150, 3887386), ("red", 11546150, 11743532),
-        ("black", 1908001, 1973019),
-    ]
 }
 
 // `DyeColor.getTextureDiffuseColor` of the dye `name`.
 fn texture_color(name: String) -> i32 {
-    for (n, texture, _) in dye_table() {
-        if name == String(n) {
-            return texture
-        }
-    }
+    if name == "white" { return 16383998 }
+    if name == "orange" { return 16351261 }
+    if name == "magenta" { return 13061821 }
+    if name == "light_blue" { return 3847130 }
+    if name == "yellow" { return 16701501 }
+    if name == "lime" { return 8439583 }
+    if name == "pink" { return 15961002 }
+    if name == "gray" { return 4673362 }
+    if name == "light_gray" { return 10329495 }
+    if name == "cyan" { return 1481884 }
+    if name == "purple" { return 8991416 }
+    if name == "blue" { return 3949738 }
+    if name == "brown" { return 8606770 }
+    if name == "green" { return 6192150 }
+    if name == "red" { return 11546150 }
+    if name == "black" { return 1908001 }
     return 16383998
 }
 
 /// `DyeColor.getFireworkColor` of the dye at `index` in `DyeColor`'s order, white's past them
 /// (CAL-167).
 pub fn firework_color_of(index: i32) -> i32 {
-    let table = dye_table()
-    if index < 0 or index >= i32.wrap(table.len()) {
-        return 15790320
+    return match index {
+        0 => 15790320,
+        1 => 15435844,
+        2 => 12801229,
+        3 => 6719955,
+        4 => 14602026,
+        5 => 4312372,
+        6 => 14188952,
+        7 => 4408131,
+        8 => 11250603,
+        9 => 2651799,
+        10 => 8073150,
+        11 => 2437522,
+        12 => 5320730,
+        13 => 3887386,
+        14 => 11743532,
+        15 => 1973019,
+        _ => 15790320,
     }
-    let (_, _, firework) = table[usize.wrap(index)]
-    return firework
 }
 
 // `DyeColor.getFireworkColor` of the dye `name`.
 fn firework_color(name: String) -> i32 {
-    for (n, _, firework) in dye_table() {
-        if name == String(n) {
-            return firework
-        }
-    }
+    if name == "white" { return 15790320 }
+    if name == "orange" { return 15435844 }
+    if name == "magenta" { return 12801229 }
+    if name == "light_blue" { return 6719955 }
+    if name == "yellow" { return 14602026 }
+    if name == "lime" { return 4312372 }
+    if name == "pink" { return 14188952 }
+    if name == "gray" { return 4408131 }
+    if name == "light_gray" { return 11250603 }
+    if name == "cyan" { return 2651799 }
+    if name == "purple" { return 8073150 }
+    if name == "blue" { return 2437522 }
+    if name == "brown" { return 5320730 }
+    if name == "green" { return 3887386 }
+    if name == "red" { return 11743532 }
+    if name == "black" { return 1973019 }
     return 15790320
 }
 
 // The dye `stack` is, its `dye`, white where it has none, as `getOrDefault` gives it.
 fn dye_of(stack: Tag?, items: ItemCodecs) -> String {
-    return match items.component(stack.copy() ?? Tag.End, String("minecraft:dye")) {
-        some(Tag.Str(s)) => s.copy(),
+    let s = stack else return String("white")
+    return match items.component(s, String("minecraft:dye")) {
+        some(Tag.Str(d)) => d,
         _ => String("white"),
     }
 }
 
-// The color of the banner `stack` is, `BannerItem.getColor`, or nothing where it isn't a banner.
-fn banner_color(stack: Tag?) -> String {
-    let item = item_of(stack)
-    for (n, _, _) in dye_table() {
-        if item == "minecraft:{n}_banner" {
-            return String(n)
-        }
+// The color of the banner `item` is, `BannerItem.getColor`, or nothing where it isn't a banner.
+fn banner_color_str(item: String) -> str {
+    if not item.ends_with("_banner") {
+        return ""
     }
-    return String()
+    if item == "minecraft:white_banner" { return "white" }
+    if item == "minecraft:orange_banner" { return "orange" }
+    if item == "minecraft:magenta_banner" { return "magenta" }
+    if item == "minecraft:light_blue_banner" { return "light_blue" }
+    if item == "minecraft:yellow_banner" { return "yellow" }
+    if item == "minecraft:lime_banner" { return "lime" }
+    if item == "minecraft:pink_banner" { return "pink" }
+    if item == "minecraft:gray_banner" { return "gray" }
+    if item == "minecraft:light_gray_banner" { return "light_gray" }
+    if item == "minecraft:cyan_banner" { return "cyan" }
+    if item == "minecraft:purple_banner" { return "purple" }
+    if item == "minecraft:blue_banner" { return "blue" }
+    if item == "minecraft:brown_banner" { return "brown" }
+    if item == "minecraft:green_banner" { return "green" }
+    if item == "minecraft:red_banner" { return "red" }
+    if item == "minecraft:black_banner" { return "black" }
+    return ""
 }
 
 // How many patterns `stack`'s banner layers have.
 fn patterns(stack: Tag?, items: ItemCodecs) -> usize {
-    return match items.component(stack.copy() ?? Tag.End, String("minecraft:banner_patterns")) {
+    let s = stack else return 0
+    return match items.component(s, String("minecraft:banner_patterns")) {
         some(Tag.List(layers)) => layers.len(),
         _ => 0,
     }
@@ -1404,27 +1559,37 @@ fn created(t: Tag, items: ItemCodecs, warned: mut List<String>) -> Tag? {
 }
 
 fn result_item(t: Tag) -> String {
-    return match field(t, "id") {
-        Tag.Str(s) => s.copy(),
-        _ => String("minecraft:air"),
+    if let Tag.Compound(m) = t {
+        if let Tag.Str(s) = m.find("id") {
+            return s.copy()
+        }
     }
+    return String("minecraft:air")
 }
 
 fn result_count_of(t: Tag) -> i32 {
-    return int_of(field(t, "count")) ?? 1
+    if let Tag.Compound(m) = t {
+        if let c = m.find("count") {
+            return int_of(c) ?? 1
+        }
+    }
+    return 1
 }
 
 // The patch `components` of a template, as a map.
 fn components_of(t: Tag) -> JavaHashMap<String, Tag> {
-    return match field(t, "components") {
-        Tag.Compound(m) => m.copy(),
-        _ => JavaHashMap<String, Tag>(),
+    if let Tag.Compound(m) = t {
+        if let Tag.Compound(c) = m.find("components") {
+            return c.copy()
+        }
     }
+    return JavaHashMap<String, Tag>()
 }
 
 // `stack`'s patch, as a map.
 fn patch_of(stack: Tag?) -> JavaHashMap<String, Tag> {
-    return components_of(stack.copy() ?? Tag.End)
+    let s = stack else return JavaHashMap<String, Tag>()
+    return components_of(s)
 }
 
 // `applyComponents`: each of `components`, a patch, over `patch`, a value in place of what was
@@ -1454,21 +1619,40 @@ fn put(patch: mut JavaHashMap<String, Tag>, name: str, value: own Tag) {
 // stackable, say (CAL-1088), warned of in `warned` with the template, `template_made`
 // (CAL-1201). The components the recipes set on it after, a firework's explosion, a dye's color
 // or a potion's contents, are none it checks.
-fn made(template: Tag, count: i32, patch: JavaHashMap<String, Tag>, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+fn made(template: Tag, count: i32, patch: own JavaHashMap<String, Tag>, items: ItemCodecs, warned: mut List<String>) -> Tag? {
+    if patch.is_empty() and count >= 1 and count <= 99 {
+        let item = result_item(template)
+        if item != "minecraft:air" and item.starts_with("minecraft:") and not items.reloadable_item(item) and items.builtin_id("item", item) != none {
+            var m = JavaHashMap<String, Tag>()
+            m.insert(String("id"), Tag.Str(item))
+            m.insert(String("count"), Tag.Int(count))
+            let built = Tag.Compound(m)
+            if count == 1 or count <= items.max_stack_size(built) {
+                return some(built)
+            }
+            return template_made(items, template, some(built), mut warned)
+        }
+    }
     return template_made(items, template, made_plain(result_item(template), count, patch, items), mut warned)
 }
 
 // `count` of `item` with `patch`, made as `ItemStack`'s constructor makes it, against the item's
 // defaults: nothing where it's air, there are none, or it doesn't read.
-fn made_plain(item: String, count: i32, patch: JavaHashMap<String, Tag>, items: ItemCodecs) -> Tag? {
+fn made_plain(item: String, count: i32, patch: own JavaHashMap<String, Tag>, items: ItemCodecs) -> Tag? {
     if item == "minecraft:air" or count <= 0 {
         return none
+    }
+    if patch.is_empty() and count <= 99 and item.starts_with("minecraft:") and items.builtin_id("item", item) != none {
+        var m = JavaHashMap<String, Tag>()
+        m.insert(String("id"), Tag.Str(item.copy()))
+        m.insert(String("count"), Tag.Int(count))
+        return some(Tag.Compound(m))
     }
     var m = JavaHashMap<String, Tag>()
     m.insert(String("id"), Tag.Str(item.copy()))
     m.insert(String("count"), Tag.Int(count))
     if not patch.is_empty() {
-        m.insert(String("components"), Tag.Compound(patch.copy()))
+        m.insert(String("components"), Tag.Compound(patch))
     }
     return items.copied_stack(Tag.Compound(m))
 }
@@ -1483,7 +1667,8 @@ fn plain(item: String, count: i32) -> Tag {
 
 // `stack` with a count of `n`.
 fn with_count(stack: Tag?, n: i32) -> Tag? {
-    let Tag.Compound(m) = stack.copy() ?? Tag.End else return none
+    let s = stack else return none
+    let Tag.Compound(m) = s else return none
     var out = m.copy()
     out.insert(String("count"), Tag.Int(n))
     return some(Tag.Compound(out))
@@ -1499,44 +1684,113 @@ fn asked_makes(c: Crafting, input: Input, items: ItemCodecs) -> Tag? {
 // `ItemStack.isSameItemSameComponents`: the same item and the same components, compared by their
 // decoded values, as `PatchedDataComponentMap.equals` compares them, not their NBT.
 fn same_item_components(a: Tag?, b: Tag?) -> bool {
-    if item_of(a) != item_of(b) { return false }
-    let left = a.copy() ?? Tag.End
-    let right = b.copy() ?? Tag.End
-    return same_inactive(left, right) and same_patch(components_tag(left), components_tag(right))
-}
-
-// The components `stack` has, an empty compound where it has none or they aren't a compound.
-fn components_tag(stack: Tag) -> Tag {
-    let given = field(stack, "components")
-    return match given {
-        Tag.Compound(_) => given,
-        _ => Tag.Compound(JavaHashMap<String, Tag>()),
+    let sa = a else {
+        let sb = b else return true
+        return same_held_item_components(Tag.End, sb)
     }
+    let sb = b else return same_held_item_components(sa, Tag.End)
+    return same_held_item_components(sa, sb)
 }
 
-fn item_of(stack: Tag?) -> String {
-    let value = stack else return String()
+fn same_held_item_components(sa: Tag, sb: Tag) -> bool {
+    let Tag.Compound(ma) = sa else {
+        let Tag.Compound(mb) = sb else return true
+        if let Tag.Str(ib) = mb.find("id") {
+            if not ib.is_empty() { return false }
+        }
+        if mb.contains(INACTIVE) and not same_inactive(sa, sb) { return false }
+        if let Tag.Compound(cb) = mb.find("components") {
+            return cb.is_empty()
+        }
+        return true
+    }
+    let Tag.Compound(mb) = sb else {
+        if let Tag.Str(ia) = ma.find("id") {
+            if not ia.is_empty() { return false }
+        }
+        if ma.contains(INACTIVE) and not same_inactive(sa, sb) { return false }
+        if let Tag.Compound(ca) = ma.find("components") {
+            return ca.is_empty()
+        }
+        return true
+    }
+    if let Tag.Str(ia) = ma.find("id") {
+        if let Tag.Str(ib) = mb.find("id") {
+            if ia != ib { return false }
+        } else if not ia.is_empty() {
+            return false
+        }
+    } else if let Tag.Str(ib) = mb.find("id") {
+        if not ib.is_empty() { return false }
+    }
+    if (ma.contains(INACTIVE) or mb.contains(INACTIVE)) and not same_inactive(sa, sb) {
+        return false
+    }
+    if let ca_tag = ma.find("components") {
+        if let Tag.Compound(ca) = ca_tag {
+            if let cb_tag = mb.find("components") {
+                if let Tag.Compound(cb) = cb_tag {
+                    if ca.is_empty() and cb.is_empty() { return true }
+                    if ca.is_empty() or cb.is_empty() { return false }
+                    return same_patch(ca_tag, cb_tag)
+                }
+            }
+            return ca.is_empty()
+        }
+    }
+    if let Tag.Compound(cb) = mb.find("components") {
+        return cb.is_empty()
+    }
+    return true
+}
+
+fn tag_item_of(value: Tag) -> String {
     let Tag.Compound(m) = value else return String()
     if let Tag.Str(id) = m.find("id") { return id.copy() }
     return String()
 }
 
-fn count_of(stack: Tag?) -> i32 {
-    if stack == none {
-        return 0
+fn same_tag_id(a: Tag, b: Tag) -> bool {
+    let Tag.Compound(ma) = a else {
+        let Tag.Compound(mb) = b else return true
+        if let Tag.Str(ib) = mb.find("id") { return ib.is_empty() }
+        return true
     }
-    return int_of(field(stack.copy() ?? Tag.End, "count")) ?? 1
+    let Tag.Compound(mb) = b else {
+        if let Tag.Str(ia) = ma.find("id") { return ia.is_empty() }
+        return true
+    }
+    if let Tag.Str(ia) = ma.find("id") {
+        if let Tag.Str(ib) = mb.find("id") {
+            return ia == ib
+        }
+        return ia.is_empty()
+    }
+    if let Tag.Str(ib) = mb.find("id") {
+        return ib.is_empty()
+    }
+    return true
+}
+
+fn item_of(stack: Tag?) -> String {
+    let value = stack else return String()
+    return tag_item_of(value)
+}
+
+fn tag_count(value: Tag) -> i32 {
+    let Tag.Compound(m) = value else return 1
+    if let c = m.find("count") {
+        return int_of(c) ?? 1
+    }
+    return 1
 }
 
 // The field `key` of the compound `value`, or `Tag.End` where it has none.
 fn field(value: Tag, key: str) -> Tag {
-    match value {
-        Tag.Compound(m) => {
-            if m.contains(String(key)) {
-                return m[String(key)].copy()
-            }
-        },
-        _ => {},
+    if let Tag.Compound(m) = value {
+        if let v = m.find(key) {
+            return v.copy()
+        }
     }
     return Tag.End
 }
@@ -1571,30 +1825,49 @@ pub fn crafting_index(recipes: Recipes, at: usize) -> usize? {
 /// Whether `input` matches the recipe `at`, by its place among all the recipes, as its class's
 /// `matches` has it; never where it isn't a crafting recipe or the grid's empty (CAL-339).
 pub fn matches_recipe(recipes: Recipes, at: usize, input: Input, items: ItemCodecs, warned: mut List<String>) -> bool {
-    let input_count = input.count()
+    let i = crafting_index(recipes, at) else return false
+    var input_count: usize = 0
+    var first = String()
+    var grid_ids = List<String>()
+    grid_ids.reserve(input.items.len())
+    var occ = List<usize>()
+    for idx in 0..input.items.len() {
+        if let stack = input.items[idx] {
+            let id = tag_item_of(stack)
+            if input_count == 0 {
+                first = id.copy()
+            }
+            input_count += 1
+            occ.push(idx)
+            grid_ids.push(id)
+        } else {
+            grid_ids.push(String())
+        }
+    }
     if input_count == 0 {
         return false
     }
-    let i = crafting_index(recipes, at) else return false
     // The claims say it of every recipe, and one they weren't asked of doesn't match yet.
     if claimed(items) {
         let answer = claims_answer(input, items, none) else return false
         if not answer.value.as_found { return claims_said(recipes, i, input, items) != none }
     }
     if recipes.crafting[i].by_claim { return false }
-    return matches(recipes, recipes.crafting[i], input, input_count, input.first_item(), items, mut warned)
+    var match_slots = List<MatchSlot>()
+    return matches_pre(recipes, recipes.crafting[i], input, input_count, first, occ, grid_ids, mut match_slots, items, mut warned)
 }
 // `MapExtendingRecipe.matches` (CAL-338): its pattern, `###`, `#x#`, `###`, the map in the middle
 // and its material about it, whose first stack with a map ID, `findFilledMap`, has its data, by
 // `map_scales`, under scale 4.
-fn extends_map(c: Crafting, input: Input) -> bool {
-    if input.width != 3 or input.height != 3 or input.count() != 9 {
+fn extends_map(c: Crafting, input: Input, input_count: usize, grid_ids: List<String>) -> bool {
+    if input.width != 3 or input.height != 3 or input_count != 9 {
         return false
     }
     for y in 0usize..3 {
+        let row = y * input.width
         for x in 0usize..3 {
             let part = if x == 1 and y == 1 { "map" } else { "material" }
-            if not c.tests(part, input.at(x, y)) {
+            if not part_accepts_id(c, part, grid_ids[row + x]) {
                 return false
             }
         }
@@ -1612,7 +1885,7 @@ fn extends_map(c: Crafting, input: Input) -> bool {
 // `findFilledMap`: the first stack of the grid with a map ID.
 fn filled_map_in(input: Input) -> Tag? {
     for stack in input.items {
-        if map_number(stack.copy()) != none {
+        if map_number(stack) != none {
             return stack.copy()
         }
     }
@@ -1621,9 +1894,9 @@ fn filled_map_in(input: Input) -> Tag? {
 
 // The stack's map ID, its patch's `map_id`, where it has one.
 fn map_number(stack: Tag?) -> i32? {
-    let patch = patch_of(stack)
-    if not patch.contains("minecraft:map_id") {
-        return none
-    }
-    return patch["minecraft:map_id"].number_int()
+    let s = stack else return none
+    let Tag.Compound(m) = s else return none
+    let Tag.Compound(patch) = m.find("components") else return none
+    let id = patch.find("minecraft:map_id") else return none
+    return id.number_int()
 }

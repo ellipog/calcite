@@ -13702,6 +13702,15 @@ struct SimpleTriggerPlan {
     any_dim_general: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
 }
 
+// The criteria of `enter_block` or `slide_down_block`, read once: each with its conditions, its
+// `blocks` and its `state`; the blocks they name; and whether one names none, or a tag or a list, so
+// every block is to be tried against them.
+struct BlockTriggerPlan {
+    entries: List<(Listener, Shared<Tag>, Tag, Tag)>
+    block_ids: OpenHashSet<u32>
+    has_wildcard: bool
+}
+
 // A criterion of an `ItemUsedOnLocationTrigger`, `DefaultBlockInteractionTrigger` or
 // `AnyBlockInteractionTrigger`, read once: its conditions, its `location` among them, and what
 // that asks of the world. Whether it holds is worked out anew each time.
@@ -14315,7 +14324,8 @@ pub struct Network {
     loot_tables_kept: Map<String, (Shared<Tag>, String?, Shared<WorldAsks>)?> = Map<String, (Shared<Tag>, String?, Shared<WorldAsks>)?>()
     simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
     // All default `inventory_changed` criteria decoded once per epoch, their per-item filtered
-    // plans (`inventory_plans`), and the location trigger plans (`location_plans`). Emptied with
+    // plans (`inventory_plans`), the location trigger plans (`location_plans`), and those of entered
+    // and slid down blocks (`block_trigger_plans`). Emptied with
     // the two above, `clear_conditions`.
     inventory_decoded: Shared<List<(Listener, Shared<Tag>)>>? = none
     inventory_plans: Map<String, Shared<List<(Listener, Shared<Tag>)>>> = Map<String, Shared<List<(Listener, Shared<Tag>)>>>()
@@ -14323,6 +14333,7 @@ pub struct Network {
     // are evaluated at the award, never cached across players.
     recipe_plan: Shared<UnlockIndex>? = none
     location_plans: Map<String, Shared<List<LocationCriterion>>> = Map<String, Shared<List<LocationCriterion>>>()
+    block_trigger_plans: Map<String, Shared<BlockTriggerPlan>> = Map<String, Shared<BlockTriggerPlan>>()
     advancement_rewards_cached: (bool, bool)? = none
     biomes_set_cache: List<List<u8>> = List<List<u8>>()
     entity_tag_gen: u64 = 1
@@ -66012,6 +66023,69 @@ impl Network {
     // `EnterBlockTrigger` and `SlideDownBlockTrigger` have it (CAL-164, D699): each criterion
     // listening whose `blocks` and `state` hold of it, and whose player's condition holds, awarded.
     fn block_trigger(mut self, con: mut Connection, f: Facts, trigger: str, state: u32) {
+        if con.player.advancements.is_using_default() {
+            if let shared = self.levels[con.player.dim].world_loot() {
+                self.fit_conditions(shared.value)
+            }
+            let plan = if let cached = self.block_trigger_plans.find(trigger) {
+                cached.copy()
+            } else {
+                var entries = List<(Listener, Shared<Tag>, Tag, Tag)>()
+                var block_ids = OpenHashSet<u32>()
+                var has_wildcard = false
+                if let raw = con.player.advancements.all_trigger_entries(trigger) {
+                    for (key, source) in raw.value {
+                        let cond = decode_conditions_nbt(source.value)
+                        let blocks_tag = field_of(cond, "blocks")
+                        let state_tag = field_of(cond, "state")
+                        match blocks_tag {
+                            Tag.Str(s) => {
+                                if s.starts_with("#") {
+                                    has_wildcard = true
+                                } else if let bid = f.block_named(s.copy()) {
+                                    block_ids.insert(bid)
+                                }
+                            },
+                            _ => has_wildcard = true,
+                        }
+                        entries.push((key.copy(), Shared(cond), blocks_tag, state_tag))
+                    }
+                }
+                let built = Shared(BlockTriggerPlan { entries: entries, block_ids: block_ids, has_wildcard: has_wildcard })
+                self.block_trigger_plans.insert(String(trigger), built.copy())
+                built
+            }
+            if plan.value.entries.is_empty() {
+                return
+            }
+            if not plan.value.has_wildcard and not plan.value.block_ids.contains(f.block(state)) {
+                return
+            }
+            // Those whose block and state hold, in the player's own order, then each asked its player
+            // condition, as one may draw from the level's random.
+            var held = List<Listener>()
+            for (key, _, blocks_tag, state_tag) in plan.value.entries {
+                if not con.player.advancements.is_muted(key) and state_holds(f, blocks_tag, state_tag, state) {
+                    held.push(key.copy())
+                }
+            }
+            if held.len() > 1 and con.player.advancements.has_custom_order(trigger) {
+                held = con.player.advancements.in_own_order(trigger, held)
+            }
+            var matched = List<Listener>()
+            for wanted in held {
+                for (key, cond, _, _) in plan.value.entries {
+                    if key == wanted {
+                        if self.player_holds(con, cond.value) {
+                            matched.push(key.copy())
+                        }
+                        break
+                    }
+                }
+            }
+            self.award_all(mut con, matched)
+            return
+        }
         let listening = con.player.advancements.listening(String(trigger))
         if listening.is_empty() {
             return
@@ -67004,6 +67078,7 @@ impl Network {
         self.inventory_plans.clear()
         self.recipe_plan = none
         self.location_plans.clear()
+        self.block_trigger_plans.clear()
     }
 
     // Forgets them where they were read against a reading of the packs other than `loot`'s.
@@ -215123,6 +215198,22 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_sign_editor(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut PluginUuid) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_sign_editor(world, x, y, z, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_sign_editor_set(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, player: AbiHandle) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_sign_editor_set(world, x, y, z, player)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_block_entity_read(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
         let n = unsafe { network_at(self.at) }
@@ -218055,6 +218146,75 @@ impl Network {
         }
         self.live_changed(d, lent)
         return STATUS_OK
+    }
+
+    // The editor is held by the level, outside the saved sign. Check the height
+    // before packing a key so a Y coordinate can't wrap onto another sign.
+    fn live_sign(self, d: usize, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
+        let low = self.world.dims[d].min_y
+        if y < low or y >= low + self.world.dims[d].height { return none }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return none }
+        let tag = self.levels[d].block_entity_tag(x, y, z) else return none
+        let Tag.Compound(m) = tag else return none
+        let sign = if let Tag.Str(id) = m.find("id") {
+            id == "minecraft:sign" or id == "minecraft:hanging_sign"
+        } else {
+            false
+        }
+        if not sign { return none }
+        return some(m)
+    }
+
+    fn on_live_sign_editor(self, world: AbiHandle, x: i32, y: i32, z: i32, out: mut PluginUuid) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        let key = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.levels[d].sign_editors.contains(key) { return STATUS_NOT_FOUND }
+        let (most, least) = self.levels[d].sign_editors[key]
+        if self.live_sign(d, x, y, z) == none { return STATUS_NOT_FOUND }
+        out = PluginUuid { most: u64.wrap(most), least: u64.wrap(least) }
+        return STATUS_OK
+    }
+
+    fn on_live_sign_editor_set(mut self, world: AbiHandle, x: i32, y: i32, z: i32, player: AbiHandle) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        let m = self.live_sign(d, x, y, z) else return STATUS_NOT_FOUND
+        if self.live_kept_at(d, f64(x), f64(y), f64(z)) { return STATUS_CONFLICT }
+        let key = BlockPos { x: x, y: y, z: z }.pack()
+        if player.raw == 0 {
+            _ = self.levels[d].sign_editors.remove(key)
+            return STATUS_OK
+        }
+        let editor = match self.sign_editor_for(d, x, y, z, m, player) {
+            ok(id) => id,
+            err(status) => return status,
+        }
+        if self.levels[d].sign_editors.contains(key) {
+            let current = self.levels[d].sign_editors[key]
+            return if current == editor { STATUS_OK } else { STATUS_CONFLICT }
+        }
+        self.levels[d].sign_editors.insert(key, editor)
+        return STATUS_OK
+    }
+
+    fn sign_editor_for(self, d: usize, x: i32, y: i32, z: i32, m: JavaHashMap<String, Tag>, player: AbiHandle) -> (i64, i64) ! i32 {
+        let slot = self.plugin_slot(player.raw) else fail STATUS_STALE_HANDLE
+        let held = self.connections[slot] else fail STATUS_STALE_HANDLE
+        let c = held.value else fail STATUS_STALE_HANDLE
+        if c.player.removed or c.gone or c.closing or not in_world(c) { fail STATUS_STALE_HANDLE }
+        if c.player.dim != d or c.player.mode == GameType.Spectator or not c.player.abilities.may_build { fail STATUS_DENIED }
+        // What a click on the sign asks, so a plugin can reserve it from one: the build guards but
+        // not those that only stop breaking, and the reach with the one block more a click gets.
+        if waxed_sign(m) or not self.player_may_interact(c, d, x, z) or self.kept_from(c, ACT_BUILD, x, y, z, self.levels[d].what_at(x, y, z)) { fail STATUS_DENIED }
+        let reach = c.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0) + 1.0
+        if not (block_box_reach(c, x, y, z) < reach * reach) { fail STATUS_DENIED }
+        // The incoming update can name either side of the sign.
+        for name in ["front_text", "back_text"] {
+            let Tag.Compound(side) = m.find(String(name)) else fail STATUS_DENIED
+            if not sign_editable(side, c.information.text_filtering_enabled) { fail STATUS_DENIED }
+        }
+        let profile = c.profile else fail STATUS_STALE_HANDLE
+        let id = profile.id
+        return (id.most, id.least)
     }
 
     fn on_live_light(self, world: AbiHandle, x: i32, y: i32, z: i32, kind: u32) -> i32 {

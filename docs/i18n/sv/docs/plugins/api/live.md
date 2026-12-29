@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | Vätskans runtime-ID. |
 
 Resultat: `bytes`. En namnlös binär sammansatt NBT-tagg: `translation_key` (String), nyckeln som klienten översätter till namnet; `block` och `bucket` (Long), `registry_entry`-handtagen för dess block och hink, utelämnade när den saknar dem; `tick_rate` (Int), tickarna mellan dess steg; `spread` (Int), hur många block den rinner på plan mark; `slope_distance` (Int), hur långt den letar efter en väg ner; `source_conversion` (Byte, 0 eller 1), om två källor gör en tredje; `physics` (String), `none`, `water` eller `lava`; och `fall_distance` (Float), andelen av ett fall som är kvar efter varje rörelse i den. Senare versioner kan lägga till nycklar och sorters `physics`.
+
+## live_sign_editor
+
+Spelaren som har tur att redigera en inläst skylt. Servern kontrollerar fortfarande texten som skickas in. Ger `not_found` om ingen redigerar eller skylten inte är inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). Redigerarens UUID.
+
+## live_sign_editor_set
+
+Reservera skylten för en spelare i närheten med byggrätt eller frigör den. För att reservera måste båda sidorna gå att redigera och vara utan vax. Skydd eller en annan redigerare ger `conflict`. Avslag ger `denied`. 0 frigör skylten oavsett vem som har den, så kontrollera först med `live_sign_editor` att det är din spelare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+| `player` | [`handle:player`](README.md#handles) | En ansluten spelare i den här världen eller 0 för att frigöra skylten. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.
