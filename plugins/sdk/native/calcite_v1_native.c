@@ -3912,4 +3912,28 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
     return t->entity_nbt_remove(t->host, ctx, entity, name_ptr, name_len);
 }
 
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 484u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_reconfigure) + sizeof(t->player_reconfigure) || t->player_reconfigure == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_reconfigure(t->host, ctx, player, task);
+}
+
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 485u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_item_info) + sizeof(t->live_item_info) || t->live_item_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_item_info(t->host, ctx, item, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 486u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_fluid_info) + sizeof(t->live_fluid_info) || t->live_fluid_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_fluid_info(t->host, ctx, world, fluid, out_ptr, out_cap);
+}
+
 #endif

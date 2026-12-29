@@ -413,7 +413,8 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_container_side`, `live_container_may` | The slots a side reaches, and whether a stack may go in or out. |
 | `live_storage_read`, `live_storage_move` | Another plugin's resource storage behind a side, as Fabric's Transfer API's `Storage<T>` reads it: item, fluid or energy views, and inserting or extracting up to an amount, or only finding how much would move. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | A stack as packets write it, read from a packet, or read from a recipe's JSON. |
-| `live_item`, `live_burn_time` | An item's default components, and how long it burns. |
+| `live_item`, `live_item_info`, `live_burn_time` | An item's default components, the block it places and whether it goes in container items, and how long it burns. |
+| `live_fluid_info` | What a fluid is like in a world, as `calcite.fluids.FluidInfo`: its translation key, block, bucket, flow and physics. |
 | `live_craft` | What a crafting grid makes. |
 | `live_craft_preview` | Pass a flat list of live stacks in row order to `calcite.crafting.preview(ctx, world, width, height, grid)`. It returns `recipe`, `result`, the `matrix` after one craft and `overflow` for items that did not fit, each with its `slot`. It moves nothing and runs no player events. It's a craft in a player's grid or a crafting table: a crafter ejects everything a recipe returns, and never makes a recipe marked `player_only`. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |

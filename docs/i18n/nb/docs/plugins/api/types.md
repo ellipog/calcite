@@ -1103,6 +1103,21 @@ Hvordan det står til med raidet til en angriper.
 | `loss` | 3 | Angriperne vant. |
 | `stopped` | 4 | Avlyst. |
 
+### QuitCause
+
+Hvorfor en spiller forlot serveren.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andre enden lukket forbindelsen, eller den nøyaktige årsaken er ukjent. |
+| `kicked` | 1 | Spilleren ble kastet ut, utestengt eller fjernet fra listen over tillatte spillere. |
+| `timed_out` | 2 | Fristen for lesing eller svar på en keep-alive-melding gikk ut. |
+| `fault` | 3 | Lesing, behandling eller koding av en pakke mislyktes. |
+| `server` | 4 | Serveren avsluttet økten av en annen grunn, for eksempel for mange meldinger. |
+| `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
+| `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
+| `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

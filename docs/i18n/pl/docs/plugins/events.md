@@ -241,7 +241,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | --- | --- | --- |
 | `"player_join"` | Nie | `player`, `message`*? |
 | `"hot_restart_adopt"` | Nie | `player`, `how` |
-| `"player_quit"` | Nie | `player`, `message`*? |
+| `"player_quit"` | Nie | `player`, `message`*?, `cause` |
 | `"player_kick"` | Tak | `player`, `reason`* |
 | `"player_transfer"` | Tak | `player`, `host`*, `port`* |
 | `"player_move"` | Tak | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -277,6 +277,10 @@ Serwer wywołuje `"player_kick"` przed rozłączeniem, po jednym razie dla każd
 W zakresie `net` funkcja `player_kick` dodaje żądanie do kolejki. Serwer wywołuje zdarzenie, gdy funkcja zwrotna się zakończy, a połączenie wróci na swoje miejsce. Funkcja obsługi `"player_kick"` może anulować wyrzucenie i przenieść gracza na inny serwer za pomocą `player_transfer`. W funkcjach obsługi `"player_kick"` i `"player_transfer"` wywołanie `player_kick` zwraca `denied`. Wywołanie `player_transfer` zwraca ten błąd tylko w funkcji obsługi `"player_transfer"`.
 
 Serwer wywołuje `"player_quit"`, gdy gracz opuszcza grę. Nie masz gwarancji, że zmiany wprowadzone wówczas przez funkcję obsługi, np. w ekwipunku lub stanie zdrowia gracza, zostaną zapisane. To, co chcesz zachować, zapisz w danych wtyczki.
+
+Od wersji 1.99 pole `cause` tylko do odczytu ma wartość typu `QuitCause`. Odczytaj ją za pomocą `let cause: u32? = e.get("cause")`. Zamknięcie połączenia przez drugą stronę lub nieznana przyczyna daje `disconnected`. Wyrzucenie gracza lub blokada daje `kicked`, przekroczenie limitu czasu `timed_out`, błąd pakietu `fault`, a inna decyzja serwera `server`. Wartość `transferred` pojawia się dopiero wtedy, gdy brama zwolni gracza. Samo żądanie przeniesienia, anulowanie wyrzucenia lub rozpoczęcie ponownej konfiguracji nie wywołuje zdarzenia wyjścia. Zmiana lub pominięcie `message` nie wpływa na `cause`.
+
+Zbyt długi brak aktywności daje `idle`, a ponowne zalogowanie się na to samo konto `replaced`. Wywołanie `connection_disconnect` przez wtyczkę liczy się jako wyrzucenie. Po `/transfer` lub `player_transfer` klient sam zamyka połączenie, co daje `disconnected`. Na starszym serwerze `e.get` zwraca `none`. Kolejne wersje mogą dodać nowe przyczyny, więc nieznaną traktuj jak `server`.
 
 Serwer wywołuje `"player_transfer"`, zanim polecenie `/transfer` lub wywołanie `player_transfer` przez wtyczkę przeniesie gracza na inny serwer. Jeśli anulujesz zdarzenie, gracz pozostanie na tym serwerze, a `/transfer` nie uwzględni go w wyniku. Funkcja obsługi może zmienić `host` i `port`. Jeśli podasz pustą nazwę hosta lub port spoza zakresu od 1 do 65535, dane pole zachowa poprzednią wartość. Transfery wykonywane przez serwer w ramach restartu na gorąco nie wywołują tego zdarzenia.
 

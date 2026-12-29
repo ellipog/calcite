@@ -78,6 +78,7 @@ Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens kl
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` krever ingen rettighet. [Referansen](api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
 
@@ -229,7 +230,11 @@ Et nettverkskall har ikke tilgang til verdenen. For å bruke dataene i spillet h
 
 ## Konfigurasjonsoppgaver {#configuration-tasks}
 
-`config_task_register(name)` registrerer en oppgave ved innlasting. Hver tilkobling setter pluginoppgavene i kø når konfigureringen starter og kjører dem i registreringsrekkefølge når serverens registre er synkronisert med klienten. Konfigureringen avsluttes først når alle oppgavene er ferdige.
+`config_task_register(name)` registrerer en oppgave ved innlasting. Ved innlogging kjører tilkoblingen alle oppgavene i registreringsrekkefølge etter at registrene er synkronisert, og venter på at hver oppgave blir ferdig.
+
+Du kan gjenta én oppgave for en spiller som allerede er i spill, ved å kalle `player_reconfigure(player, task)` fra spillerens region eller serverens virkeområde med både `player_admin` og `modded_clients`. Bruk en oppgave som pluginen din registrerte. Et vellykket kall legger forespørselen i kø, og oppgavens eget kall viser at den ble utført. En opptatt spiller gir `conflict`: en som sover, har en meny åpen, har gjenstander på markøren eller i håndverksrutene, eller nettopp har koblet til eller teleportert. Spør igjen litt senere. En klient som en plugin oversetter, eller som kom gjennom en gateway, gir `unsupported`, og det gjør også alle forespørsler mens serveren tar opp eller spiller av. Tickbarrieren kan fortsatt forkaste en forespørsel hvis spilleren ble opptatt i samme tick, en annen plugin spurte først, eller serveren stopper, starter på nytt eller bytter registre.
+
+Spilleren blir i verden, og andre kan koble seg til. Når klienten har bekreftet byttet og synkronisert registrene, kjøres bare den valgte oppgaven. Bruk `connection_state_write` og `connection_state_read` for å huske en tidligere kjøring. Svar med `config_task_finish` i oppgavens tilbakekall. Godkjenning starter det siste håndtrykket med klienten. Spilleren kobles fra ved avslag eller feil, hvis eierens programtillegg deaktiveres eller erstattes, eller hvis hele utvekslingen tar mer enn 30 sekunder. De vanlige fristene for klientens bekreftelser gjelder fortsatt. I mellomtiden kan spilleren ikke gjøre noe, men fortsatt ta skade, så velg et trygt øyeblikk.
 
 En oppgave starter som et `CALL_KIND_CONFIG_TASK`-kall i nettverkets virkeområde med oppgavens handle som mål. Inndataene er kanalene klienten har annonsert så langt, atskilt med NUL-byte. Oppgaven kan fullføres i det kallet eller vente på klienten. Mens den venter, kommer hver sending fra klienten på en av pluginens kanaler til oppgaven som et nytt kall. Inndataene er kanalnavnet som en protokollstreng (lengden som VarInt og deretter UTF-8) etterfulgt av dataene.
 
