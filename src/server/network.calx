@@ -11657,10 +11657,11 @@ pub struct Network {
     // What the loot rolled and tested asks of the world, by its ID or SNBT, `kept_asks`.
     asks_kept: Map<String, Shared<WorldAsks>> = Map<String, Shared<WorldAsks>>()
     simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
-    // The criteria of `inventory_changed` that `inventory_may_hold` keeps of an item, by its ID,
-    // and those of the location triggers, by the trigger, of the listeners every player starts
-    // with. Emptied with the two above, `clear_conditions`.
-    inventory_plans: Map<String, Shared<List<(Listener, Shared<List<u8>>)>>> = Map<String, Shared<List<(Listener, Shared<List<u8>>)>>>()
+    // All default `inventory_changed` criteria decoded once per epoch, their per-item filtered
+    // plans (`inventory_plans`), and the location trigger plans (`location_plans`). Emptied with
+    // the two above, `clear_conditions`.
+    inventory_decoded: Shared<List<(Listener, Shared<Tag>)>>? = none
+    inventory_plans: Map<String, Shared<List<(Listener, Shared<Tag>)>>> = Map<String, Shared<List<(Listener, Shared<Tag>)>>>()
     // The common trigger definitions only. Per-player eligibility and order
     // are evaluated at the award, never cached across players.
     recipe_plan: Shared<UnlockIndex>? = none
@@ -36575,6 +36576,11 @@ impl Network {
         return some((w.value.scores_at, w.value.storage_at, env.value.clocks.clocks[0].total_ticks, env.value.clocks.clocks[0].paused, env.value.clocks.clocks[0].rate))
     }
 
+    /// `(decoded_cached, cached_item_plan_count)` for `inventory_changed` advancement plans.
+    pub fn inventory_adv_plan_stats(self) -> (bool, usize) {
+        return (self.inventory_decoded != none, self.inventory_plans.len())
+    }
+
     /// Number of item-frame markers currently tracked on map `id`.
     pub fn map_frame_marker_count(mut self, id: i32) -> usize {
         self.ready_map(id)
@@ -51793,7 +51799,7 @@ impl Network {
         var occupied: i32 = 0
         var bounded = false
         for (_, conditions) in listening {
-            bounded = bounded or field_of(conditions, "slots") != Tag.End
+            bounded = bounded or field_of(conditions.value, "slots") != Tag.End
         }
         if bounded {
             for s in con.player.inventory.items {
@@ -51830,11 +51836,11 @@ impl Network {
         var matched = List<Listener>()
         var missing = List<String>()
         for (key, conditions) in listening {
-            let bounds = field_of(conditions, "slots")
+            let bounds = field_of(conditions.value, "slots")
             if not ints_hold(field_of(bounds, "full"), full) or not ints_hold(field_of(bounds, "empty"), empty) or not ints_hold(field_of(bounds, "occupied"), occupied) {
                 continue
             }
-            let wanted = match field_of(conditions, "items") {
+            let wanted = match field_of(conditions.value, "items") {
                 Tag.List(l) => l.copy(),
                 _ => List<Tag>(),
             }
@@ -51876,7 +51882,7 @@ impl Network {
                     continue
                 }
             }
-            if not self.player_holds(con, conditions) {
+            if not self.player_holds(con, conditions.value) {
                 continue
             }
             matched.push(key.copy())
@@ -51884,7 +51890,6 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        matched = con.player.advancements.in_own_order("minecraft:inventory_changed", matched)
         self.award_all(mut con, matched)
         return not matched.is_empty()
     }
@@ -52917,6 +52922,7 @@ impl Network {
         self.cond_reqs_cache.clear()
         self.asks_kept.clear()
         self.simple_trigger_plans.clear()
+        self.inventory_decoded = none
         self.inventory_plans.clear()
         self.recipe_plan = none
         self.location_plans.clear()
@@ -52931,39 +52937,73 @@ impl Network {
     }
 
     // The criteria listened for with `inventory_changed` that `inventory_may_hold` keeps of
-    // `item`, in their order, with their conditions. Which those are depends only on the item, so
-    // for the listeners every player starts with they're found once an item.
-    fn inventory_listening(mut self, con: Connection, loot: Loot, item: ItemKey) -> List<(Listener, Tag)> {
+    // `item`, in the player's own `HashMap` order, with their decoded conditions. All default
+    // criteria are decoded once per epoch and filtered once per item; per-player membership and
+    // custom `opened`/`rebuilt` order are applied before evaluation.
+    fn inventory_listening(mut self, con: Connection, loot: Loot, item: ItemKey) -> List<(Listener, Shared<Tag>)> {
         let trigger = "minecraft:inventory_changed"
-        let entries = con.player.advancements.default_trigger_entries(trigger) else {
-            return con.player.advancements.listening_kept(String(trigger), inventory_may_hold, item)
-        }
-        // Items there are, so that no more plans than those are kept.
-        if not item.known() {
-            return con.player.advancements.listening_kept(String(trigger), inventory_may_hold, item)
+        let maybe_entries = if item.known() { con.player.advancements.all_trigger_entries(trigger) } else { none }
+        let entries = maybe_entries else {
+            var fallback = List<(Listener, Shared<Tag>)>()
+            for (k, tag) in con.player.advancements.listening_kept(String(trigger), inventory_may_hold, item) {
+                fallback.push((k.copy(), Shared(tag.copy())))
+            }
+            return fallback
         }
         self.fit_conditions(loot)
+        if self.inventory_decoded == none {
+            var all_decoded = List<(Listener, Shared<Tag>)>()
+            for (key, source) in entries.value {
+                all_decoded.push((key.copy(), Shared(decode_conditions_nbt(source.value))))
+            }
+            self.inventory_decoded = some(Shared(all_decoded))
+        }
         let name = item.name()
         if not self.inventory_plans.contains(name) {
-            self.inventory_plans.insert(name.copy(), Network.inventory_plan(entries.value, item))
+            let decoded = self.inventory_decoded.copy()!
+            self.inventory_plans.insert(name.copy(), Network.inventory_plan(decoded.value, item))
         }
         let plan = self.inventory_plans[name].copy()
-        let has_muted = con.player.advancements.has_muted()
-        var out = List<(Listener, Tag)>()
-        for (key, source) in plan.value {
-            if has_muted and con.player.advancements.is_muted(key) {
+        let using_default = con.player.advancements.is_using_default()
+        let has_muted = using_default and con.player.advancements.has_muted()
+        var out = List<(Listener, Shared<Tag>)>()
+        for (key, tag) in plan.value {
+            if using_default {
+                if has_muted and con.player.advancements.is_muted(key) {
+                    continue
+                }
+            } else if not con.player.advancements.still_listening(trigger, key) {
                 continue
             }
-            out.push((key.copy(), decode_conditions_nbt(source.value)))
+            out.push((key.copy(), tag.copy()))
+        }
+        if out.len() >= 2 and con.player.advancements.has_custom_order(trigger) {
+            var keys = List<Listener>()
+            keys.reserve(out.len())
+            for (k, _) in out {
+                keys.push(k.copy())
+            }
+            let ordered = con.player.advancements.in_own_order(trigger, keys)
+            var reordered = List<(Listener, Shared<Tag>)>()
+            reordered.reserve(ordered.len())
+            for k in ordered {
+                for (cand, tag) in out {
+                    if cand == k {
+                        reordered.push((cand.copy(), tag.copy()))
+                        break
+                    }
+                }
+            }
+            return reordered
         }
         return out
     }
 
-    fn inventory_plan(entries: JavaHashMap<Listener, Shared<List<u8>>>, item: ItemKey) -> Shared<List<(Listener, Shared<List<u8>>)>> {
-        var kept = List<(Listener, Shared<List<u8>>)>()
-        for (key, source) in entries {
-            if inventory_may_hold(decode_conditions_nbt(source.value), item) {
-                kept.push((key.copy(), source.copy()))
+    fn inventory_plan(entries: List<(Listener, Shared<Tag>)>, item: ItemKey) -> Shared<List<(Listener, Shared<Tag>)>> {
+        var kept = List<(Listener, Shared<Tag>)>()
+        for (key, tag) in entries {
+            if inventory_may_hold(tag.value, item) {
+                kept.push((key.copy(), tag.copy()))
             }
         }
         return Shared(kept)
