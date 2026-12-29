@@ -267,7 +267,8 @@ struct PathSection {
     sz: i32 = 0
     search: u32 = 0
     source: Shared<Section>? = none
-    uniform: i32 = -1
+    // -2: no loaded section (fallback to `state_at`), -1: unpacked `states`, >= 0: uniform state.
+    uniform: i32 = -2
     states: List<u32> = List<u32>()
 }
 
@@ -287,6 +288,8 @@ impl PathSection {
             }
             self.states.clear()
             self.uniform = section_unpack(next.value, mut self.states)
+        } else {
+            self.uniform = -2
         }
         self.source = section
     }
@@ -310,17 +313,24 @@ impl PathSections {
         }
     }
 
-    fn read<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32) -> u32 {
-        if not self.active { return state_at(blocks, x, y, z) }
-        // A 4 by 2 by 4 window. The first read of each section in a search rechecks
-        // its source, even if a previous search left the same coordinates here.
+    @inline
+    fn resolve_slot<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32) -> usize {
         let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4)
         let i = usize.wrap(((sz & 3) << 3) | ((sy & 1) << 2) | (sx & 3))
         if self.slots[i].search != self.search or self.slots[i].sx != sx or self.slots[i].sy != sy or self.slots[i].sz != sz {
             self.slots[i].refresh(blocks, x, y, z, self.search)
         }
-        if self.slots[i].source == none { return state_at(blocks, x, y, z) }
-        if self.slots[i].uniform >= 0 { return u32.wrap(self.slots[i].uniform) }
+        return i
+    }
+
+    fn read<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32) -> u32 {
+        if not self.active { return state_at(blocks, x, y, z) }
+        // A 4 by 2 by 4 window. The first read of each section in a search rechecks
+        // its source, even if a previous search left the same coordinates here.
+        let i = self.resolve_slot(blocks, x, y, z)
+        let u = self.slots[i].uniform
+        if u == -2 { return state_at(blocks, x, y, z) }
+        if u >= 0 { return u32.wrap(u) }
         return unsafe { self.slots[i].states.as_ptr().add(usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))).read() }
     }
 
@@ -328,50 +338,33 @@ impl PathSections {
     fn read_pair_if_section<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32, need_cur: bool) -> (bool, u32, u32) {
         if not self.active { return (false, 0u32, 0u32) }
         let ly = y & 15
-        let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4)
         if ly >= 1 {
-            let i = usize.wrap(((sz & 3) << 3) | ((sy & 1) << 2) | (sx & 3))
-            if self.slots[i].search != self.search or self.slots[i].sx != sx or self.slots[i].sy != sy or self.slots[i].sz != sz {
-                self.slots[i].refresh(blocks, x, y, z, self.search)
-            }
-            if self.slots[i].source == none { return (false, 0u32, 0u32) }
+            let i = self.resolve_slot(blocks, x, y, z)
             let u = self.slots[i].uniform
+            if u == -2 { return (false, 0u32, 0u32) }
             if u >= 0 {
                 let s = u32.wrap(u)
                 return (true, if need_cur { s } else { 0u32 }, s)
             }
             let xz = ((z & 15) << 4) | (x & 15)
-            unsafe {
+            return unsafe {
                 let sp = self.slots[i].states.as_ptr()
                 let st = if need_cur { sp.add(usize.wrap((ly << 8) | xz)).read() } else { 0u32 }
                 let below = sp.add(usize.wrap(((ly - 1) << 8) | xz)).read()
-                return (true, st, below)
+                (true, st, below)
             }
         }
-        let sy_b = (y - 1) >> 4
-        let ib = usize.wrap(((sz & 3) << 3) | ((sy_b & 1) << 2) | (sx & 3))
-        if self.slots[ib].search != self.search or self.slots[ib].sx != sx or self.slots[ib].sy != sy_b or self.slots[ib].sz != sz {
-            self.slots[ib].refresh(blocks, x, y - 1, z, self.search)
-        }
-        if self.slots[ib].source == none { return (false, 0u32, 0u32) }
+        let ib = self.resolve_slot(blocks, x, y - 1, z)
+        let ub = self.slots[ib].uniform
+        if ub == -2 { return (false, 0u32, 0u32) }
         let xz = ((z & 15) << 4) | (x & 15)
-        let below = if self.slots[ib].uniform >= 0 {
-            u32.wrap(self.slots[ib].uniform)
-        } else {
-            unsafe { self.slots[ib].states.as_ptr().add(usize.wrap((15 << 8) | xz)).read() }
-        }
+        let below = if ub >= 0 { u32.wrap(ub) } else { unsafe { self.slots[ib].states.as_ptr().add(usize.wrap((15 << 8) | xz)).read() } }
         var st = 0u32
         if need_cur {
-            let ic = usize.wrap(((sz & 3) << 3) | ((sy & 1) << 2) | (sx & 3))
-            if self.slots[ic].search != self.search or self.slots[ic].sx != sx or self.slots[ic].sy != sy or self.slots[ic].sz != sz {
-                self.slots[ic].refresh(blocks, x, y, z, self.search)
-            }
-            if self.slots[ic].source == none { return (false, 0u32, 0u32) }
-            st = if self.slots[ic].uniform >= 0 {
-                u32.wrap(self.slots[ic].uniform)
-            } else {
-                unsafe { self.slots[ic].states.as_ptr().add(usize.wrap(xz)).read() }
-            }
+            let ic = self.resolve_slot(blocks, x, y, z)
+            let uc = self.slots[ic].uniform
+            if uc == -2 { return (false, 0u32, 0u32) }
+            st = if uc >= 0 { u32.wrap(uc) } else { unsafe { self.slots[ic].states.as_ptr().add(usize.wrap(xz)).read() } }
         }
         return (true, st, below)
     }
@@ -1182,34 +1175,140 @@ impl PathStates {
         return cache.get_or_compute(self, blocks, x, y, z)
     }
 
+    /// Combined `(at_inited(x, y, z), at_inited(x, y + 1, z))` for plain 1x2 walking mobs:
+    /// resolves the 1-2 sections once, hoists `PathTypeCache` pointers across both heights and
+    /// all 24 neighbours, and commits `cache.gen` at most once.
+    pub fn walk_pair_inited<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
+        if not cache.plain() {
+            let r0 = self.at_inited(blocks, mut cache, min_y, x, y, z)
+            let r1 = self.at_inited(blocks, mut cache, min_y, x, y + 1, z)
+            return (r0, r1)
+        }
+        let lx = x & 15
+        let ly = y & 15
+        let lz = z & 15
+        if cache.aside.value.sections.active and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 {
+            let si_mid = cache.aside.value.sections.resolve_slot(blocks, x, y, z)
+            let si_lo = if ly == 0 { cache.aside.value.sections.resolve_slot(blocks, x, y - 1, z) } else { si_mid }
+            let si_hi = if ly == 15 { cache.aside.value.sections.resolve_slot(blocks, x, y + 1, z) } else { si_mid }
+            let u_mid = cache.aside.value.sections.slots[si_mid].uniform
+            let u_lo = cache.aside.value.sections.slots[si_lo].uniform
+            let u_hi = cache.aside.value.sections.slots[si_hi].uniform
+            if u_mid != -2 and u_lo != -2 and u_hi != -2 {
+                var dirty = false
+                let (raw0, raw1_pre, need_around1) = unsafe {
+                    let sp_mid = cache.aside.value.sections.slots[si_mid].states.as_ptr()
+                    let sp_lo = cache.aside.value.sections.slots[si_lo].states.as_ptr()
+                    let sp_hi = cache.aside.value.sections.slots[si_hi].states.as_ptr()
+                    let pos_ptr = cache.positions.as_mut_ptr()
+                    let typ_ptr = cache.types.as_mut_ptr()
+                    let types_ptr = self.data.value.types.as_ptr()
+                    let px = (i64(x) & 0x3FFFFFF) << 38
+                    let pz = (i64(z) & 0x3FFFFFF) << 12
+                    let pxz = px | pz
+                    let xz = (lz << 4) | lx
+                    let k0 = pxz | (i64(y) & 0xFFF)
+                    let i0 = cache_slot(k0)
+                    let t0 = probe_sec_at(pos_ptr, typ_ptr, types_ptr, k0, i0, u_mid, sp_mid, usize.wrap((ly << 8) | xz), mut dirty)
+                    var r0 = t0
+                    var ran_around = false
+                    if t0 == PATH_OPEN and y >= min_y + 1 {
+                        let km = pxz | (i64(y - 1) & 0xFFF)
+                        let im = cache_slot(km)
+                        let below = probe_sec_at(pos_ptr, typ_ptr, types_ptr, km, im, u_lo, sp_lo, usize.wrap((((y - 1) & 15) << 8) | xz), mut dirty)
+                        if below == PATH_BLOCKED {
+                            ran_around = true
+                            r0 = probe_neighbours_sec(pos_ptr, typ_ptr, types_ptr, x, y, z, lx, ly, lz, u_lo, sp_lo, u_mid, sp_mid, u_hi, sp_hi, PATH_WALKABLE, mut dirty)
+                        } else {
+                            let bit = 1u32 << u32(below)
+                            if BELOW_OPEN_MASK & bit != 0 {
+                                r0 = PATH_OPEN
+                            } else if BELOW_SELF_MASK & bit != 0 {
+                                r0 = below
+                            } else if below == PATH_POWDER_SNOW {
+                                r0 = PATH_ON_TOP_OF_POWDER_SNOW
+                            } else if below == PATH_DROP_DOWN {
+                                r0 = PATH_ON_TOP_OF_DROP_DOWN
+                            } else {
+                                ran_around = true
+                                r0 = probe_neighbours_sec(pos_ptr, typ_ptr, types_ptr, x, y, z, lx, ly, lz, u_lo, sp_lo, u_mid, sp_mid, u_hi, sp_hi, PATH_WALKABLE, mut dirty)
+                            }
+                        }
+                    }
+                    let k1 = pxz | (i64(y + 1) & 0xFFF)
+                    let i1 = cache_slot(k1)
+                    let t1 = probe_sec_at(pos_ptr, typ_ptr, types_ptr, k1, i1, u_hi, sp_hi, usize.wrap((((y + 1) & 15) << 8) | xz), mut dirty)
+                    var r1 = t1
+                    var around1 = false
+                    if t1 == PATH_OPEN and y + 1 >= min_y + 1 {
+                        let b1 = if not ran_around and i0 != i1 and (t0 != PATH_OPEN or y < min_y + 1 or i0 != cache_slot(pxz | (i64(y - 1) & 0xFFF))) {
+                            t0
+                        } else {
+                            probe_sec_at(pos_ptr, typ_ptr, types_ptr, k0, i0, u_mid, sp_mid, usize.wrap((ly << 8) | xz), mut dirty)
+                        }
+                        if b1 == PATH_BLOCKED {
+                            around1 = true
+                        } else {
+                            let bit = 1u32 << u32(b1)
+                            if BELOW_OPEN_MASK & bit != 0 {
+                                r1 = PATH_OPEN
+                            } else if BELOW_SELF_MASK & bit != 0 {
+                                r1 = b1
+                            } else if b1 == PATH_POWDER_SNOW {
+                                r1 = PATH_ON_TOP_OF_POWDER_SNOW
+                            } else if b1 == PATH_DROP_DOWN {
+                                r1 = PATH_ON_TOP_OF_DROP_DOWN
+                            } else {
+                                around1 = true
+                            }
+                        }
+                    }
+                    (r0, r1, around1)
+                }
+                let raw1 = if need_around1 { self.probe_neighbours(blocks, mut cache, x, y + 1, z, PATH_WALKABLE, mut dirty) } else { raw1_pre }
+                if dirty { cache.gen += 1u64 }
+                return (raw0, raw1)
+            }
+        }
+        var dirty = false
+        let r0 = self.at_plain_dirty(blocks, mut cache, min_y, x, y, z, mut dirty)
+        let r1 = self.at_plain_dirty(blocks, mut cache, min_y, x, y + 1, z, mut dirty)
+        if dirty { cache.gen += 1u64 }
+        return (r0, r1)
+    }
+
+    fn at_plain_dirty<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
+        let t = self.probe_direct(blocks, mut cache, pack(x, y, z), x, y, z, mut dirty)
+        if t != PATH_OPEN or y < min_y + 1 {
+            return t
+        }
+        let below = self.probe_direct(blocks, mut cache, pack(x, y - 1, z), x, y - 1, z, mut dirty)
+        if below == PATH_BLOCKED {
+            return self.probe_neighbours(blocks, mut cache, x, y, z, PATH_WALKABLE, mut dirty)
+        }
+        let bit = 1u32 << u32(below)
+        if BELOW_OPEN_MASK & bit != 0 {
+            return PATH_OPEN
+        }
+        if BELOW_SELF_MASK & bit != 0 {
+            return below
+        }
+        if below == PATH_POWDER_SNOW {
+            return PATH_ON_TOP_OF_POWDER_SNOW
+        }
+        if below == PATH_DROP_DOWN {
+            return PATH_ON_TOP_OF_DROP_DOWN
+        }
+        return self.probe_neighbours(blocks, mut cache, x, y, z, PATH_WALKABLE, mut dirty)
+    }
+
     /// Like `at`, assuming `cache.ensure_inited()` was already called by the search entrypoint.
     pub fn at_inited<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
         if cache.plain() {
             var dirty = false
-            let t = self.probe_direct(blocks, mut cache, pack(x, y, z), x, y, z, mut dirty)
-            if t != PATH_OPEN or y < min_y + 1 {
-                if dirty { cache.gen += 1u64 }
-                return t
-            }
-            let below = self.probe_direct(blocks, mut cache, pack(x, y - 1, z), x, y - 1, z, mut dirty)
+            let out = self.at_plain_dirty(blocks, mut cache, min_y, x, y, z, mut dirty)
             if dirty { cache.gen += 1u64 }
-            if below == PATH_BLOCKED {
-                return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
-            }
-            let bit = 1u32 << u32(below)
-            if BELOW_OPEN_MASK & bit != 0 {
-                return PATH_OPEN
-            }
-            if BELOW_SELF_MASK & bit != 0 {
-                return below
-            }
-            if below == PATH_POWDER_SNOW {
-                return PATH_ON_TOP_OF_POWDER_SNOW
-            }
-            if below == PATH_DROP_DOWN {
-                return PATH_ON_TOP_OF_DROP_DOWN
-            }
-            return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+            return out
         }
         let t = cache.get_or_compute(self, blocks, x, y, z)
         if t != PATH_OPEN or y < min_y + 1 {
@@ -1284,6 +1383,25 @@ impl PathStates {
     }
 
     fn probe_neighbours<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8, dirty: mut bool) -> u8 {
+        let lx = x & 15
+        let ly = y & 15
+        let lz = z & 15
+        if cache.aside.value.sections.active and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 {
+            let si_mid = cache.aside.value.sections.resolve_slot(blocks, x, y, z)
+            let si_lo = if ly == 0 { cache.aside.value.sections.resolve_slot(blocks, x, y - 1, z) } else { si_mid }
+            let si_hi = if ly == 15 { cache.aside.value.sections.resolve_slot(blocks, x, y + 1, z) } else { si_mid }
+            let u_mid = cache.aside.value.sections.slots[si_mid].uniform
+            let u_lo = cache.aside.value.sections.slots[si_lo].uniform
+            let u_hi = cache.aside.value.sections.slots[si_hi].uniform
+            if u_mid != -2 and u_lo != -2 and u_hi != -2 {
+                return unsafe {
+                    let sp_mid = cache.aside.value.sections.slots[si_mid].states.as_ptr()
+                    let sp_lo = cache.aside.value.sections.slots[si_lo].states.as_ptr()
+                    let sp_hi = cache.aside.value.sections.slots[si_hi].states.as_ptr()
+                    probe_neighbours_sec(cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), self.data.value.types.as_ptr(), x, y, z, lx, ly, lz, u_lo, sp_lo, u_mid, sp_mid, u_hi, sp_hi, otherwise, mut dirty)
+                }
+            }
+        }
         let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
         let z1 = (i64(z) & 0x3FFFFFF) << 12
         let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
@@ -1329,6 +1447,136 @@ impl PathStates {
         }
         return otherwise
     }
+}
+
+@inline
+fn cache_slot(key: i64) -> usize {
+    let h = u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64)
+    let a = h ^ (h >> 32)
+    return usize.wrap(a ^ (a >> 16)) & (CACHE_SLOTS - 1)
+}
+
+@inline
+unsafe fn probe_sec_at(pos_ptr: *i64, typ_ptr: *u8, types_ptr: *const u8, key: i64, ci: usize, sec_u: i32, sec_ptr: *const u32, local_idx: usize, dirty: mut bool) -> u8 {
+    unsafe {
+        if pos_ptr.add(ci).read() == key {
+            let cached = typ_ptr.add(ci).read()
+            if cached != NO_TYPE { return cached }
+        }
+        let st = if sec_u >= 0 { u32.wrap(sec_u) } else { sec_ptr.add(local_idx).read() }
+        let t = types_ptr.add(usize(st)).read()
+        pos_ptr.add(ci).write(key)
+        typ_ptr.add(ci).write(t)
+        dirty = true
+        return t
+    }
+}
+
+// Section-hoisted 24-neighbour scan with 3-per-row MLP batching for blocks with `1 <= lx, lz <= 14`.
+// Preserves exact vanilla `(dx, dy, dz)` probe order, stale cache entries, and eviction behavior.
+unsafe fn probe_neighbours_sec(pos_ptr: *i64, typ_ptr: *u8, types_ptr: *const u8, x: i32, y: i32, z: i32, lx: i32, ly: i32, lz: i32, u_lo: i32, sp_lo: *const u32, u_mid: i32, sp_mid: *const u32, u_hi: i32, sp_hi: *const u32, otherwise: u8, dirty: mut bool) -> u8 {
+    let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
+    let z1 = (i64(z) & 0x3FFFFFF) << 12
+    let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
+    let bly_lo = ((y - 1) & 15) << 8
+    let bly_mid = ly << 8
+    let bly_hi = ((y + 1) & 15) << 8
+    unsafe {
+        for dx in -1..2 {
+            let bx = x + dx
+            let blx = lx + dx
+            let px = (i64(bx) & 0x3FFFFFF) << 38
+            let xz0 = ((lz - 1) << 4) | blx
+            let xz1 = (lz << 4) | blx
+            let xz2 = ((lz + 1) << 4) | blx
+            for dy in -1..2 {
+                let by = y + dy
+                let pxy = px | (i64(by) & 0xFFF)
+                let sec_u = if dy < 0 { u_lo } else if dy == 0 { u_mid } else { u_hi }
+                let sec_ptr = if dy < 0 { sp_lo } else if dy == 0 { sp_mid } else { sp_hi }
+                let bly_shift = if dy < 0 { bly_lo } else if dy == 0 { bly_mid } else { bly_hi }
+                let k0 = pxy | z0
+                let k2 = pxy | z2
+                let i0 = cache_slot(k0)
+                let i2 = cache_slot(k2)
+                if dx != 0 {
+                    let k1 = pxy | z1
+                    let i1 = cache_slot(k1)
+                    let p0 = pos_ptr.add(i0).read()
+                    let c0 = typ_ptr.add(i0).read()
+                    var p1 = pos_ptr.add(i1).read()
+                    var c1 = typ_ptr.add(i1).read()
+                    var p2 = pos_ptr.add(i2).read()
+                    var c2 = typ_ptr.add(i2).read()
+                    let t0 = if p0 == k0 and c0 != NO_TYPE {
+                        c0
+                    } else {
+                        let st = if sec_u >= 0 { u32.wrap(sec_u) } else { sec_ptr.add(usize.wrap(bly_shift | xz0)).read() }
+                        let t = types_ptr.add(usize(st)).read()
+                        pos_ptr.add(i0).write(k0)
+                        typ_ptr.add(i0).write(t)
+                        dirty = true
+                        if i1 == i0 { p1 = k0; c1 = t }
+                        if i2 == i0 { p2 = k0; c2 = t }
+                        t
+                    }
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 { return special_around(t0) }
+                    let t1 = if p1 == k1 and c1 != NO_TYPE {
+                        c1
+                    } else {
+                        let st = if sec_u >= 0 { u32.wrap(sec_u) } else { sec_ptr.add(usize.wrap(bly_shift | xz1)).read() }
+                        let t = types_ptr.add(usize(st)).read()
+                        pos_ptr.add(i1).write(k1)
+                        typ_ptr.add(i1).write(t)
+                        dirty = true
+                        if i2 == i1 { p2 = k1; c2 = t }
+                        t
+                    }
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 { return special_around(t1) }
+                    let t2 = if p2 == k2 and c2 != NO_TYPE {
+                        c2
+                    } else {
+                        let st = if sec_u >= 0 { u32.wrap(sec_u) } else { sec_ptr.add(usize.wrap(bly_shift | xz2)).read() }
+                        let t = types_ptr.add(usize(st)).read()
+                        pos_ptr.add(i2).write(k2)
+                        typ_ptr.add(i2).write(t)
+                        dirty = true
+                        t
+                    }
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 { return special_around(t2) }
+                } else {
+                    let p0 = pos_ptr.add(i0).read()
+                    let c0 = typ_ptr.add(i0).read()
+                    var p2 = pos_ptr.add(i2).read()
+                    var c2 = typ_ptr.add(i2).read()
+                    let t0 = if p0 == k0 and c0 != NO_TYPE {
+                        c0
+                    } else {
+                        let st = if sec_u >= 0 { u32.wrap(sec_u) } else { sec_ptr.add(usize.wrap(bly_shift | xz0)).read() }
+                        let t = types_ptr.add(usize(st)).read()
+                        pos_ptr.add(i0).write(k0)
+                        typ_ptr.add(i0).write(t)
+                        dirty = true
+                        if i2 == i0 { p2 = k0; c2 = t }
+                        t
+                    }
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 { return special_around(t0) }
+                    let t2 = if p2 == k2 and c2 != NO_TYPE {
+                        c2
+                    } else {
+                        let st = if sec_u >= 0 { u32.wrap(sec_u) } else { sec_ptr.add(usize.wrap(bly_shift | xz2)).read() }
+                        let t = types_ptr.add(usize(st)).read()
+                        pos_ptr.add(i2).write(k2)
+                        typ_ptr.add(i2).write(t)
+                        dirty = true
+                        t
+                    }
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 { return special_around(t2) }
+                }
+            }
+        }
+    }
+    return otherwise
 }
 
 fn special_around(t: u8) -> u8 {
