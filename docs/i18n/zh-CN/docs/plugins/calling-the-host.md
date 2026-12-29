@@ -136,7 +136,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `server_worlds` | 每个已加载世界的 `WorldInfo`：句柄、最低 Y 和高度。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
-| `chunk_entities_loaded` | 区块是否已完全加载且实体已就绪。暂停的区块或空区块也可以就绪。此查询不会加载区块，也不会发起读取。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
+| `chunk_entities_loaded` | 区块是否已完全加载且实体已就绪。暂停的区块或空区块也可以就绪。此查询不会加载区块，也不会发起读取。可用于任意世界，在区域和全局作用域中也可用。如果区块保存的实体无法读取，则始终为 false。区块保持加载时，其实体也可能离开并重新读取，因此请在同一次调用中检查并搜索。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
 | `player_has_played` | 玩家以前是否来过此服务器。仅限服务器作用域。 | |

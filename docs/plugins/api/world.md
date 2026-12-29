@@ -741,7 +741,7 @@ Result: `bytes`. Little-endian: the `i64` number of bytes there are in all, then
 
 ## chunk_entities_loaded
 
-Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read.
+Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays false for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again while it stays loaded, so check and search in the same call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

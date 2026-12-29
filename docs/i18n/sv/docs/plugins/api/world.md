@@ -741,7 +741,7 @@ Resultat: `bytes`. Little-endian: antalet byte `i64` som finns totalt, och sedan
 
 ## chunk_entities_loaded
 
-Om chunken är helt laddad och dess entiteter är redo. Även en pausad eller tom chunk kan vara redo. Anropet laddar inte chunken och startar ingen läsning.
+Om chunken är helt laddad och dess entiteter är redo. Även en pausad eller tom chunk kan vara redo. Anropet laddar inte chunken och startar ingen läsning. Svaret förblir falskt för en chunk vars sparade entiteter inte kan läsas. Entiteterna kan också försvinna och läsas in på nytt medan chunken är kvar, så kontrollera och sök i samma anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

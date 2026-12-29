@@ -4794,7 +4794,9 @@ CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t
  */
 CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
 /* Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An
- * empty chunk can be ready too. This check never loads the chunk or starts a read. (ID 470)
+ * empty chunk can be ready too. This check never loads the chunk or starts a read. It stays false
+ * for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again
+ * while it stays loaded, so check and search in the same call. (ID 470)
  */
 CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
 

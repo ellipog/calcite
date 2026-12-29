@@ -741,7 +741,7 @@ Resultado: `bytes`. Em little-endian: o número `i64` de bytes que existem ao to
 
 ## chunk_entities_loaded
 
-Indica se o chunk está totalmente carregado e suas entidades estão prontas. Um chunk em pausa ou vazio também pode estar pronto. A consulta não carrega o chunk nem inicia uma leitura.
+Indica se o chunk está totalmente carregado e suas entidades estão prontas. Um chunk em pausa ou vazio também pode estar pronto. A consulta não carrega o chunk nem inicia uma leitura. Continua falso para um chunk cujas entidades salvas não podem ser lidas. As entidades também podem sair e ser lidas de novo enquanto o chunk continua carregado, então verifique e busque na mesma chamada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
