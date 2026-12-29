@@ -190,12 +190,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Estrellas de fuegos artificiales y cohetes {#firework-stars-and-rockets}
+
+`copy_star` añade el efecto de una estrella al final de la lista de efectos de un cohete. Las dos ranuras quedan intactas. Si falta algún componente o está oculto, devuelve `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Crea una estrella con `FireworkExplosion` y una forma `FireworkShape`. Las listas `colors` y `fade_colors` conservan los enteros con signo, las repeticiones y el orden. Configura `has_trail` y `has_twinkle` por separado. Un cohete admite hasta 256 efectos. El valor de `flight_duration` va de 0 a 255. Un cohete normal hereda el valor 1. Un componente `Fireworks` vacío usa 0.
+
 ## Crear stacks sin el SDK {#building-stacks-without-the-sdk}
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Crea un stack de `count` de `item`, la entrada de registro de un objeto, con `components`: un compuesto de parches de componentes de datos, como los guarda el `components` de un stack, donde `!` antes de un ID quita ese componente, o bytes vacíos para ninguno. Devuelve el stack como NBT, tal como lo acepta `inventory_set`. El stack se comprueba como vanilla comprueba uno creado a partir del argumento de objeto de un comando: cada componente con su codec, y la cantidad de 1 al tamaño máximo de stack del objeto. | `bad_handle` para una entrada que no es un objeto. `bad_argument` para el aire, una cantidad fuera de 1 al tamaño de stack, un tipo de componente que no existe, un valor que su codec no acepta, un componente de plugin que se envía pero nunca se guarda, un `custom_data` que pone `"calcite:item"`, un stack de más de 2 MiB de NBT o un `components` que no es un compuesto. `bad_layout` si `components` no es NBT. `wrong_phase` antes de que el mundo tenga sus registros, como en `on_load`. |
 | `item_component(stack, component)` | Un componente de datos de un stack como NBT, dada la entrada de registro del tipo de componente: el valor del propio stack, o si no, el predeterminado de su objeto. Bytes vacíos cuando ninguno lo tiene, o para un stack vacío. | `bad_handle` para una entrada que no es un tipo de componente. `bad_argument` para un stack que no se lee como tal. `bad_layout` si `stack` no es NBT. `wrong_phase` antes de que el mundo tenga sus registros. |
+| `item_crafting_remainder(item)` | Devuelve el objeto que suele quedar en la cuadrícula de fabricación al gastar una unidad del ingrediente. Queda uno, con sus componentes por defecto. | `not_found` si no queda ningún objeto o si no está disponible. `bad_handle` si la entrada no es válida, se ha retirado el objeto o la entrada es de otro registro. `wrong_phase` durante la carga o antes de que estén listos los registros de objetos. |
+
+Un cubo de agua deja un cubo vacío. Para un objeto personalizado, asigna a `ItemType.crafting_remainder` un valor como `some(String("minecraft:bowl"))` antes de registrarlo. Cada receta puede decidir qué dejar, como ocurre al copiar un libro. El componente `minecraft:use_remainder` se aplica al usar un objeto.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")

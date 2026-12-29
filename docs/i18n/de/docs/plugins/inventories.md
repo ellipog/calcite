@@ -190,12 +190,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Feuerwerkssterne und Raketen {#firework-stars-and-rockets}
+
+`copy_star` hängt den Effekt eines Sterns an die Effekte einer Rakete an. Beide Slots bleiben unverändert. Fehlt eine der Komponenten oder ist sie ausgeblendet, gibt die Funktion `none` zurück.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Erstelle einen Stern mit `FireworkExplosion` und einer `FireworkShape`. `colors` und `fade_colors` bewahren vorzeichenbehaftete Ganzzahlen, Wiederholungen und Reihenfolge. Lege `has_trail` und `has_twinkle` unabhängig voneinander fest. Eine Rakete kann bis zu 256 Effekte haben. Der Wert `flight_duration` liegt zwischen 0 und 255. Eine normale Rakete erbt 1. Eine leere `Fireworks`-Komponente verwendet 0.
+
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Erstellt einen Stapel mit der Anzahl `count` und dem Registereintrag `item` des Gegenstands. Für `components` übergibst du einen Compound mit Änderungen an Datenkomponenten wie im Feld `components` eines Stapels. Ein `!` vor der ID entfernt die Komponente. Eine leere Bytefolge bedeutet, dass es keine Änderungen gibt. Das Ergebnis ist ein NBT-Stapel für `inventory_set`. Wie bei einem Gegenstand aus einem Vanilla-Befehl prüft der Server jede Komponente anhand ihres Codecs und die Anzahl auf den Bereich von 1 bis zur maximalen Stapelgröße. | `bad_handle`, wenn der Eintrag kein Gegenstand ist. `bad_argument` bei Luft, einer unzulässigen Anzahl, einem unbekannten Komponententyp, einem vom Codec abgelehnten Wert, einer nur übertragenen und nie gespeicherten Plugin-Komponente, wenn `custom_data` den Schlüssel `"calcite:item"` setzt, bei mehr als 2 MiB NBT-Daten pro Stapel oder wenn `components` kein Compound ist. `bad_layout`, wenn `components` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen, etwa in `on_load`. |
 | `item_component(stack, component)` | Liefert zum Registereintrag eines Komponententyps die Datenkomponente als NBT. Vorrang hat der Wert des Stapels, danach gilt der Standardwert des Gegenstands. Fehlen beide oder ist der Stapel leer, erhältst du eine leere Bytefolge. | `bad_handle`, wenn der Eintrag kein Komponententyp ist. `bad_argument`, wenn sich die Daten nicht als Stapel lesen lassen. `bad_layout`, wenn `stack` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen. |
+| `item_crafting_remainder(item)` | Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. | `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind. |
+
+Ein Wassereimer hinterlässt einen leeren Eimer. Setze bei eigenen Gegenständen `ItemType.crafting_remainder` vor der Registrierung zum Beispiel auf `some(String("minecraft:bowl"))`. Ein Rezept kann selbst bestimmen, was zurückbleibt, etwa beim Kopieren eines Buches. Die Komponente `minecraft:use_remainder` gilt beim Benutzen eines Gegenstands.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")

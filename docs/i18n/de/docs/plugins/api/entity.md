@@ -451,3 +451,24 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
 
 Gibt bei Erfolg 0 zurück.
+
+## projectile_hit_entity
+
+Reiht den Treffer eines Projektils auf eine Entität ein. Auch nach erfolgreicher Anfrage kann `projectile_hit` den Treffer verhindern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Ein Pfeil, ein geworfener Gegenstand, ein Angelhaken, ein Feuerball oder ein anderes fliegendes Projektil. |
+| `target` | [`handle:entity`](README.md#handles) | Eine andere Entität in derselben Welt. |
+| `use_point` | `bool` | Verwendet `at` für das Spielereignis beim Aufprall. Andernfalls gilt die Position des Projektils bei der Verarbeitung des Treffers. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Ein Punkt mit endlichen Koordinaten in der Welt. Wird ignoriert, wenn `use_point` falsch ist. |
+
+Gibt bei Erfolg 0 zurück.

@@ -2595,3 +2595,79 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Se ele pode ser recrutado de novo. Com true, uma invasão próxima pode pegá-lo de volta em até um segundo. Também vale para um invasor fora de uma invasão. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_player_hook
+
+Procura o anzol atual do jogador neste mundo. Retorna `not_found` se a linha não foi lançada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O pescador. |
+
+Resultado: [`handle:entity`](README.md#handles). O anzol deste lançamento.
+
+## live_hook_pull
+
+Puxa a captura em direção ao pescador sem recolher a linha. Retorna false se nada estiver preso. Uma linha além do comprimento máximo retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol ativo do pescador. Uma proteção ou uma captura inacessível retorna `conflict`. Um anzol que já não existe retorna `stale_handle` e outra entidade retorna `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_hook_retrieve
+
+Recolhe o anzol e retorna o custo de durabilidade sem desgastar a vara. Se faltar a vara, retorna `conflict`. Uma linha além do comprimento máximo termina sem captura e retorna 0.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol ativo do pescador. Uma proteção ou uma captura inacessível retorna `conflict`. Um anzol que já não existe retorna `stale_handle` e outra entidade retorna `bad_argument`. |
+| `hand` | `u32` | A mão que segura a vara, 0 para a principal ou 1 para a secundária. |
+
+Retorna a quantidade. O custo em pontos de durabilidade.
+
+## live_craft_preview
+
+Simula uma fabricação na ordem das receitas sem alterar inventários. Retorna `not_found` se não houver resultado ou `pending` se uma receita anterior ainda aguardar a resposta do plugin responsável. Não executa callbacks. É uma fabricação na grade de um jogador ou em uma bancada de trabalho, não em um fabricador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo cujos mapas a receita de um mapa lê. |
+| `width` | `u32` | A largura da grade, de 1 a 16. |
+| `height` | `u32` | Sua altura, de 1 a 16. |
+| `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
+
+Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.

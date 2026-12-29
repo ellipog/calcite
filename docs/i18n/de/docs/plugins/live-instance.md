@@ -329,6 +329,8 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | --- | --- |
 | `live_entities`, `live_entity` | Liefern die nach `LIVE_ENTITIES_*` gefilterten Entitäten in einem Quader oder eine einzelne Entität als `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Suchen eine Entität anhand ihrer UUID oder der Netzwerk-ID aus einem Clientpaket. |
+| `live_player_hook`, `live_hook_pull` | Suche den Haken des Spielers und ziehe an der Leine, ohne sie einzuholen. Ohne Fang ergibt das false. |
+| `live_hook_retrieve` | Hole diesen Wurf mit der Angel in Hand 0 oder 1 ein. Der Aufruf verarbeitet den Fang und gibt den Haltbarkeitsverlust zurück. Wende die Abnutzung bei Bedarf selbst an. Es wird nie neu ausgeworfen. Dabei wird kein Geräusch abgespielt. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
@@ -394,6 +396,7 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
 | `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
+| `live_craft_preview` | Übergib die Live-Stapel zeilenweise an `calcite.crafting.preview(ctx, world, width, height, grid)`. Du erhältst `recipe`, `result`, das Feld `matrix` nach einer Herstellung und `overflow` für Rückgaben, die keinen Platz hatten, jeweils mit ihrem `slot`. Der Aufruf bewegt keine Gegenstände und löst keine Spielerereignisse aus. Er steht für eine Herstellung im Feld eines Spielers oder an einer Werkbank: Ein Werker wirft alles aus, was ein Rezept zurückgibt, und stellt nie ein mit `player_only` markiertes Rezept her. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |
 
 Damit Trichter, Spender und Werker auf deinen Block zugreifen können, muss seine Definition `container: 1b` enthalten und die Instanz drei Aufrufe verarbeiten. Antworte auf `container_read` mit dem Byte 1 und den von dieser Seite erreichbaren Slots. Gib bei `container_may` an, ob der Stapel eingelegt oder entnommen werden darf. Bei `container_set` übernimmst du den neuen Stapel des Slots. Antworte auch auf `container_fits` mit dem Byte 1 und allen Slots, in die der Stapel gelegt werden darf und in denen dafür Platz ist. So genügt ein Aufruf für alle Slots anstelle eines eigenen `container_may` pro Slot. Ein Trichter über einem vollen Behälter benötigt nur diesen einen Aufruf. Die Live-Instanz eines anderen Plugins erreicht ihn nur, wenn die Definition zusätzlich `container_shared: 1b` hat; ohne diesen Schlüssel geben ihre Aufrufe `not_found` und ihre Instanz wird nicht gefragt, während Trichter weiter funktionieren.
@@ -540,6 +543,7 @@ Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Varia
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Auch ein mit `command_run_console` ausgeführter Befehl läuft erst nach Ende des Aufrufs. Seine Wirkung kannst du daher im selben Aufruf noch nicht auslesen.
 
@@ -616,7 +620,7 @@ Die meisten dieser Probleme traten bei der Umsetzung der Create-Mod als Plugin a
 - **Clients können das Plugin dazu bringen, zu viele Daten zu speichern.** Nutzdaten können beliebige Positionen, Spieler oder Zahlen enthalten. Begrenze die gespeicherte Datenmenge pro Spieler und lösche sie bei `player_leave`.
 - **Ein Handle ist veraltet.** Nach einem Weltwechsel hat eine Entität ein anderes Handle. Speichere für dauerhafte Verweise die UUID und schlage die Entität mit `live_entity_by_uuid` nach.
 - **Die Antwort auf `craft` hängt von mehr als dem Inhalt des Handwerksfelds ab.** Der Server speichert jede Antwort zwischen.
-- **Du verwendest `live_craft` für ein im Plugin programmiertes Rezept.** Live-Aufrufe lassen sich nicht verschachteln. Deshalb fragt `live_craft` den Callback `craft` nicht ab und findet keine Rezepte, deren `recipe_serializer` die Angabe `crafting` enthält. Ein Plugin, das selbst Gegenstände herstellt, muss auch diese Rezepte prüfen. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
+- **Rezepte mit einem `craft`-Handler.** Beide Aufrufe verwenden die vom Server gespeicherten Antworten. `live_craft` überspringt unbeantwortete Rezepte. `live_craft_preview` hält beim ersten davon an und liefert `pending`. Die normale Herstellung liefert die Antwort. Bis jemand dieses Feld ausprobiert, kann es daher bei `pending` bleiben. Live-Aufrufe lassen sich nicht verschachteln. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
 - **Das Plugin läuft als Debug-Build.** Siehe [Grenzwerte](#limits).
 
 ## Tests {#testing}

@@ -329,6 +329,8 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | --- | --- |
 | `live_entities`, `live_entity` | Odczyt bytów z danego obszaru według rodzajów `LIVE_ENTITIES_*` lub jednego bytu w postaci struktury `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
+| `live_player_hook`, `live_hook_pull` | Znajdź haczyk gracza i pociągnij żyłkę bez jej zwijania. Pusty haczyk daje false. |
+| `live_hook_retrieve` | Zwiń żyłkę wędką w ręce 0 lub 1. Wywołanie obsługuje zdobycz i zwraca koszt wytrzymałości. Samodzielnie zastosuj ewentualne zużycie. Wywołanie nigdy nie zarzuca wędki ponownie. Nie odtwarza dźwięku. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
@@ -394,6 +396,7 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
 | `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
+| `live_craft_preview` | Przekaż stosy live wierszami do `calcite.crafting.preview(ctx, world, width, height, grid)`. Otrzymasz `recipe`, `result`, siatkę `matrix` po jednym wytworzeniu oraz `overflow` na przedmioty, które się nie zmieściły, każdy ze swoim `slot`. Wywołanie nie przenosi przedmiotów i nie wywołuje zdarzeń gracza. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym: wytwarzacz wyrzuca wszystko, co zwraca receptura, i nigdy nie używa receptury oznaczonej `player_only`. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
 
 Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem. Instancja live innej wtyczki też do niego dotrze tylko wtedy, gdy definicja ma również `container_shared: 1b`; bez tego klucza jej wywołania zwracają `not_found`, a instancja nie jest pytana, choć leje nadal działają.
@@ -540,6 +543,7 @@ Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Polecenie zlecone przez `command_run_console` również wykonuje się po zakończeniu wywołania, więc jego skutków nie da się odczytać w tym samym wywołaniu.
 
@@ -616,7 +620,7 @@ Większość tych problemów pojawiła się podczas przenoszenia moda Create do 
 - **Dane, które klient może kazać wtyczce zapamiętać.** Wysłany przez klienta komunikat może wskazywać dowolną pozycję, gracza lub liczbę. Ogranicz ilość danych przechowywanych dla każdego gracza i usuń je przy `player_leave`.
 - **Nieaktualny uchwyt.** Po przeniesieniu do innego świata byt ma inny uchwyt. Jeśli odwołanie ma pozostać ważne, zachowaj UUID i wyszukuj byt za pomocą `live_entity_by_uuid`.
 - **Odpowiedź na `craft` zależy od danych spoza siatki wytwarzania.** Serwer zapamiętuje każdą odpowiedź.
-- **Użycie `live_craft` dla receptury obsługiwanej przez własny kod wtyczki.** Wywołań live nie można zagnieżdżać, więc `live_craft` nie wywołuje `craft` i nie znajduje żadnej receptury, której `recipe_serializer` zawiera `crafting`. Wtyczka samodzielnie wytwarzająca przedmioty musi też sprawdzać te receptury. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
+- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
 - **Wtyczka działa w wersji do debugowania.** Zobacz [Limity](#limits).
 
 ## Testowanie {#testing}

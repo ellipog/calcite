@@ -1064,6 +1064,16 @@ Co gracz zamierza zrobić z przedmiotem.
 | `load` | 0 | Załadować kuszę. |
 | `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
 
+### FishingHookState
+
+Stan haczyka wędki.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `flying` | 0 | Haczyk jest w locie. |
+| `hooked` | 1 | Haczyk zaczepił się o byt. |
+| `bobbing` | 2 | Haczyk unosi się na wodzie. |
+
 ### LiveRaidStatus
 
 Stan najazdu, w którym bierze udział najeźdźca.

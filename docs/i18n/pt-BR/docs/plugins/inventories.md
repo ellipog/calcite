@@ -190,12 +190,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Estrelas de fogo de artifício e foguetes {#firework-stars-and-rockets}
+
+`copy_star` acrescenta o efeito de uma estrela ao fim da lista de efeitos de um foguete. Os dois espaços continuam intactos. Se algum componente estiver ausente ou mascarado, a função retorna `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Crie uma estrela com `FireworkExplosion` e escolha uma forma com `FireworkShape`. As listas `colors` e `fade_colors` preservam os números inteiros com sinal, as repetições e a ordem. Configure `has_trail` e `has_twinkle` separadamente. Um foguete aceita até 256 efeitos. O valor de `flight_duration` vai de 0 a 255. Um foguete comum herda o valor 1. Um componente `Fireworks` vazio usa 0.
+
 ## Montar pilhas sem o SDK {#building-stacks-without-the-sdk}
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Monta uma pilha de `count` de `item`, a entrada de registro de um item, com `components`: um compound de patches de componentes de dados, como o `components` de uma pilha os guarda, em que `!` antes de um ID remove esse componente, ou bytes vazios para nenhum. Retorna a pilha como NBT, como `inventory_set` a aceita. A pilha é verificada como o vanilla verifica uma montada a partir do argumento de item de um comando: cada componente com o codec dele, e a quantidade de 1 até o tamanho máximo de pilha do item. | `bad_handle` para uma entrada que não é um item. `bad_argument` para ar, uma quantidade fora de 1 até o tamanho da pilha, um tipo de componente que não existe, um valor que o codec dele não aceita, um componente de plugin que é enviado mas nunca salvo, um `custom_data` que define `"calcite:item"`, uma pilha com mais de 2 MiB de NBT, ou `components` que não é um compound. `bad_layout` se `components` não for NBT. `wrong_phase` antes de o mundo ter os registros dele, como em `on_load`. |
 | `item_component(stack, component)` | Um componente de dados de uma pilha como NBT, dada a entrada de registro do tipo de componente: o valor da própria pilha, ou senão o padrão do item dela. Bytes vazios quando nenhum dos dois o tem, ou para uma pilha vazia. | `bad_handle` para uma entrada que não é um tipo de componente. `bad_argument` para uma pilha que não é lida como uma. `bad_layout` se `stack` não for NBT. `wrong_phase` antes de o mundo ter os registros dele. |
+| `item_crafting_remainder(item)` | Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade do ingrediente. Fica um, com os componentes padrão. | `not_found` se não sobrar nenhum item ou se ele estiver indisponível. `bad_handle` se a entrada for inválida, o item tiver sido retirado ou a entrada pertencer a outro registro. `wrong_phase` durante o carregamento ou antes de os registros de itens estarem prontos. |
+
+Um balde de água deixa um balde vazio. Para um item personalizado, atribua a `ItemType.crafting_remainder` um valor como `some(String("minecraft:bowl"))` antes de registrá-lo. A receita pode determinar o que sobra, como na cópia de um livro. O componente `minecraft:use_remainder` se aplica ao usar um item.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")

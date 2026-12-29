@@ -190,12 +190,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### 花火の星とロケット花火 {#firework-stars-and-rockets}
+
+`copy_star` は花火の星の効果をロケット花火の効果リストの末尾に追加します。どちらのスロットも変更しません。いずれかのコンポーネントが存在しないか、無効にされている場合は `none` を返します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+花火の星は `FireworkExplosion` と `FireworkShape` で作ります。`colors` と `fade_colors` は符号付き整数の値、重複、順序を保持します。`has_trail` と `has_twinkle` は個別に設定できます。ロケット花火には最大 256 個の効果を設定できます。`flight_duration` の設定範囲は 0 から 255 です。通常のロケット花火は 1 を継承します。空の `Fireworks` コンポーネントでは 0 になります。
+
 ## SDK を使わずにスタックを作る {#building-stacks-without-the-sdk}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、送信だけで保存されないプラグインのコンポーネント、`"calcite:item"` を設定する `custom_data`、NBT で 2 MiB を超えるスタック、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
 | `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
+| `item_crafting_remainder(item)` | 材料を 1 個使うと通常クラフト欄に残るアイテムを返します。残るのは 1 個で、コンポーネントは既定のままです。 | 何も残らない場合や残るアイテムが利用できない場合は `not_found`、エントリが無効、廃止済み、または別のレジストリに属する場合は `bad_handle`、ロード中やアイテムレジストリの準備が整う前は `wrong_phase`。 |
+
+水入りバケツを使うと空のバケツが残ります。カスタムアイテムの場合は、登録前に `ItemType.crafting_remainder` に `some(String("minecraft:bowl"))` などの値を設定します。本の複製のように、何が残るかをレシピ側で決める場合もあります。`minecraft:use_remainder` コンポーネントはアイテムを使用したときに適用されます。
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")

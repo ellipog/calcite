@@ -27,9 +27,9 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINA
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
@@ -118,6 +118,7 @@ import std.text.mutf8.{encoded_len}
 import std.thread.{sleep}
 import world.advancements.{Advancements}
 import world.attributes.{broken}
+import world.crafting.{crafting_remainder_item}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
@@ -160,6 +161,9 @@ pub const LIVE_EFFECT_BYTES: usize = 512 * 1048576
 /// How far above a handler's priority bit in `Registration.events` is the bit that says breaks go
 /// on without it once its plugin is disabled (CAL-3444).
 pub const SPARED_SHIFT: u32 = 8
+
+/// How many teleports with an answer may wait for one player, whichever plugins asked.
+const PLAYER_TRIPS: usize = 8
 
 /// The most edits one call queues, for which the loader sets numbers aside.
 pub const MAX_CALL_EDITS: usize = 256
@@ -1510,6 +1514,7 @@ pub enum EntityAction {
     // A private animation keeps both the connection and the viewer's entity generation.
     HurtAnimation(f32, u64, u64, bool)
     Modify(MobOrder)
+    Contact(u64, u64, (f64, f64, f64)?)
     Swing(i32, i32, i32, bool)
     Remove
     Teleport(Location)
@@ -1766,6 +1771,8 @@ pub struct Effects {
     terrain_request_set: Set<TerrainRequest>? = none
     pub mines: List<MineRequest> = []
     pub batch_mines: List<MineRequest> = []
+    /// The teleports the call wants an answer to: the player, where to, and the number it was given.
+    pub trips: List<(u64, Location, i64)> = []
     /// The restores the call queued, in call order (CAL-2537).
     pub restores: List<RestoreRequest> = []
     /// What the call set of the worlds its plugin watches and guards, and how far it has read.
@@ -2125,6 +2132,10 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 let Tag.Int(amount) = tag else fail STATUS_BAD_ARGUMENT
                 if amount < 0 { fail STATUS_BAD_ARGUMENT }
             }
+            if call.event == EVENT_ENTITY_LAND {
+                let Tag.Double(distance) = tag else fail STATUS_BAD_ARGUMENT
+                if not distance.is_finite() or distance < 0.0 { fail STATUS_BAD_ARGUMENT }
+            }
             if call.event == EVENT_ENTITY_HEAL {
                 let Tag.Float(amount) = tag else fail STATUS_BAD_ARGUMENT
                 if not amount.is_finite() or amount < 0.0f32 { fail STATUS_BAD_ARGUMENT }
@@ -2446,6 +2457,8 @@ pub struct Bindings {
     // How many more restores the plugin owning this top-level call may queue, none where it may
     // queue none (CAL-2537).
     pub restoring: (String, usize)? = none
+    // The owner, room and first number for teleports with an answer, and how many wait by player.
+    pub travelling: (String, usize, i64, List<(u64, usize)>)? = none
     /// The number of the first edit this top-level call may queue; 0 where it may queue none.
     pub edit_serial: i64 = 0
     /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
@@ -2637,6 +2650,7 @@ pub struct CallAside {
     mining: (String, usize)?
     batch_mining: (String, usize, i64)?
     restoring: (String, usize)?
+    travelling: (String, usize, i64, List<(u64, usize)>)?
     edit_serial: i64
     edits_waiting: List<(u64, usize)>
     watching: List<u64>
@@ -2685,7 +2699,7 @@ impl Bindings {
         self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
-            restoring: self.restoring.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
+            restoring: self.restoring.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
@@ -2721,6 +2735,7 @@ impl Bindings {
         self.mining = held.mining
         self.batch_mining = held.batch_mining
         self.restoring = held.restoring
+        self.travelling = held.travelling
         self.edit_serial = held.edit_serial
         self.edits_waiting = held.edits_waiting
         self.watching = held.watching
@@ -5270,6 +5285,22 @@ impl CoreHost {
         return self.queue_entity(entity, EntityAction.Modify(order), valid, extra)
     }
 
+    // The type of an entity whose spawn this call queued, which has no snapshot yet.
+    fn staged_kind(self, entity: AbiHandle) -> String? {
+        var s = unsafe { state_at(self.state) }
+        var kind: String? = none
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for order in e.value.entity_orders {
+                if order.target != entity.raw { continue }
+                if let EntityAction.Spawn(spawn) = order.action { kind = some(spawn.kind.copy()) }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return kind
+    }
+
     fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
         var found: (i32, EntitySnapshot)? = none
@@ -6215,6 +6246,11 @@ impl CoreHost {
     // Moves the player to `to`, `player_teleport`'s, for `fare` where there's one above 0, or by
     // `by`, which is where `to` came from.
     fn travel(self, player: AbiHandle, to: Location, fare: Fare?, by: Vec3? = none) -> i32 {
+        var number = 0i64
+        return self.ask_travel(player, to, fare, by, false, mut number)
+    }
+
+    fn ask_travel(self, player: AbiHandle, to: Location, fare: Fare?, by: Vec3?, tracked: bool, number: mut i64) -> i32 {
         let world = AbiHandle { raw: to.world }
         if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
         let price = match fare {
@@ -6248,6 +6284,30 @@ impl CoreHost {
                 unsafe { _ = s.into_ptr() }
                 return STATUS_DENIED
             }
+        }
+        if tracked {
+            var grant: (usize, i64, usize)? = none
+            if let b = s.value.bindings {
+                if let (owner, room, start, waiting) = b.travelling {
+                    if owner == s.value.id and not b.lent and not b.serving and b.mob == none and b.subject == none {
+                        var ahead: usize = 0
+                        for (who, count) in waiting {
+                            if who == player.raw { ahead = count }
+                        }
+                        grant = some((room, start, ahead))
+                    }
+                }
+            }
+            let (room, start, ahead) = grant else {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_WRONG_PHASE
+            }
+            var e = s.value.changes()
+            let own_trips = e.value.trips.filter(|t| t.0 == player.raw).len()
+            if e.value.trips.len() >= room or ahead + own_trips >= PLAYER_TRIPS or not s.value.reserve(64) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+            number = start + i64.wrap(e.value.trips.len())
+            e.value.trips.push((player.raw, to, number))
+            return leave(s, e, STATUS_OK)
         }
         let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
         // A call in the server scope sends every move the one way, so several of one player's are
@@ -6299,6 +6359,7 @@ impl CoreHost {
         if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
             return STATUS_MISSING_CAPABILITY
         }
+        if event == EVENT_PLAYER_TELEPORT_RESULT and self.has_capability(ctx, CAP_WORLD_WRITE) == 0 { return STATUS_MISSING_CAPABILITY }
         if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
             event == EVENT_WORLD_RESTORE_RESULT {
             // Observers also receive the full record.
@@ -7143,8 +7204,25 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn item_crafting_remainder(mut self, ctx: CtxToken, item: AbiHandle, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (registry, _) = entry_of(item) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_ITEM { return STATUS_BAD_HANDLE }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var name = String()
+        let status = self.id_name(ctx, item, mut name)
+        if status != STATUS_OK { return status }
+        let left = crafting_remainder_item(name, codecs.value) else return STATUS_NOT_FOUND
+        // A retired item can still have a slot in the save codec.
+        return self.id_resolve(ctx, REGISTRY_ITEM, left, mut out)
+    }
+
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
         return self.travel(player, to, none)
+    }
+
+    fn player_teleport_request(mut self, ctx: CtxToken, player: AbiHandle, to: Location, out: mut i64) -> i32 {
+        return self.ask_travel(player, to, none, none, true, mut out)
     }
 
     fn player_move_by(mut self, ctx: CtxToken, player: AbiHandle, by: Vec3) -> i32 {
@@ -8292,6 +8370,41 @@ impl HostV1 for CoreHost {
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
+    }
+
+    fn projectile_hit_entity(mut self, ctx: CtxToken, projectile: AbiHandle, target: AbiHandle, use_point: bool, at: Vec3) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        if projectile.raw == target.raw or (use_point and not in_world(at)) { return STATUS_BAD_ARGUMENT }
+        let (world, region, who) = match self.region_entity(projectile) { ok(v) => v, err(e) => return e }
+        if who != 0 { return STATUS_BAD_ARGUMENT }
+        let (other, _, player) = match self.region_entity(target) { ok(v) => v, err(e) => return e }
+        if world != other { return STATUS_OUT_OF_REGION }
+        if use_point and not self.whole() {
+            let s = unsafe { state_at(self.state) }
+            let here = region_at(s.value.bindings!.worlds, s.value.bindings!.owners, world, at.x, at.z)
+            unsafe { _ = s.into_ptr() }
+            if here != region { return STATUS_OUT_OF_REGION }
+        }
+        var named = self.staged_kind(projectile)
+        if named == none {
+            var shot = EntitySnapshot {}
+            let status = self.entity_snapshot(ctx, projectile, mut shot)
+            if status != STATUS_OK { return status }
+            named = self.entry_name(AbiHandle { raw: shot.kind }, REGISTRY_ENTITY_TYPE)
+        }
+        let name = named else return STATUS_BAD_ARGUMENT
+        match name {
+            "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident" => {},
+            "minecraft:ender_pearl" | "minecraft:snowball" | "minecraft:ice_ball" | "minecraft:egg" => {},
+            "minecraft:experience_bottle" | "minecraft:llama_spit" | "minecraft:firework_rocket" => {},
+            "minecraft:fishing_bobber" | "minecraft:lingering_potion" | "minecraft:splash_potion" => {},
+            "minecraft:wither_skull" | "minecraft:shulker_bullet" | "minecraft:wind_charge" => {},
+            "minecraft:breeze_wind_charge" | "minecraft:small_fireball" | "minecraft:fireball" | "minecraft:dragon_fireball" => {},
+            _ => return STATUS_BAD_ARGUMENT,
+        }
+        let point = if use_point { some((at.x, at.y, at.z)) } else { none }
+        return self.queue_entity(projectile, EntityAction.Contact(target.raw, player, point), true)
     }
 
     fn entity_swing(mut self, ctx: CtxToken, entity: AbiHandle, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {

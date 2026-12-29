@@ -329,6 +329,8 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | --- | --- |
 | `live_entities`, `live_entity` | As entidades em uma caixa, por tipos `LIVE_ENTITIES_*`, ou uma só, como um `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Encontram uma pelo UUID, ou pelo ID de rede que o pacote de um cliente cita. |
+| `live_player_hook`, `live_hook_pull` | Encontre o anzol do jogador e puxe a linha sem recolhê-la. Sem captura, o resultado é false. |
+| `live_hook_retrieve` | Recolha a linha com a vara na mão 0 ou 1. A chamada processa a captura e retorna o custo de durabilidade. Aplique o desgaste se quiser. A chamada nunca lança outra linha. Ela não toca nenhum som. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
@@ -394,6 +396,7 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Uma pilha como os pacotes a escrevem, lida de um pacote, ou lida do JSON de uma receita. |
 | `live_item`, `live_burn_time` | Os componentes padrão de um item, e por quanto tempo ele queima. |
 | `live_craft` | O que uma grade de fabricação produz. |
+| `live_craft_preview` | Com as pilhas live organizadas por linha, `calcite.crafting.preview(ctx, world, width, height, grid)` retorna `recipe`, `result`, a grade `matrix` após uma fabricação e as sobras que não couberam em seus slots em `overflow`, cada uma com seu `slot`. Não move itens nem ativa eventos de jogador. É uma fabricação na grade de um jogador ou em uma bancada de trabalho: um fabricador ejeta tudo o que a receita devolve e nunca faz uma receita marcada com `player_only`. |
 | `live_act`, `live_dispense` | Usam uma pilha como um jogador usaria, sem um jogador, ou como um ejetor usaria. |
 
 Para que funis, liberadores e fabricadores acessem um bloco do próprio plugin, a definição dele tem `container: 1b` e a instância responde a três chamadas: `container_read` com o byte 1 e os slots que o lado alcança, `container_may` com se uma pilha pode entrar ou sair, e `container_set` recebe a nova pilha do slot. Responda também a `container_fits`, com o byte 1 e cada slot em que uma pilha pode entrar e que tem espaço para ela: é uma chamada para todos os slots no lugar de um `container_may` para cada um, e a única que um funil sobre um contêiner cheio faz. A instância live de outro plugin também só o alcança se a definição tiver `container_shared: 1b`; sem essa chave, as chamadas dela dão `not_found` e a instância não é consultada, enquanto os funis continuam funcionando.
@@ -540,6 +543,7 @@ Estas não funcionam, e têm uma função live no lugar:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` e outras chamadas sobre as entidades de uma região | `wrong_phase` ou `unsupported` | `live_entity_spawn` e as outras |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Um comando que `command_run_console` executa também vem depois da chamada, então o efeito dele não pode ser lido na mesma chamada.
 
@@ -616,7 +620,7 @@ A maioria destas apareceu enquanto o mod Create era transformado em plugin.
 - **O que os clientes podem fazer o plugin lembrar.** Um payload pode citar qualquer posição, jogador ou número. Limite quanto é guardado para cada jogador, e descarte isso em `player_leave`.
 - **Um handle antigo.** Uma entidade em outro mundo tem outro handle. Guarde UUIDs para o que precisa durar, e procure-os com `live_entity_by_uuid`.
 - **Uma resposta a `craft` que depende de mais do que a grade.** O servidor guarda cada resposta.
-- **`live_craft` para uma receita do código do próprio plugin.** Uma chamada live não pode ser feita dentro de outra, então `live_craft` não pergunta a `craft`, e não encontra nenhuma das receitas cujo `recipe_serializer` tem `crafting`. Um plugin que fabrica por conta própria precisa testar essas também. Pelo mesmo motivo, `entity_save` e `block_entity_read` não vêm durante uma chamada: `live_entity_read` dá o que foi guardado por último.
+- **Receitas com um manipulador `craft`.** As duas chamadas usam as respostas guardadas pelo servidor. `live_craft` pula receitas sem resposta. `live_craft_preview` para na primeira delas e retorna `pending`. A fabricação normal obtém a resposta, então pode continuar em `pending` até alguém tentar essa grade. Uma chamada live não pode iniciar outra. Pelo mesmo motivo, `entity_save` e `block_entity_read` não vêm durante uma chamada: `live_entity_read` dá o que foi guardado por último.
 - **Uma compilação de depuração em uso.** Veja [limites](#limits).
 
 ## Testes {#testing}

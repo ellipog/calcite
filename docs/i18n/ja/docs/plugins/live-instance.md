@@ -329,6 +329,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 箱の中のエンティティを `LIVE_ENTITIES_*` の種別で、または 1 体を、`LiveEntity` として返します。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
+| `live_player_hook`, `live_hook_pull` | プレイヤーの釣り針を探し、糸を巻き取らずに引きます。何も掛かっていない場合は false を返します。 |
+| `live_hook_retrieve` | 手 0 または 1 の釣竿で今回の針を回収します。釣果を処理し、耐久値の消費量を返します。必要なら自分で耐久値を減らしてください。新たに針を投げることはありません。音は鳴りません。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
@@ -394,6 +396,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
 | `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
+| `live_craft_preview` | live スタックを行順に並べて `calcite.crafting.preview(ctx, world, width, height, grid)` に渡すと、`recipe`、`result`、1 回のクラフト後の `matrix`、元のマスに収まらない `overflow` (それぞれ `slot` 付き) が得られます。アイテムを移動したりプレイヤーイベントを発生させたりしません。プレイヤーのクラフト欄や作業台でのクラフトを調べます。クラフターはレシピが返すアイテムをすべて排出し、`player_only` の付いたレシピは作りません。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
 
 ホッパー、ドロッパー、クラフターがプラグイン自身のブロックを使えるようにするには、定義に `container: 1b` を入れ、インスタンスで 3 つの呼び出しに対応します。`container_read` には 1 のバイトとその面から届くスロットで、`container_may` にはスタックを出し入れできるかどうかで応答し、`container_set` ではスロットの新しいスタックを受け取ります。`container_fits` にも、1 のバイトと、スタックを入れられて空きもあるすべてのスロットで応答してください。スロットごとの `container_may` の代わりに全スロットで 1 回の呼び出しになり、満杯のコンテナの上のホッパーはこれしか呼び出しません。別のプラグインのライブインスタンスも到達するには、定義に `container_shared: 1b` も必要です。このキーがなければその呼び出しは `not_found` になり、インスタンスにも問い合わせず、ホッパーはそのまま使えます。
@@ -540,6 +543,7 @@ live 呼び出しの中では、リージョンとグローバルのスコープ
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` が実行するコマンドも呼び出しの後に来るので、その効果を同じ呼び出しの中では読み取れません。
 
@@ -616,7 +620,7 @@ impl Notes {
 - **クライアントがプラグインに覚えさせられるもの。** ペイロードには、どんな位置、プレイヤー、数値でも書けます。プレイヤーごとに保持する量を制限し、`player_leave` で捨ててください。
 - **古いハンドル。** 別のワールドにいるエンティティのハンドルは別のものです。長く残すものには UUID を持ち、`live_entity_by_uuid` で探してください。
 - **グリッド以外のものにも左右される `craft` の応答。** サーバーは応答をすべて保持します。
-- **プラグイン自身のコードのレシピに `live_craft` を使う。** live 呼び出しの中で別の live 呼び出しはできないので、`live_craft` は `craft` に尋ねず、`recipe_serializer` に `crafting` があるレシピは見つかりません。自分でクラフトするプラグインは、それらも試す必要があります。同じ理由で、`entity_save` と `block_entity_read` は呼び出しの間には届きません。`live_entity_read` は最後に残されたものを返します。
+- **`craft` ハンドラーを使うレシピ。** どちらの呼び出しもサーバーに保存済みの回答を使います。`live_craft` は未回答のレシピを飛ばします。`live_craft_preview` は最初の未回答レシピで停止して `pending` を返します。通常のクラフトで回答が得られるため、誰かがその並びを試すまで `pending` が続くことがあります。live 呼び出しの中で別の live 呼び出しはできません。同じ理由で、`entity_save` と `block_entity_read` は呼び出しの間には届きません。`live_entity_read` は最後に残されたものを返します。
 - **デバッグビルドをそのまま使う。** [上限](#limits)を参照してください。
 
 ## テスト {#testing}
