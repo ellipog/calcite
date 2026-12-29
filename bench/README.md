@@ -184,6 +184,64 @@ Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e
 
 Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.49 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while C2ME led it on 4 to 16 threads and Paper on 4 and 8, because Pumpkin sizes its internal compute pool from half its visible CPUs (at 16 threads Pumpkin's three passes were 864.0, 909.4 and one slow outlier at 491.0; all pass spreads are in the JSON files). Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 62% on terrain, 29 to 31% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
 
+### SteelMC
+
+[Raw runs on Windows](results/steelmc-worldgen-windows.json) compare a fresh Overworld square on
+one machine. [SteelMC's startup task](https://steelmc.dev/reference/benchmarks/) runs at the
+origin. It cannot run the warmed, distant square above. These numbers stay out of the Linux curves
+and the pregeneration calculator.
+
+| Generation workers | Server | Minecraft | Median task | Task range | Chunks/s | Median launch to exit |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4 | Calcite | 26.4.1 | 7.93 s | 7.35–8.60 s | 1,286 | 8.74 s |
+| 4 | SteelMC | 26.3 | 15.04 s | 14.68–16.67 s | 678 | 19.14 s |
+| 8 | Calcite | 26.4.1 | 3.78 s | 3.60–3.91 s | 2,696 | 4.48 s |
+| 8 | SteelMC | 26.3 | 7.78 s | 7.20–9.80 s | 1,311 | 11.33 s |
+
+We repeated all 24 runs with [SteelMC's 26.4.1 development build](https://github.com/Steel-Foundation/SteelMC/pull/1062)
+at [5e30fbeb51](https://github.com/Steel-Foundation/SteelMC/tree/5e30fbeb51f7daf1a339833cb7d2f1fa34909c4f)
+and the same Calcite executable. This puts both on Minecraft 26.4.1. Compare within each table.
+Even Calcite's times changed between sessions. [Raw runs on 26.4.1](results/steelmc-26.4.1-worldgen-windows.json).
+
+| Generation workers | Server | Minecraft | Median task | Task range | Chunks/s | Median launch to exit |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4 | Calcite | 26.4.1 | 7.23 s | 7.00–7.70 s | 1,411 | 7.96 s |
+| 4 | SteelMC | 26.4.1 | 13.18 s | 12.87–13.29 s | 774 | 14.96 s |
+| 8 | Calcite | 26.4.1 | 3.40 s | 3.30–3.46 s | 3,000 | 4.05 s |
+| 8 | SteelMC | 26.4.1 | 6.83 s | 6.73–7.23 s | 1,493 | 8.19 s |
+
+To repeat the run on Windows 11 with a Ryzen 7 9800X3D, use release builds from the commits in
+the JSON. [Calcite 3d2a998678](https://github.com/ellipog/calcite/tree/3d2a99867814b5985e7a61873d19c2990fdd0fc9)
+used Calx 55c20296bf1a with `CALX_LTO=0` and a prepared vanilla data cache.
+[SteelMC 0.17.4](https://github.com/Steel-Foundation/SteelMC/tree/6b99fab9afd78a8ad1764cf99dea8779fd9aa678)
+and the development build used the pinned nightly and `cargo build --release --locked -p steel`. The only SteelMC source
+change was to bind the TCP listener to loopback in `steel/src/lib.rs`. Both ran at below-normal
+priority on the same drive. Allow one logical processor per physical core, masks `0x55` and
+`0x5555` for four and eight workers. Other desktop work can affect the timings.
+
+1. Run one server at a time with no players, plugins or extra packs. Use normal terrain, structures,
+   view and simulation distances of 10, seed `8500081009970950196`, and a new world for every run.
+   Use an accepted EULA for each test. Run six passes per setting, reversing server and worker-count
+   order each pass. There is no warm-up task.
+2. For Calcite use `chunk-workers` of 4 or 8, `gpu-worldgen=off`, `crash-guard=false`,
+   `record-inputs=false` and `console-dashboard=off`. Select the Overworld and use `pregen shape square`,
+   `pregen pattern region`, `pregen center 8 8`, `pregen radius 800`, then `pregen start`. The center
+   is the middle of chunk (0, 0). Time from the console's `Pregenerating` message to `Pregen minecraft:overworld done`.
+3. For SteelMC set `server.threads.chunk_generation` to the same count, `PREGEN_SIZE=101` and
+   `PREGEN_WINDOW_SIZE=64`. Start with `--plain`. Time from `Preparing spawn area` to
+   `Spawn area prepared`. The local test kept the public key request on loopback, so the expected
+   startup warning preceded the task. No client connected.
+4. Use a monotonic clock for both pairs of messages. Send `stop` once the task has finished
+   and the console accepts commands. Also time process creation through clean exit, including
+   startup, saving and shutdown. Divide 10,201 by the median task time for the rate. The median
+   of six samples averages the two middle times.
+
+The square covers chunk coordinates −50 through 50 on both axes. Spawn selection can prepare part
+of it before the clock starts. Every run saved all 10,201 requested chunks at full status, checked
+by coordinates and status in Calcite's Anvil records and by the full entries in SteelMC's region
+index. The checks do not establish block or entity parity. SteelMC logged skipped entities and
+discarded block entities in both sessions. Neither test measures gameplay with players online.
+
 ### Disk space
 
 What a pregenerated chunk takes on the disk, for the site's pregeneration calculator, recorded in [`results/pregen-disk-linux.json`](results/pregen-disk-linux.json): the 1.0.0 release (Minecraft 26.4.1, commit fe8d579) with 4 `chunk-workers` and its other settings at their defaults, on a new world with the same seed. `pregen` made three squares of 4,096 chunks in each dimension, around 0, 0, around 10,240, 10,240 and around -20,480, 5,120, and then the server was stopped. The sizes are the files' own.
