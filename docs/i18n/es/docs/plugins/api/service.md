@@ -70,11 +70,11 @@ Resultado: `bytes`. El resultado según lo defina el servicio.
 
 ## plugin_services
 
-Lista los servicios de un plugin activo en orden de exportación. La consulta no obtiene ningún identificador de servicio ni registra requisitos de versión. Al recargar, muestra los servicios anteriores hasta que la nueva versión toma el relevo. `bad_argument` si el ID no es válido, `not_found` si el plugin no está activo.
+Lista los servicios de un plugin activo en orden de exportación. La consulta no obtiene ningún handle ni registra requisitos de versión. Al recargar, muestra los servicios anteriores hasta que la nueva versión toma el relevo. `bad_argument` si el ID no es válido, `not_found` si el plugin no está activo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, global, net, server, live | `messaging` | `services` | independiente de la versión del protocolo |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -84,4 +84,4 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
 | --- | --- | --- |
 | `plugin` | `str` | El ID del plugin que exporta los servicios. |
 
-Resultado: `str`. Un par `name version` por línea, sin metadatos de compilación. Vacío si el plugin no exporta servicios.
+Resultado: `str`. Un par `name version` por línea, sin metadatos de compilación. Ignora lo que una fila tenga después, ya que versiones posteriores pueden añadir más. Vacío si el plugin no exporta servicios.

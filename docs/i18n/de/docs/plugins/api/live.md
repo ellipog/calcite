@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `particle` | `bytes` | Das Partikel als unbenanntes binäres NBT-Compound mit `type` und den Optionen im Format von `/particle`. |
+| `particle` | `bytes` | Das Partikel als unbenanntes binäres NBT-Compound mit `type` und den Optionen im Format von `/particle`. Ab API 1.97 kann `destination` bei einer Vibration auch eine Entität sein. Ein älterer Server lehnt das mit `bad_argument` ab. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Die Streuung entlang jeder Achse. |
 | `speed` | `f32` | Die Geschwindigkeit. |
@@ -2650,3 +2650,61 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Die Hand mit der Angel, 0 für die Haupthand oder 1 für die Nebenhand. |
 
 Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.
+
+## live_craft_preview
+
+Zeigt das Ergebnis einer Herstellung in Rezeptreihenfolge, ohne Inventare zu ändern. Liefert `not_found`, wenn es kein Ergebnis gibt, oder `pending`, wenn die Antwort des zuständigen Plugins auf ein früheres Rezept noch aussteht. Es wird kein Callback ausgeführt. Es ist eine Herstellung im Feld eines Spielers oder an einer Werkbank, nicht in einem Werker.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, aus der Kartenrezepte die Kartendaten lesen. |
+| `width` | `u32` | Die Rasterbreite von 1 bis 16. |
+| `height` | `u32` | Die Rasterhöhe von 1 bis 16. |
+| `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
+
+Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.
+
+## live_item_info
+
+Liest, was die Standardkomponenten eines Gegenstands nicht sagen, bei Vanilla und Plugins gleichermaßen: den Block, den er platziert, und ob er in Behältergegenstände passt. Eine Shulkerkiste passt nicht, ebenso wenig ein Plugin-Gegenstand, dessen Definition das mit `can_fit_inside_container` festlegt oder dessen Block eine Shulkerkiste als `template` hat. Was er beim Herstellen zurücklässt, gibt `item_crafting_remainder`. Gibt `bad_argument` für Luft, `not_found` für einen unbekannten oder zurückgezogenen Gegenstand und `unsupported`, solange der Server nicht bereit ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
+
+Ergebnis: `bytes`. Ein namenloses binäres NBT-Compound: `block` (Long), das `registry_entry`-Handle des Blocks, den er platziert, fehlt, wenn er keinen platziert, und `can_fit_inside_container` (Byte, 0 oder 1), ob er in eine Shulkerkiste oder ein Bündel passt. Spätere Versionen können Schlüssel hinzufügen.
+
+## live_fluid_info
+
+Liest, wie eine Flüssigkeit ist: Wasser, Lava oder die eines Plugins. Mit `world` gelten die Werte so, wie sie in dieser Welt fließt. Lava ist schneller und fließt weiter, wo die Dimension schnelle Lava hat, etwa im Nether, und Spielregeln bestimmen, ob zwei Wasser- oder Lavaquellen eine dritte bilden. Mit 0 gelten die Werte der Oberwelt mit den Standardregeln. Die Flüssigkeit eines Plugins ist in jeder Welt gleich. Gibt `bad_argument` für `minecraft:empty`, `not_found` für eine unbekannte oder ausgemusterte Flüssigkeit, `stale_handle` für eine nicht geladene Welt und `unsupported`, solange der Server nicht bereit ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, in der sie fließt, oder 0 für die Standardwerte. Kann das Null-Handle sein. |
+| `fluid` | `u32` | Die Laufzeit-ID der Flüssigkeit. |
+
+Ergebnis: `bytes`. Ein unbenanntes binäres NBT-Compound: `translation_key` (String), der Schlüssel, den der Client für den Namen übersetzt; `block` und `bucket` (Long), die `registry_entry`-Handles des Blocks und des Eimers, die fehlen, wenn es keine gibt; `tick_rate` (Int), die Ticks zwischen den Schritten; `spread` (Int), wie viele Blöcke sie auf ebenem Boden fließt; `slope_distance` (Int), wie weit sie nach einem Weg nach unten sucht; `source_conversion` (Byte, 0 oder 1), ob zwei Quellen eine dritte bilden; `physics` (String), `none`, `water` oder `lava`; und `fall_distance` (Float), der Anteil eines Falls, der nach jeder Bewegung darin bleibt. Spätere Versionen können Schlüssel und Arten von `physics` ergänzen.

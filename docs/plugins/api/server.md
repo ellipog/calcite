@@ -192,10 +192,10 @@ Lists the enabled plugins in load order. During a load the new version isn't lis
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.88 | region, global, net, server, live | none | `core` | version-resilient |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Result: `str`. One `id version` per line, without build metadata. Empty if none are enabled.
+Result: `str`. One `id version` per line, without build metadata. Skip anything a row has after them, as later versions may add more. Empty if none are enabled.

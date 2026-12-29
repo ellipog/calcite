@@ -66,7 +66,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
-| `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
+| `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。需要 `messaging`。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
 | `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
 
@@ -113,6 +113,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` 包含各轴坐标最小的面，不包含坐标最大的面。`ray_trace` 返回射程内最先命中的面。如果射线从包围盒内部出发，则返回射线离开时穿过的面。射线未命中或方向为零向量时返回 `none`。此函数只检测指定的包围盒，沿途的方块不会阻挡射线。`player_location` 是玩家脚部的位置，瞄准前请将 `y` 提高到眼睛的高度，站立的玩家为 1.62 格。
 
+`block_path(start, end, limit)` 按完整方块遍历线段，包含两个端点所在的方块。坐标无效或方块总数超过 `limit` 时返回 `none`。可用 `for` 遍历，也可调用 `next()` 逐个取得位置。`remaining()` 返回剩余数量。若同时穿过多个面，则按 Z、Y、X 的顺序前进。位于面上的点属于坐标较大一侧的方块。因此，如果终点是 `live_clip` 命中的东面、南面或顶面上的点，路径不包含被命中的方块。遍历不读取方块，也不加载区块。
+
 ## 整个世界 {#the-whole-world}
 
 插件的调用在一个区域中运行，或在没有区域的全局作用域中运行，并通过[消息](tasks-and-messages.md#messages)访问服务器的其余部分。为单线程服务器编写的代码（例如转换而来的 Bukkit 插件）需要从任何调用中访问任意玩家、方块或实体。这时可在 `plugin.toml` 中请求 `whole_world`：
@@ -151,6 +153,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `server_worlds` | 每个已加载世界的 `WorldInfo`：句柄、最低 Y 和高度。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
+| `chunk_entities_loaded` | 区块是否已完全加载且实体已就绪。暂停的区块或空区块也可以就绪。此查询不会加载区块，也不会发起读取。可用于任意世界，在区域和全局作用域中也可用。如果区块保存的实体无法读取，则始终为 false。区块保持加载时，其实体也可能离开并重新读取，因此请在同一次调用中检查并搜索。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
 | `player_has_played` | 玩家以前是否来过此服务器。仅限服务器作用域。 | |

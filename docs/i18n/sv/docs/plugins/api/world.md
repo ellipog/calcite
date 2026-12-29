@@ -738,3 +738,23 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 | `from` | `i64` | Hur många byte att hoppa över: 0, och sedan lika många som har lästs. Läs alla sidor i ett anrop, eftersom var och en är av boxarna som gäller just då. |
 
 Resultat: `bytes`. Little-endian: antalet byte `i64` som finns totalt, och sedan upp till 1 MiB av dem från `from`, som `world_guards_set` tar dem, och inga efter slutet.
+
+## chunk_entities_loaded
+
+Om chunken är helt laddad och dess entiteter är redo. Även en pausad eller tom chunk kan vara redo. Anropet laddar inte chunken och startar ingen läsning. Svaret förblir falskt för en chunk vars sparade entiteter inte kan läsas. Entiteterna kan också försvinna och läsas in på nytt medan chunken är kvar, så kontrollera och sök i samma anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Returnerar 1 för ja och 0 för nej.

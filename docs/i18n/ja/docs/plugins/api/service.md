@@ -70,11 +70,11 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 
 ## plugin_services
 
-有効なプラグインのサービスをエクスポート順に列挙します。参照してもハンドルの取得やバージョン要件の登録は行いません。再読み込み中は、新しいバージョンに切り替わるまで以前のサービスを表示します。 ID が不正なら `bad_argument`、プラグインが有効でなければ `not_found`。
+有効なプラグインのサービスをエクスポート順に列挙します。参照してもハンドルの取得やバージョン要件の登録は行いません。再読み込み中は、新しいバージョンに切り替わるまで以前のサービスを表示します。ID が不正なら `bad_argument`、プラグインが有効でなければ `not_found`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, global, net, server, live | `messaging` | `services` | プロトコルバージョンに非依存 |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -84,4 +84,4 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
 | --- | --- | --- |
 | `plugin` | `str` | サービスを公開するプラグインの ID。 |
 
-結果: `str`. 1 行に 1 組の `name version`。ビルドメタデータは省略します。サービスがなければ空です。
+結果: `str`. 1 行に 1 組の `name version`。行のそれより後ろにあるデータは読み飛ばしてください。今後のバージョンで追加される可能性があります。ビルドメタデータは省略します。サービスがなければ空です。

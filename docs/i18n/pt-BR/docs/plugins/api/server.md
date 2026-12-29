@@ -192,10 +192,10 @@ Lista os plugins ativos na ordem de carregamento. Uma versão nova só aparece q
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.88 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `str`. Um par `id version` por linha, sem metadados de compilação. Vazio se não houver plugins ativos.
+Resultado: `str`. Um par `id version` por linha, sem metadados de compilação. Ignore o que uma linha tiver depois deles, pois versões posteriores podem acrescentar mais. Vazio se não houver plugins ativos.

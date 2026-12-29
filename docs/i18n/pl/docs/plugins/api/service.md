@@ -74,7 +74,7 @@ Wyświetla usługi aktywnej wtyczki w kolejności eksportu. Odczyt nie pobiera u
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, global, net, server, live | `messaging` | `services` | odporne na zmiany wersji |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -84,4 +84,4 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
 | --- | --- | --- |
 | `plugin` | `str` | Identyfikator wtyczki eksportującej usługi. |
 
-Wynik: `str`. Jedna para `name version` w wierszu, bez metadanych kompilacji. Pusty wynik, gdy wtyczka nie eksportuje usług.
+Wynik: `str`. Jedna para `name version` w wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, gdy wtyczka nie eksportuje usług.

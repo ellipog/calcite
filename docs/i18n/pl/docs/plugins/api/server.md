@@ -192,10 +192,10 @@ Wyświetla włączone wtyczki w kolejności ładowania. Nowa wersja pojawia się
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.88 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pusty wynik, jeśli nie ma włączonych wtyczek.
+Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, jeśli nie ma włączonych wtyczek.

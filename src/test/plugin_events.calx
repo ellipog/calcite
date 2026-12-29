@@ -28,7 +28,7 @@ import test.disconnect_journal_save.{wait_saves}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ClientboundPlayerChat, FilterMask, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.common.{ClientboundDisconnect, ClientboundTransfer, ServerboundCustomPayload}
+import protocol.common.{ClientboundDisconnect, ClientboundTransfer, ServerboundCustomPayload, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -565,7 +565,7 @@ pub fn joined(_ctx: RegionCtx, _e: Event) ! AbiError {
 "#
 
 const KICK_WATCH: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_DENIED, STATUS_STALE_HANDLE}
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, QUIT_CAUSE_DISCONNECTED, QUIT_CAUSE_IDLE, QUIT_CAUSE_KICKED, QUIT_CAUSE_REPLACED, QUIT_CAUSE_SERVER, QUIT_CAUSE_TIMED_OUT, RegionCtx, STATUS_DENIED, STATUS_STALE_HANDLE}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -637,7 +637,25 @@ pub fn observed(ctx: RegionCtx, e: Event) ! AbiError {
 @on("player_quit")
 pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
-    try ctx.log(LOG_LEVEL_INFO, "quit {try ctx.player_name(player)}")
+    let cause: u32? = e.get("cause")
+    let why = if cause == some(QUIT_CAUSE_KICKED) {
+        "kicked"
+    } else if cause == some(QUIT_CAUSE_DISCONNECTED) {
+        "disconnected"
+    } else if cause == some(QUIT_CAUSE_TIMED_OUT) {
+        "timed_out"
+    } else if cause == some(QUIT_CAUSE_SERVER) {
+        "server"
+    } else if cause == some(QUIT_CAUSE_REPLACED) {
+        "replaced"
+    } else if cause == some(QUIT_CAUSE_IDLE) {
+        "idle"
+    } else { "unknown" }
+    if let err(f) = ctx.event_set_field("cause", to_bytes(Tag.Int(0))) {
+        if f.code == STATUS_DENIED {
+            try ctx.log(LOG_LEVEL_INFO, "quit {try ctx.player_name(player)} {why}")
+        }
+    }
 }
 
 // `msg gone` kicks the suggester with that reason, queued until this handler returns;
@@ -2313,6 +2331,7 @@ fn observe(ctx: RegionCtx, event: Event, kind: String, unloading: bool = false) 
             let err(stale) = ctx.chunk_nbt_read(Chunk { raw: u64.wrap(old_event) }) else panic("old event handle resolved")
             assert(stale.code == STATUS_STALE_HANDLE)
             assert(persistent.raw == u64.wrap(old_persistent), "persistent handle changed")
+            assert((try ctx.chunk_loaded(world, x, z)) and not (try ctx.chunk_entities_loaded(world, x, z)), "a chunk on its way out promises its entities")
             let persistent_nbt = try ctx.chunk_nbt_read(Chunk { raw: u64.wrap(old_persistent) })
             try ctx.scratch_free(persistent_nbt)
             let err(rejected) = ctx.block_set(world, BlockPos { x: x * 16, y: 0, z: z * 16 }, 0, 3) else panic("write accepted for departing chunk")
@@ -3159,7 +3178,7 @@ fn kick_commands(dir: String) {
     let group = logged(mut rig)
     let kept_one = "kick Steve group nested denied, saw Steve group true"
     let removed = "kick Alex group nested denied, saw Alex changed false"
-    assert(group == "{kept_one}, {removed}, quit Alex" or group == "{removed}, {kept_one}, quit Alex", "kick @a events: {group}")
+    assert(group == "{kept_one}, {removed}, quit Alex kicked" or group == "{removed}, {kept_one}, quit Alex kicked", "kick @a events: {group}")
     let skipped = bodies(mut rig, steve, id)
     assert(skipped.is_empty() and not rig.clients[steve].closed, "kick @a disconnected Steve")
 
@@ -3167,7 +3186,7 @@ fn kick_commands(dir: String) {
     _ = replied(mut rig, "kick Steve")
     kicked_with(mut rig, steve, Component.translatable("multiplayer.disconnect.kicked", []))
     let plain = logged(mut rig)
-    assert(plain == "kick Steve component nested denied, saw Steve component false, quit Steve", "default kick: {plain}")
+    assert(plain == "kick Steve component nested denied, saw Steve component false, quit Steve kicked", "default kick: {plain}")
 
     // A ban and a peer closing their own socket still fire only player_quit.
     let sam = rig.join("Sam")
@@ -3180,7 +3199,7 @@ fn kick_commands(dir: String) {
     client_closed(mut rig, pat)
     rig.tick()
     let mandatory = logged(mut rig)
-    assert(mandatory == "quit Sam, quit Pat", "other disconnects: {mandatory}")
+    assert(mandatory == "quit Sam kicked, quit Pat disconnected", "other disconnects: {mandatory}")
 
     // The `player_kick` function: queued until the call's handler returns, then fired as
     // `/kick`'s is. A bogus reason and a stale handle queue nothing; the event's cancel
@@ -3200,7 +3219,69 @@ fn kick_commands(dir: String) {
     rig.tick()
     kicked_with(mut rig, nia, Component.literal("gone"))
     let gone = logged(mut rig)
-    assert(gone == "function kick Nia ok, kick Nia gone nested denied, saw Nia gone false, quit Nia", "function kick: {gone}")
+    assert(gone == "function kick Nia ok, kick Nia gone nested denied, saw Nia gone false, quit Nia kicked", "function kick: {gone}")
+
+    // An explicitly cancelled kick leaves no cause on the connection.
+    let lee = rig.join("Lee")
+    rig.tick()
+    _ = replied(mut rig, "kick Lee stay")
+    rig.tick()
+    client_closed(mut rig, lee)
+    rig.tick()
+    let left = logged(mut rig)
+    assert(left == "kick Lee stay nested denied, saw Lee stay true, quit Lee disconnected", "cancelled kick then close: {left}")
+
+    // An unexpected answer gets the timeout text, but no deadline expired.
+    let kim = rig.join("Kim")
+    rig.tick()
+    rig.clients[kim].play_bytes = some([])
+    rig.send(kim, packet(ServerboundKeepAlive { challenge: 0 }, State.Play))
+    kicked_with(mut rig, kim, Component.translatable("disconnect.timeout", []))
+    let rejected = logged(mut rig)
+    assert(rejected == "quit Kim server", "unexpected keep-alive: {rejected}")
+
+    // The read deadline closes a silent client without a kick or disconnect packet.
+    let ray = rig.join("Ray")
+    rig.tick()
+    rig.now += 50000000
+    rig.server.sweep(rig.now)
+    rig.now += 31000000000
+    rig.server.sweep(rig.now)
+    rig.tick()
+    assert(rig.closes(ray), "the idle connection stayed open")
+    let timed = logged(mut rig)
+    assert(timed == "quit Ray timed_out", "read deadline: {timed}")
+
+    // A client that doesn't answer a keep-alive in time is told, and timed out all the same.
+    let moe = rig.join("Moe")
+    rig.tick()
+    rig.clients[moe].play_bytes = some([])
+    // The client answers as the network is polled, so neither tick lets it.
+    for _ in 0..2 {
+        rig.now += 16000000000
+        rig.server.tick(rig.now)
+    }
+    kicked_with(mut rig, moe, Component.translatable("disconnect.timeout", []))
+    let unanswered = logged(mut rig)
+    assert(unanswered == "quit Moe timed_out", "keep-alive deadline: {unanswered}")
+
+    // The same account logging in again puts the first one out.
+    let first = rig.join("Dot")
+    rig.tick()
+    let second = rig.join("Dot")
+    rig.tick()
+    assert(rig.closes(first) and not rig.clients[second].closed, "the second login didn't take the first one's place")
+    let replaced = logged(mut rig)
+    assert(replaced == "quit Dot replaced", "second login: {replaced}")
+
+    // Doing nothing for longer than the limit.
+    _ = replied(mut rig, "setidletimeout 1")
+    rig.clients[second].play_bytes = some([])
+    rig.now += 61000000000
+    rig.tick()
+    kicked_with(mut rig, second, Component.translatable("multiplayer.disconnect.idling", []))
+    let away = logged(mut rig)
+    assert(away == "quit Dot idle", "idle: {away}")
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "kick.log"), rig.server.take_log())!
