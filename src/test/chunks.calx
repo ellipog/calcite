@@ -6,6 +6,7 @@
 module test.chunks
 
 import server.chunks.{ChunkSender, Chunks, LightSource, NEAR, Next, Spiral, chunks_held, column, in_view, in_view_all, in_view_count}
+import std.bytes.{i32_le, u64_le}
 import world.light_again.{LightAgain, MAX_LIGHT_AGAIN}
 import world.pos.{ChunkPos}
 
@@ -221,6 +222,45 @@ fn batch(sender: mut ChunkSender, reference: mut Reference, spiral: mut Spiral, 
     return got.len()
 }
 
+// Compare the exported bits with the independent queue while the center, width and
+// radius change. In particular, a chunk in view may still be waiting for its first batch.
+fn snapshot(sender: ChunkSender, reference: Reference, center: ChunkPos, view: i32) {
+    var data = List<u8>()
+    assert(sender.write_sent(73, 1048576, mut data))
+    assert(u64_le(data, 0) == 73 and i32_le(data, 8) == center.x and i32_le(data, 12) == center.z)
+    let width = i32_le(data, 20)
+    assert(i32_le(data, 16) == view and width >= 2 * view + 3)
+    assert(data.len() == 24 + 8 * ((usize.wrap(width * width) + 63) / 64))
+    let inside = in_view_all(center, view)
+    var count = 0usize
+    for p in inside {
+        let x = (p.x % width + width) % width
+        let z = (p.z % width + width) % width
+        let bit = usize.wrap(x * width + z)
+        let sent = (u32(data[24 + bit / 8]) & (1u32 << (bit % 8))) != 0
+        assert(sender.has(p) == sent)
+        if sent { count += 1 }
+    }
+    assert(count + reference.pending.len() == inside.len())
+    for p in reference.pending { assert(not sender.has(p)) }
+}
+
+fn snapshot_bounds() {
+    var sender = ChunkSender()
+    var data = List<u8>()
+    assert(not sender.write_sent(1, 23, mut data))
+    assert(sender.write_sent(1, 24, mut data) and data.len() == 24)
+    assert(i32_le(data, 20) == 0)
+    sender.move_to(ChunkPos { x: -20, z: 4 }, 1024)
+    assert(sender.write_sent(1, 1048576, mut data))
+    let n = data.len()
+    assert(n == 24 + 8 * ((2051usize * 2051 + 63) / 64))
+    assert(not sender.write_sent(1, n - 1, mut data) and data.len() == n)
+    sender.move_to(ChunkPos { x: 30, z: -4 }, 2)
+    assert(sender.write_sent(1, n, mut data))
+    assert(i32_le(data, 16) == 2 and i32_le(data, 20) == 2051)
+}
+
 fn sending() {
     var seed: u64 = 7
     var sender = ChunkSender()
@@ -229,6 +269,8 @@ fn sending() {
     var center = ChunkPos { x: 0, z: 0 }
     var view = 3
     step(mut sender, mut reference, mut spiral, center, 0, center, view)
+    snapshot_bounds()
+    snapshot(sender, reference, center, view)
     for turn in 0..600 {
         let old = center
         let old_view = view
@@ -246,6 +288,7 @@ fn sending() {
         for _ in 0..roll(mut seed, 4) {
             _ = batch(mut sender, mut reference, mut spiral, center, f32.nearest(f64(1 + roll(mut seed, 64))))
         }
+        snapshot(sender, reference, center, view)
     }
     // What's left goes in the same order, and then nothing's left of either.
     while batch(mut sender, mut reference, mut spiral, center, 64.0) > 0 {

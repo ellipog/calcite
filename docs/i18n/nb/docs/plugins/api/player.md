@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Frøet. En spiller som er lagret med 0, får et tilfeldig neste gang vedkommende blir med. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_chunk_sent
+
+Sjekker om en chunk i spillerens verden er sendt. Laster den aldri.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bool`. Sant fra serveren sender chunken og så lenge den regnes som sendt. Bekrefter ikke mottak.
+
+## player_sent_chunks
+
+Kopierer chunkene som serveren har sendt til spilleren og fortsatt regner som sendt. Kallet må ha tilgang til spilleren.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. Verdenshåndtak, sentrum X og Z, synsavstand og bredde i little-endian, så bitene fra senderen. Les med `SentChunks.read`.

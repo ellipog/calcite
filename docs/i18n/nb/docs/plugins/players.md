@@ -78,6 +78,24 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 | `player_selected_slot(player)` | Indeksen til spillerens valgte plass på hotbaren, fra `0` til `8` (som plassene på hotbaren i `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | En `Merchant` for den åpne handelsmenyen med selgerens `entity`, landsbyboerens `xp` og `level` for handel samt `flags` (1 landsbyboer i stedet for vandrende handelsmann, 2 har en arbeidsplass). For en vandrende handelsmann er `xp` og `level` lik 0. | `not_found` når ingen handelsmeny er åpen. `out_of_region`, `stale_handle`. |
 
+Bruk `player_chunk_sent(player, chunk_x, chunk_z)` for én chunk. For flere kaller du `player_sent_chunks(player)` én gang og bruker `contains(x, z)`, `contains_key(key)` eller `next()`. En chunk som venter på første sending mangler selv om serveren allerede følger entitetene der. Ingen av kallene laster chunks eller venter på klienten. Øyeblikksbildet endres ikke.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Hvert resultat av `next()` har verden, X og Z. `key()` legger X i de 32 laveste bitene og Z i de 32 høyeste. Bruk `rewind()` for å begynne på nytt. En utilgjengelig visning gir `unsupported`. En visning som holdes tilbake ved opptak eller avspilling gir `not_found`.
+
 ## Endre en spiller {#changing-a-player}
 
 | Kall | Hva det gjør | Mulige feil |

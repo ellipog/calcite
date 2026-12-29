@@ -78,6 +78,24 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 | `player_selected_slot(player)` | Indeks slotu wybranego na pasku szybkiego dostępu, od `0` do `8`. Numeracja odpowiada slotom paska w `player_inventory`. | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Struktura `Merchant` opisująca otwarte okno handlu. Zawiera uchwyt `entity` handlarza, doświadczenie handlowe `xp` i poziom `level` osadnika oraz pole `flags` (1 – osadnik, a nie wędrowny handlarz, 2 – ma stanowisko pracy). U wędrownego handlarza `xp` i `level` wynoszą 0. | `not_found`, jeśli gracz nie ma otwartego okna handlu. `out_of_region`, `stale_handle`. |
 
+Dla jednego chunka użyj `player_chunk_sent(player, chunk_x, chunk_z)`. Dla kilku wywołaj raz `player_sent_chunks(player)` i użyj `contains(x, z)`, `contains_key(key)` lub `next()`. Chunk oczekujący na pierwszą wysyłkę jest pomijany, nawet jeśli serwer już śledzi jego byty. Wywołania nie wczytują chunków ani nie czekają na klienta. Migawka pozostaje bez zmian.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Brak dostępu daje `unsupported`, a ukrycie widoku podczas zapisu lub odtwarzania daje `not_found`.
+
 ## Zmiana stanu gracza {#changing-a-player}
 
 | Wywołanie | Działanie | Możliwe błędy |

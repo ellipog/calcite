@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Der Startwert. Wird ein Spieler mit 0 gespeichert, erhält er beim nächsten Beitritt einen zufälligen Wert. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_chunk_sent
+
+Prüft den Versand eines Chunks in der Welt des Spielers. Lädt ihn nie.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `chunk_x` | `i32` | X des Chunks. |
+| `chunk_z` | `i32` | Z des Chunks. |
+
+Ergebnis: `bool`. Wahr, sobald der Server den Chunk gesendet hat und solange er als gesendet gilt. Der Empfang ist damit nicht bestätigt.
+
+## player_sent_chunks
+
+Kopiert die Chunks, die der Server dem Spieler gesendet hat und weiterhin als gesendet führt. Der Aufruf muss Zugriff auf den Spieler haben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Welt-Handle, Mitte X und Z, Sichtweite und Breite in Little Endian, dann die Bits des Senders. Mit `SentChunks.read` lesen.

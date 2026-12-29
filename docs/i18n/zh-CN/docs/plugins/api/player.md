@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | 种子。以 0 保存的玩家会在下次加入时得到一个随机种子。 |
 
 成功时返回 0。
+
+## player_chunk_sent
+
+查询玩家所在世界内一个区块的发送状态，不加载区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
+| `chunk_x` | `i32` | 区块 X。 |
+| `chunk_z` | `i32` | 区块 Z。 |
+
+结果： `bool`. 服务器发送该区块后，只要它仍被视为已发送，就返回真。不表示客户端已收到。
+
+## player_sent_chunks
+
+复制服务器已发送给玩家且仍视为已发送的区块。调用时须能访问玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
+
+结果： `bytes`. 按小端序写入世界句柄、中心 X 和 Z、视距、宽度，后跟发送位图。用 `SentChunks.read` 读取。

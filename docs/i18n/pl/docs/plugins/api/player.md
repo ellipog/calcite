@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Ziarno. Gracz zapisany z wartością 0 dostaje losowe ziarno przy następnym dołączeniu. |
 
 W razie powodzenia zwraca 0.
+
+## player_chunk_sent
+
+Sprawdza wysłanie chunka w świecie gracza. Nie wczytuje go.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `chunk_x` | `i32` | X chunka. |
+| `chunk_z` | `i32` | Z chunka. |
+
+Wynik: `bool`. Prawda od wysłania chunka przez serwer, dopóki traktuje go jako wysłany. Nie potwierdza odbioru.
+
+## player_sent_chunks
+
+Kopiuje chunki wysłane graczowi, które serwer nadal uznaje za wysłane. Wywołanie wymaga dostępu do gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Uchwyt świata, środek X i Z, zasięg widzenia i szerokość w kolejności little-endian, a następnie bity nadawcy. Odczyt przez `SentChunks.read`.

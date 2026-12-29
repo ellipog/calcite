@@ -79,12 +79,14 @@ pub fn on_physics(_ctx: RegionCtx, _e: Event) ! AbiError {}
 "#
 
 const READER: str = #"
+import calcite.sent_chunks.{SentChunks}
+import std.bytes.{put_i32_le, put_u64_le}
 import calcite.{AbiError, BlockBox, Entity, LOG_LEVEL_INFO, Player, RegionCtx, World}
 import calcite.attrs.{Priority, command, on, plugin, task}
 import calcite.kit.{Event, Source, TaskOn, Text}
 import std.nbt.{Tag, decode_any}
 
-@plugin(id: "reader", api: "1.20")
+@plugin(id: "reader", api: "1.72")
 pub struct Reader {
     peek: Peek
     later: Later
@@ -126,9 +128,43 @@ fn seen(ctx: RegionCtx, p: Player) -> String ! AbiError {
     return "{try ctx.player_name(p)} has {try stack(ctx, p, 0)} and {try stack(ctx, p, 8)}, selects {word(data, "SelectedItemSlot")}, rides {rides}"
 }
 
+// A wider old view, negative coordinates, and one chunk on each side of a word boundary.
+fn wrapped() ! AbiError {
+    var buf = List<u8>()
+    put_u64_le(mut buf, 9)
+    for n in [-2, -3, 3, 11] { put_i32_le(mut buf, n) }
+    if let ok(_) = SentChunks.read(buf.copy()) { fail AbiError { code: -1 } }
+    put_u64_le(mut buf, 1u64 << 12)
+    put_u64_le(mut buf, 1u64 << 43)
+    var chunks = try SentChunks.read(buf.copy())
+    let first = chunks.next() else fail AbiError { code: -2 }
+    let last = chunks.next() else fail AbiError { code: -3 }
+    if first.x != 1 or first.z != 1 or last.x != -2 or last.z != -3 or chunks.next() != none { fail AbiError { code: -4 } }
+    if not chunks.contains_key(last.key()) or chunks.contains(9, -3) or chunks.contains(i32.MAX, i32.MIN) { fail AbiError { code: -5 } }
+    chunks.rewind()
+    let again = chunks.next() else fail AbiError { code: -6 }
+    if again.key() != first.key() or again.world.raw != 9 { fail AbiError { code: -7 } }
+    buf.push(0)
+    if let ok(_) = SentChunks.read(buf) { fail AbiError { code: -8 } }
+}
+
+fn sent(ctx: RegionCtx, p: Player) ! AbiError {
+    var view = try SentChunks.read(try ctx.player_sent_chunks(p))
+    if not view.contains(0, 0) or not (try ctx.player_chunk_sent(p, 0, 0)) { fail AbiError { code: -9 } }
+    if try ctx.player_chunk_sent(p, i32.MIN, i32.MAX) { fail AbiError { code: -10 } }
+    var found = false
+    while let c = view.next() {
+        if not view.contains_key(c.key()) or c.world.raw != view.world().raw { fail AbiError { code: -11 } }
+        if c.x == 0 and c.z == 0 { found = true }
+    }
+    if not found { fail AbiError { code: -12 } }
+}
+
 @command("peek")
 pub fn peek(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
     if src.player() == none { fail Text.plain("players only") }
+    try wrapped()
+    try sent(ctx, target)
     let line = "command: {try seen(ctx, target)}"
     try ctx.log(LOG_LEVEL_INFO, line.copy())
     return Text.plain(line)
@@ -137,6 +173,7 @@ pub fn peek(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
 @task
 pub fn look(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let p = try ctx.player_by_name(String.from_utf8(captures.copy()) ?? "")
+    try sent(ctx, p)
     try ctx.log(LOG_LEVEL_INFO, "task: {try seen(ctx, p)}")
 }
 
@@ -196,12 +233,13 @@ pub fn on_pushed(ctx: RegionCtx, e: Event) ! AbiError {
 // Granted `whole_world`, so it may read players in the events of the blocks' rules, which a region's
 // call may not.
 const WIDE: str = #"
+import calcite.sent_chunks.{SentChunks}
 import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, ServerCtx, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 import std.nbt.{Tag, decode_any}
 
-@plugin(id: "wide", api: "1.20")
+@plugin(id: "wide", api: "1.72")
 pub struct Wide {
     on_physics: OnPhysics
     on_wire: OnWire
@@ -213,6 +251,8 @@ pub struct Wide {
 fn ridden(ctx: ServerCtx, name: String) -> String ! AbiError {
     let p = try ctx.player_by_name(name.copy())
     let ok(bytes) = ctx.entity_nbt_read(try ctx.player_entity(p)) else return "{name} can't be read"
+    let sent = try SentChunks.read(try ctx.player_sent_chunks(p))
+    if sent.contains(0, 0) != (try ctx.player_chunk_sent(p, 0, 0)) { fail AbiError { code: -1 } }
     var at: usize = 0
     let ok(tag) = decode_any(bytes, mut at) else fail AbiError { code: -1 }
     let Tag.Compound(data) = tag else fail AbiError { code: -1 }
@@ -703,8 +743,8 @@ pub fn main() {
         } else {
             let wasm = runtime == "wasm"
             assert(build_plugin(dir.copy(), "giver", String(GIVER), "\"events\", \"world_write\"", wasm, "1.20"), "building giver needs calx")
-            assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\", \"events\"", wasm, "1.20"), "building reader needs calx")
-            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"events\", \"whole_world\", \"mine_as_player\"", wasm, "1.20"), "building wide needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\", \"events\"", wasm, "1.72"), "building reader needs calx")
+            assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"events\", \"whole_world\", \"mine_as_player\"", wasm, "1.72"), "building wide needs calx")
             assert(build_plugin(dir.copy(), "nudger", String(NUDGER), "\"events\", \"world_write\"", wasm, "1.20"), "building nudger needs calx")
             assert(build_plugin(dir.copy(), "crowd", String(CROWD), "\"events\"", wasm, "1.20"), "building crowd needs calx")
         }

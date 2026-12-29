@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | La semilla. Un jugador guardado con 0 recibe una aleatoria la próxima vez que entra. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_chunk_sent
+
+Consulta el envío de un chunk del mundo del jugador sin cargarlo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador en esta región. |
+| `chunk_x` | `i32` | X del chunk. |
+| `chunk_z` | `i32` | Z del chunk. |
+
+Resultado: `bool`. Verdadero desde que el servidor envía el chunk y mientras lo considere enviado. No confirma la recepción.
+
+## player_sent_chunks
+
+Copia los chunks que el servidor ha enviado al jugador y aún considera enviados. La llamada debe tener acceso al jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador en esta región. |
+
+Resultado: `bytes`. Identificador del mundo, centro X y Z, distancia de visión y ancho en little-endian, seguidos de los bits del emisor. Se lee con `SentChunks.read`.

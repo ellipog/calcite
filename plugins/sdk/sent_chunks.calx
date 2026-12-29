@@ -1,0 +1,105 @@
+/// Chunks sent to one player, independent of what the server is still loading.
+module sent_chunks
+
+import calcite.{AbiError, World, STATUS_BAD_LAYOUT}
+import std.bytes.{i32_le, u64_le}
+
+/// One sent chunk. The key packs X in the low half and Z in the high half.
+pub struct SentChunk {
+    pub world: World
+    pub x: i32
+    pub z: i32
+}
+
+impl SentChunk {
+    pub fn key(self) -> i64 {
+        return (i64(self.x) & 0xFFFFFFFF) | ((i64(self.z) & 0xFFFFFFFF) << 32)
+    }
+}
+
+fn wrap_chunk(n: i32, width: i32) -> i32 {
+    let bit = n % width
+    return if bit < 0 { bit + width } else { bit }
+}
+
+/// An owned snapshot of the sender. Iteration touches one word per 64 bits
+/// and one bit per sent chunk, even when most of the view is waiting.
+pub struct SentChunks {
+    data: List<u8> = []
+    center_x: i32 = 0
+    center_z: i32 = 0
+    distance: i32 = 0
+    width: i32 = 0
+    level: u64 = 0
+    offset: usize = 24
+    bits: u64 = 0
+}
+
+impl SentChunks {
+    /// Read the result of `player_sent_chunks`.
+    pub fn read(data: own List<u8>) -> SentChunks ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        if data.len() < 24 or data.len() > 1048576 { fail bad }
+        let id = u64_le(data, 0)
+        let x = i32_le(data, 8)
+        let z = i32_le(data, 12)
+        let distance = i32_le(data, 16)
+        let width = i32_le(data, 20)
+        if id == 0 or x < -2000000 or x > 2000000 or z < -2000000 or z > 2000000 { fail bad }
+        if distance < 0 or distance > 1024 or width < 0 or width > 4096 { fail bad }
+        if width == 0 {
+            if distance != 0 { fail bad }
+        } else if width < 2 * distance + 3 { fail bad }
+        let words = (usize.wrap(width) * usize.wrap(width) + 63) / 64
+        if data.len() != 24 + 8 * words { fail bad }
+        return SentChunks { data: data, center_x: x, center_z: z, distance: distance, width: width, level: id }
+    }
+
+    pub fn world(self) -> World { return World { raw: self.level } }
+
+    fn inside(self, x: i32, z: i32) -> bool {
+        if self.width == 0 { return false }
+        // Check the bounding square before subtracting to handle any i32 input.
+        let r = self.distance + 1
+        if x < self.center_x - r or x > self.center_x + r or z < self.center_z - r or z > self.center_z + r { return false }
+        let dx = ((x - self.center_x).abs() - 2).max(0)
+        let dz = ((z - self.center_z).abs() - 2).max(0)
+        return dx * dx + dz * dz < self.distance * self.distance
+    }
+
+    /// Membership checks leave the iterator where it is.
+    pub fn contains(self, x: i32, z: i32) -> bool {
+        if not self.inside(x, z) { return false }
+        let bit = usize.wrap(wrap_chunk(x, self.width) * self.width + wrap_chunk(z, self.width))
+        return (u32(self.data[24 + bit / 8]) & (1u32 << (bit % 8))) != 0
+    }
+
+    pub fn contains_key(self, key: i64) -> bool {
+        return self.contains(i32.wrap(key), i32.wrap(key >> 32))
+    }
+
+    pub fn rewind(mut self) {
+        self.offset = 24
+        self.bits = 0
+    }
+
+    /// Returns one chunk at a time. The order may change between snapshots.
+    pub fn next(mut self) -> SentChunk? {
+        while self.width > 0 {
+            while self.bits == 0 {
+                if self.offset >= self.data.len() { return none }
+                self.bits = u64_le(self.data, self.offset)
+                self.offset += 8
+            }
+            let index = i32.wrap((self.offset - 32) * 8) + self.bits.trailing_zeros()
+            self.bits &= self.bits - 1
+            if index >= self.width * self.width { return none }
+            let left = self.center_x - self.width / 2
+            let top = self.center_z - self.width / 2
+            let x = left + wrap_chunk(index / self.width - left, self.width)
+            let z = top + wrap_chunk(index % self.width - top, self.width)
+            if self.inside(x, z) { return some(SentChunk { world: self.world(), x: x, z: z }) }
+        }
+        return none
+    }
+}

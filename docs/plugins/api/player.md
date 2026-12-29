@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | The seed. A player saved with 0 gets a random one when they next join. |
 
 Returns 0 on success.
+
+## player_chunk_sent
+
+Checks the sender for one chunk in the player's world. Never loads it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `chunk_x` | `i32` | Chunk X. |
+| `chunk_z` | `i32` | Chunk Z. |
+
+Result: `bool`. True once the server has sent the chunk and until it leaves the sent set. This says nothing about receipt.
+
+## player_sent_chunks
+
+Copies the chunks the server has sent to the player and still counts as sent. Requires a call with the player at hand.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. A little-endian world handle, center X, center Z, view distance and width, then the sender's bits. Read with `SentChunks.read`.

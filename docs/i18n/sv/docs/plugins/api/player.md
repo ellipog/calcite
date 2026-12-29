@@ -1327,3 +1327,41 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Fröet. En spelare som sparats med 0 får ett slumpat nästa gång spelaren ansluter. |
 
 Returnerar 0 vid framgång.
+
+## player_chunk_sent
+
+Kontrollerar om en chunk i spelarens värld har skickats. Läser aldrig in den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bool`. Sant från att servern skickar chunken så länge den räknas som skickad. Bekräftar inte mottagning.
+
+## player_sent_chunks
+
+Kopierar de chunks som servern skickat till spelaren och fortfarande räknar som skickade. Anropet måste ha tillgång till spelaren.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. Världshandtag, mittpunkt X och Z, synavstånd och bredd i little-endian, sedan avsändarens bitar. Läs med `SentChunks.read`.
