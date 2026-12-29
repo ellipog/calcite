@@ -48,7 +48,7 @@ Jeder Aufruf reiht den Auftrag nur in die Warteschlange ein. Die Verarbeitung er
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
-| `world_create(name, settings)` | Erstellt eine Welt im Namensraum des Plugins oder öffnet die bereits unter diesem Namen gespeicherte Welt. Das zurückgegebene Handle hat zunächst den Status „ausstehend“. | `denied` für den Namensraum eines anderen Plugins. `bad_argument` bei einem Namen mit mehr als 255 Bytes, einem ungültigen Ordnernamen oder einem fehlenden Schlüssel bzw. falschen Datentyp in den Einstellungen. `conflict`, wenn die Welt bereits geladen ist oder gerade geladen wird. `unsupported` für `source` in Kombination mit einem anderen Wert für `storage`. `wrong_phase` beim Laden des Plugins, in einem Dienstaufruf oder in einem Ereignishandler während eines [Live-Aufrufs](live-instance.md). |
+| `world_create(name, settings)` | Erstellt eine Welt im Namensraum des Plugins oder öffnet die bereits unter diesem Namen gespeicherte Welt. Das zurückgegebene Handle hat zunächst den Status „ausstehend“. | `denied` für den Namensraum eines anderen Plugins. `bad_argument` bei einem Namen mit mehr als 255 Bytes, einem ungültigen Ordnernamen, Einstellungen, die kein einzelnes Compound sind, einem fehlenden Schlüssel bzw. falschen Datentyp in den Einstellungen oder `like` zusammen mit `dimension_type`, `generator` oder `seed`. `bad_layout`, wenn die Einstellungen kein einzelnes NBT-Tag ergeben. `not_found` für ein `like`, das keine geladene Welt nennt. `conflict`, wenn die Welt bereits geladen ist oder gerade geladen wird. `unsupported` für `source` in Kombination mit einem anderen Wert für `storage`. `wrong_phase` beim Laden des Plugins, in einem Dienstaufruf oder in einem Ereignishandler während eines [Live-Aufrufs](live-instance.md). |
 | `world_open_state(world)` | Liefert den Status an der letzten Tick-Grenze (`WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` oder `WORLD_OPEN_STATE_FAILED`). Die Fehlerursache steht im Serverprotokoll. Erst wenn die Welt bereit ist, kannst du sie über ihren Namen finden. | `stale_handle` bei einem Handle, das nicht zu diesen Welten gehört, oder wenn die Welt nicht mehr existiert. |
 | `world_unload(world, save)` | Speichert und entlädt eine vom Plugin erstellte Welt. `save` muss wahr sein. Solange du `pending` erhältst, wiederhole den Aufruf in späteren Ticks. | `conflict`, solange sich Spieler in der Welt befinden oder die Welt noch Chunks lädt oder speichert. Teleportiere die Spieler selbst hinaus und wiederhole den Aufruf. `bad_argument`, wenn `save` falsch ist. `denied` bei einer Welt eines anderen Plugins. `io_error`, wenn das Speichern scheitert. |
 | `world_snapshot(world)` | Speichert und entlädt die Welt und erstellt anschließend eine Kopie. Diese ersetzt die bisherige Kopie. | Wie bei `world_unload`. Weitere Hinweise findest du unten. |
@@ -222,6 +222,27 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_read(world, pos)` | Die NBT-Daten einer Blockentität, wie sie `/data get block` anzeigt. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
+
+## Blockdaten und Seiten {#block-data-and-faces}
+
+`BlockFace.relative` zählt Schritte im Blockraster und liefert bei einem Koordinatenüberlauf `none`. Nur die sechs Seiten eines Blocks haben eine Achse (`axis()`) und eine ID (`id()`). Dieses Beispiel füllt die Eichentreppe über einem Block mit Wasser. Form und Ausrichtung bleiben erhalten.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+Bei `BlockData.parse` ergänzt der Server die Standardwerte. `matches` prüft nur die im Muster angegebenen Eigenschaften. `merge` übernimmt genau diese Eigenschaften und verlangt ein eingelesenes Muster für denselben Blocktyp. `text(true)` lässt die nicht angegebenen Standardwerte weg. Ein gelesener, geänderter, zusammengeführter oder transformierter Block gilt nicht mehr als Muster: Er passt nur auf genau seinen Zustand, und `merge` lehnt ihn ab. `transform` wendet `blocks_transform` auf einen einzelnen Zustand an. Nur `place` ändert die Welt und benötigt dafür wie `block_set` die Berechtigung `world_write`.
 
 ## Eigenschaften eines Blocks {#what-a-block-is-like}
 
@@ -843,9 +864,9 @@ Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Liefert die Blockzustände und Biome eines ganzen Abschnitts als `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersetzt einen ganzen Abschnitt, berechnet die Beleuchtung neu und sendet ihn an die Clients. Erfordert `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Liefert den Chunk an den angegebenen Chunk-Koordinaten, damit du auf seine NBT-Daten, [Datensätze](data-and-config.md#owners-and-lifetimes) und Aufgaben zugreifen kannst. | `out_of_region`, `not_found`. Außerdem `budget_exceeded`, wenn der Server keine freien Chunk-Handles mehr hat. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Liefert die Blockzustände und Biome eines ganzen Abschnitts als `ChunkSection`. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727 oder einen Abschnitt über oder unter der Welt. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersetzt einen ganzen Abschnitt, berechnet die Beleuchtung neu und sendet ihn an die Clients. Erfordert `world_write`. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727, einen Abschnitt über oder unter der Welt oder eine Blockzustands- oder Biomnummer, die es nicht gibt. `bad_layout` bei falscher Länge von `states` oder `biomes` oder wenn `reserved` ungleich 0 ist. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Liefert den Chunk an den angegebenen Chunk-Koordinaten, damit du auf seine NBT-Daten, [Datensätze](data-and-config.md#owners-and-lifetimes) und Aufgaben zugreifen kannst. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `out_of_region`, `not_found`. Außerdem `budget_exceeded`, wenn der Server keine freien Chunk-Handles mehr hat. |
 | `chunk_nbt_read(chunk)` | Liefert die NBT-Daten des Chunks im Anvil-Speicherformat in einem temporären Puffer für `scratch_read`. | `out_of_region`, `not_found`. Außerdem `stale_handle` bei einem nicht mehr gültigen Chunk-Handle und `budget_exceeded` bei zu vielen temporären Puffern. |
 
 Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnlichen Regionsaufruf und einen vollständig geladenen Chunk in dieser Region. Schreibzugriffe werden erst nach erfolgreichem Aufruf wirksam. Lesezugriffe liefern die bereits übernommenen Daten. Ein von `chunk_at` zurückgegebenes Handle kannst du über mehrere Aufrufe hinweg behalten. Ein Handle aus einem Chunk-Ereignis gilt nur während des zugehörigen Callbacks. Bei jedem Lesezugriff prüft der Server, ob der Chunk noch vollständig in der aufrufenden Region geladen ist. Lies die unkomprimierten Anvil-NBT-Daten mit `scratch_read` und gib den Puffer mit `scratch_free` frei.

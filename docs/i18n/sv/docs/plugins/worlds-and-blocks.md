@@ -48,7 +48,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen, i ett tjänsteanrop eller i en händelsehanterare som körs under ett [liveanrop](live-instance.md). |
+| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, inställningar som inte är ett NBT-compound, inställningar där en nyckel saknas eller har fel typ, eller `like` tillsammans med `dimension_type`, `generator` eller `seed`. `bad_layout` för inställningar som inte är en enda NBT-tagg. `not_found` för en `like` som inte namnger någon inläst värld. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen, i ett tjänsteanrop eller i en händelsehanterare som körs under ett [liveanrop](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, som det var vid den senaste tickgränsen. Orsaken till ett misslyckande står i serverloggen. En värld som inte är klar går inte att hitta via namn. | `stale_handle` för ett handtag som inte är ett av de här eller en värld som är borta. |
 | `world_unload(world, save)` | Sparar och laddar ur en värld som pluginen har skapat. `save` måste vara true. Det misslyckas med `pending` tills det är klart: anropa det igen i senare tickar. | `conflict` medan en spelare är i världen eller den fortfarande läser in eller sparar chunkar. Ingen flyttas, så teleportera ut dem och anropa det igen. `bad_argument` när `save` är false. `denied` för en annan plugins värld. `io_error` när den inte kunde sparas. |
 | `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
@@ -222,6 +222,27 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | `block_entity_nbt_read(world, pos)` | En blockentitets NBT, som `/data get block` visar den. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`. `not_found` där det inte finns någon blockentitet. `bad_layout` för bytes som inte är en NBT-tagg, `bad_argument` för en som inte är ett compound. `denied` utan `console` för blocken som vanilla bara låter operatörer sätta data på: kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners. `budget_exceeded` över 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sätter den oslagna loot-tabellen och seeden för en inläst blockbehållare i den här regionen, som `/data merge block` gör. Kräver `world_write`. Ställ den i kö efter `block_set` för att utrusta en nyss placerad behållare i samma anrop. Noll använder den vanliga slumpkällan. | `bad_argument` för ett ogiltigt tabell-id eller ett block som inte behåller en loot-tabell. |
+
+## Blockdata och sidor {#block-data-and-faces}
+
+`BlockFace.relative` räknar steg i blockrutnätet och ger `none` om en koordinat hamnar utanför intervallet. Bara blockets sex sidor har en axel (`axis()`) och ett ID (`id()`). Här fylls ektrappan ovanför ett block med vatten utan att trappan ändrar form eller riktning.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+Med `BlockData.parse` fyller servern i standardvärdena. `matches` kontrollerar bara egenskaperna som står i mönstret. `merge` tillämpar bara dessa egenskaper och kräver ett mönster som lästs in från text för samma blocktyp. `text(true)` utelämnar standardvärden du inte angav. Ett block som lästs från världen, ändrats, slagits ihop eller transformerats är inte längre ett mönster: det matchar bara exakt sitt eget tillstånd, och `merge` nekar det. `transform` använder `blocks_transform` på ett enda tillstånd. Bara `place` ändrar världen och kräver `world_write` precis som `block_set`.
 
 ## Hur ett block är {#what-a-block-is-like}
 
@@ -843,9 +864,9 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | En hel sektions tillstånd och biomer, som en `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | En hel sektions tillstånd och biomer, som en `ChunkSection`. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727 eller en sektion ovanför eller under världen. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727, en sektion ovanför eller under världen eller ett nummer på ett blocktillstånd eller en biom som inte finns. `bad_layout` om `states` eller `biomes` har fel längd eller `reserved` inte är 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
 | `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.

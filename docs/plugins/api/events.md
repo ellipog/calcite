@@ -1518,20 +1518,36 @@ A smithing table has a result for its current inputs. Handlers can change the re
 | `template_cost` | `i32` | yes | How many templates to use, from zero to the number in the slot. |
 | `addition_cost` | `i32` | yes | How many additions to use, from zero to the number in the slot. |
 
+## projectile_enter_liquid
+
+A projectile crossed into water or lava. Reports each entry along its movement, including waterlogged blocks. Starting or staying in liquid is not an entry. The server examines up to 256 cells per movement segment. The event cannot be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The projectile. Match it against projectile_fired to recover the launching item. |
+| `world` | [`handle:world`](README.md#handles) | no | The projectile's world. |
+| `pos` | `block_pos` | no | The first block of this run of liquid. |
+| `fluid` | `str` | no | minecraft:water or minecraft:lava. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
+
 ## jukebox_playlist_advance
 
 A jukebox is about to swap discs with the container above it. Cancelling keeps both stacks in place. The cursor stays on the selected slot. A jukebox that was going to replay its old disc does so. An empty one may try again next tick.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 96 | 1.71 | region | yes | `core` |
+| 97 | 1.73 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The jukebox. |
 | `playlist` | `block_pos` | no | The container above it. |
-| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot of the playlist, valid only in this handler. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot of the playlist, valid only in this handler. For a double chest, only the half above the jukebox. |
 | `slot` | `i32` | no | The chosen slot in the playlist, starting at zero. |
 | `next_disc` | `item` | no | The disc in that slot. |
 | `current_disc` | `item` | no | The disc in the jukebox, left out when empty. Optional. |

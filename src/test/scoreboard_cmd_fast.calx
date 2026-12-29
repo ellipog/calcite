@@ -1,0 +1,244 @@
+/// Focused coverage for in-place `/scoreboard players` mutations and lazy feedback formatting.
+module test.scoreboard_cmd_fast
+
+import pack.repository.{Setup as PackSetup}
+import protocol.play.{ClientboundSetScore}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"scoreboard-cmd-fast","min_format":129,"max_format":129}}"#
+
+fn check_score(rig: mut Rig, holder: str, obj: str, want: i32) {
+    let reply = answer(mut rig, "execute if score {holder} {obj} matches {want}")
+    assert(reply.contains("Test passed"), "expected {holder} {obj} == {want}: {reply}")
+}
+
+fn score_packets_since(rig: Rig, slot: usize, from: usize) -> List<(String, String, i32, bool)> {
+    var out = List<(String, String, i32, bool)>()
+    let raw = rig.clients[slot].play_bytes.copy()!
+    for i in from..raw.len() {
+        let (id, body) = raw[i]
+        if id == ClientboundSetScore.id(State.Play) {
+            var r = Reader.new(body.copy())
+            let pkt = ClientboundSetScore.read(mut r)!
+            out.push((pkt.owner, pkt.objective, pkt.value.value, pkt.value.display != none))
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let base = load_vanilla_data()
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let fns = join(packs.copy(), "sb/data/sb/function")
+    make_dir_all(fns.copy())!
+    write_text(join(packs.copy(), "sb/pack.mcmeta"), MCMETA)!
+
+    var body = String()
+    for line in [
+        // Basic set / add / remove / get on the silent fake-player fast path.
+        "scoreboard players set #a s 10\n",
+        "scoreboard players add #a s 5\n",
+        "scoreboard players remove #a s 3\n",
+        "execute store result score #got s run scoreboard players get #a s\n",
+        // All 9 operation operators (including both target-wins and source-wins for < and >).
+        "scoreboard players set #b s 4\n",
+        "scoreboard players set #op_eq s 0\n",
+        "scoreboard players operation #op_eq s = #a s\n",
+        "scoreboard players set #op_add s 10\n",
+        "scoreboard players operation #op_add s += #b s\n",
+        "scoreboard players set #op_sub s 10\n",
+        "scoreboard players operation #op_sub s -= #b s\n",
+        "scoreboard players set #op_mul s 6\n",
+        "scoreboard players operation #op_mul s *= #b s\n",
+        "scoreboard players set #two s 2\n",
+        "scoreboard players set #op_div s -7\n",
+        "scoreboard players operation #op_div s /= #two s\n",
+        "scoreboard players set #op_mod s -7\n",
+        "scoreboard players operation #op_mod s %= #two s\n",
+        "scoreboard players set #op_min s 9\n",
+        "scoreboard players operation #op_min s < #b s\n",
+        "scoreboard players set #op_min2 s 2\n",
+        "scoreboard players operation #op_min2 s < #b s\n",
+        "scoreboard players set #op_max s 1\n",
+        "scoreboard players operation #op_max s > #b s\n",
+        "scoreboard players set #op_max2 s 9\n",
+        "scoreboard players operation #op_max2 s > #b s\n",
+        "scoreboard players set #sw1 s 11\n",
+        "scoreboard players set #sw2 s 22\n",
+        "scoreboard players operation #sw1 s >< #sw2 s\n",
+        "scoreboard players set #self s 77\n",
+        "scoreboard players operation #self s >< #self s\n",
+        // Wrapping overflow & i32.MIN edge cases.
+        "scoreboard players set #wrap s 2147483647\n",
+        "scoreboard players add #wrap s 1\n",
+        "scoreboard players set #mone s -1\n",
+        "scoreboard players set #min_div s -2147483648\n",
+        "scoreboard players operation #min_div s /= #mone s\n",
+        "scoreboard players set #min_mod s -2147483648\n",
+        "scoreboard players operation #min_mod s %= #mone s\n",
+        // Error parity on fast path: div0 still touches both holders before failing.
+        "execute store success score #div0_ok s run scoreboard players operation #div0_t s /= #div0_s s\n",
+        // Missing score on get fails.
+        "execute store success score #miss_get s run scoreboard players get #never_set s\n",
+        // Missing objective fails.
+        "execute store success score #miss_obj s run scoreboard players add #a no_such_obj 1\n",
+        // Read-only objective target fails.
+        "execute store success score #ro_add s run scoreboard players add #a hp 1\n",
+        // Swap with read-only source sets target first (to source's 0), then fails.
+        "scoreboard players set #ro_swap s 99\n",
+        "execute store success score #ro_swap_ok s run scoreboard players operation #ro_swap s >< #ro_src hp\n",
+        // General silent path: real player with display_auto_update + silent get.
+        "scoreboard players add P0 s 7\n",
+        "execute store result score #p0_got s run scoreboard players get P0 s\n",
+        // General silent path: multi-holder set/add/operation summing total via selector.
+        "execute store result score #multi_add s run scoreboard players add @e[tag=m] mobj 5\n",
+        "execute store result score #multi_op s run scoreboard players operation @e[tag=m] mobj += #b s\n",
+    ] {
+        body.push_str(line)
+    }
+    write_text(join(fns.copy(), "run_all.mcfunction"), body)!
+
+    // Broadcast-specific functions to inspect ClientboundSetScore packets cleanly.
+    write_text(join(fns.copy(), "pkt_new_zero.mcfunction"), String("scoreboard players set #zero_new s 0\n"))!
+    write_text(join(fns.copy(), "pkt_same_zero.mcfunction"), String("scoreboard players set #zero_new s 0\n"))!
+    write_text(join(fns.copy(), "pkt_untracked.mcfunction"), String("scoreboard players set #u_hold u 42\n"))!
+    write_text(join(fns.copy(), "pkt_swap.mcfunction"), String("scoreboard players operation #sw1 s >< #sw2 s\n"))!
+    write_text(join(fns.copy(), "pkt_ro_swap.mcfunction"), String("scoreboard players set #ro_p s 55\nscoreboard players operation #ro_p s >< #ro_src hp\n"))!
+
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, p0) = one_player(v, RsaKey.generate(1024), String("scoreboard-cmd-fast"), String("P0"), true)
+    var rig = made
+    rig.clients[p0].play_bytes = some(List<(i32, List<u8>)>())
+    var data = LevelData.new_world(String("sb"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("sb"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for c in [
+        "reload",
+        "datapack enable \"file/sb\"",
+        "scoreboard objectives add s dummy",
+        "scoreboard objectives modify s displayautoupdate true",
+        "scoreboard objectives setdisplay sidebar s",
+        "scoreboard objectives add u dummy",
+        "scoreboard objectives add mobj dummy",
+        "scoreboard objectives add hp health",
+        "summon minecraft:armor_stand 0 -60 0 \{NoGravity:1b,Tags:[\"m\"]\}",
+        "summon minecraft:armor_stand 1 -60 0 \{NoGravity:1b,Tags:[\"m\"]\}",
+    ] {
+        rig.console(String(c))
+    }
+    rig.tick()
+
+    // 1. Verify exact fast-path hit count during silent datapack function execution.
+    let mark_all = rig.clients[p0].play_bytes.copy()!.len()
+    let hits_before = rig.server.scoreboard_fast_hits
+    let run_reply = answer(mut rig, "function sb:run_all")
+    assert(run_reply.contains("Running function"), "function failed: {run_reply}")
+    rig.drain()
+    let hits_delta = rig.server.scoreboard_fast_hits - hits_before
+    // 44 `#...` commands in run_all (not counting the 4 general-path lines at the end).
+    assert(hits_delta == 44, "expected exactly 44 scoreboard fast path hits, got {hits_delta}")
+
+    // Check all values.
+    check_score(mut rig, "#a", "s", 12)
+    check_score(mut rig, "#got", "s", 12)
+    check_score(mut rig, "#op_eq", "s", 12)
+    check_score(mut rig, "#op_add", "s", 14)
+    check_score(mut rig, "#op_sub", "s", 6)
+    check_score(mut rig, "#op_mul", "s", 24)
+    check_score(mut rig, "#op_div", "s", -4)
+    check_score(mut rig, "#op_mod", "s", 1)
+    check_score(mut rig, "#op_min", "s", 4)
+    check_score(mut rig, "#op_min2", "s", 2)
+    check_score(mut rig, "#op_max", "s", 4)
+    check_score(mut rig, "#op_max2", "s", 9)
+    check_score(mut rig, "#sw1", "s", 22)
+    check_score(mut rig, "#sw2", "s", 11)
+    check_score(mut rig, "#self", "s", 77)
+    check_score(mut rig, "#wrap", "s", -2147483648)
+    check_score(mut rig, "#min_div", "s", -2147483648)
+    check_score(mut rig, "#min_mod", "s", 0)
+    check_score(mut rig, "#div0_ok", "s", 0)
+    // div0 must have touched both holders to 0 before failing (whereas #never_set remains unset).
+    check_score(mut rig, "#div0_t", "s", 0)
+    check_score(mut rig, "#div0_s", "s", 0)
+    let unset_reply = answer(mut rig, "execute if score #never_set s matches 0")
+    assert(not unset_reply.contains("Test passed"), "unset holder should not match 0: {unset_reply}")
+    check_score(mut rig, "#miss_get", "s", 0)
+    check_score(mut rig, "#miss_obj", "s", 0)
+    check_score(mut rig, "#ro_add", "s", 0)
+    check_score(mut rig, "#ro_swap_ok", "s", 0)
+    // Swap against read-only source sets target to source's value (0, down from 99) before failing.
+    check_score(mut rig, "#ro_swap", "s", 0)
+    // General silent path: real player score + display_auto_update + silent get + multi-holder sums.
+    check_score(mut rig, "P0", "s", 7)
+    check_score(mut rig, "#p0_got", "s", 7)
+    check_score(mut rig, "#multi_add", "s", 10)
+    check_score(mut rig, "#multi_op", "s", 18)
+
+    // Verify P0's ClientboundSetScore packet carries a populated display name (display_auto_update).
+    let all_pkts = score_packets_since(rig, p0, mark_all)
+    var saw_p0_display = false
+    for (owner, obj, val, has_display) in all_pkts {
+        if owner == "P0" and obj == "s" and val == 7 and has_display {
+            saw_p0_display = true
+        }
+    }
+    assert(saw_p0_display, "expected P0 ClientboundSetScore with display_auto_update populated")
+
+    // 2. Verify ClientboundSetScore broadcast semantics for new-zero, no-op, untracked, swap, and ro-swap.
+    let m1 = rig.clients[p0].play_bytes.copy()!.len()
+    _ = answer(mut rig, "function sb:pkt_new_zero")
+    rig.drain()
+    let p1 = score_packets_since(rig, p0, m1)
+    assert(p1.len() == 1 and p1[0].0 == "#zero_new" and p1[0].1 == "s" and p1[0].2 == 0, "new score set to 0 must send 1 packet: {p1}")
+
+    let m2 = rig.clients[p0].play_bytes.copy()!.len()
+    _ = answer(mut rig, "function sb:pkt_same_zero")
+    rig.drain()
+    let p2 = score_packets_since(rig, p0, m2)
+    assert(p2.is_empty(), "unchanged score set must send 0 packets: {p2}")
+
+    let m3 = rig.clients[p0].play_bytes.copy()!.len()
+    _ = answer(mut rig, "function sb:pkt_untracked")
+    rig.drain()
+    let p3 = score_packets_since(rig, p0, m3)
+    assert(p3.is_empty(), "untracked objective must send 0 packets: {p3}")
+
+    let m4 = rig.clients[p0].play_bytes.copy()!.len()
+    _ = answer(mut rig, "function sb:pkt_swap")
+    rig.drain()
+    let p4 = score_packets_since(rig, p0, m4)
+    assert(p4.len() == 2 and p4[0].0 == "#sw1" and p4[0].2 == 11 and p4[1].0 == "#sw2" and p4[1].2 == 22, "swap must send target then source: {p4}")
+
+    let m5 = rig.clients[p0].play_bytes.copy()!.len()
+    _ = answer(mut rig, "function sb:pkt_ro_swap")
+    rig.drain()
+    let p5 = score_packets_since(rig, p0, m5)
+    assert(p5.len() == 2 and p5[0].0 == "#ro_p" and p5[0].2 == 55 and p5[1].0 == "#ro_p" and p5[1].2 == 0, "ro-swap must broadcast only target, not source: {p5}")
+
+    // 3. Verify non-silent console feedback is still emitted cleanly.
+    let set_reply = answer(mut rig, "scoreboard players set #fb s 5")
+    assert(set_reply.contains("5") and set_reply.contains("#fb"), "unexpected set feedback: {set_reply}")
+    let add_reply = answer(mut rig, "scoreboard players add #fb s 3")
+    assert(add_reply.contains("8") and add_reply.contains("#fb"), "unexpected add feedback: {add_reply}")
+    let op_reply = answer(mut rig, "scoreboard players operation #fb s += #b s")
+    assert(op_reply.contains("12") and op_reply.contains("#fb"), "unexpected op feedback: {op_reply}")
+    let get_reply = answer(mut rig, "scoreboard players get #fb s")
+    assert(get_reply.contains("12") and get_reply.contains("#fb"), "unexpected get feedback: {get_reply}")
+
+    stopped(mut rig)
+    remove_dir_all(dir)!
+    println("ok")
+}

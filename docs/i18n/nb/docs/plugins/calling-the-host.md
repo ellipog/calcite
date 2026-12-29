@@ -83,6 +83,21 @@ Registrene har navn fra `REGISTRY_*`-konstantene. Et handle fra `id_resolve` er 
 | `text_parse` | En tekstkomponent i NBT-format fra formatering som `<green>Hi <bold>{name}`. `kit.Text.parse` pakker inn kallet. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `text_plain` | Ren tekst fra en komponent, med oversettelser på engelsk slik serveren logger dem. En nøkkel vanilla ikke har, gir reserveteksten fra komponenten eller selve nøkkelen. Mens plugins lastes inn ved oppstart, er tekstene til vanilla ikke lest ennå, så da gir en oversettelse alltid reserveteksten eller nøkkelen. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent. `unsupported` på arbeidstråder for verdensgenerering. |
 
+## Vektorer og bokser {#vectors-and-boxes}
+
+Med `calcite.geometry` kan du regne med `Vec3`, `Location` og `Aabb` uten å kalle serveren. `rotate` tar vinkler i radianer. `direction` leser dreining og helning i grader. `location_distance` gir `none` for ulike verdener.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` tar med flatene ved de laveste koordinatene og utelater dem ved de høyeste. `ray_trace` gir den første flaten innen rekkevidde, eller utgangsflaten hvis strålen starter inne i boksen. Den gir `none` hvis strålen bommer eller retningen er en nullvektor. Bare den angitte boksen testes. Blokker i veien stopper ikke strålen. `player_location` er ved føttene til spilleren, så løft `y` til øynene før du sikter, med 1,62 blokker for en spiller som står.
+
 ## Hele verdenen {#the-whole-world}
 
 Kallene til en plugin kjører i én region, eller i den globale konteksten uten region, og når resten av serveren med [meldinger](tasks-and-messages.md#messages). Kode skrevet for en server med én tråd, for eksempel en konvertert Bukkit-plugin, må kunne nå alle spillere, blokker og entiteter fra alle kall. Da ber den om `whole_world` i `plugin.toml`:

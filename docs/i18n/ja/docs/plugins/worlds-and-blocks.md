@@ -48,7 +48,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、キーが足りないか型の違う `settings` は `bad_argument`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中、サービスの呼び出しの中、[live 呼び出し](live-instance.md)中に実行されるイベントハンドラーの中では `wrong_phase`。 |
+| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、1 つのコンパウンドでない `settings`、キーが足りないか型の違う `settings`、`dimension_type`・`generator`・`seed` と併用した `like` は `bad_argument`。1 つの NBT タグでない `settings` は `bad_layout`。読み込み済みのワールドを指さない `like` は `not_found`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中、サービスの呼び出しの中、[live 呼び出し](live-instance.md)中に実行されるイベントハンドラーの中では `wrong_phase`。 |
 | `world_open_state(world)` | 直近のティック境界の時点での `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY`、`WORLD_OPEN_STATE_FAILED` のいずれか。失敗の理由はサーバーログにあります。準備ができていないワールドは、名前では見つかりません。 | これらのワールドのものでないハンドルと、なくなったワールドは `stale_handle`。 |
 | `world_unload(world, save)` | プラグインが作成したワールドを保存してアンロードします。`save` は true でなければなりません。完了するまでは `pending` で失敗するので、後のティックでもう一度呼び出してください。 | プレイヤーがワールドにいる間、またはチャンクの読み込みか保存がまだ続いている間は `conflict`。サーバーはプレイヤーを移動させないので、外にテレポートしてからもう一度呼び出してください。`save` が false なら `bad_argument`。ほかのプラグインのワールドは `denied`。保存できなかったときは `io_error`。 |
 | `world_snapshot(world)` | ワールドを保存してアンロードし、そのコピーを前回のものと置き換えて保持します。 | `world_unload` と同じ。下の説明も参照してください。 |
@@ -222,6 +222,27 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
+
+## ブロックのデータと面 {#block-data-and-faces}
+
+`BlockFace.relative` はブロック単位で位置をずらし、座標が範囲を超えると `none` を返します。`axis()` と `id()` に値があるのはブロックの 6 面だけです。この例では、指定したブロックの真上にあるオークの階段を、形や向きを保ったまま水没させます。
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+`BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。ワールドから読み取ったブロックや、編集、`merge`、変換をしたブロックはパターンとして扱われません。完全に同じ状態にだけ一致し、`merge` には渡せません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
 
 ## ブロックの性質 {#what-a-block-is-like}
 
@@ -843,9 +864,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `out_of_region`、`not_found`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `out_of_region`、`not_found`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | `out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、またはセクションがワールドの上や下にある場合は `bad_argument`。`out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、セクションがワールドの上や下にある場合、または存在しないブロックステートやバイオームの番号がある場合は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
