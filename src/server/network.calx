@@ -39,7 +39,7 @@ import nbt.snbt.{from_units, parse as parse_snbt, parse_compound, units_of}
 import java.character.{is_blank}
 import nbt.path.{NbtPath, Node, PathFailure, compare_nbt, parse as parse_path, too_deep}
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
-import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, read_any}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, merge_compound_changed, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
@@ -12111,6 +12111,8 @@ pub struct Network {
     pub scoreboard_fast_hits: u64 = 0
     /// Count of block reads handled via `ReadRow` in `blocks_matching`.
     pub blocks_match_fast_hits: u64 = 0
+    /// Count of `/data merge storage` commands entering the single-copy `CommandStorage.merge` path.
+    pub data_merge_storage_fast_hits: u64 = 0
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
     // The world's functions, read at the first tick, and their IDs and tags, by their places in
@@ -21976,6 +21978,15 @@ impl Network {
     /// still to be read (CAL-3075).
     pub fn locates_waiting_for_test(self) -> (usize, usize) {
         return (self.locating.len(), self.locate_reads.len())
+    }
+
+    /// A hurt animation of the player `id` as it's delivered to the player `watcher` alone, whose body
+    /// was another one when the plugin asked where `respawned`.
+    pub fn hurt_animation_for_test(mut self, id: i32, watcher: i32, respawned: bool) -> i32 {
+        let slot = self.slot_of_entity(watcher)!
+        let (d, body) = (self.connections[slot]!.value!.player.dim, self.connections[slot]!.value!.player.plugin_entity)
+        let viewer = plugin_player(self.connections[slot]!.value!)
+        return self.plugin_hurt_animation(d, id, 0.0f32, viewer, if respawned { body + 1 } else { body })
     }
 
     /// `player_sent_chunks` and `player_chunk_sent` of the chunk at `x`, `z` for the player on the
@@ -48662,6 +48673,12 @@ impl Network {
                     _ = self.swing_hand(mut con, hand, kind, duration, to_self)
                     self.put_conn(slot, con)
                 },
+                EntityAction.HurtAnimation(yaw, viewer, watching, to_self) => {
+                    if self.connections[slot]!.value!.player.removed { return }
+                    let id = self.connections[slot]!.value!.player.entity_id
+                    _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching)
+                    if to_self { self.plugin_hurt_self(slot, yaw, viewer) }
+                },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
                 _ => {},
             }
@@ -48702,6 +48719,7 @@ impl Network {
         let altered: i32? = match order.action {
             EntityAction.Modify(MobOrder.Navigate(_, _, _, _)) | EntityAction.Modify(MobOrder.Stop) | EntityAction.Modify(MobOrder.LookAt(_, _, _)) => none,
             EntityAction.Modify(MobOrder.Target(_)) | EntityAction.Modify(MobOrder.Goals) => none,
+            EntityAction.HurtAnimation(_, _, _, _) => none,
             EntityAction.Modify(MobOrder.Attack(hit)) => some(hit),
             _ => some(id),
         }
@@ -48746,6 +48764,7 @@ impl Network {
                 self.show_outside_tick(d)
             },
             EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
+            EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
@@ -48757,6 +48776,50 @@ impl Network {
             },
             _ => {},
         }
+    }
+
+    // Only the client sees a hit. The packet measures clockwise from the left, the plugin from the
+    // front. A broadcast follows the tracker, which excludes the player's own camera.
+    fn plugin_hurt_animation(mut self, d: usize, id: i32, yaw: f32, viewer: u64, watching: u64 = 0) -> i32 {
+        let packet = ClientboundHurtAnimation { entity_id: id, yaw: yaw + 90.0f32 }
+        if viewer == 0 {
+            if d < self.entities.len() and self.entities[d] != none {
+                let es = self.take_entities(d)
+                if let tr = es.trackers.find(id) {
+                    if not tr.seen_by.is_empty() { self.send_to_viewers(tr, encode_play(packet)) }
+                }
+                self.put_entities(d, es)
+            }
+            return STATUS_OK
+        }
+        let slot = self.plugin_slot(viewer) else return STATUS_STALE_HANDLE
+        {
+            let connected = self.connections[slot] else return STATUS_STALE_HANDLE
+            let c = connected.value else return STATUS_STALE_HANDLE
+            if c.player.removed or (watching != 0 and c.player.plugin_entity != watching) { return STATUS_STALE_HANDLE }
+            if c.player.dim != d { return STATUS_OK }
+            let pid = c.player.entity_id
+            if pid != id {
+                if d >= self.entities.len() { return STATUS_OK }
+                let held = self.entities[d] else return STATUS_OK
+                let es = held.value else return STATUS_OK
+                let tr = es.trackers.find(id) else return STATUS_OK
+                if not tr.seen_set.contains(pid) { return STATUS_OK }
+            }
+        }
+        var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
+        self.send(mut con, packet, State.Play)
+        self.put_conn(slot, con)
+        return STATUS_OK
+    }
+
+    // The hit player's own camera tilted too, once where they're also the call's viewer.
+    fn plugin_hurt_self(mut self, slot: usize, yaw: f32, viewer: u64) {
+        if viewer != 0 and self.plugin_slot(viewer) == some(slot) { return }
+        var con = self.take_conn(slot) else return
+        let me = con.player.entity_id
+        self.send(mut con, ClientboundHurtAnimation { entity_id: me, yaw: yaw + 90.0f32 }, State.Play)
+        self.put_conn(slot, con)
     }
 
     // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,
@@ -137781,15 +137844,33 @@ impl Network {
     fn data_command(mut self, source: Source, action: own DataAction) -> i32 ! Failure {
         match action {
             DataAction.Merge(target, nbt) => {
-                // `mergeData`: the old data copied and merged with the compound given, which
-                // must change it.
+                // `mergeData`: merge the given compound into the target, which must change it.
+                // Storage copies once via `CommandStorage.merge`; entities and blocks merge into a `java_copy` so item
+                // components reset to hash order (D1104).
                 let a = try self.data_accessor(source, target)
-                let old = self.data_read(a)
+                if let Accessor.Storage(id) = a {
+                    self.data_merge_storage_fast_hits += 1
+                    self.ready_storage(id.namespace.copy())
+                    if too_deep(nbt, 0) {
+                        fail Failure.alone(Component.translatable("arguments.nbtpath.too_deep", []))
+                    }
+                    if not self.world.storage.merge(id, nbt) {
+                        fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
+                    }
+                    if self.needs_success(source, true) {
+                        let told = self.data_modified(a)
+                        self.success(source, told, true)
+                    } else {
+                        self.grown_name = none
+                    }
+                    return 1
+                }
+                var result = self.data_read(a).java_copy()
                 if too_deep(nbt, 0) {
                     fail Failure.alone(Component.translatable("arguments.nbtpath.too_deep", []))
                 }
-                let result = merged_tag(old.java_copy(), nbt)
-                if old.java_equals(result) {
+                let changed = merge_tag_changed(mut result, nbt)
+                if not changed {
                     fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
                 }
                 try self.data_write(a, result)
@@ -182461,6 +182542,19 @@ fn merged_tag(base: own Tag, nbt: Tag) -> Tag {
     return Tag.Compound(m)
 }
 
+fn merge_tag_changed(base: mut Tag, nbt: Tag) -> bool {
+    let Tag.Compound(other) = nbt else return false
+    if let Tag.Compound(mine) = mut base {
+        return merge_compound_changed(mut mine, other)
+    }
+    var made = JavaHashMap<String, Tag>()
+    _ = merge_compound_changed(mut made, other)
+    let result = Tag.Compound(made)
+    let changed = not base.java_equals(result)
+    base = result
+    return changed
+}
+
 // Whether `action` reads and changes command storage and nothing else, so no loot's rolled as it runs.
 fn storage_alone(action: DataAction) -> bool {
     return match action {
@@ -192051,6 +192145,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_hurt_animation(mut self, ctx: CtxToken, entity: AbiHandle, yaw: f32, viewer: AbiHandle, to_self: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_hurt_animation(entity, yaw, viewer, to_self)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_event(mut self, ctx: CtxToken, entity: AbiHandle, event: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_event(entity, event)
@@ -196074,6 +196175,29 @@ impl Network {
             },
         }
         return STATUS_OK
+    }
+
+    fn on_live_entity_hurt_animation(mut self, entity: AbiHandle, yaw: f32, viewer: AbiHandle, to_self: bool) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        var hurt: usize? = none
+        let (d, id) = match found {
+            LiveFound.Player(slot) => {
+                if self.connections[slot]!.value!.player.removed { return STATUS_STALE_HANDLE }
+                if to_self { hurt = some(slot) }
+                self.live_player_at(slot)
+            },
+            LiveFound.Mob(ed, eid) => {
+                if not self.entities[ed]!.value!.list.is_mob(eid) and not self.entities[ed]!.value!.list.is_stand(eid) { return STATUS_BAD_ARGUMENT }
+                (ed, eid)
+            },
+        }
+        if not yaw.is_finite() { return STATUS_BAD_ARGUMENT }
+        if not viewer.is_null() and not viewer.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        let status = self.plugin_hurt_animation(d, id, yaw, viewer.raw)
+        if status == STATUS_OK {
+            if let slot = hurt { self.plugin_hurt_self(slot, yaw, viewer.raw) }
+        }
+        return status
     }
 
     fn on_live_entity_event(mut self, entity: AbiHandle, event: u32) -> i32 {

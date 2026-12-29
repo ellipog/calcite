@@ -101,6 +101,12 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Spielereignisse {#game-events}
+
+In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
+
+Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
+
 ## Registrierbare Einträge {#what-can-be-registered}
 
 | Registry | Schlüssel der Definition |

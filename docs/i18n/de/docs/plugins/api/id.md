@@ -100,3 +100,21 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
 
 Ergebnis: `str`. Der Blockzustand, etwa `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## game_event_info
+
+Liest die Reichweite und die Schwingungsfrequenz eines eingebauten Spielereignisses. Bei einem Ereignis eines Plugins ist das Ergebnis `unsupported`, bei einem unbekannten Eintrag oder einem Eintrag aus einer anderen Registry `bad_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | Ein Eintrag der Registry für Spielereignisse. |
+
+Ergebnis: [`layout:GameEventInfo`](types.md#gameeventinfo). Reichweite und Frequenz des Ereignisses.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 78u
-#define CALCITE_V1_ABI_VERSION 0x1004eu
-#define CALCITE_V1_FN_COUNT 466u
+#define CALCITE_V1_ABI_MINOR 80u
+#define CALCITE_V1_ABI_VERSION 0x10050u
+#define CALCITE_V1_FN_COUNT 469u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1981,6 +1981,15 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
+/* How the server notifies listeners of a built-in game event. */
+typedef struct CalciteV1GameEventInfo {
+    int32_t range;
+    int32_t frequency;
+} CalciteV1GameEventInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1GameEventInfo) == 8, "CalciteV1GameEventInfo is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, range) == 0, "CalciteV1GameEventInfo.range is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, frequency) == 4, "CalciteV1GameEventInfo.frequency is at 4");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2458,6 +2467,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_chunk_sent)(void* host, uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
     int32_t (*player_sent_chunks)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_get)(void* host, uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+    int32_t (*entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+    int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+    int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4760,6 +4772,18 @@ CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(ui
  * entity that's gone. (ID 465)
  */
 CALCITE_V1_IMPORT("live_entity_get") int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+/* Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
+ * players tracking the entity see it, unless the player is shown their own animation. (ID 466)
+ */
+CALCITE_V1_IMPORT("entity_hurt_animation") int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+/* Shows a hurt animation immediately, with the same audience and direction as
+ * `entity_hurt_animation`. The entity takes no damage or knockback. (ID 467)
+ */
+CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+/* Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+ * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
+ */
+CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

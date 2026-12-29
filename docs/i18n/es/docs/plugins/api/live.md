@@ -2497,3 +2497,24 @@ int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what,
 | `what` | [`enum:LiveField`](types.md#livefield) | Cuál. |
 
 Resultado: `f64`. El número, 0 o 1 para uno que es verdadero o falso.
+
+## live_entity_hurt_animation
+
+Muestra la animación de impacto de inmediato, con los mismos destinatarios y dirección que `entity_hurt_animation`. No causa daño ni empuja a la entidad.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El jugador, mob o soporte para armaduras que parecerá recibir el golpe. |
+| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. Solo la usa la cámara del jugador afectado. |
+| `viewer` | [`handle:player`](README.md#handles) | Un destinatario, que puede ser el propio jugador afectado. Si se omite, lo ven todos los jugadores que siguen a la entidad salvo el afectado. Puede ser un identificador nulo. |
+| `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
+
+Devuelve 0 si la operación se completa correctamente.

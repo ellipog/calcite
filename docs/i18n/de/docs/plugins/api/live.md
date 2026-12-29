@@ -2497,3 +2497,24 @@ int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what,
 | `what` | [`enum:LiveField`](types.md#livefield) | Die Auswahl. |
 
 Ergebnis: `f64`. Der Wert, bei Wahrheitswerten 0 oder 1.
+
+## live_entity_hurt_animation
+
+Zeigt die Trefferanimation sofort an. Für Empfänger und Richtung gilt dasselbe wie bei `entity_hurt_animation`. Die Entität erleidet weder Schaden noch Rückstoß.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Spieler, Mob oder Rüstungsständer, der getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. Er wirkt nur auf die Kamera des betroffenen Spielers. |
+| `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+| `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
+
+Gibt bei Erfolg 0 zurück.

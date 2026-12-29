@@ -9,6 +9,10 @@ In deinem Plugin verweist ein `Player`-Handle auf einen Spieler. Im Handler erh�
 
 Ein Spieler auf dem Todesbildschirm ist weiterhin online. Sein Inventar, seine Nahrung, seine Erfahrung und seine Fortschritte lassen sich lesen. Aufrufe, die sie ändern oder die Entität des Spielers verwenden, schlagen bis zu seinem Respawn mit `stale_handle` fehl. Ältere Versionen von Calcite verweigern auch das Lesen.
 
+Importiere für eine Momentaufnahme eines lebenden Spielers `calcite.player_history.{PlayerHistory}` und rufe in einem Regions-, Server- oder Live-Handler `try PlayerHistory.read(ctx, player)` auf. Du erhältst die Punkte des Todesbildschirms, die Schlafdauer, die Erschöpfung, den vorigen Spielmodus, falls bekannt, ob der Spieler den Abspann gesehen hat und seine Warnungen durch Sculk-Kreischer. Der letzte Todesort und der gewählte Spawnpunkt können jeweils fehlen. Dimensions-ID und Blockposition sagen nichts darüber aus, ob der Spieler dort sicher wiedererscheinen kann.
+
+Der Aufruf liest das gesamte Entity-Compound einmal. Es gelten dieselben Regionsgrenzen und dasselbe Limit von 1 MiB wie bei `entity_nbt_read`. Verwende das Ergebnis im selben Aufruf weiter. Wenn du das Compound schon hast, nimm `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

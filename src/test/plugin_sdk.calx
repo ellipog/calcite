@@ -697,6 +697,8 @@ void test_host_bind(void) {
     table.plugin_id = h_plugin_id;
     table.invocation_input = h_input;
     table.invocation_output = h_output;
+    table.handshake_read = h_input;
+    table.handshake_replace = h_output;
     table.scratch_read = h_scratch;
     table.event_fire = h_fire;
     table.text_parse = h_text_parse;
@@ -734,8 +736,11 @@ size_t test_host_output(uint8_t* out, size_t cap) { size_t n = output_len < cap 
 // The program that runs the plugin's generated code against the C host, printing what happens.
 fn runner_source() -> String {
     return String(#"
+import calcite.kit.{CommandInput, arg_parsed, pattern_arg}
 import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, EVENT_RESOURCE_PACK_STATUS, EVENT_TICK_END, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
 import calcite.kit.{Configured, Nbt, Part, Request, SqlValue, bytes_of, decode_record, encode_record, from_bytes, publish_targets, signed}
+import calcite.{STATUS_BAD_LAYOUT}
+import calcite.handshake.{server_hostname, set_server_hostname}
 import calcite.population.{Populator, population_config, window}
 import std.nbt.{decode_any}
 
@@ -771,11 +776,73 @@ fn goal_input(phase: u32, health: f32) -> List<u8> {
 }
 
 // What the plugin last wrote as its output, as bytes.
-fn answer() -> List<u8> {
-    var buf: List<u8> = [0u8; 16]
+fn answer(capacity: usize = 16) -> List<u8> {
+    var buf: List<u8> = [0u8; capacity]
     let n = unsafe { test_host_output(buf.as_mut_ptr(), buf.len()) }
     buf.truncate(n)
     return buf
+}
+
+// Keep the original VarInt bytes even for a client that used a longer encoding.
+fn hostname_packet(length: List<u8>, field: String) -> List<u8> {
+    var body: List<u8> = [139, 134, 0]
+    body.extend(length.copy())
+    body.extend(field.to_bytes())
+    body.extend([0x12u8, 0x34, 0x83, 0])
+    return body
+}
+
+fn handshake_names() {
+    let ctx = NetCtx { token: NET }
+    let malformed: List<List<u8>> = [
+        [], [128], [128, 128, 128, 128, 16, 0, 0, 0, 2], [1, 128], [1, 255, 255, 255, 255, 15, 0, 0, 2],
+        [1, 3, 97, 0, 0, 2], [1, 1, 97, 0, 0], [1, 1, 255, 0, 0, 2], [1, 0, 0, 0, 0],
+        [1, 0, 0, 0, 4], [1, 0, 0, 0, 2, 0], [1, 0, 0, 0, 128],
+        hostname_packet([129, 8], "a".repeat(1025)), hostname_packet([129, 24], "x".repeat(3073)),
+    ]
+    for data in malformed {
+        give(data.copy())
+        let err(read) = server_hostname(ctx) else panic("read a malformed handshake")
+        let err(write) = set_server_hostname(ctx, "new") else panic("changed a malformed handshake")
+        assert(read.code == STATUS_BAD_LAYOUT and write.code == STATUS_BAD_LAYOUT)
+    }
+    let tail = "?a=b\u{0}m\u{0}\u{0}"
+    give(hostname_packet([139, 0], "old{tail}"))
+    assert(server_hostname(ctx)! == "old")
+    for bad in [String(), String("a?b"), String("a\u{0}b"), String("a:4"), String("a%00"), String("x\t"), String("x&y"), String("x/y"), String("a b"), "a".repeat(1017), "\u{10400}".repeat(509)] {
+        let err(e) = set_server_hostname(ctx, bad.copy()) else panic("accepted a bad host")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    assert(grab(0).is_empty(), "invalid names do not queue a write")
+    set_server_hostname(ctx, "new")!
+    assert(answer(4096) == hostname_packet([139, 0], "new{tail}"))
+    // The first name again undoes the change before it.
+    set_server_hostname(ctx, "old")!
+    assert(answer(4096) == hostname_packet([139, 0], "old{tail}"))
+    let wide = "界".repeat(1016)
+    set_server_hostname(ctx, wide)!
+    assert(answer(4096) == hostname_packet([240, 23], "{wide}{tail}"))
+    let astral = "\u{10400}".repeat(508)
+    set_server_hostname(ctx, astral)!
+    assert(answer(4096) == hostname_packet([248, 15], "{astral}{tail}"))
+    let full = "界".repeat(1024)
+    give(hostname_packet([128, 24], full))
+    assert(server_hostname(ctx)! == full)
+    set_server_hostname(ctx, "A-b.c_4")!
+    assert(answer(4096) == hostname_packet([7], "A-b.c_4"))
+    give(hostname_packet([6], "old\u{0}?x"))
+    assert(server_hostname(ctx)! == "old")
+    set_server_hostname(ctx, "x")!
+    assert(answer(4096) == hostname_packet([4], "x\u{0}?x"))
+    let suffix = "?\u{10400}\u{0}"
+    give(hostname_packet([7], "a{suffix}"))
+    let err(long) = set_server_hostname(ctx, "h".repeat(1021)) else panic("ignored UTF-16 suffix length")
+    assert(long.code == STATUS_BAD_ARGUMENT)
+    let exact = "b".repeat(1020)
+    set_server_hostname(ctx, exact)!
+    assert(answer(4096) == hostname_packet([130, 8], "{exact}{suffix}"))
+    _ = grab(0)
+    give([])
 }
 
 fn grab(which: i32) -> String {
@@ -809,6 +876,24 @@ fn command_input(name: str, sender: str, args: List<(str, Tag)>, suggest: (str, 
         m.insert(String("suggest"), Tag.Compound(s))
     }
     return to_bytes(Tag.Compound(m))
+}
+
+fn pattern_args() {
+    let pattern = "[a-z]\{1,8\}"
+    let Tag.Compound(arg) = pattern_arg("which", pattern, some(Text.parse("<red>Pick a name")), true) else panic("pattern spec")
+    assert(arg["name"] == Tag.String("which") and arg["parser"] == Tag.String("pattern") and arg["suggest"] == Tag.String("ask_server"))
+    let Tag.Compound(props) = arg["props"] else panic("pattern props")
+    assert(props["pattern"] == Tag.String(String(pattern)) and props["error"] == Tag.String("<red>Pick a name"))
+    let Tag.Compound(plain) = pattern_arg("which", pattern, none) else panic("plain pattern spec")
+    let Tag.Compound(defaults) = plain["props"] else panic("plain pattern props")
+    assert(not defaults.contains("error") and not plain.contains("suggest"))
+    let good = CommandInput.read(command_input("home", "player", [("which", Tag.String("base"))], none))!
+    let ok(value) = arg_parsed<HomeName>(good, "which") else panic("valid home")
+    let chosen_home = value else panic("missing home")
+    assert(chosen_home.name == "base")
+    let bad = CommandInput.read(command_input("home", "player", [("which", Tag.String("bad"))], none))!
+    let err(reason) = arg_parsed<HomeName>(bad, "which") else panic("invalid home")
+    assert(reason.markup == "a home can't be called bad")
 }
 
 fn call(token: u64, kind: u32, target: u64, input: List<u8>) -> i32 {
@@ -983,6 +1068,7 @@ fn main() {
     population_order()
     result_bytes()
     unsafe { test_host_bind() }
+    handshake_names()
     println("load {calcite_v1_on_load(LOAD)}")
     println(grab(0))
     println("SPECS")
@@ -1018,6 +1104,7 @@ fn main() {
     }
     print(Config.config_default_text())
     println("manifest {HomesPlugin.manifest().replace("\n", "|")}")
+    pattern_args()
     // A command from Steve: his record, read, changed and stored, then told.
     println("sethome {call(REGION, CALL_KIND_COMMAND, 7, command_input("sethome", "player", [("name", Tag.String(String("base")))], none))}")
     println(grab(0))
