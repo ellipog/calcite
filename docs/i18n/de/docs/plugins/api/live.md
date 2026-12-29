@@ -2406,3 +2406,53 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` pausiert ihn, `false` setzt ihn fort. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_storage_read
+
+Liest über eine Seite den Ressourcenspeicher anderer Plugins an einer Position, so wie die Transfer API von Fabric einen `Storage<T>` liest. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_read`. Liefert `not_found`, wenn es dort keinen Speicher dieser Art gibt, die Instanz des Blocks nicht antwortet, der Speicher eines dritten Plugins erreicht würde, die Ressourcen-IDs unbekannt sind oder die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Auch der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Die Seite: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten oder 6 für keine. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+
+Ergebnis: `bytes`. Jede über die Seite erreichbare Ansicht der Reihe nach: ihre Länge als `u32`, die Länge der Variante als `u32`, die Variante sowie Menge und Kapazität als `i64`, alle in Little-Endian-Reihenfolge.
+
+## live_storage_move
+
+Legt eine Ressource in den Speicher anderer Plugins an einer Position oder entnimmt sie, wie `Storage.insert` und `Storage.extract` der Transfer API von Fabric. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_move`. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Ist `simulate` wahr, ändert sich nichts und die Antwort gibt nur an, wie viel bewegt würde. Liefert `bad_argument` bei einer negativen Menge, einer Seite über 6, einer unbekannten Art oder Ressource, einer fehlerhaften Variante oder einer leeren Variante bei Gegenständen und Flüssigkeiten, `conflict`, wenn eine echte Bewegung verlangt wird und ein anderes Plugin den Block schützt, und `not_found`, wenn es keinen solchen Speicher gibt, die Instanz des Blocks fehlschlägt, der Speicher eines dritten Plugins erreicht würde oder die Zeit im Tick aufgebraucht ist. Ein Besitzer kann die Ressource bewegen und danach fehlschlagen. Keine Transaktion macht das rückgängig. Der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Die Seite: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten oder 6 für keine. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+| `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
+
+Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.

@@ -302,7 +302,7 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
-| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.62. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu. Od wersji 1.62. Opcjonalne. |
 | `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
 | `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
 | `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
@@ -1524,7 +1524,7 @@ Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocis
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 96 | 1.69 | region | nie | `core` |
+| 96 | 1.71 | region | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

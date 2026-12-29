@@ -302,7 +302,7 @@ A player clicked in an open container or their inventory, a virtual container in
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
-| `reserved_view` | `i64` | no | The view number of the reserved take-only menu. Since 1.62. Optional. |
+| `reserved_view` | `i64` | no | The view number of the reserved menu. Since 1.62. Optional. |
 | `reserved_by` | `str` | no | The plugin that owns this reserved view. Since 1.62. Optional. |
 | `loot_prepare` | `bool` | no | True on the second call, sent only to the owner after the other checks pass. Since 1.62. Optional. |
 | `loot_approve` | `bool` | yes | Only the owner can approve the click. It must set this to `true` on both calls and can withdraw approval by setting it to `false`. Since 1.62. Optional. |
@@ -1524,7 +1524,7 @@ A projectile crossed into water or lava. Reports each entry along its movement, 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 96 | 1.69 | region | no | `core` |
+| 96 | 1.71 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

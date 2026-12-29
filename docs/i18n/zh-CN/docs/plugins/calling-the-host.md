@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
-| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件，或权限不是有效节点时返回 `bad_argument`。 |
+| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
@@ -120,7 +120,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `server_worlds` | 每个已加载世界的 `WorldInfo`：句柄、最低 Y 和高度。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
-| `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 世界未加载时返回 `stale_handle`。 |
+| `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
 | `player_has_played` | 玩家以前是否来过此服务器。仅限服务器作用域。 | |

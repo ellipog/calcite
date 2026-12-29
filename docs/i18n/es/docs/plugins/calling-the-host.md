@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Los ticks desde que se creó el mundo, el tiempo de juego de vanilla. | `unsupported` en los hilos de trabajo de worldgen. |
 | `server_now_millis` | Los milisegundos desde la época Unix, leídos una vez al inicio del tick y grabados, así que todos los que llaman durante el tick ven la misma hora. No disponible en worldgen. | |
 | `server_players` | Un `PlayerInfo` por cada jugador conectado al inicio del tick, en un orden fijo. No disponible en worldgen. | `wrong_phase` donde el host no tiene directorio de jugadores, como durante la carga. |
-| `server_broadcast` | Envía un mensaje del sistema a la consola y a todos los jugadores conectados, o solo a los que tengan un permiso. Solo en los ámbitos region y global. | `bad_argument` si los bytes no son un componente de texto o el permiso no es un nodo válido. |
+| `server_broadcast` | Envía un mensaje del sistema a la consola y a todos los jugadores conectados, o solo a los que tengan un permiso. Solo en los ámbitos region y global. | `bad_argument` si los bytes no son un componente de texto, el mensaje supera 1 MiB o el permiso no es un nodo válido. `budget_exceeded` cuando la llamada agota sus bytes de efecto. |
 | `server_protocol` | La versión del protocolo que habla el servidor. | |
 | `server_game_version` | La versión de Minecraft, como `26.4.1`. | |
 | `random_u64` | 64 bits del flujo propio del plugin en esta región, en la instancia global o en esta etapa de chunk. No disponible en el ámbito net. | |
@@ -120,7 +120,7 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
 | `server_worlds` | Un `WorldInfo` por cada mundo cargado: su identificador, su Y más baja y su altura. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
-| `chunk_loaded` | Si un chunk está cargado, en cualquier mundo. También en los ámbitos de región y global. [`terrain_request`](worlds-and-blocks.md) pide uno que no lo está, que llega unos ticks después. | `stale_handle` para un mundo que no está cargado. |
+| `chunk_loaded` | Si un chunk está cargado, en cualquier mundo. También en los ámbitos de región y global. [`terrain_request`](worlds-and-blocks.md) pide uno que no lo está, que llega unos ticks después. | `bad_argument` para una coordenada de chunk fuera de -134217728 a 134217727. `stale_handle` para un mundo que no está cargado. |
 | `entity_world` | El mundo en el que está una entidad. También en el ámbito de región. | `stale_handle` |
 | `entity_by_uuid` | Una entidad cargada, o la de un jugador conectado, por su UUID. Solo en el ámbito del servidor. | `not_found` |
 | `player_has_played` | Si un jugador ya ha estado en el servidor. Solo en el ámbito del servidor. | |

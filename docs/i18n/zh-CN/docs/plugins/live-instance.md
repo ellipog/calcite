@@ -385,6 +385,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | --- | --- |
 | `live_container`、`live_container_read`、`live_container_set` | 某位置的箱子、熔炉或其他容器：有多少槽位、其中有什么、设置一个槽位。 |
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
+| `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
 | `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
 | `live_craft` | 合成格会产出什么。 |
@@ -393,6 +394,10 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。另一个插件的 live 实例要访问它，定义还必须有 `container_shared: 1b`；没有这个键时，它的调用得到 `not_found` 且不会询问该实例，漏斗则照常工作。
 
 其他插件的实例也能通过 `live_container` 系列函数访问该方块，它们的调用与漏斗的调用相同，不经过任何侧面时侧面为 6。应答这些调用时不能再查看第三个插件的容器：那样会得到 `not_found`，查看插件自己的容器也一样。所有者应先检查、最后写入：调用方不能把 `live_container_set` 返回的 `not_found` 当作物品堆没有存入的证明，因为所有者可能先写入再失败。访问其他插件的容器从插件 API 1.64 开始提供；较旧的服务器在这里会返回 `not_found`，因此需要兼容旧服务器的调用方应先检查 `ctx.abi_version()` 至少为 `0x10040`（即 1.64）。`not_found` 也可能表示本刻中用于其他插件容器的时间已用完，请在之后的刻重试。
+
+要让其他插件的实例访问本插件的资源存储，方块的定义需要带有 `storage: 1b`，并由实例应答 `storage_read` 和 `storage_move` 两个调用，与 Fabric 的 Transfer API 读取 `Storage<T>` 以及放入、取出的方式相同。类型为 `StorageKind`：物品、流体或能量。没有资源时变体为空，能量的变体始终为空；否则为资源的运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。视图由变体的长度（小端序 `u32`）、变体、数量和容量（小端序 `i64`）组成。数量为物品个数、流体 droplet 数（一桶为 81000）或能量单位。该面没有这种存储时，`storage_read` 不返回内容，否则返回字节 1，然后给出该面可访问的各个视图，每个视图前为其长度（小端序 `u32`）。`storage_move` 接收类型、最多移动的数量、`take`、`simulate` 和变体，返回已移动或将会移动的数量（小端序 `i64`）；带有 `simulate` 时不改变任何内容。没有 `storage` 的方块返回 `not_found`，并且不会被询问。请按 NBT 比较组件，不要按字节比较，因为键的顺序不固定。没有组件时后面不带复合标签，空的复合标签无效。
+
+其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问该存储，不指定面时面为 6，并给出 `StorageKind`。对受保护的方块进行实际移动（`simulate` 为假）时，会在询问所有者之前返回 `conflict`；读取和模拟则不会。应答时不能再查看第三个插件的存储：那样会得到 `not_found`，查看插件自己的存储也一样。`not_found` 也可能表示本刻中用于其他插件存储的时间已用完，请在之后的刻重试。所有者应先检查、最后写入：调用方不能把 `live_storage_move` 返回的 `not_found` 当作没有移动任何内容的证明，因为所有者可能先移动再失败，没有事务可以撤销。访问其他插件的存储从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`（即 1.69）。
 
 ## 菜单 {#menus}
 

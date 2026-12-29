@@ -302,7 +302,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
-| `reserved_view` | `i64` | いいえ | 取り出し専用の予約メニューのビュー番号。1.62 以降。 省略できます。 |
+| `reserved_view` | `i64` | いいえ | 予約メニューのビュー番号。1.62 以降。 省略できます。 |
 | `reserved_by` | `str` | いいえ | この予約済みビューを所有するプラグイン。1.62 以降。 省略できます。 |
 | `loot_prepare` | `bool` | いいえ | ほかの確認がすべて通った後、予約元だけが受ける 2 回目の呼び出しで `true` になります。1.62 以降。 省略できます。 |
 | `loot_approve` | `bool` | はい | クリックを承認できるのは予約元だけです。2 回とも `true` にする必要があり、`false` に戻すと承認を取り消せます。1.62 以降。 省略できます。 |
@@ -1524,7 +1524,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 96 | 1.69 | region | いいえ | `core` |
+| 96 | 1.71 | region | いいえ | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
