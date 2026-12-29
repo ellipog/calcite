@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
+| `server_plugins` | The enabled plugins in load order, one `id version` per line. The version omits build metadata. Outside worldgen. Needs `messaging`. | `budget_exceeded` over 1 MiB. |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
 | `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
+
+`PluginList` in `calcite.plugins` reads one snapshot. `entries` keeps the order, `enabled` tests an exact ID and `version` gives `none` for an absent plugin. In `on_load` the plugin's own ID from `plugin_id` has no version yet, or the old one during a reload. A failed replacement leaves the old version in place. Read again after `plugin_enabled` or `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` orders compatible plugins when present. A listed plugin needn't export a service. Inspect the versions with `plugin_services`. Call `service_lookup` for a handle when you need to use a service.
 
 ## IDs and text
 
@@ -97,6 +112,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 ```
 
 `contains` includes the lower faces and excludes the upper ones. `ray_trace` returns the first face within reach, the exit face when starting inside, or `none` for a miss or a zero direction. It tests only the given box. Blocks in the way do not stop the ray. `player_location` is at the player's feet, so raise `y` to the eyes before you aim, by 1.62 blocks for a standing player.
+
+`block_path(start, end, limit)` returns a cursor over whole blocks. Both endpoint blocks count. An invalid coordinate or a path longer than `limit` blocks gives `none`. Loop over it with `for`, or call `next()` for each position. `remaining()` gives the count left. When the line crosses several faces at once, it steps through Z, then Y, then X. A point on a face belongs to the block on its higher side, so a path that ends where `live_clip` hit an east, south or upper face leaves out the block it hit. The cursor reads no blocks and loads no chunks.
 
 ## The whole world
 
@@ -136,6 +153,7 @@ A call sees its own changes at once: players and entities where it moved them, b
 | --- | --- | --- |
 | `server_worlds` | A `WorldInfo` for each loaded world: its handle, lowest Y and height. Also in the region and global scopes. | `wrong_phase` during the load. |
 | `chunk_loaded` | Whether a chunk is loaded, in any world. Also in the region and global scopes. [`terrain_request`](worlds-and-blocks.md) asks for one that isn't, which comes a few ticks later. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `stale_handle` for a world that isn't loaded. |
+| `chunk_entities_loaded` | Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read. It works in any world, also in the region and global scopes. It stays false for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again while it stays loaded, so check and search in the same call. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `stale_handle` for a world that isn't loaded. |
 | `entity_world` | The world an entity is in. Also in the region scope. | `stale_handle` |
 | `entity_by_uuid` | A loaded entity, or an online player's, by its UUID. Only in the server scope. | `not_found` |
 | `player_has_played` | Whether a player has been on the server before. Only in the server scope. | |

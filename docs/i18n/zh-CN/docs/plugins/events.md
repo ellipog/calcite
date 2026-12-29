@@ -177,7 +177,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 实体必须满足给出的每个参数。`types` 是一个或多个实体类型 ID，符合其中任意一个即可。`type_tag` 是实体类型标签，不带 `#`。`category` 是生物类别，例如 `monster` 或 `creature`；`misc` 表示不会自行生成的实体，例如物品、船、村民和玩家。不带命名空间的 ID 属于原版，插件自己的实体类型也可以使用。服务器没有的类型或标签不匹配任何实体，并会记录到日志。`/reload` 之后会重新读取标签。`Livestock.has(ctx, entity)` 可在任何区域调用中查询单个实体。
 
-`filter` 适用于 `"entity_death"`、`"entity_land"`、`"player_attack_entity"`、`"player_interact_entity"`、`"effect_apply"`、`"projectile_enter_liquid"`、`"projectile_hit"` 和 `"portal_use"`。对于 `"projectile_hit"` 和 `"projectile_enter_liquid"`，它查看的是弹射物，而不是它击中的东西。在同一插件内，带过滤器的处理函数独占其事件和优先级，因此请为第二个处理函数指定其他优先级。一个插件最多可以创建 64 个过滤器。
+`filter` 适用于 `"entity_death"`、`"entity_land"`、`"player_attack_entity"`、`"player_interact_entity"`、`"effect_apply"`、`"entity_effect_tick"`、`"projectile_enter_liquid"`、`"projectile_hit"` 和 `"portal_use"`。对于 `"projectile_hit"` 和 `"projectile_enter_liquid"`，它查看的是弹射物，而不是它击中的东西。在同一插件内，带过滤器的处理函数独占其事件和优先级，因此请为第二个处理函数指定其他优先级。一个插件最多可以创建 64 个过滤器。
 
 ## 调用 {#calls}
 
@@ -205,6 +205,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_break_check"`，`Observe` 优先级除外 | `protect_mining` |
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
+| `"player_teleport_result"` | `world_write` |
 
 默认情况下，只要管理员没有拒绝，服务器就会授予插件为这些事件申请的能力。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
@@ -240,13 +241,13 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `"player_join"` | 否 | `player`、`message`*? |
 | `"hot_restart_adopt"` | 否 | `player`、`how` |
-| `"player_quit"` | 否 | `player`、`message`*? |
+| `"player_quit"` | 否 | `player`、`message`*?、`cause` |
 | `"player_kick"` | 是 | `player`、`reason`* |
 | `"player_transfer"` | 是 | `player`、`host`*、`port`* |
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
 | `"tab_complete"` | 否 | `player`、`command`、`suggestions`* |
-| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause` |
+| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause`、`relatives` |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
 | `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`? |
@@ -275,11 +276,17 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"player_quit"` 在玩家离开时触发。处理程序对该玩家所做的更改（例如物品栏或生命值）可能会保存，也可能不会，因此不要依赖这些更改。需要保留的内容请存入插件自己的数据。
 
+自 1.99 起，只读字段 `cause` 的值类型为 `QuitCause`。可用 `let cause: u32? = e.get("cause")` 读取。对端关闭连接或原因未知时为 `disconnected`，踢出或封禁时为 `kicked`，超时为 `timed_out`，数据包处理失败为 `fault`，服务器因其他原因结束会话时为 `server`。只有网关放行玩家时才会得到 `transferred`。仅请求转服、取消踢出或开始重新配置都不会触发退出事件。修改或省略 `message` 不会改变 `cause`。
+
+玩家长时间无操作时为 `idle`，同一账号再次登录时为 `replaced`。插件调用 `connection_disconnect` 视为踢出。执行 `/transfer` 或 `player_transfer` 后，由客户端自行关闭连接，因此为 `disconnected`。在较旧的服务器上，`e.get` 返回 `none`。以后的版本可能会增加新的原因，遇到未知的值请按 `server` 处理。
+
 `"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
 
 在 `net` 作用域中，`player_kick` 会将请求加入队列。回调结束且连接回到原槽位后，服务器才会触发事件。踢出事件的处理函数可以取消踢出并调用 `player_transfer` 将玩家转移到其他服务器。两种处理函数都拒绝 `player_kick`，只有转移事件的处理函数拒绝 `player_transfer`。
 
 `"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
+
+从 API 1.96 起，在 `"player_teleport"` 中可用 `e.get<u32>("relatives")` 读取初始的 `TeleportRelative` 标志。例如，`TELEPORT_RELATIVE_X` 表示客户端会在当前 X 坐标上加上偏移量。`player_move_by` 会设置全部九个标志。末影珍珠会设置 `yaw` 和 `pitch`。下界传送门、末地折跃门和紫颂果还会设置四个速度标志。进入末地时设置的标志与之相同，但不含 `yaw`。离开末地、用 `/tp` 传送到实体以及其他插件传送都不设置标志。用 `/tp` 前往其他世界时不会设置位置标志，带 `facing` 的 `/tp` 会在移动之后再转动玩家。读写 `to` 时始终使用绝对坐标。如果所有处理函数运行完毕后 `to_world` 与请求中的目标世界不同，服务器会清除发出数据包中的三个位置标志。所有处理函数仍然看到初始标志。
 
 `"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。
 
@@ -349,11 +356,12 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
 | `"item_drop"` | 是 | `player`、`item`* |
-| `"item_pickup"` | 是 | `player`、`entity`、`item` |
+| `"item_pickup"` | 是 | `player`、`entity`、`item`、`remaining`、`show_pickup`* |
 | `"block_break_check"` | 是 | `player`、`record` |
 | `"block_break_committed"` | 否 | `player`、`record` |
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
+| `"player_teleport_result"` | 否 | `request`、`reason`、`world`?、`position`?、`yaw`?、`pitch`? |
 | `"item_consumed"` | 是 | `player`、`item` |
 | `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`reserved_view`?、`reserved_by`?、`loot_prepare`?、`loot_approve`*? |
 | `"recipe_book_place"` | 是 | `player`、`inventory`、`recipe`、`all` |
@@ -473,6 +481,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 
 玩家至少能拾取一件物品时会触发 `"item_pickup"`。`item` 包含整堆物品。取消后物品仍在地上，下次还可以拾取。物品栏的修改会在转移前生效，因此即使允许拾取，实际拾取数量也可能减少或为零。如果处理器已请求移除物品实体，也应取消本次拾取。
 
+从 API 1.108 开始，`remaining` 根据首个处理器运行前的状态，估算会留在地上的物品数量。修改物品栏可能会改变结果。实际放入物品栏的数量见 `"item_pickup_committed"`。将 `show_pickup` 设为 `false`，可对追踪该物品的所有玩家隐藏拾取动画，包括拾取者本人。每次尝试拾取时，初始值都是 `true`。通常只有整堆物品都被拾取时才会发送动画。即使隐藏动画，已拾取的物品实体仍会被移除。隐藏动画也会去掉拾取音效，因为客户端会同时播放两者。
+
 API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_break_committed"` 和 `"item_pickup_committed"`。它们需要 `events` 和 `action_audit`。记录可能包含容器内容和私人物品栏数据，因此管理员如果不放心让某个插件看到这些内容，应拒绝授予它 `action_audit`。
 
 `"player_break_check"` 通过后、模拟开始前会触发 `"block_break_check"`。它适用于直接挖掘和插件请求的挖掘。否决或检查失败都会阻止移除，否决不可撤销。若保护插件因故障被停用，服务器仍会阻止挖掘，直到你修复或移除插件并重启。请在启动时确认插件已加载。没有处理器就没有保护。
@@ -484,6 +494,8 @@ API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_b
 - 只有物品栏中物品数量增加时才触发 `"item_pickup_committed"`。字段包括 `uuid`、原物品堆 `stack`、实际拾取数量 `gained`、地上剩余数量 `remaining` 和变化的槽位 `slots`。每项都包含玩家菜单中的 `slot`、可选的 `before` 和 `after`。创造模式下，即使物品栏没有增加物品，掉落物也可能消失。
 
 API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。它只在发起调用的插件的全局实例中触发，带有该调用的 `request` 编号、`world` 句柄和 NBT 复合标签 `record`。订阅它需要 `action_audit`。[恢复更改](worlds-and-blocks.md#restoring-changes)介绍了计划和记录。
+
+若要获知传送结果，请使用 `player_teleport_request`。用返回的编号匹配 `"player_teleport_result"` 中的 `request`。出现错误或命令失败时不会传送。服务器在常规交接后每刻最多处理 16 个请求。它通过地形队列请求缺少的区块，最多重试 100 次。重定向时区块必须已经就绪。结果通过后续的全局调用送达。重载或禁用插件后，旧实例将不再收到结果。即使传送到原地，`moved` 也表示服务器已设置位置，无需等待客户端确认。等待的请求超过 16 个时，每个请求的尝试频率会低于每刻一次。地形队列已满时的尝试不计入次数，最多 1200 次。请求可能会等待数秒，因此可能会把玩家从较新的传送目的地带走。每名玩家最多有 8 个请求等待，整个服务器最多 256 个，所有插件合计。玩家死亡或正在重生时也会返回 `unavailable`。服务器停止时，等待中的请求会直接结束，不会有结果。以后的版本可能会增加原因，因此请将未知的原因视为未传送。
 
 要在移除前保护方块，请使用 `"player_break_check"`。它也适用于插件请求的破坏。最初的敲击可能已经触发了方块效果。处理器可以查询、记录日志或取消。后续处理器不能撤销已有的否决。
 
@@ -675,12 +687,14 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
 | `"player_natural_spawning"` | 是 | `player`、`world`、`radius`* |
-| `"entity_spawn"` | 是 | `entity`、`reason` |
+| `"entity_spawn"` | 是 | `entity`、`reason`、`parent`? |
+| `"phantom_spawn"` | 是 | `player`、`world`、`pos`、`index`、`count`、`abort_group`* |
 | `"entity_remove"` | 否 | `entity`、`reason` |
 | `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`amount`*、`knockback`* |
 | `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"entity_land"` | 是 | `entity`、`world`、`pos`、`state`、`distance`* |
+| `"entity_effect_tick"` | 是 | `entity`、`effect`、`duration`、`amplifier`、`flags`、`player`? |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
 | `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
 | `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
@@ -691,6 +705,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"projectile_fired"` | 否 | `player`、`hand`、`item`、`ammo`?、`projectile`、`shot`、`index` |
 | `"projectile_enter_liquid"` | 否 | `projectile`、`world`、`pos`、`fluid`、`shooter`? |
 | `"fishing_hook_state"` | 否 | `hook`、`world`、`before`、`after`、`player`? |
+| `"fishing_hook_progress"` | 否 | `hook`、`world`、`phase`、`ticks`、`player`? |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
 | `"projectile_launch"` | 是 | `player`、`projectile`、`shooter`、`item`?、`pos`、`velocity`*、`fishing_max_distance`*? |
 | `"projectile_prepare"` | 是 | `player`、`hand`、`item`、`ammo`?、`phase`、`power`? |
@@ -709,6 +724,10 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 `"entity_spawn"` 在实体进入世界之前触发，不论由什么引起：生物、掉落物、箭、船、下落的方块或闪电。`reason` 是 [`SpawnReason`](api/types.md#spawnreason)。此时实体还不在世界中：只有此事件的处理函数能用 `entity_snapshot` 读取它，`entities_in_box` 找不到它。处理函数可以像更改其他实体一样更改它，更改会在它进入之后执行。对于下落的方块、TNT、傀儡或凋灵，`entities_in_box` 返回 `unsupported`。坐骑和骑乘者各触发一次。玩家、随已保存的区块或玩家一起回来的实体，以及穿过传送门的实体都不会触发。在 [live 实例](live-instance.md)的调用期间，以及插件调用所加载的区块，也不会触发。
 
 取消后实体就不会出现。引起它的东西不会退还：刷怪蛋、船或箭已被消耗，亲代已完成繁殖，刷怪笼照常等待，掉落物或经验会丢失。要更改掉落，请使用 `"item_drop"` 以及 `"block_break"` 和 `"entity_death"` 的 `drops`。实体原本由之而来的东西会保留：即将转化为其他生物的生物保持原样并重新开始等待，下落的方块、TNT、傀儡或凋灵的方块留在原处。`/summon` 会失败。玩家破坏的 `unstable` TNT 无论如何都会消失，猪灵仍会掉落携带的物品，被拒绝的袭击者算作已被击败。
+
+从 1.91 起，潜影贝复制自身时，`"entity_spawn"` 会包含 `parent`。以后的版本可能会为其他生成设置它，因此请检查实体的类型。新潜影贝的生成原因仍是 `breeding`。取消事件后，原来的潜影贝留在传送目的地。读取其数据仍需拥有它所在区域的访问权限。
+
+`"phantom_spawn"` (1.91) 会在生成失眠引来的整群幻翼之前逐只询问。`player` 指明长时间没有睡觉的玩家。整群共用同一个 `pos`。`index` 从零开始，`count` 始终为原定的群体大小。取消事件可跳过一只幻翼，同时将 `abort_group` 设为 `true` 还会跳过这一群中余下的幻翼。其他玩家的生成尝试不受影响。每只实际生成的幻翼仍会触发原因是 `natural` 的 `"entity_spawn"`。如果有 `spawning` 提供者为 `minecraft:phantom` 作答，它会自行生成整群幻翼，此时不会触发 `"phantom_spawn"`。
 
 处理函数生成的实体也会触发此事件。任何事件的处理函数因该实体而请求的操作都会等到下一刻，每个世界每刻最多执行 256 次这样的生成，因此每次生成都再生成一些东西的处理函数不会拖住一刻。连续 16 次之后，或已有 4096 个在等待时，其余的会被跳过并记入日志。之后某一刻自行发生的事会重新计数，例如沙子下落；`"entity_remove"` 的处理函数生成的东西也一样，请自行限制。
 
@@ -741,6 +760,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 `"fishing_hook_state"` 在鱼钩状态改变前于鱼钩所在的区域触发。可将 `hook` 与 `"projectile_fired"` 中的 `projectile` 对应起来。请将 `before` 和 `after` 读取为 `FishingHookState`。飞行中（`flying`）的鱼钩钩住实体时会变成 `hooked`，到达水面时会变成 `bobbing`。脱离实体后，鱼钩恢复飞行状态。只有钓鱼的玩家仍在同一世界时才提供 `player`。抛竿、收竿和持续漂浮都不会触发通知。所有字段均为只读，且无法取消状态变化。如果该刻内插件已没有剩余时间，则会跳过此调用，之后也不会再次通知这次变化。
 
+`"fishing_hook_progress"` 报告 `hook` 在水中浮动时发生的变化。将 `phase` 读作 `FishingHookProgress`。`lured` 表示鱼开始靠近，`bite` 表示鱼已咬钩，可以收竿，`missed` 表示鱼已脱钩。`ticks` 是新计时器的值，`lured` 时为 20 至 80，`bite` 时为 20 至 40，`missed` 时为零。降雨和上方的遮挡会影响鱼靠近的速度。鱼钩离开水时计时暂停。每次变化都会向鱼钩所在区域发送一条只读通知，只有钓鱼的玩家仍在该世界时才包含 `player`。收竿或移除鱼钩不会触发 `missed`。以后的版本可能会增加新的阶段，请忽略不认识的值。
+
 取消 `"projectile_prepare"` 可在消耗弹药或耐久度之前阻止整轮齐射。服务器跳过已订阅的检查时也会拒绝本次使用。弩取用弹药前的 `phase` 为 `load`，发射前为 `launch`。其他投射物只使用 `launch`。取消 `launch` 会保留弩的装填状态。只有弓会提供 `power`，表示 0.1 到 1 之间的拉弓力度。末影之眼在搜索要塞前询问，即使最后没有找到要塞也会触发。收竿和使用激流不会触发此事件。
 
 `"projectile_fired"` 在生成时的附魔效果生效前，逐一报告世界接纳的投射物。可在 `"projectile_hit"` 中匹配 `projectile`。这两个事件只针对玩家的使用操作，也涵盖掷出的三叉戟、手动使用的烟花火箭和末影之眼。
@@ -762,6 +783,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 命中、伤害、恢复和实体传送的事件在服务器线程上逐个触发。同一区域内按实体的刻顺序触发。不要依赖区域之间的顺序。
 
 `"entity_damage"` 和 `"entity_heal"` 的处理函数在刻的中途运行，因此缓慢的处理函数会让刻变长。在生物的回合中，处理函数读到的玩家是本刻开始时的状态，但玩家的物品栏和 NBT 以及同一世界的其他实体是当前状态。此时的 NBT 不包含玩家的坐骑和末影珍珠。能读取 NBT 的生物只有该生物自己。处理函数的更改在回合结束后应用。在此之前，其他处理函数能在玩家的物品栏中看到更改，但在 NBT 中看不到。处理函数给予受击玩家的物品，在这次攻击的后续处理中就会生效，因此放到手中的图腾能救下该玩家。
+
+生效中的状态效果即将对玩家、生物或盔甲架起作用时，会触发 `"entity_effect_tick"`，即使这次作用不会改变任何东西，例如满血时的治疗。`regeneration`、`poison` 和 `wither` 按各自的间隔起作用。`hunger`、`absorption`、`bad_omen` 和 `freezing` 每刻都起作用，`raid_omen` 只在剩余 1 刻时起作用一次。`instant_health`、`instant_damage` 和 `saturation` 在生效期间每刻都起作用。其他效果从不触发此事件，药水立即生效的那一次也不会触发。取消事件可阻止这次作用。计时照常进行，效果仍可到期，之前被覆盖的较弱效果也可恢复。阻止作用后，`absorption` 在额外的心耗尽后仍会保留，`bad_omen` 不会变为 `raid_omen`，`raid_omen` 结束时也不会引发袭击。`duration` 是本次作用前的剩余刻数，-1 表示无限。仅当目标是玩家时才有 `player`。处理函数请求的其他更改在作用之后才生效。在生物的回合中，处理函数读取到的玩家是刻开始时的状态。处理函数无法读取盔甲架的 NBT：`entity_nbt_read` 会返回 `unsupported`。请让处理函数尽快返回。没有实体过滤器时，它会收到所有活体类型。只要它监听任何生物类型，生物就会留在服务器主线程上处理，因此请只列出需要的类型。只包含玩家的过滤器不会给生物带来任何开销。
 
 消耗物品、喷溅药水命中、区域效果云（包括滞留药水形成的云）施加效果或药箭射中玩家或生物时，`"effect_apply"` 对每个目标的每种效果触发一次。`cause` 为 `drink`、`consume`、`splash`、`cloud` 或 `arrow`。`minecraft:swiftness`、`minecraft:long_swiftness` 和 `minecraft:strong_swiftness` 都会提供速度效果，可以通过 `potion` 区分。仅含自定义效果的药水可能没有基础药水。对于 `cloud` 类型的效果，`cloud_uuid` 标识效果云，`source_uuid` 标识已知的所有者。若每朵云只应提供一次加成，请将云、目标和效果一起记录。不同的云可能属于同一位玩家。
 
@@ -868,4 +891,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_land"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、 `"mob_item_damage"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

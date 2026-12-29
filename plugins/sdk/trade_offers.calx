@@ -1,0 +1,239 @@
+/// The request and saved offers of a trades provider.
+module trade_offers
+
+import calcite.{AbiError, PROVIDER_TRADES_OP_OFFERS, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import item_nbt.{item_size_with_limit}
+import kit.{one_tag}
+import std.bytes.{u32_be, u32_le}
+import std.nbt.{Tag, encode_any}
+
+const LIMIT: usize = 1048576
+// Even with empty keys and strings, each member costs a list slot, a
+// compound and two named compounds, each with an item ID.
+const MIN_OFFER: usize = 4 + 48 + 2 * (64 + 48 + 64 + 36)
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+/// One draw, for a villager or wandering trader.
+pub struct TradeDraw {
+    pub trader: String
+    pub profession: String
+    pub level: i32
+}
+
+impl TradeDraw {
+    /// The op and remaining bytes delivered to an override.
+    pub fn read(op: u32, input: List<u8>) -> TradeDraw ! AbiError {
+        if op != PROVIDER_TRADES_OP_OFFERS or input.len() > LIMIT { fail bad() }
+        let Tag.Compound(fields) = try one_tag(input) else fail bad()
+        let Tag.String(trader) = fields.find("trader") else fail bad()
+        let Tag.String(profession) = fields.find("profession") else fail bad()
+        let Tag.Int(level) = fields.find("level") else fail bad()
+        if trader != "minecraft:villager" and trader != "minecraft:wandering_trader" { fail bad() }
+        if not key_ok(profession) or level < 1 { fail bad() }
+        return TradeDraw { trader: trader.copy(), profession: profession.copy(), level }
+    }
+
+    /// The entire invocation input, including the op.
+    pub fn from_input(input: List<u8>) -> TradeDraw ! AbiError {
+        if input.len() < 4 or input.len() > LIMIT + 4 { fail bad() }
+        return try Self.read(u32_le(input, 0), input[4..])
+    }
+}
+
+/// A cost or result of 1 to 99 items. Costs match exact components. Only the
+/// result can remove a component with an empty compound under a ! key.
+pub struct TradeItem {
+    pub id: String
+    pub count: i32 = 1
+    pub components: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+    saved: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+/// One saved offer. Uses and XP run from 0 to 1,000,000. The use limit
+/// runs from 1 to 1,000,000. Demand and special price range from -1,000,000
+/// to 1,000,000 and the price multiplier from 0 to 100. The server still
+/// computes the price a particular customer pays.
+pub struct TradeOffer {
+    pub buy: TradeItem
+    pub sell: TradeItem
+    pub buy_b: TradeItem? = none
+    pub uses: i32 = 0
+    pub max_uses: i32 = 4
+    pub reward_exp: bool = true
+    pub special_price: i32 = 0
+    pub demand: i32 = 0
+    pub price_multiplier: f32 = 0.0f32
+    pub xp: i32 = 1
+    saved: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+// Keep order, omitted defaults and fields we don't edit. Leave just a
+// placeholder for each nested item or component map that was split out.
+fn keep(fields: LinkedMap<String, Tag>, offer: bool) -> LinkedMap<String, Tag> {
+    var kept = LinkedMap<String, Tag>()
+    for (key, value) in fields {
+        let split = if offer { key == "buy" or key == "buyB" or key == "sell" } else { key == "components" }
+        kept.insert(key.copy(), if split { Tag.End } else { value.copy() })
+    }
+    return kept
+}
+
+fn number(fields: LinkedMap<String, Tag>, key: str, fallback: i32) -> i32 ! AbiError {
+    let tag = fields.find(key) else return fallback
+    let Tag.Int(value) = tag else fail bad()
+    return value
+}
+
+fn key_ok(name: String) -> bool {
+    let colon = name.find(":")
+    if name.is_empty() or name.ends_with(":") or name.starts_with("..:") { return false }
+    for i in 0..name.len() {
+        let c = name.byte_at(i)
+        if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' or c == b'.' { continue }
+        if c == b':' and colon == some(i) { continue }
+        if c == b'/' and (colon == none or i > colon!) { continue }
+        return false
+    }
+    return true
+}
+
+impl TradeItem {
+    pub fn new(id: String, count: i32 = 1) -> TradeItem {
+        return TradeItem { id: id.copy(), count }
+    }
+
+    fn valid(self, cost: bool) -> bool {
+        if self.count < 1 or self.count > 99 or not key_ok(self.id) { return false }
+        if self.id == "air" or self.id == ":air" or self.id == "minecraft:air" { return false }
+        var seen = Set<String>()
+        for (key, value) in self.components {
+            let removed = key.starts_with("!")
+            let name = if removed { key[1..] } else { key.copy() }
+            if not key_ok(name) { return false }
+            if removed {
+                if cost { return false }
+                let Tag.Compound(empty) = value else return false
+                if not empty.is_empty() { return false }
+            }
+            if self.components.len() > 1 {
+                let canonical = if name.starts_with(":") { "minecraft{name}" } else if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+                if seen.contains(canonical) { return false }
+                seen.insert(canonical)
+            }
+        }
+        return true
+    }
+
+    fn read(tag: Tag, cost: bool) -> TradeItem ! AbiError {
+        let Tag.Compound(fields) = tag else fail bad()
+        let Tag.String(id) = fields.find("id") else fail bad()
+        var item = TradeItem.new(id, try number(fields, "count", 1))
+        if let data = fields.find("components") {
+            let Tag.Compound(parts) = data else fail bad()
+            item.components = parts.copy()
+        }
+        if not item.valid(cost) { fail bad() }
+        item.saved = keep(fields, false)
+        return item
+    }
+
+    fn tag(self, cost: bool) -> Tag ! AbiError {
+        if not self.valid(cost) { fail invalid() }
+        var fields = self.saved.copy()
+        fields.insert("id", Tag.String(self.id.copy()))
+        if self.count != 1 or fields.contains("count") { fields.insert("count", Tag.Int(self.count)) }
+        if not self.components.is_empty() or fields.contains("components") { fields.insert("components", Tag.Compound(self.components.copy())) }
+        return Tag.Compound(fields)
+    }
+}
+
+impl TradeOffer {
+    pub fn new(buy: TradeItem, sell: TradeItem) -> TradeOffer {
+        return TradeOffer { buy: buy.copy(), sell: sell.copy() }
+    }
+
+    fn valid(self) -> bool {
+        return self.uses >= 0 and self.uses <= 1000000 and self.max_uses > 0 and self.max_uses <= 1000000 and
+            self.xp >= 0 and self.xp <= 1000000 and self.special_price >= -1000000 and self.special_price <= 1000000 and
+            self.demand >= -1000000 and self.demand <= 1000000 and self.price_multiplier >= 0.0f32 and self.price_multiplier <= 100.0f32
+    }
+
+    fn read(record: Tag) -> TradeOffer ! AbiError {
+        let Tag.Compound(fields) = record else fail bad()
+        let first = fields.find("buy") else fail bad()
+        let result = fields.find("sell") else fail bad()
+        var offer = TradeOffer { buy: try TradeItem.read(first, true), sell: try TradeItem.read(result, false) }
+        if let second = fields.find("buyB") { offer.buy_b = some(try TradeItem.read(second, true)) }
+        offer.uses = try number(fields, "uses", offer.uses)
+        offer.max_uses = try number(fields, "maxUses", offer.max_uses)
+        offer.special_price = try number(fields, "specialPrice", offer.special_price)
+        offer.demand = try number(fields, "demand", offer.demand)
+        offer.xp = try number(fields, "xp", offer.xp)
+        if let tag = fields.find("rewardExp") {
+            let Tag.Byte(value) = tag else fail bad()
+            if value != 0i8 and value != 1i8 { fail bad() }
+            offer.reward_exp = value == 1i8
+        }
+        if let tag = fields.find("priceMultiplier") {
+            let Tag.Float(value) = tag else fail bad()
+            offer.price_multiplier = value
+        }
+        if not offer.valid() { fail bad() }
+        offer.saved = keep(fields, true)
+        return offer
+    }
+
+    fn tag(self) -> Tag ! AbiError {
+        if not self.valid() { fail invalid() }
+        var fields = self.saved.copy()
+        fields.insert("buy", try self.buy.tag(true))
+        if let second = self.buy_b {
+            fields.insert("buyB", try second.tag(true))
+        } else {
+            _ = fields.remove("buyB")
+        }
+        fields.insert("sell", try self.sell.tag(false))
+        if self.uses != 0 or fields.contains("uses") { fields.insert("uses", Tag.Int(self.uses)) }
+        if self.max_uses != 4 or fields.contains("maxUses") { fields.insert("maxUses", Tag.Int(self.max_uses)) }
+        if not self.reward_exp or fields.contains("rewardExp") { fields.insert("rewardExp", Tag.Byte(if self.reward_exp { 1i8 } else { 0i8 })) }
+        if self.special_price != 0 or fields.contains("specialPrice") { fields.insert("specialPrice", Tag.Int(self.special_price)) }
+        if self.demand != 0 or fields.contains("demand") { fields.insert("demand", Tag.Int(self.demand)) }
+        if self.price_multiplier != 0.0f32 or fields.contains("priceMultiplier") { fields.insert("priceMultiplier", Tag.Float(self.price_multiplier)) }
+        if self.xp != 1 or fields.contains("xp") { fields.insert("xp", Tag.Int(self.xp)) }
+        return Tag.Compound(fields)
+    }
+}
+
+/// Read exactly one saved offer list from the next provider. A malformed
+/// entry fails the whole list with bad_layout.
+pub fn read_offers(bytes: List<u8>) -> List<TradeOffer> ! AbiError {
+    if bytes.len() < 6 or bytes.len() > LIMIT or bytes[0] != 9 or bytes[1] > 12 { fail bad() }
+    let n = usize(u32_be(bytes, 2))
+    if n > (LIMIT - 36) / MIN_OFFER or (n > 0 and bytes[1] != 10) { fail bad() }
+    let tag = try one_tag(bytes)
+    if let err(_) = item_size_with_limit(tag, LIMIT) { fail bad() }
+    let Tag.List(entries) = tag else fail bad()
+    var out = List<TradeOffer>()
+    out.reserve(entries.len())
+    for entry in entries { out.push(try TradeOffer.read(entry)) }
+    return out
+}
+
+/// Write an ordered batch. An empty list suppresses the draw. The server
+/// checks registry names, components and deferred maps against the world.
+/// Invalid fields or an oversized list fail with bad_argument.
+pub fn write_offers(offers: List<TradeOffer>) -> List<u8> ! AbiError {
+    if offers.len() > (LIMIT - 36) / MIN_OFFER { fail invalid() }
+    var entries = List<Tag>()
+    entries.reserve(offers.len())
+    for offer in offers { entries.push(try offer.tag()) }
+    let tag = Tag.List(entries)
+    let size = try item_size_with_limit(tag, LIMIT)
+    var out = List<u8>()
+    out.reserve(size)
+    encode_any(tag, mut out)
+    return out
+}

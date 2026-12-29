@@ -66,8 +66,23 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | `server_broadcast` | Wysyła wiadomość systemową do konsoli i wszystkich graczy na serwerze albo tylko do graczy z określonym uprawnieniem. Funkcja dostępna wyłącznie w zakresie regionalnym i globalnym. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego, wiadomość przekracza 1 MiB lub podano nieprawidłowy węzeł uprawnień. `budget_exceeded`, gdy wywołanie wyczerpie bajty efektów. |
 | `server_protocol` | Wersja protokołu używanego przez serwer. | |
 | `server_game_version` | Wersja Minecrafta, np. `26.4.1`. | |
+| `server_plugins` | Włączone wtyczki w kolejności ładowania, po jednej parze `id version` w wierszu, bez metadanych kompilacji. Poza generowaniem świata. Wymaga `messaging`. | `budget_exceeded` powyżej 1 MiB. |
 | `random_u64` | 64 bity z własnego strumienia liczb losowych wtyczki w danym regionie, w instancji globalnej lub na danym etapie generowania chunka. Funkcja niedostępna w zakresie sieciowym. | |
 | `random_bytes` | `len` bajtów z tego samego strumienia. Funkcja niedostępna w zakresie sieciowym. | `bad_argument` przy żądaniu więcej niż 65 536 bajtów. |
+
+`PluginList` z `calcite.plugins` odczytuje stan w chwili wywołania. `entries` zachowuje kolejność, `enabled` sprawdza dokładny identyfikator, a `version` zwraca `none`, gdy wtyczki nie ma. W `on_load` własny identyfikator z `plugin_id` nie ma jeszcze wersji lub przy przeładowaniu wskazuje poprzednią. Jeśli wymiana się nie uda, poprzednia wersja pozostaje aktywna. Odczytaj listę ponownie po `plugin_enabled` lub `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` ustala kolejność ładowania obecnych i zgodnych wtyczek. Wtyczka na liście nie musi udostępniać usługi. Sprawdź wersje za pomocą `plugin_services`. Gdy chcesz użyć usługi, pobierz jej uchwyt przez `service_lookup`.
 
 ## Identyfikatory i tekst {#ids-and-text}
 
@@ -97,6 +112,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 ```
 
 `contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia. `player_location` to pozycja stóp gracza, więc przed celowaniem podnieś `y` do wysokości oczu, o 1,62 bloku dla stojącego gracza.
+
+`block_path(start, end, limit)` przechodzi przez całe bloki, licząc też bloki na obu końcach. Przy nieprawidłowej współrzędnej lub trasie dłuższej niż `limit` bloków zwraca `none`. Użyj pętli `for` albo wywołuj `next()` dla każdej pozycji. `remaining()` podaje liczbę pozostałych pozycji. Przy jednoczesnym przecięciu kilku ścian kolejność osi to Z, Y, X. Punkt na ścianie należy do bloku po stronie większej współrzędnej. Dlatego trasa zakończona tam, gdzie `live_clip` trafił w ścianę wschodnią, południową lub górną, pomija trafiony blok. Przejście nie odczytuje bloków ani nie wczytuje chunków.
 
 ## Dostęp do całego świata {#the-whole-world}
 
@@ -136,6 +153,7 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | --- | --- | --- |
 | `server_worlds` | Rekord `WorldInfo` dla każdego wczytanego świata. Zawiera uchwyt świata, najmniejszą współrzędną Y i wysokość świata. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `chunk_loaded` | Czy dany chunk jest wczytany. Możesz wskazać dowolny świat. Funkcja dostępna także w zakresie regionalnym i globalnym. Za pomocą [`terrain_request`](worlds-and-blocks.md) możesz poprosić o wczytanie brakującego chunka. Będzie dostępny po kilku tickach. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `stale_handle`, jeśli świat nie jest wczytany. |
+| `chunk_entities_loaded` | Sprawdza, czy chunk jest w pełni wczytany i jego byty są gotowe. Wstrzymany lub pusty chunk też może być gotowy. Wywołanie nie wczytuje chunka ani nie rozpoczyna odczytu. Działa w dowolnym świecie, także w zakresie regionalnym i globalnym. Wynik pozostaje fałszywy, jeśli zapisanych bytów chunka nie da się odczytać. Byty mogą też zniknąć i zostać odczytane ponownie, gdy chunk pozostaje wczytany, więc sprawdzaj i szukaj w tym samym wywołaniu. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `stale_handle`, jeśli świat nie jest wczytany. |
 | `entity_world` | Świat, w którym znajduje się byt. Funkcja dostępna także w zakresie regionalnym. | `stale_handle` |
 | `entity_by_uuid` | Wczytany byt lub byt gracza obecnego na serwerze, wyszukany według UUID. Funkcja dostępna tylko w zakresie serwera. | `not_found` |
 | `player_has_played` | Czy gracz był już wcześniej na serwerze. Funkcja dostępna tylko w zakresie serwera. | |

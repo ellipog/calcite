@@ -83,6 +83,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | いいえ | このセッションが終了した理由。1.99 以降。 |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | いいえ | 最初の相対フラグです。`to` の座標は常に絶対座標です。 |
 
 ## player_change_world
 
@@ -272,6 +274,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | アイテムエンティティ。 |
 | `item` | `item` | いいえ | そのアイテムスタック。 |
+| `remaining` | `i32` | いいえ | ハンドラーの実行前のインベントリで、地面に残ると見込まれる個数。1.108 以降。 |
+| `show_pickup` | `bool` | はい | スタックをすべて拾ったときに、このアイテムを追跡するプレイヤーに回収アニメーションを送るかどうか。初期値は true。回収音もこのアニメーションと一緒に再生されます。1.108 以降。 |
 
 ## item_consumed
 
@@ -368,6 +372,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
+| `parent` | [`handle:entity`](README.md#handles) | いいえ | シュルカーが分裂したときに設定され、すでにテレポートした元のシュルカーを指します。キャンセルすると新しい個体は出現せず、元の個体は移動先に残ります。今後のバージョンで他の出現にも設定される可能性があるため、エンティティの種類を確認してください。 省略できます。 |
 
 ## entity_remove
 
@@ -1641,3 +1646,70 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 足元のブロック。 |
 | `state` | `u32` | いいえ | ブロック状態の実行時 ID。 |
 | `distance` | `f64` | はい | ブロック単位の落下距離。0 以上の有限値です。 |
+
+## player_teleport_result
+
+`player_teleport_request` を呼び出したプラグインのインスタンスにだけ結果が届きます。`world_write` が必要です。目的地は移動が完了した場合だけ含まれます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | いいえ | 呼び出しが返した番号。 |
+| `reason` | `str` | いいえ | `moved` は移動完了、`unavailable` はプレイヤーの退出、死亡、リスポーン待ち、またはワールドが利用不可、`unloaded` はチャンクが未ロード、`denied` は移動の拒否を表します。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 移動後のワールド。 省略できます。 |
+| `position` | `vec3` | いいえ | 転送先の変更を反映した足元の位置。 省略できます。 |
+| `yaw` | `f32` | いいえ | 移動後のヨー角（度）。 省略できます。 |
+| `pitch` | `f32` | いいえ | 移動後のピッチ角（度）。 省略できます。 |
+
+## phantom_spawn
+
+不眠によるファントムの群れの出現場所が決まりました。群れを生成する前に各個体について一度ずつ問い合わせます。キャンセルするとその個体を飛ばします。生成された各個体には通常どおり entity_spawn が発生します。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 長く眠っていないために群れの出現を引き起こしたプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 群れ全体に共通の出現予定ブロック。 |
+| `index` | `i32` | いいえ | 元の群れでの個体の番号。0 から数えます。 |
+| `count` | `i32` | いいえ | キャンセル前に抽選で決まったファントムの数。 |
+| `abort_group` | `bool` | はい | true にしてキャンセルすると、このプレイヤーの群れの残りを飛ばします。初期値は false です。他のプレイヤーの順番には影響しません。 |
+
+## entity_effect_tick
+
+有効なステータス効果が作用する直前です。キャンセルすると今回の作用だけをスキップし、残り時間のカウントは続きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 対象のプレイヤー、Mob、または防具立て。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | 現在有効なステータス効果。 |
+| `duration` | `i32` | いいえ | 今回の作用の直前に残っているティック数。無限の場合は -1。 |
+| `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
+| `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |
+
+## fishing_hook_progress
+
+魚が近づき始めた、食いついた、または逃げたことを示す通知です。キャンセルはできません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | いいえ | 釣り針。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 釣り針があるワールド。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | いいえ | 釣り針で起きた変化。 |
+| `ticks` | `i32` | いいえ | 魚が近づく間または食いついている間のカウンターの初期値。逃げた場合は 0 です。雨や空を遮るブロックで近づく速さが変わります。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |

@@ -1,0 +1,305 @@
+/// Admission, final positions after redirects, result privacy and request order.
+module test.plugin_teleport_result
+
+import plugin.abi_v1.{CAP_WORLD_WRITE, CtxToken, FEATURES_ALL, FN_PLAYER_TELEPORT_REQUEST, Invocation, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_WRONG_PHASE, check_call}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, closed, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child, run_child_on, typed,
+}
+
+const CODE: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Location, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, TELEPORT_CAUSE_PLUGIN, Vec3}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "rider", api: "1.89")
+pub struct Rider {
+    ride: Ride
+    route: Route
+    arrived: Arrived
+}
+
+@command("ride")
+pub fn ride(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let here = try ctx.player_location(p)
+    let x = match mode {
+        "same" => here.x,
+        "cancel" => 5.5,
+        "redirect" => 6.5,
+        "missing" => 7.5,
+        "remote" => 320.5,
+        "pair" => 8.5,
+        "decline" => 9.5,
+        "invalid" => f64.NAN,
+        "kick" => 12.5,
+        "east" => 640.5,
+        "west" => -640.5,
+        "far" => 1280.5,
+        _ => 4.5,
+    }
+    var to = Location { world: here.world, x: x, y: -60.0, z: 0.5, yaw: 390.0f32, pitch: -10.0f32 }
+    if mode == "invalid" {
+        let err(e) = ctx.player_teleport_request(p, to) else fail Text.plain("bad location accepted")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+        return Text.plain("asked invalid")
+    }
+    if mode == "limit" {
+        var last = 0i64
+        for _ in 0..8 {
+            let got = try ctx.player_teleport_request(p, to)
+            assert(got > last)
+            last = got
+        }
+        let err(too_many) = ctx.player_teleport_request(p, to) else fail Text.plain("queue overflow")
+        assert(too_many.code == STATUS_BUDGET_EXCEEDED)
+        // The failed reply rolls all of these back, leaving a place for
+        // the next command and no results for the discarded numbers.
+        fail Text.plain("asked limit")
+    }
+    let n = try ctx.player_teleport_request(p, to)
+    if mode == "decline" { fail Text.plain("asked decline") }
+    assert(n > 0 and (try ctx.player_location(p)).x == here.x)
+    try ctx.log(LOG_LEVEL_INFO, "id {n}")
+    if mode == "pair" {
+        to.x = 11.5
+        let next = try ctx.player_teleport_request(p, to)
+        assert(next > n and (try ctx.player_location(p)).x == here.x)
+        try ctx.log(LOG_LEVEL_INFO, "id {next}")
+    }
+    return Text.plain("asked {mode}")
+}
+
+@on("player_teleport")
+pub fn route(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<i32>("cause") != some(i32.wrap(TELEPORT_CAUSE_PLUGIN)) { return }
+    let p = e.player("player")!
+    let err(echo) = ctx.player_teleport_request(p, try ctx.player_location(p)) else fail AbiError { code: -1 }
+    assert(echo.code == STATUS_DENIED)
+    let at = e.get<Vec3>("to")!
+    if at.x == 5.5 {
+        try Event.cancel(ctx, true)
+    } else if at.x == 12.5 {
+        try ctx.player_kick(p, to_bytes(Tag.String("out")))
+    } else if at.x == 6.5 or at.x == 7.5 {
+        let dest = if at.x == 6.5 { -2.5 } else { 100000.5 }
+        try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(dest), Tag.Double(at.y), Tag.Double(at.z)])))
+    }
+}
+
+@on("player_teleport_result")
+pub fn arrived(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Long(n) = e.fields["request"] else fail AbiError { code: -2 }
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -3 }
+    try ctx.log(LOG_LEVEL_INFO, "id {n}")
+    for field in ["world", "position", "yaw", "pitch"] { assert(e.fields.contains(field) == (reason == "moved")) }
+    if reason == "moved" {
+        let p = e.get<Vec3>("position")!
+        assert(e.get<u64>("world")! != 0 and p.y == -60.0 and p.z == 0.5)
+        assert(e.fields["yaw"] == Tag.Float(30.0f32) and e.fields["pitch"] == Tag.Float(-10.0f32))
+        let twice = i32.saturate(2.0 * p.x)
+        try ctx.log(LOG_LEVEL_INFO, "moved {twice}")
+    } else { try ctx.log(LOG_LEVEL_INFO, reason) }
+}
+"#
+
+const OTHER: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bystander", api: "1.89")
+pub struct Bystander {
+    arrived: Arrived
+}
+
+@on("player_teleport_result")
+pub fn arrived(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "leaked {e.fields.len()}")
+}
+"#
+
+fn logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var heard = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => heard.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn check(rig: mut Rig, at: usize, mode: str, x: f64, answers: List<String>) {
+    let said = typed(mut rig, at, "rider:ride {mode}")
+    assert(said.contains("asked {mode}"), said)
+    for _ in 0..110 {
+        rig.tick()
+        if rig.server.driver.value!.host.trip_count == 0 { break }
+    }
+    rig.accept_pending(at)
+    let heard = logs(mut rig)
+    assert(rig.server.driver.value!.host.trip_count == 0, "trip leaked {mode}: {heard}")
+    assert(rig.clients[at].at.0 == x, "{mode}: {rig.clients[at].at} with {heard}")
+    if answers.is_empty() {
+        assert(heard.is_empty(), "{mode}: {heard}")
+        return
+    }
+    assert(heard.len() == answers.len() * 3, "{mode}: {heard}")
+    for i in 0..answers.len() {
+        let result = answers.len() + i * 2
+        assert(heard[i] == heard[result] and heard[result + 1] == answers[i], "{mode}: {heard}")
+    }
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    _ = logs(mut rig)
+    check(mut rig, steve, "invalid", 0.5, [])
+    check(mut rig, steve, "decline", 0.5, [])
+    check(mut rig, steve, "limit", 0.5, [])
+    check(mut rig, steve, "cancel", 0.5, ["denied"])
+    check(mut rig, steve, "redirect", -2.5, ["moved -5"])
+    check(mut rig, steve, "missing", -2.5, ["unloaded"])
+    check(mut rig, steve, "same", -2.5, ["moved -5"])
+    check(mut rig, steve, "pair", 11.5, ["moved 17", "moved 23"])
+    check(mut rig, steve, "remote", 320.5, ["moved 641"])
+}
+
+// Asks as the client at `at`, which has to be taken.
+fn ask(rig: mut Rig, at: usize, mode: str) {
+    let said = typed(mut rig, at, "rider:ride {mode}")
+    assert(said.contains("asked {mode}"), said)
+}
+
+// The answers that came, without the numbers, once all of them have or `ticks` are over.
+fn came_back(rig: mut Rig, ticks: usize) -> List<String> {
+    var heard = logs(mut rig)
+    for _ in 0..ticks {
+        if rig.server.driver.value!.host.trip_count == 0 { break }
+        rig.tick()
+        heard.extend(logs(mut rig))
+    }
+    let left = rig.server.driver.value!.host.trip_count
+    assert(left == 0, "{left} still wait after {heard}")
+    return heard.filter(|l| not l.starts_with("id "))
+}
+
+fn tickets(rig: mut Rig, limit: usize) {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    d.host.settings.terrain_ticket_limit = limit
+}
+
+// Trips that find the terrain queue full, and players who go before they're moved.
+fn crowd(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let names = ["Ann", "Bob", "Cid", "Dee"]
+    var at = List<usize>()
+    for name in names {
+        at.push(rig.join(name))
+        rig.console("tp {name} 0.5 -60 0.5")
+        rig.tick()
+        rig.accept_pending(at[at.len() - 1])
+    }
+    _ = logs(mut rig)
+    // One free ticket for three far places: each gets there in its turn.
+    tickets(mut rig, 1)
+    for (i, mode) in [(0usize, "east"), (1usize, "west"), (2usize, "far")] { ask(mut rig, at[i], mode) }
+    var came = came_back(mut rig, 1000)
+    came.sort()
+    assert(came == ["moved -1281", "moved 1281", "moved 2561"], "{came}")
+    for i in 0usize..3 { rig.accept_pending(at[i]) }
+
+    // No ticket at all. A player has eight waiting at most, and others can still ask.
+    tickets(mut rig, 0)
+    for _ in 0..8 { ask(mut rig, at[0], "remote") }
+    let said = typed(mut rig, at[0], "rider:ride remote")
+    assert(not said.contains("asked"), said)
+    ask(mut rig, at[1], "remote")
+    rig.tick_n(5)
+    assert(rig.server.driver.value!.host.trip_count == 9)
+    rig.console("kill Ann")
+    closed(mut rig, at[1])
+    let gone = came_back(mut rig, 40)
+    assert(gone.len() == 9 and gone.all(|r| r == "unavailable"), "{gone}")
+
+    // It doesn't wait for a ticket for ever.
+    ask(mut rig, at[2], "remote")
+    let late = came_back(mut rig, 1210)
+    assert(late == ["unloaded"], "{late}")
+
+    // A listener that sends the player away.
+    ask(mut rig, at[3], "kick")
+    let kicked = came_back(mut rig, 40)
+    assert(kicked == ["unavailable"], "{kicked}")
+}
+
+fn scopes() {
+    for scope in [SCOPE_REGION, SCOPE_SERVER] {
+        let token = CtxToken.make(scope, false, 1, 1)
+        let grant = 1u64 << u64(CAP_WORLD_WRITE)
+        assert(check_call(FN_PLAYER_TELEPORT_REQUEST, token, Invocation { token: token, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+        assert(check_call(FN_PLAYER_TELEPORT_REQUEST, token, Invocation { token: token, granted: grant, features: FEATURES_ALL, query: true }) == STATUS_WRONG_PHASE)
+        assert(check_call(FN_PLAYER_TELEPORT_REQUEST, token, Invocation { token: token, granted: grant, features: FEATURES_ALL }) == STATUS_OK)
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TRIP_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["rider", "bystander"], join(dir.copy(), "world"), exists("{dir}/plugins/rider.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_TRIP_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["rider", "bystander"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/rider.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    if let dir = variable("CALCITE_TRIP_CROWD") {
+        let (start, _) = recorded_with_data(dir.copy(), ["rider", "bystander"], join(dir, "world-crowd"), false)
+        var rig = start
+        crowd(mut rig)
+        return
+    }
+    scopes()
+    let prebuilt = variable("CALCITE_TRIP_FIXTURES")
+    let publish = "CALCITE_BUILD_TRIP_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["rider", "bystander"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "rider", String(CODE), "\"commands\", \"events\", \"player_admin\", \"world_write\"", runtime == "wasm", "1.89"))
+            assert(build_plugin(dir.copy(), "bystander", String(OTHER), "\"events\", \"world_write\"", runtime == "wasm", "1.89"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_teleport_result", "CALCITE_TRIP_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_teleport_result", "CALCITE_TRIP_REPLAY", dir.copy(), workers, true)
+        }
+        if runtime != "wasm" { run_child("plugin_teleport_result", "CALCITE_TRIP_CROWD", dir.copy(), true) }
+        remove_dir_all(dir)!
+        println("{runtime} teleport results and 1 and 4 worker replay")
+    }
+    println("ok")
+}
