@@ -78,6 +78,24 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_selected_slot(player)` | O índice do slot da barra rápida selecionado pelo jogador, de `0` a `8` (igual aos slots da barra rápida em `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Um `Merchant` para o menu de troca que o jogador tem aberto: a `entity` do mercador, a experiência de troca (`xp`) e o nível (`level`) de um aldeão, e `flags` (1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho). Para um vendedor ambulante, `xp` e `level` são 0. | `not_found` quando não há menu de troca aberto. `out_of_region`, `stale_handle`. |
 
+Para um chunk use `player_chunk_sent(player, chunk_x, chunk_z)`. Para vários chame `player_sent_chunks(player)` uma vez e use `contains(x, z)`, `contains_key(key)` ou `next()`. Um chunk aguardando o primeiro envio fica de fora mesmo quando o servidor já acompanha suas entidades. As chamadas não carregam chunks nem esperam pelo cliente. A cópia não muda depois de obtida. Um chunk que precisa ser enviado de novo não conta como enviado enquanto espera. No `chunk_watch` de uma instância ao vivo, os chunks prestes a sair ainda não contam.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits inferiores e Z nos superiores. Use `rewind()` para voltar ao começo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
+
 ## Alterar um jogador {#changing-a-player}
 
 | Chamada | Faz | Falha com |

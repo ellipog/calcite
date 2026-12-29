@@ -688,7 +688,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"falling_block_land"` | Nie | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_fired"` | Nie | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | Nie | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
-| `"projectile_launch"` | Tak | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | Tak | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_hit"` | Tak | `projectile`, `entity`?, `pos`? |
 | `"projectile_prepare"` | Tak | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Tak | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
@@ -742,7 +742,9 @@ Oba zdarzenia podają użytą rękę w `hand` i cały stos przed użyciem w `ite
 
 Serwer wywołuje `"projectile_launch"`, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kuszy, miotaną miksturę, perłę Endu, śnieżkę, kulę lodu, jajko, butelkę doświadczenia, ładunek wiatru lub haczyk wędki. Każdy strzał możesz anulować osobno. Pocisk się wtedy nie pojawi, a zaklęcia działające w chwili jego pojawienia się zostaną pominięte. Użycie przedmiotu nadal się liczy, łącznie z jego zużyciem i zużyciem broni.
 
-Pole `shooter` to uchwyt bytu gracza. Uchwyt `projectile` nie ma migawki, dopóki byt nie pojawi się w świecie. Haczyk wędki nie ma pola `item`. Zmienić można tylko `velocity`, w blokach na tick, przy czym każda składowa musi mieścić się w zakresie od -10 do 10. Zdarzenia nie wywołują rzucone trójzęby, oczy Endu, strzały mobów, dozowniki, rakiety użyte z ręki, przywołania, przeniesienia ani wczytywanie.
+Przy zarzucaniu wędki `fishing_max_distance` określa, jak daleko od właściciela może być haczyk, w blokach. Początkowa wartość to 32. Handler może ją zmienić tylko przy zarzucaniu wędki, na wartość powyżej 0 i do 512, i nie może jej usunąć. Na samej granicy haczyk pozostaje na żyłce. Odległość jest sprawdzana ponownie w następnym ticku lub przy zwijaniu żyłki. Klienci pokazują haczyk tylko do około 64 bloków od gracza, a żyłka znika, gdy chunk z haczykiem zostanie wyładowany. Przy dłuższej żyłce utrzymuj ten chunk wczytany.
+
+Pole `shooter` to uchwyt bytu gracza. Uchwyt `projectile` nie ma migawki, dopóki byt nie pojawi się w świecie. Haczyk wędki nie ma pola `item`. Zmienić można `velocity`, w blokach na tick, przy czym każda składowa musi mieścić się w zakresie od -10 do 10, a od API 1.78 także `fishing_max_distance`. Zdarzenia nie wywołują rzucone trójzęby, oczy Endu, strzały mobów, dozowniki, rakiety użyte z ręki, przywołania, przeniesienia ani wczytywanie.
 
 Obowiązują zwykłe budżety klienta. Jeśli budżet się wyczerpie i serwer pominie funkcję obsługi, która mogłaby anulować strzał, może zablokować wystrzelenie. Użycie przedmiotu nadal się liczy. Podczas tego zdarzenia `inventory_set` na ekwipunku gracza, którego ono dotyczy, zwraca `STATUS_CONFLICT`. Zmiany w ekwipunku zaplanuj na czas po zakończeniu akcji.
 

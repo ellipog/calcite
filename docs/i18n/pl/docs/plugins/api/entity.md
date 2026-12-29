@@ -430,3 +430,24 @@ int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, ui
 | `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
 
 W razie powodzenia zwraca 0.
+
+## entity_hurt_animation
+
+Po udanym wywołaniu dodaje animację trafienia do kolejki. Byt nie otrzymuje obrażeń ani odrzutu. Animację widzą gracze śledzący byt oraz sam trafiony gracz, jeśli zostanie wskazany jako odbiorca.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję, który ma wyglądać na trafiony. |
+| `yaw` | `f32` | Kierunek trafienia w stopniach, zgodnie z ruchem wskazówek zegara, licząc od przodu. Wartość musi być skończona. Wpływa tylko na kamerę trafionego gracza. |
+| `viewer` | [`handle:player`](README.md#handles) | Jeden odbiorca, także sam trafiony gracz. Po pominięciu tego parametru animację widzą wszyscy gracze śledzący byt z wyjątkiem trafionego. Może to być uchwyt null. |
+| `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
+
+W razie powodzenia zwraca 0.
