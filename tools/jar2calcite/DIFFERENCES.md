@@ -24,6 +24,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | An inventory made of the type `CRAFTER` is shown in a menu of 10 slots, whose last is what would come out. | It's shown with its 9, and what comes out is nowhere, as nothing does. | A second inventory around the plugin's for as long as it's shown. |
 | `MenuType.JUKEBOX` opens a chest's menu of 27 slots. | It has the one slot a jukebox has. | Somebody who wants it. |
 | Textures count as signed when Mojang's key says so. | They do when the signature is as long as Mojang's are. | Mojang's key and RSA with SHA-1. |
+| A map that a plugin made with `MapMeta.setScaling(true)` still says that it's scaled once it has been in an inventory, until it's saved. This follows from what Minecraft saves, and isn't recorded. | It says that it isn't. `isSimilar` and `equals` take it for the same item. | The server keeping a component that Minecraft never saves. |
 
 ## The server itself
 
