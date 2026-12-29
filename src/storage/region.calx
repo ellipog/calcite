@@ -243,6 +243,26 @@ pub fn empty_stream(bytes: List<u8>) -> bool {
 /// Encodes `payload` into reusable `scratch` at deflate `level` (0 to 9 for gzip/deflate; ignored
 /// for stored/lz4) and returns a right-sized copy.
 pub fn encode_cached_level(payload: List<u8>, compression: Compression, level: u32, scratch: mut List<u8>) -> List<u8> {
+    if let Compression.Stored = compression {
+        let m = payload.len()
+        let len = 5usize + m
+        let n = u32.wrap(len - 4usize)
+        var tight = List<u8>()
+        tight.reserve(len)
+        unsafe {
+            let dp = tight.as_mut_ptr()
+            dp.write(u8.wrap(n >> 24u32))
+            dp.add(1usize).write(u8.wrap(n >> 16u32))
+            dp.add(2usize).write(u8.wrap(n >> 8u32))
+            dp.add(3usize).write(u8.wrap(n))
+            dp.add(4usize).write(compression.id())
+            if m > 0usize {
+                _ = memcpy(dp.add(5usize), payload.as_ptr(), m)
+            }
+            tight.set_len(len)
+        }
+        return tight
+    }
     scratch.clear()
     scratch.push(0u8)
     scratch.push(0u8)
@@ -252,16 +272,7 @@ pub fn encode_cached_level(payload: List<u8>, compression: Compression, level: u
     match compression {
         Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, level, mut scratch),
         Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, level, mut scratch),
-        Compression.Stored => {
-            let m = payload.len()
-            if m > 0 {
-                scratch.reserve(m)
-                unsafe {
-                    _ = memcpy(scratch.as_mut_ptr().add(5), payload.as_ptr(), m)
-                    scratch.set_len(5 + m)
-                }
-            }
-        },
+        Compression.Stored => {},
         Compression.Lz4 => lz4_compress(payload, 0, payload.len(), mut scratch),
     }
     let len = scratch.len()
@@ -614,6 +625,8 @@ pub struct RegionFile {
     external_files: [u64; 16] = [0u64; 16]
     // Whether `folder` has been scanned for this region's `.mcc` files.
     external_scanned: bool = false
+    // Whether `external_files` changed since `set_external_files` / open.
+    external_changed: bool = false
     // Reusable 8 KiB header part so `write_header` allocates once per region file.
     header_parts: List<(u64, List<u8>)>? = none
     // Reusable staging buffer for coalescing contiguous sector-padded chunk writes
@@ -634,6 +647,47 @@ impl RegionFile {
     /// Loans a reusable staging buffer to this file for a pending write batch.
     pub fn set_staging(mut self, buf: own List<u8>?) {
         self.staging = buf
+    }
+
+    /// Whether `.mcc` presence for this region has already been populated.
+    pub fn has_external_scanned(self) -> bool {
+        return self.external_scanned
+    }
+
+    /// Seeds `.mcc` presence from a folder-wide scan so reopened regions avoid repeated `readdir`.
+    pub fn set_external_files(mut self, bits: [u64; 16]) {
+        self.external_files = bits
+        self.external_scanned = true
+        self.external_changed = false
+    }
+
+    /// Returns updated `.mcc` presence bits if this file created or removed an external chunk.
+    pub fn take_external_files_if_changed(mut self) -> [u64; 16]? {
+        if not self.external_changed {
+            return none
+        }
+        self.external_changed = false
+        return some(self.external_files)
+    }
+
+    /// 1,024-bit presence bitmap matching `offsets[i] != 0` without per-chunk coordinate math.
+    pub fn presence_bits(self) -> List<u64> {
+        var bits: List<u64> = [0u64; 16]
+        unsafe {
+            let op = self.offsets.as_ptr()
+            let bp = bits.as_mut_ptr()
+            for w in 0usize..16usize {
+                var mask = 0u64
+                let base = w << 6usize
+                for b in 0usize..64usize {
+                    if op.add(base + b).read() != 0 {
+                        mask |= 1u64 << u64(b)
+                    }
+                }
+                bp.add(w).write(mask)
+            }
+        }
+        return bits
     }
 
     /// The region file at `path`, in `folder`, where its chunks that have files of their own
@@ -985,7 +1039,20 @@ impl RegionFile {
                 rj += 1usize
             }
             if rj == ri + 1usize {
-                parts.push((run_start, raw_data[first_idx].take()!))
+                var chunk = raw_data[first_idx].take()!
+                let pad_len = raw_padded[first_idx]
+                if rj == total_items and pad_len > chunk.len() {
+                    // Single new chunk strictly past old EOF: pad in place to avoid a separate
+                    // 1-byte `pwrite` syscall from `self.pad`.
+                    let dlen = chunk.len()
+                    chunk.reserve(pad_len - dlen)
+                    unsafe {
+                        _ = memset(chunk.as_mut_ptr().add(dlen), 0, pad_len - dlen)
+                        chunk.set_len(pad_len)
+                    }
+                    self.grow(i64.wrap(run_end))
+                }
+                parts.push((run_start, chunk))
                 ri = rj
                 continue
             }
@@ -1160,9 +1227,12 @@ impl RegionFile {
         self.written = true
         if let file = self.file {
             try file.write_parts(parts, sync)
-            return
+        } else {
+            try write_parts(self.path, parts, sync)
         }
-        try write_parts(self.path, parts, sync)
+        if sync {
+            self.written = false
+        }
     }
 
     // Takes what's past the first `size` bytes off the file, where it's longer, and says whether it did. Where
@@ -1295,12 +1365,20 @@ impl RegionFile {
 
     fn set_external(mut self, index: usize) {
         let w = index >> 6
-        self.external_files[w] = self.external_files[w] | (1u64 << u64(index & 63usize))
+        let bit = 1u64 << u64(index & 63usize)
+        if (self.external_files[w] & bit) == 0u64 {
+            self.external_files[w] = self.external_files[w] | bit
+            self.external_changed = true
+        }
     }
 
     fn clear_external(mut self, index: usize) {
         let w = index >> 6
-        self.external_files[w] = self.external_files[w] & ~(1u64 << u64(index & 63usize))
+        let bit = 1u64 << u64(index & 63usize)
+        if (self.external_files[w] & bit) != 0u64 {
+            self.external_files[w] = self.external_files[w] & ~bit
+            self.external_changed = true
+        }
     }
 
     fn external_path(self, pos: ChunkPos) -> String {
@@ -1348,26 +1426,51 @@ impl RegionFile {
     }
 
     fn take(mut self, from: i32, count: i32) {
-        for s in from..from + count {
-            let w = usize.wrap(s >> 6)
-            while self.used.len() <= w {
-                self.used.push(0)
-            }
-            self.used[w] = self.used[w] | (1u64 << u64.wrap(s & 63))
+        if count <= 0 {
+            return
+        }
+        var cur = usize.wrap(from)
+        var rem = usize.wrap(count)
+        let last_w = (cur + rem - 1usize) >> 6usize
+        while self.used.len() <= last_w {
+            self.used.push(0u64)
+        }
+        while rem > 0usize {
+            let w = cur >> 6usize
+            let bit = cur & 63usize
+            let avail = 64usize - bit
+            let take_n = if rem < avail { rem } else { avail }
+            let mask = if take_n == 64usize { ~0u64 } else { ((1u64 << u64(take_n)) - 1u64) << u64(bit) }
+            self.used[w] = self.used[w] | mask
+            cur += take_n
+            rem -= take_n
         }
     }
 
     fn free(mut self, from: i32, count: i32) {
-        for s in from..from + count {
-            let w = usize.wrap(s >> 6)
-            if w < self.used.len() {
-                let prev = self.used[w]
-                let next = prev & ~(1u64 << u64.wrap(s & 63))
-                self.used[w] = next
-                if next != prev and w < self.first_free_word {
-                    self.first_free_word = w
-                }
+        if count <= 0 {
+            return
+        }
+        var cur = usize.wrap(from)
+        var rem = usize.wrap(count)
+        let n = self.used.len()
+        while rem > 0usize {
+            let w = cur >> 6usize
+            if w >= n {
+                return
             }
+            let bit = cur & 63usize
+            let avail = 64usize - bit
+            let free_n = if rem < avail { rem } else { avail }
+            let mask = if free_n == 64usize { ~0u64 } else { ((1u64 << u64(free_n)) - 1u64) << u64(bit) }
+            let prev = self.used[w]
+            let next = prev & ~mask
+            self.used[w] = next
+            if next != prev and w < self.first_free_word {
+                self.first_free_word = w
+            }
+            cur += free_n
+            rem -= free_n
         }
     }
 
@@ -1445,26 +1548,30 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
         return (false, none)
     }
     let limit = INFLATE_LIMIT
-    let est = ((to - from) * 4usize).max(4096usize).min(262144usize)
-    out.reserve(est)
     var cut: ReadError? = none
     var stopped = false
     match compression {
         // A stream that wants a dictionary ends where it asks, as `InflaterInputStream` ends it.
         // One that ends early fails where its reader asks for more than it gave, `fill`, as does
         // a gzip stream's trailer, which is read past its data.
-        Compression.Gzip => match zlib_decompress(bytes, from, to, Format.Gzip, limit, mut out) {
-            ok(ended) => stopped = not ended,
-            err(ZipError.Dictionary) => {},
-            err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, true)),
-            err(ZipError.Checksum) => cut = some(zip_error(ZipError.Checksum, true)),
-            err(e) => fail zip_error(e, true),
+        Compression.Gzip => {
+            out.reserve(((to - from) * 4usize).max(4096usize).min(262144usize))
+            match zlib_decompress(bytes, from, to, Format.Gzip, limit, mut out) {
+                ok(ended) => stopped = not ended,
+                err(ZipError.Dictionary) => {},
+                err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, true)),
+                err(ZipError.Checksum) => cut = some(zip_error(ZipError.Checksum, true)),
+                err(e) => fail zip_error(e, true),
+            }
         },
-        Compression.Deflate => match zlib_decompress(bytes, from, to, Format.Zlib, limit, mut out) {
-            ok(ended) => stopped = not ended,
-            err(ZipError.Dictionary) => {},
-            err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, false)),
-            err(e) => fail zip_error(e, false),
+        Compression.Deflate => {
+            out.reserve(((to - from) * 4usize).max(4096usize).min(262144usize))
+            match zlib_decompress(bytes, from, to, Format.Zlib, limit, mut out) {
+                ok(ended) => stopped = not ended,
+                err(ZipError.Dictionary) => {},
+                err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, false)),
+                err(e) => fail zip_error(e, false),
+            }
         },
         Compression.Stored => {
             let n = to - from
@@ -1476,10 +1583,13 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
                 }
             }
         },
-        Compression.Lz4 => match lz4_decompress(bytes, from, to, limit, mut out) {
-            ok(ended) => stopped = not ended,
-            err(Lz4Error.Truncated) => fail ReadError { exception: String("EOFException"), message: String("Stream ended prematurely") },
-            err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
+        Compression.Lz4 => {
+            out.reserve(((to - from) * 4usize).max(4096usize).min(262144usize))
+            match lz4_decompress(bytes, from, to, limit, mut out) {
+                ok(ended) => stopped = not ended,
+                err(Lz4Error.Truncated) => fail ReadError { exception: String("EOFException"), message: String("Stream ended prematurely") },
+                err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
+            }
         },
     }
     if stopped {
