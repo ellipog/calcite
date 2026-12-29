@@ -469,6 +469,8 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
+With `live_particles` a vibration can follow a moving entity. Set `destination` to `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` with its UUID, and give `arrival_in_ticks` a positive integer. The height defaults to the target’s eye height at send time. Set `y_offset` in the destination to give a finite height above its feet. The target must be in this world. Only players tracking it and the target player can see the particle, even with `far` or `only`.
+
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
 
 ### Marks on maps

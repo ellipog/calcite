@@ -469,6 +469,8 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | `live_text_resolve` | Preenche as pontuações, os seletores e o NBT em um texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | O lugar e a escala de um mapa, e as marcas do plugin nele. |
 
+Com `live_particles`, uma vibração pode seguir uma entidade em movimento. Use `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` com o UUID dela em `destination` e um inteiro positivo em `arrival_in_ticks`. A altura padrão é a dos olhos no momento do envio. Use `y_offset` no destino para indicar uma altura finita a partir dos pés. O alvo precisa estar neste mundo. Mesmo com `far` ou `only`, só os jogadores que acompanham a entidade e o próprio jogador de destino podem ver a partícula.
+
 `live_portal_exit` pode precisar carregar chunks, o que não pode acontecer durante uma chamada. Na primeira vez ele dá `conflict`, e a mesma chamada dá a resposta a partir do fim daquele tick, por 100 ticks. Então guarde o pedido e pergunte de novo no tick seguinte.
 
 ### Marcas em mapas {#marks-on-maps}
