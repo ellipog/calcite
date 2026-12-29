@@ -98,6 +98,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` incluye las caras de coordenadas mínimas y excluye las de coordenadas máximas. `ray_trace` devuelve la primera cara al alcance o la cara de salida si el rayo parte del interior. Si no llega a ninguna cara o la dirección es un vector nulo, devuelve `none`. Solo comprueba la caja indicada. Los bloques intermedios no detienen el rayo. `player_location` está a los pies del jugador, así que sube `y` hasta los ojos antes de apuntar: 1,62 bloques si el jugador está de pie.
 
+`block_path(start, end, limit)` recorre bloques enteros, incluidos los de ambos extremos. Una coordenada inválida o un recorrido de más de `limit` bloques da `none`. Recórrelo con `for` o llama a `next()` para obtener cada posición. `remaining()` indica cuántas quedan. Si la línea cruza varias caras a la vez, avanza por Z, luego por Y y por último por X. Un punto sobre una cara pertenece al bloque del lado con la coordenada mayor. Por eso, un recorrido que termina donde `live_clip` tocó una cara este, sur o superior no incluye el bloque tocado. No lee bloques ni carga chunks.
+
 ## Todo el mundo {#the-whole-world}
 
 Las llamadas de un plugin se ejecutan en una región, o en el ámbito global sin ninguna, y llegan al resto del servidor mediante [mensajes](tasks-and-messages.md#messages). El código escrito para un servidor de un solo hilo, como un plugin de Bukkit convertido, necesita llegar a cualquier jugador, bloque o entidad desde cualquier llamada. Para eso pide `whole_world` en `plugin.toml`:
@@ -136,6 +138,7 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | --- | --- | --- |
 | `server_worlds` | Un `WorldInfo` por cada mundo cargado: su identificador, su Y más baja y su altura. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 | `chunk_loaded` | Si un chunk está cargado, en cualquier mundo. También en los ámbitos de región y global. [`terrain_request`](worlds-and-blocks.md) pide uno que no lo está, que llega unos ticks después. | `bad_argument` para una coordenada de chunk fuera de -134217728 a 134217727. `stale_handle` para un mundo que no está cargado. |
+| `chunk_entities_loaded` | Indica si el chunk está completamente cargado y sus entidades están listas. Un chunk pausado o vacío también puede estar listo. La consulta no carga el chunk ni inicia una lectura. Funciona en cualquier mundo, también en los ámbitos de región y global. Sigue siendo falso para un chunk cuyas entidades guardadas no se pueden leer. Las entidades también pueden irse y volver a leerse mientras el chunk sigue cargado, así que comprueba y busca en la misma llamada. | `bad_argument` para una coordenada de chunk fuera de -134217728 a 134217727. `stale_handle` para un mundo que no está cargado. |
 | `entity_world` | El mundo en el que está una entidad. También en el ámbito de región. | `stale_handle` |
 | `entity_by_uuid` | Una entidad cargada, o la de un jugador conectado, por su UUID. Solo en el ámbito del servidor. | `not_found` |
 | `player_has_played` | Si un jugador ya ha estado en el servidor. Solo en el ámbito del servidor. | |

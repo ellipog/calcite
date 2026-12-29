@@ -451,3 +451,43 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
 
 Returnerar 0 vid framgång.
+
+## projectile_hit_entity
+
+Köar en träff med en projektil på en entitet. Även om begäran lyckas kan `projectile_hit` avbryta träffen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | En pil, ett kastat föremål, en fiskekrok, ett eldklot eller en annan flygande projektil. |
+| `target` | [`handle:entity`](README.md#handles) | En annan entitet i samma värld. |
+| `use_point` | `bool` | Använd `at` för spelhändelsen vid nedslaget. Annars används projektilens position när träffen behandlas. |
+| `at` | [`layout:Vec3`](types.md#vec3) | En punkt med ändliga koordinater i världen. Ignoreras när `use_point` är falskt. |
+
+Returnerar 0 vid framgång.
+
+## entity_nbt_remove
+
+Tar bort ett NBT-fält på den översta nivån när ändringen genomförs. Om fältet saknas händer inget. Returnerar `denied` för en spelare och för `id`, `UUID` och `Pos`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i den här regionen. |
+| `name` | `str` | Ett bokstavligt fältnamn på 1 till 65535 byte. |
+
+Returnerar 0 vid framgång.

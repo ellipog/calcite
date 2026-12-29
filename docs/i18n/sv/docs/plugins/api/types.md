@@ -541,6 +541,22 @@ Varför en spelare rörde sig. `player_move_block` rapporterar bara `walk` i dag
 | `vehicle` | 2 | Ett fordon som spelaren åker i. |
 | `pushed` | 3 | Knuffad av en entitet, en kolv eller vatten. |
 
+### TeleportRelative
+
+Vilka delar av teleporteringen som är relativa när händelsen börjar. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `x` | 1 | Flytta i förhållande till spelarens nuvarande X-koordinat. |
+| `y` | 2 | Flytta i förhållande till spelarens nuvarande Y-koordinat. |
+| `z` | 4 | Flytta i förhållande till spelarens nuvarande Z-koordinat. |
+| `yaw` | 8 | Vrid i förhållande till spelarens nuvarande blickvinkel i sidled. |
+| `pitch` | 16 | Vrid i förhållande till spelarens nuvarande blickvinkel i höjdled. |
+| `velocity_x` | 32 | Behåll hastigheten längs X-axeln. |
+| `velocity_y` | 64 | Behåll hastigheten längs Y-axeln. |
+| `velocity_z` | 128 | Behåll hastigheten längs Z-axeln. |
+| `rotate_velocity` | 256 | Rotera hastighetsvektorn efter ändringen av blickvinkeln i sidled och höjdled innan hastigheten förs över. |
+
 ### TeleportCause
 
 Varför en spelare teleporteras utanför återuppståndelse.
@@ -996,7 +1012,7 @@ Var en entitet har en stack.
 | `head` | 5 | Huvudet. |
 | `body` | 6 | Kroppen, till exempel en hästs rustning. |
 | `saddle` | 7 | Sadeln. |
-| `item` | 8 | Stacken som en föremålsentitet är, eller den första `item` i `data` för en av pluginens typer. |
+| `item` | 8 | Ett släppt föremål, föremålet i en visning eller ram, stapeln som plockas upp från en pil eller treudd, stapeln för ett litet eller stort eldklot eller det första `item`-fältet i en plugintyp. Före 1.93 bara det släppta föremålet och plugintypen: de andra gav `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1079,43 @@ Vad spelaren ska göra med föremålet.
 | --- | --- | --- |
 | `load` | 0 | Ladda ett armborst. |
 | `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
+
+### FishingHookState
+
+Vad fiskekroken gör.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `flying` | 0 | Kroken är i luften. |
+| `hooked` | 1 | Kroken har fastnat i en entitet. |
+| `bobbing` | 2 | Kroken guppar i vattnet. |
+
+### LiveRaidStatus
+
+Hur det står till med en angripares räd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Inte med i någon räd. |
+| `ongoing` | 1 | Pågår fortfarande. |
+| `victory` | 2 | Spelarna vann. |
+| `loss` | 3 | Angriparna vann. |
+| `stopped` | 4 | Avbruten. |
+
+### QuitCause
+
+Varför en spelare lämnade servern.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andra änden stängde anslutningen eller den exakta orsaken är okänd. |
+| `kicked` | 1 | Spelaren blev utsparkad, avstängd eller borttagen från listan över tillåtna spelare. |
+| `timed_out` | 2 | Tidsgränsen för läsning eller svar på ett keep-alive-meddelande gick ut. |
+| `fault` | 3 | Det gick inte att läsa, hantera eller koda ett paket. |
+| `server` | 4 | Servern avslutade sessionen av något annat skäl, till exempel för många meddelanden. |
+| `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
+| `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
+| `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
 
 ## Layouter {#layouts}
 
@@ -1870,3 +1923,17 @@ Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radien i block som används för att hitta sektioner med lyssnare. Varje lyssnare kontrollerar också sin egen räckvidd. |
 | `frequency` | `i32` | 4 | Vibrationsfrekvensen från 1 till 15, eller 0 för en händelse utan vibrationsfrekvens. |
+
+### LiveRaider
+
+En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handtaget till den värld där rädens id gäller. |
+| `raid` | `i32` | 8 | Rädens id. Kontrollera `raid_status` först eftersom noll kan vara ett id. |
+| `wave` | `i32` | 12 | Vågen som angriparen anslöt sig till, eller noll utanför en räd. |
+| `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Är `none` om ingen räd räknar med angriparen. |
+| `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
+| `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
+| `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |

@@ -541,6 +541,22 @@ Hvorfor en spiller flyttet seg. Foreløpig melder `player_move_block` bare `walk
 | `vehicle` | 2 | Et kjøretøy eller ridedyr spilleren sitter på. |
 | `pushed` | 3 | Skyvet av en entitet, et stempel eller vann. |
 
+### TeleportRelative
+
+Hvilke deler av teleporteringen som er relative når hendelsen starter. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `x` | 1 | Flytt i forhold til spillerens nåværende X-koordinat. |
+| `y` | 2 | Flytt i forhold til spillerens nåværende Y-koordinat. |
+| `z` | 4 | Flytt i forhold til spillerens nåværende Z-koordinat. |
+| `yaw` | 8 | Snu i forhold til retningen spilleren ser i vannrett. |
+| `pitch` | 16 | Vipp i forhold til vinkelen spilleren ser i loddrett. |
+| `velocity_x` | 32 | Behold hastigheten langs X-aksen. |
+| `velocity_y` | 64 | Behold hastigheten langs Y-aksen. |
+| `velocity_z` | 128 | Behold hastigheten langs Z-aksen. |
+| `rotate_velocity` | 256 | Roter hastighetsvektoren etter endringen i vannrett og loddrett synsvinkel før hastigheten videreføres. |
+
 ### TeleportCause
 
 Hvorfor spilleren teleporteres utenom respawn.
@@ -996,7 +1012,7 @@ Hvor en entitet har en stabel.
 | `head` | 5 | Hodet. |
 | `body` | 6 | Kroppen, for eksempel rustningen til en hest. |
 | `saddle` | 7 | Salen. |
-| `item` | 8 | Stabelen en item-entitet er, eller den første `item` i `data` for en av pluginens typer. |
+| `item` | 8 | En sluppet gjenstand, gjenstanden i en visning eller ramme, stabelen som plukkes opp fra en pil eller trefork, stabelen til en liten eller stor ildkule eller det første `item`-feltet i en plugintype. Før 1.93 bare den slupne gjenstanden og plugintypen: de andre ga `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1079,43 @@ Hva spilleren skal gjøre med gjenstanden.
 | --- | --- | --- |
 | `load` | 0 | Lade en armbrøst. |
 | `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
+
+### FishingHookState
+
+Hva fiskekroken gjør.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `flying` | 0 | Kroken er i lufta. |
+| `hooked` | 1 | Kroken har festet seg i en entitet. |
+| `bobbing` | 2 | Kroken flyter i vannet. |
+
+### LiveRaidStatus
+
+Hvordan det står til med raidet til en angriper.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ikke med i noe raid. |
+| `ongoing` | 1 | Pågår fortsatt. |
+| `victory` | 2 | Spillerne vant. |
+| `loss` | 3 | Angriperne vant. |
+| `stopped` | 4 | Avlyst. |
+
+### QuitCause
+
+Hvorfor en spiller forlot serveren.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andre enden lukket forbindelsen, eller den nøyaktige årsaken er ukjent. |
+| `kicked` | 1 | Spilleren ble kastet ut, utestengt eller fjernet fra listen over tillatte spillere. |
+| `timed_out` | 2 | Fristen for lesing eller svar på en keep-alive-melding gikk ut. |
+| `fault` | 3 | Lesing, behandling eller koding av en pakke mislyktes. |
+| `server` | 4 | Serveren avsluttet økten av en annen grunn, for eksempel for mange meldinger. |
+| `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
+| `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
+| `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
 
 ## Minneoppsett {#layouts}
 
@@ -1870,3 +1923,17 @@ Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert t
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radiusen i blokker som serveren bruker for å finne seksjoner med lyttere. Hver lytter sjekker også sin egen rekkevidde. |
 | `frequency` | `i32` | 4 | Vibrasjonsfrekvensen fra 1 til 15, eller 0 for en hendelse uten vibrasjonsfrekvens. |
+
+### LiveRaider
+
+En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Håndtaket til verdenen der raidets ID gjelder. |
+| `raid` | `i32` | 8 | Raidets ID. Sjekk `raid_status` først, siden null også kan være en ID. |
+| `wave` | `i32` | 12 | Bølgen angriperen ble med i, eller null utenfor et raid. |
+| `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Er `none` hvis ingen raid regner med denne angriperen. |
+| `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
+| `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
+| `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |

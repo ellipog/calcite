@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. |
+| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. Od wersji API 1.97 `destination` wibracji może być też bytem. Starszy serwer odrzuca to, zwracając `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `speed` | `f32` | Prędkość cząsteczek. |
@@ -2539,20 +2539,172 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
-## live_fluid_info
+## live_raider
 
-Odczytuje metadane płynu: dla waniliowej wody lub lawy (stany płynące dzielą ten sam wpis) albo płynu wtyczki. Waniliowa woda zwraca tick_rate 5, spread 7, slope_distance 4 i source_conversion true; lawa 30, 3, 2 i false. Płyn wtyczki zwraca wartości ze swojej definicji i rozwiązane wartości domyślne. Pusty lub nieznany identyfikator płynu (`minecraft:empty` to 0) daje `not_found`, a `unsupported`, dopóki serwer nie jest gotowy.
+Odczytuje bieżący najazd wczytanego najeźdźcy. Oczekująca zmiana może dać `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
 | 471 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Wiedźma, złosadnik lub dewastator. |
+
+Wynik: [`layout:LiveRaider`](types.md#liveraider). Świat najeźdźcy i jego udział w najeździe.
+
+## live_raider_join
+
+Dodaje najeźdźcę do ostatniej fali najazdu, tak jak robi to gra przy rekrutacji. Nigdy nie zostaje on dowódcą fali. Zwraca false, jeśli najazd już go uwzględnia. Daje `not_found`, gdy nie ma takiego najazdu albo chunk najeźdźcy lub środka najazdu nie jest w pełni wczytany. Daje `conflict`, gdy odmówi reguła ochrony, najeźdźcę uwzględnia inny najazd, najazd się skończył, nie jest aktywny lub nie jest najbliższy w promieniu 96 bloków, reguła `raids` jest wyłączona, najeźdźca jest w innym świecie, nie może być rekrutowany lub jest bezczynny od ponad 2400 ticków albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym znajdują się najeźdźca i najazd. |
+| `raid` | `i32` | Identyfikator najazdu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_raider_leave
+
+Wycofuje najeźdźcę z najazdu, nie przypisując nikomu zasługi. Zwraca false, jeśli żaden najazd go nie uwzględniał. Daje `not_found`, gdy jego chunk nie jest w pełni wczytany, a `conflict`, gdy odmówi reguła ochrony na pozycji najeźdźcy lub w centrum najazdu albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `may_rejoin` | `bool` | Czy można go ponownie zrekrutować. Przy wartości true pobliski najazd może go odzyskać w ciągu sekundy. Dotyczy to też najeźdźcy poza najazdem. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_hook
+
+Znajduje haczyk gracza w tym świecie. Zwraca `not_found`, jeśli gracz nie zarzucił wędki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Wędkarz. |
+
+Wynik: [`handle:entity`](README.md#handles). Haczyk z tego rzutu.
+
+## live_hook_pull
+
+Przyciąga zdobycz do wędkarza bez zwijania żyłki. Zwraca false, jeśli nic nie jest zaczepione. Żyłka dłuższa niż jej największa długość zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_retrieve
+
+Zwija żyłkę i zwraca koszt wytrzymałości bez zużycia wędki. Brak wędki zwraca `conflict`. Żyłka dłuższa niż jej największa długość kończy się bez zdobyczy i zwraca 0.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+| `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
+
+Zwraca liczbę elementów. Koszt w punktach wytrzymałości.
+
+## live_craft_preview
+
+Sprawdza wynik pojedynczego wytworzenia zgodnie z kolejnością receptur, bez zmiany ekwipunku. Zwraca `not_found`, gdy nie ma wyniku, lub `pending`, gdy wcześniejsza receptura czeka na odpowiedź swojej wtyczki. Nie uruchamia wywołań zwrotnych. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym, a nie w wytwarzaczu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, z którego receptura mapy odczytuje dane map. |
+| `width` | `u32` | Szerokość siatki od 1 do 16. |
+| `height` | `u32` | Wysokość siatki od 1 do 16. |
+| `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
+
+Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.
+
+## live_item_info
+
+Czyta to, czego nie mówią domyślne komponenty przedmiotu, zarówno z gry, jak i z wtyczek: blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach. Skrzynka shulkera się nie mieści, podobnie jak przedmiot wtyczki, którego definicja mówi to przez `can_fit_inside_container` albo którego blok ma skrzynkę shulkera jako `template`. To, co zostaje po wytwarzaniu, podaje `item_crafting_remainder`. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Bezimienny binarny compound NBT: `block` (Long), uchwyt `registry_entry` bloku, który stawia, nieobecny, gdy żadnego nie stawia, oraz `can_fit_inside_container` (Byte, 0 lub 1), czy mieści się w skrzynce shulkera albo sakwie. Późniejsze wersje mogą dodać klucze.
+
+## live_fluid_info
+
+Odczytuje, jaki jest płyn: woda, lawa albo płyn wtyczki. Z `world` podaje, jak płyn zachowuje się w tym świecie. Lawa jest szybsza i płynie dalej tam, gdzie wymiar ma szybką lawę, jak w Netherze, a zasady gry określają, czy dwa źródła wody lub lawy tworzą trzecie. Z 0 podaje wartości jak w Overworldzie przy domyślnych zasadach. Płyn wtyczki jest taki sam w każdym świecie. Zwraca `bad_argument` dla `minecraft:empty`, `not_found` dla nieznanego lub wycofanego płynu, `stale_handle` dla świata, który nie jest wczytany, i `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym płynie, lub 0 dla wartości domyślnych. Może to być uchwyt null. |
 | `fluid` | `u32` | Identyfikator wykonawczy płynu. |
 
-Wynik: `bytes`. Bez nazwy złożenie binarne NBT: `translation_key` (String); opcjonalne `block` i `bucket`, uchwyty `registry_entry` jego bloku i przedmiotu wiadra jako Long, pominięte, gdy ich nie ma; `tick_rate`, `spread` i `slope_distance` (Int); `source_conversion` (Byte, 0 lub 1); `physics` (String: `none`, `water` lub `lava`); oraz `fall_distance` (Float, część upadku pozostała po każdym ruchu).
+Wynik: `bytes`. Bezimienny binarny znacznik złożony NBT: `translation_key` (String), klucz, który klient tłumaczy na nazwę; `block` i `bucket` (Long), uchwyty `registry_entry` jego bloku i wiadra, pominięte, gdy ich nie ma; `tick_rate` (Int), liczba ticków między krokami; `spread` (Int), ile bloków płynie po płaskim podłożu; `slope_distance` (Int), jak daleko szuka drogi w dół; `source_conversion` (Byte, 0 lub 1), czy dwa źródła tworzą trzecie; `physics` (String), `none`, `water` lub `lava`; oraz `fall_distance` (Float), część drogi spadania pozostała po każdym ruchu w płynie. Późniejsze wersje mogą dodać klucze i rodzaje `physics`.

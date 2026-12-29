@@ -187,4 +187,6 @@ As respostas ficam em cache em cada região até o fim do tick, então verificar
 
 Quando vários se aplicam, vale primeiro a resposta do provedor de permissões, depois o registro do próprio nó e por fim o prefixo mais longo.
 
+Para encontrar a declaração de `homes.edit`, importe `PermissionLookup` de `calcite.permissions` e comece com `var lookup = try PermissionLookup.new("homes.edit")`. Nomes inválidos, inclusive os que contêm letras maiúsculas, geram `bad_argument`. Chame `lookup.add(page)` para cada página de registros no mesmo callback. Após a última página, `lookup.found()` retorna o registro correspondente ou `none`. Um espaço de nomes só se aplica a nomes em que o prefixo é seguido de um ponto. O valor padrão declarado pode ser diferente da permissão efetiva do jogador. Use `permission_check` para decidir se o jogador tem acesso.
+
 Referência (em inglês): [command](../../../../../docs/plugins/api/command.md), [permission](../../../../../docs/plugins/api/permission.md).

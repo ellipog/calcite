@@ -329,6 +329,8 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | --- | --- |
 | `live_entities`, `live_entity` | Odczyt bytów z danego obszaru według rodzajów `LIVE_ENTITIES_*` lub jednego bytu w postaci struktury `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
+| `live_player_hook`, `live_hook_pull` | Znajdź haczyk gracza i pociągnij żyłkę bez jej zwijania. Pusty haczyk daje false. |
+| `live_hook_retrieve` | Zwiń żyłkę wędką w ręce 0 lub 1. Wywołanie obsługuje zdobycz i zwraca koszt wytrzymałości. Samodzielnie zastosuj ewentualne zużycie. Wywołanie nigdy nie zarzuca wędki ponownie. Nie odtwarza dźwięku. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
@@ -338,7 +340,8 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
 | `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
-| `live_entity_stack`, `live_entity_stack_set` | Dostęp do stosu, który byt trzyma, nosi lub sam reprezentuje. Slot wskazuje `LIVE_SLOT_*`. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Przed użyciem identyfikatora najazdu sprawdź `raid_status`. Przed dołączeniem do innego najazdu opuść obecny. Przekaż false do `live_raider_leave`, aby pobliski najazd nie odzyskał najeźdźcy. Ochrona na pozycji najeźdźcy lub w centrum najazdu może zablokować zmianę. |
+| `live_entity_stack`, `live_entity_stack_set` | Dostęp do stosu, który byt trzyma, nosi lub sam reprezentuje. Slot wskazuje `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` odczytuje lub zastępuje cały stos wraz z komponentami. Ramka i mała lub duża kula ognia przyjmują jeden przedmiot. Po wyczyszczeniu kula ognia odzyskuje ognistą kulę, a strzała i trójząb domyślny stos do podniesienia. Wyświetlacz przedmiotów zachowuje pozostałe ustawienia. Ten slot nigdy nie otwiera ekwipunku pojazdu. Przed 1.93 obejmował tylko upuszczone przedmioty i typy wtyczek. Pozostałe dają `bad_argument`, także inne rzucone przedmioty. Trójząb w locie zachowuje lojalność i połysk, z którymi został rzucony. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Przekazywanie klientom synchronizowanych wartości, danych potrzebnych, gdy byt staje się widoczny, własnego pakietu moda tworzącego byt oraz synchronizowanych wartości dla bytów spoza wtyczki. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
@@ -381,6 +384,25 @@ Podczas wywołania live inne wtyczki otrzymują tylko zdarzenia `"entity_damage"
 
 Wywołania dotyczące kliknięcia trafiają do wtyczki, zanim serwer podejmie jakąkolwiek akcję. Odpowiedź 1 oznacza, że wtyczka obsłużyła kliknięcie. Serwer nie użyje wtedy bloku, nie umieści przedmiotu ani nie zapyta instancji live innych wtyczek. Odpowiadaj tak tylko wtedy, gdy twoja wtyczka rzeczywiście obsługuje dane kliknięcie.
 
+### Statystyki gracza {#player-statistics}
+
+`StatisticKind.Mined` zlicza bloki. `Crafted`, `Used`, `Broken`, `PickedUp` i `Dropped` zliczają przedmioty. `Killed` i `KilledBy` zliczają typy bytów. `from_entry` sprawdza rejestr także wtedy, gdy blok i przedmiot mają tę samą nazwę.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` przyjmuje krótki identyfikator lub identyfikator z przestrzenią nazw. Wbudowane liczniki wybiera się wyłącznie po nazwie, jak w `StatisticKind.Custom.named("jump")`. Serwer sprawdza nazwę przy każdym odczycie lub zwiększeniu licznika. Nieznana nazwa daje `not_found`. Znana statystyka zaczyna się od zera.
+
+`award` domyślnie dodaje jeden. Zero lub liczba ujemna daje `bad_argument`. Serwer ogranicza wartość licznika do `2147483647` i jak zwykle aktualizuje powiązane cele na tablicy wyników.
+
 ## Pojemniki i stosy przedmiotów {#containers-and-stacks}
 
 Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działania serwera, zapisanego jako `u32`, oraz liczby przedmiotów zapisanej jako `i32`. Obie liczby są w porządku little-endian. Dalej następują komponenty przedmiotu w postaci bezimiennego tagu NBT, o ile przedmiot je ma. Pusty ciąg bajtów oznacza pusty stos. Identyfikator przedmiotu to 32 najmniej znaczące bity uchwytu zwracanego przez `id_resolve(REGISTRY_ITEM, ...)`.
@@ -391,9 +413,10 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
 | `live_storage_read`, `live_storage_move` | Dostęp przez podaną stronę do magazynu zasobów innej wtyczki, odczytywanego tak jak `Storage<T>` w Transfer API Fabrica: widoki przedmiotów, płynów lub energii, wkładanie i wyjmowanie do podanej ilości albo samo sprawdzenie, ile zostałoby przeniesione. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
-| `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
-| `live_fluid_info` | Metadane płynu jako `calcite.fluids.FluidInfo`: klucz tłumaczenia, blok, wiadro, właściwości przepływu, fizyka i odległość upadku. |
+| `live_item`, `live_item_info`, `live_burn_time` | Domyślne komponenty przedmiotu, blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach, oraz czas jego spalania. |
+| `live_fluid_info` | Jaki jest płyn w danym świecie, jako `calcite.fluids.FluidInfo`: klucz tłumaczenia, blok, wiadro, przepływ i fizyka. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
+| `live_craft_preview` | Przekaż stosy live wierszami do `calcite.crafting.preview(ctx, world, width, height, grid)`. Otrzymasz `recipe`, `result`, siatkę `matrix` po jednym wytworzeniu oraz `overflow` na przedmioty, które się nie zmieściły, każdy ze swoim `slot`. Wywołanie nie przenosi przedmiotów i nie wywołuje zdarzeń gracza. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym: wytwarzacz wyrzuca wszystko, co zwraca receptura, i nigdy nie używa receptury oznaczonej `player_only`. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
 
 Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem. Instancja live innej wtyczki też do niego dotrze tylko wtedy, gdy definicja ma również `container_shared: 1b`; bez tego klucza jej wywołania zwracają `not_found`, a instancja nie jest pytana, choć leje nadal działają.
@@ -414,12 +437,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować.
+Symulacja nie sprawdza ochrony innych wtyczek, więc zanim coś wyjmiesz, zapytaj o `guarded`. Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować. Dla energii robi to `calcite.energy`: `move(ctx, from, to, most)` zwraca `amount`, który dotarł, oraz `unconfirmed`, czyli ilość, której żaden koniec nie potwierdza. Oddaje energię do źródła tylko wtedy, gdy cel na pewno jej nie zapisał.
 
 ## Menu {#menus}
 
@@ -467,7 +491,26 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
 
+Od wersji API 1.97 za pomocą `live_particles` można wysłać wibrację do poruszającej się istoty. W `destination` podaj `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` z jej UUID, a w `arrival_in_ticks` dodatnią liczbę całkowitą. Domyślnie trafia ona do stóp celu. W `destination` można podać `y_offset`, czyli wysokość od stóp, na przykład 1.62 dla oczu stojącego gracza. Cel musi być w tym świecie. Nawet z `far` lub `only` cząstkę widzą tylko gracze śledzący cel oraz sam gracz docelowy.
+
 Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
+
+### Efekty bloków {#block-effects}
+
+`BlockCue` korzysta z `live_level_event`, aby pokazać efekt bez zmieniania świata. Wartość `BlockData` może różnić się od stanu bloku w pozycji `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Cząsteczki niszczonego bloku zobaczą wszyscy gracze w tym samym świecie oddaleni o mniej niż 64 bloki, z wyjątkiem `player`. Pomiń `silent`, aby odtworzyć również dźwięk. Pomiń `some(player)`, aby uwzględnić wszystkich w pobliżu. W ten sam sposób wyślesz `BlockCue.brush_complete(state)` i `BlockCue.bone_meal()`. Oba efekty mają też dźwięk. Cząsteczki mączki kostnej zależą od bloku, który klient ma w `pos`: musi to być woda albo blok, na który działa mączka kostna. Pakiet obsługuje wartości `pos.y` od -2048 do 2047.
 
 ### Znaczniki na mapach {#marks-on-maps}
 
@@ -540,6 +583,7 @@ Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Polecenie zlecone przez `command_run_console` również wykonuje się po zakończeniu wywołania, więc jego skutków nie da się odczytać w tym samym wywołaniu.
 
@@ -616,7 +660,7 @@ Większość tych problemów pojawiła się podczas przenoszenia moda Create do 
 - **Dane, które klient może kazać wtyczce zapamiętać.** Wysłany przez klienta komunikat może wskazywać dowolną pozycję, gracza lub liczbę. Ogranicz ilość danych przechowywanych dla każdego gracza i usuń je przy `player_leave`.
 - **Nieaktualny uchwyt.** Po przeniesieniu do innego świata byt ma inny uchwyt. Jeśli odwołanie ma pozostać ważne, zachowaj UUID i wyszukuj byt za pomocą `live_entity_by_uuid`.
 - **Odpowiedź na `craft` zależy od danych spoza siatki wytwarzania.** Serwer zapamiętuje każdą odpowiedź.
-- **Użycie `live_craft` dla receptury obsługiwanej przez własny kod wtyczki.** Wywołań live nie można zagnieżdżać, więc `live_craft` nie wywołuje `craft` i nie znajduje żadnej receptury, której `recipe_serializer` zawiera `crafting`. Wtyczka samodzielnie wytwarzająca przedmioty musi też sprawdzać te receptury. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
+- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
 - **Wtyczka działa w wersji do debugowania.** Zobacz [Limity](#limits).
 
 ## Testowanie {#testing}

@@ -541,6 +541,22 @@ Przyczyna ruchu gracza. Obecnie `player_move_block` zgłasza tylko `walk`.
 | `vehicle` | 2 | Ruch pojazdu, którym podróżuje gracz. |
 | `pushed` | 3 | Popchnięcie przez byt, tłok lub wodę. |
 
+### TeleportRelative
+
+Które składowe teleportacji są względne na początku zdarzenia. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `x` | 1 | Przesuń względem bieżącej współrzędnej X gracza. |
+| `y` | 2 | Przesuń względem bieżącej współrzędnej Y gracza. |
+| `z` | 4 | Przesuń względem bieżącej współrzędnej Z gracza. |
+| `yaw` | 8 | Obróć względem bieżącego kierunku patrzenia gracza w poziomie. |
+| `pitch` | 16 | Obróć względem bieżącego kąta patrzenia gracza w pionie. |
+| `velocity_x` | 32 | Zachowaj prędkość wzdłuż osi X. |
+| `velocity_y` | 64 | Zachowaj prędkość wzdłuż osi Y. |
+| `velocity_z` | 128 | Zachowaj prędkość wzdłuż osi Z. |
+| `rotate_velocity` | 256 | Przed zachowaniem składowych prędkości obróć jej wektor zgodnie ze zmianą kierunku patrzenia w poziomie i w pionie. |
+
 ### TeleportCause
 
 Przyczyna teleportacji gracza poza odrodzeniem.
@@ -996,7 +1012,7 @@ Miejsce, w którym byt przechowuje stos.
 | `head` | 5 | Głowa. |
 | `body` | 6 | Ciało, np. miejsce na zbroję konia. |
 | `saddle` | 7 | Siodło. |
-| `item` | 8 | Stos reprezentowany przez byt przedmiotu lub pierwsze pole `item` w sekcji `data` jednego z typów wtyczki. |
+| `item` | 8 | Upuszczony przedmiot, przedmiot na wyświetlaczu lub w ramce, stos podnoszony ze strzały lub trójzębu, stos małej lub dużej kuli ognia albo pierwsze pole `item` typu wtyczki. Przed 1.93 tylko upuszczony przedmiot i typ wtyczki: pozostałe dawały `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1079,43 @@ Co gracz zamierza zrobić z przedmiotem.
 | --- | --- | --- |
 | `load` | 0 | Załadować kuszę. |
 | `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
+
+### FishingHookState
+
+Stan haczyka wędki.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `flying` | 0 | Haczyk jest w locie. |
+| `hooked` | 1 | Haczyk zaczepił się o byt. |
+| `bobbing` | 2 | Haczyk unosi się na wodzie. |
+
+### LiveRaidStatus
+
+Stan najazdu, w którym bierze udział najeźdźca.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `none` | 0 | Poza najazdem. |
+| `ongoing` | 1 | Nadal trwa. |
+| `victory` | 2 | Wygrali gracze. |
+| `loss` | 3 | Wygrali najeźdźcy. |
+| `stopped` | 4 | Przerwany. |
+
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
 
 ## Układy rekordów {#layouts}
 
@@ -1870,3 +1923,17 @@ Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Promień w blokach, w którym serwer szuka sekcji z odbiorcami. Każdy odbiorca sprawdza też własny zasięg. |
 | `frequency` | `i32` | 4 | Częstotliwość wibracji od 1 do 15 lub 0 dla zdarzenia bez częstotliwości wibracji. |
+
+### LiveRaider
+
+Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Uchwyt świata, w którym obowiązuje identyfikator najazdu. |
+| `raid` | `i32` | 8 | Identyfikator najazdu. Najpierw sprawdź `raid_status`, bo zero też może być identyfikatorem. |
+| `wave` | `i32` | 12 | Fala, do której dołączył najeźdźca, lub zero poza najazdem. |
+| `raid_status` | `u32` | 16 | Wartość `LiveRaidStatus`. Wynosi `none`, jeśli żaden najazd nie uwzględnia tego najeźdźcy. |
+| `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
+| `active` | `u32` | 24 | 1, jeśli najazd trwa. Przez pewien czas po jego zakończeniu nadal wynosi 1, a gdy środek najazdu nie jest wczytany, wynosi 0. |
+| `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |

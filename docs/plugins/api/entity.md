@@ -451,3 +451,43 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
 
 Returns 0 on success.
+
+## projectile_hit_entity
+
+Queues an entity hit for a projectile. A successful request can still be cancelled in `projectile_hit`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | An arrow, a thrown item, a fishing hook, a fireball or another projectile in flight. |
+| `target` | [`handle:entity`](README.md#handles) | Another entity in the same world. |
+| `use_point` | `bool` | Use `at` for the landing game event. Otherwise use the projectile's position when the hit is dealt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A finite point within the world, ignored when `use_point` is false. |
+
+Returns 0 on success.
+
+## entity_nbt_remove
+
+Removes one top-level NBT field when the change runs. A missing field does nothing. Returns `denied` for a player and for `id`, `UUID` and `Pos`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity in this region. |
+| `name` | `str` | A literal field name, 1 to 65535 bytes. |
+
+Returns 0 on success.

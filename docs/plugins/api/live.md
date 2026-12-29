@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `particle` | `bytes` | The particle as a nameless binary NBT compound: its `type` and options, as `/particle` reads them. |
+| `particle` | `bytes` | The particle as a nameless binary NBT compound: its `type` and options, as `/particle` reads them. From API 1.97 on, a vibration's `destination` can also be an entity. An older server refuses that with `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The center. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
 | `speed` | `f32` | Their speed. |
@@ -2539,20 +2539,172 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 
 Returns 1 for yes and 0 for no.
 
-## live_fluid_info
+## live_raider
 
-Reads a fluid's metadata, for vanilla water or lava (its flowing states share its entry) or a plugin's fluid. Vanilla water reports tick_rate 5, spread 7, slope_distance 4 and source_conversion true; lava reports 30, 3, 2 and false. A plugin fluid reports its definition's values and resolved defaults. Gives `not_found` for an empty or unknown fluid ID (`minecraft:empty` is 0), and `unsupported` while the server isn't ready.
+Reads the current raid of a loaded raider. A pending change can give `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 471 | 1.84 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A witch, an illager or a ravager. |
+
+Result: [`layout:LiveRaider`](types.md#liveraider). The raider's world and membership.
+
+## live_raider_join
+
+Puts a raider in the last wave of a raid, as the game does when it recruits one. It never becomes the wave's leader. Returns false if the raid already counts it. Gives `not_found` if there is no such raid, or if the chunk of the raider or of the raid's center isn't fully loaded. Gives `conflict` if a guard refuses, another raid counts the raider, the raid is over, inactive or not the nearest within 96 blocks, the `raids` rule is off, the raider is in another world, may not be recruited or has been idle for over 2,400 ticks, or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `world` | [`handle:world`](README.md#handles) | The world of both the raider and the raid. |
+| `raid` | `i32` | The raid ID. |
+
+Returns 1 for yes and 0 for no.
+
+## live_raider_leave
+
+Takes a raider out of its raid, with credit to nobody. Returns false if no raid counted it. Gives `not_found` if its chunk isn't fully loaded, and `conflict` if a guard at the raider or the raid's center refuses or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `may_rejoin` | `bool` | Whether it may be recruited again. With true, a raid close by can take it back within a second. Applies to a raider outside a raid too. |
+
+Returns 1 for yes and 0 for no.
+
+## live_player_hook
+
+Finds the player's current fishing hook in this world. Gives `not_found` if the player has no line out.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The angler. |
+
+Result: [`handle:entity`](README.md#handles). The hook of this cast.
+
+## live_hook_pull
+
+Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked. A line past its longest length gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A live fishing hook still attached to its angler. A guard or an unavailable catch gives `conflict`. A hook that is gone gives `stale_handle`, and another entity `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_hook_retrieve
+
+Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A live fishing hook still attached to its angler. A guard or an unavailable catch gives `conflict`. A hook that is gone gives `stale_handle`, and another entity `bad_argument`. |
+| `hand` | `u32` | The hand holding a fishing rod, 0 for main or 1 for off hand. |
+
+Returns the count. The durability cost in points.
+
+## live_craft_preview
+
+Previews one craft in recipe order without changing an inventory. Returns `not_found` for no result or `pending` if an earlier recipe still needs its owner's answer. No callback is made. It's a craft in a player's grid or a crafting table, not in a crafter.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world whose maps the recipes use. |
+| `width` | `u32` | The grid width, 1 to 16. |
+| `height` | `u32` | The grid height, 1 to 16. |
+| `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
+
+Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per original cell after crafting. Then how many returns didn't fit, as a little-endian `u32`, and for each its slot as a little-endian `u32` and its stack, in slot order. The ID and each stack start with their byte length as a little-endian `u32`. Later versions may add to the end, so ignore what follows.
+
+## live_item_info
+
+Reads what an item's default components don't say, for vanilla's items and plugins' alike: the block it places and whether it goes in container items. A shulker box doesn't, nor does a plugin's item whose definition says so with `can_fit_inside_container` or whose block has a shulker box as its `template`. `item_crafting_remainder` gives what it leaves behind in crafting. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and `unsupported` while the server isn't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `u32` | The item's runtime ID. |
+
+Result: `bytes`. A nameless binary NBT compound: `block` (Long), the `registry_entry` handle of the block it places, absent where it places none, and `can_fit_inside_container` (Byte, 0 or 1), whether it can go in a shulker box or a bundle. Later versions can add keys.
+
+## live_fluid_info
+
+Reads what a fluid is like: water, lava or a plugin's. With `world` it's as the fluid flows there. Lava is faster and goes further where the dimension has fast lava, as the Nether does, and game rules say whether two sources of water or lava make a third. With 0 it's as in the overworld with the rules at their defaults. A plugin's fluid is the same in every world. Gives `bad_argument` for `minecraft:empty`, `not_found` for an unknown or retired fluid, `stale_handle` for a world that isn't loaded and `unsupported` while the server isn't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world it flows in, or 0 for the defaults. May be the null handle. |
 | `fluid` | `u32` | The fluid's runtime ID. |
 
-Result: `bytes`. A nameless binary NBT compound: `translation_key` (String); optional `block` and `bucket`, the `registry_entry` handles of its block and bucket item as Long, absent where it has none; `tick_rate`, `spread` and `slope_distance` (Int); `source_conversion` (Byte, 0 or 1); `physics` (String: `none`, `water` or `lava`); and `fall_distance` (Float, the share of a fall left after each move).
+Result: `bytes`. A nameless binary NBT compound: `translation_key` (String), the key a client translates for its name; `block` and `bucket` (Long), the `registry_entry` handles of its block and its bucket item, absent where it has none; `tick_rate` (Int), the ticks between its steps; `spread` (Int), how many blocks it flows on flat ground; `slope_distance` (Int), how far it looks for a way down; `source_conversion` (Byte, 0 or 1), whether two sources make a third; `physics` (String), `none`, `water` or `lava`; and `fall_distance` (Float), the share of a fall that's left after each move in it. Later versions can add keys and kinds of `physics`.

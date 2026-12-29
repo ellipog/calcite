@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `particle` | `bytes` | 粒子，一个无名二进制 NBT 复合标签：其 `type` 和选项，与 `/particle` 读取的相同。 |
+| `particle` | `bytes` | 粒子，一个无名二进制 NBT 复合标签：其 `type` 和选项，与 `/particle` 读取的相同。从 API 1.97 起，振动粒子的 `destination` 也可以是实体。较旧的服务器会以 `bad_argument` 拒绝。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
 | `speed` | `f32` | 粒子速度。 |
@@ -2539,20 +2539,172 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 
 是则返回 1，否则返回 0。
 
-## live_fluid_info
+## live_raider
 
-读取流体的元数据，适用于原版水或熔岩（流动状态共用其条目）以及插件的流体。原版水返回 tick_rate 5、spread 7、slope_distance 4 和 source_conversion true；熔岩返回 30、3、2 和 false。插件的流体返回其定义中的值以及解析后的默认值。空或未知的流体 ID（`minecraft:empty` 为 0）返回 `not_found`，服务器尚未就绪时返回 `unsupported`。
+读取已加载袭击者当前参与的袭击。若有待处理的更改，可能返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 471 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 女巫、灾厄村民或劫掠兽。 |
+
+结果： [`layout:LiveRaider`](types.md#liveraider). 袭击者的世界和参与情况。
+
+## live_raider_join
+
+将袭击者加入袭击的最后一波，与游戏自行招募时相同。它不会成为该波的队长。袭击已将其计入队伍时返回 false。找不到袭击，或袭击者或袭击中心所在区块未完全加载时返回 `not_found`。以下情况返回 `conflict`：保护规则拒绝；另一场袭击已将其计入队伍；袭击已结束、未处于活动状态或不是 96 格内最近的袭击；`raids` 规则已关闭；袭击者在其他世界、不允许加入袭击或已闲置超过 2400 刻；某个区域正在处理它。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `world` | [`handle:world`](README.md#handles) | 该袭击者和袭击共同所在的世界。 |
+| `raid` | `i32` | 袭击 ID。 |
+
+是则返回 1，否则返回 0。
+
+## live_raider_leave
+
+让袭击者退出所属袭击，不计入任何人的功劳。没有袭击将其计入队伍时返回 false。所在区块未完全加载时返回 `not_found`。袭击者所在位置或袭击中心的保护规则拒绝，或某个区域正在处理它时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `may_rejoin` | `bool` | 今后是否可以再次加入袭击。传入 true 时，附近的袭击可能在一秒内重新招募它。对未参与袭击的袭击者同样有效。 |
+
+是则返回 1，否则返回 0。
+
+## live_player_hook
+
+查找玩家在这个世界中当前使用的浮漂。玩家未抛竿时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 钓鱼的玩家。 |
+
+结果： [`handle:entity`](README.md#handles). 本次抛竿的浮漂。
+
+## live_hook_pull
+
+将钩住的实体拉向玩家，但不收竿。未钩住实体时返回 false。鱼线超过最大长度时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_hook_retrieve
+
+收回浮漂并返回应消耗的耐久度，不会磨损钓鱼竿。没有钓鱼竿时返回 `conflict`。鱼线超过最大长度时会直接收回，没有渔获，并返回 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
+| `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
+
+返回数量。 应消耗的耐久度点数。
+
+## live_craft_preview
+
+预览一次合成，不改变物品栏。按配方顺序查找，没有结果时返回 `not_found`，遇到尚未得到所属插件答复的配方时返回 `pending`。不会触发回调。这是在玩家合成栏或工作台中的合成，而不是在合成器中的合成。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，地图的配方会读取其中的地图。 |
+| `width` | `u32` | 网格的宽度，1 至 16。 |
+| `height` | `u32` | 其高度，1 至 16。 |
+| `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
+
+结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_item_info
+
+读取物品默认组件没有说明的信息，原版物品和插件物品都适用：它放置的方块，以及能否放入容器物品。潜影盒不能放入；插件物品的定义用 `can_fit_inside_container` 说明不能，或其方块以潜影盒为 `template` 时，也不能。合成后留下的物品由 `item_crafting_remainder` 给出。空气返回 `bad_argument`，未知或已停用的物品返回 `not_found`，服务器尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `u32` | 物品的运行时 ID。 |
+
+结果： `bytes`. 无名二进制 NBT 复合标签：`block`（Long），它放置的方块的 `registry_entry` 句柄，不放置方块时没有此键；`can_fit_inside_container`（Byte，0 或 1），能否放入潜影盒或收纳袋。以后的版本可能增加键。
+
+## live_fluid_info
+
+读取流体的特性：水、熔岩或插件的流体。传入 `world` 时，返回它在该世界中的流动方式。在启用快速熔岩的维度（例如下界）中，熔岩流得更快更远；两个水源或熔岩源是否生成第三个由游戏规则决定。传入 0 时，按主世界和默认游戏规则返回。插件的流体在所有世界中都相同。`minecraft:empty` 返回 `bad_argument`，未知或已停用的流体返回 `not_found`，未加载的世界返回 `stale_handle`，服务器尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 它所在的世界，0 表示默认值。 可以是空句柄。 |
 | `fluid` | `u32` | 流体的运行时 ID。 |
 
-结果： `bytes`. 无名称的二进制 NBT 复合标签：`translation_key`（String）；可选的 `block` 和 `bucket`，分别为方块和桶物品的 `registry_entry` 句柄（Long），没有时省略；`tick_rate`、`spread` 和 `slope_distance`（Int）；`source_conversion`（Byte，0 或 1）；`physics`（String：`none`、`water` 或 `lava`）；以及 `fall_distance`（Float，每次移动后剩余的坠落比例）。
+结果： `bytes`. 无名称的二进制 NBT 复合标签：`translation_key`（String），客户端用来翻译其名称的键；`block` 和 `bucket`（Long），其方块和桶物品的 `registry_entry` 句柄，没有时省略；`tick_rate`（Int），两步之间的刻数；`spread`（Int），在平地上流动的方块数；`slope_distance`（Int），寻找向下的路的范围；`source_conversion`（Byte，0 或 1），两个源是否生成第三个；`physics`（String），`none`、`water` 或 `lava`；以及 `fall_distance`（Float），每次在其中移动后剩余的下落距离比例。以后的版本可能增加键和新的 `physics` 值。

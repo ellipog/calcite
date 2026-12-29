@@ -541,6 +541,22 @@ Por qué se movió un jugador. Hoy `player_move_block` solo informa de `walk`.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportRelative
+
+Qué partes del teletransporte son relativas al empezar el evento. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Desplazarse con respecto a la coordenada X actual del jugador. |
+| `y` | 2 | Desplazarse con respecto a la coordenada Y actual del jugador. |
+| `z` | 4 | Desplazarse con respecto a la coordenada Z actual del jugador. |
+| `yaw` | 8 | Girar con respecto a la orientación horizontal actual del jugador. |
+| `pitch` | 16 | Girar con respecto a la inclinación vertical actual del jugador. |
+| `velocity_x` | 32 | Conservar la velocidad en el eje X. |
+| `velocity_y` | 64 | Conservar la velocidad en el eje Y. |
+| `velocity_z` | 128 | Conservar la velocidad en el eje Z. |
+| `rotate_velocity` | 256 | Rotar el vector de velocidad según el cambio de orientación horizontal y vertical antes de conservar sus componentes. |
+
 ### TeleportCause
 
 Por qué se teletransporta a un jugador fuera de la reaparición.
@@ -996,7 +1012,7 @@ Dónde tiene una pila una entidad.
 | `head` | 5 | Su cabeza. |
 | `body` | 6 | Su cuerpo, como la armadura de un caballo. |
 | `saddle` | 7 | Su silla de montar. |
-| `item` | 8 | La pila que es una entidad de objeto, o el primer `item` de `data` en uno de los tipos del plugin. |
+| `item` | 8 | Un objeto tirado, el de un visualizador o marco, la pila que se recoge de una flecha o un tridente, la de una bola de fuego pequeña o grande o el primer campo `item` de un tipo del plugin. Antes de 1.93, solo el objeto tirado y el tipo del plugin: los demás daban `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1079,43 @@ Qué va a hacer el jugador con el objeto.
 | --- | --- | --- |
 | `load` | 0 | Cargar una ballesta. |
 | `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
+
+### FishingHookState
+
+Lo que hace el anzuelo.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | El anzuelo está en vuelo. |
+| `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
+| `bobbing` | 2 | El anzuelo está flotando. |
+
+### LiveRaidStatus
+
+En qué ha quedado la incursión de un asaltante.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | No participa en ninguna incursión. |
+| `ongoing` | 1 | Sigue en curso. |
+| `victory` | 2 | Ganaron los jugadores. |
+| `loss` | 3 | Ganaron los asaltantes. |
+| `stopped` | 4 | Se canceló. |
+
+### QuitCause
+
+Por qué se fue un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | El otro extremo cerró la conexión o se desconoce la causa exacta. |
+| `kicked` | 1 | Una expulsión, un bloqueo o la exclusión de la lista de admitidos puso fin a la sesión. |
+| `timed_out` | 2 | Se agotó el tiempo de espera de lectura o de respuesta a un keep-alive. |
+| `fault` | 3 | Falló la lectura, el procesamiento o la codificación de un paquete. |
+| `server` | 4 | El servidor terminó la sesión por otro motivo, como el envío de demasiados mensajes. |
+| `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
+| `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
+| `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
 
 ## Disposiciones {#layouts}
 
@@ -1870,3 +1923,17 @@ Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 byte
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radio en bloques para buscar secciones con receptores. Cada receptor también comprueba su propio alcance. |
 | `frequency` | `i32` | 4 | Frecuencia de vibración de 1 a 15, o 0 si el evento carece de frecuencia de vibración. |
+
+### LiveRaider
+
+Participación de un asaltante en las incursiones de su mundo. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo en el que se interpreta el ID de incursión. |
+| `raid` | `i32` | 8 | El ID de la incursión. Comprueba primero `raid_status`, ya que cero también puede ser un ID. |
+| `wave` | `i32` | 12 | La oleada a la que se unió el asaltante, o cero si no participa en una incursión. |
+| `raid_status` | `u32` | 16 | Un `LiveRaidStatus`. Es `none` si ninguna incursión cuenta a este asaltante. |
+| `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
+| `active` | `u32` | 24 | 1 si su incursión está en marcha. Sigue siendo 1 un rato después de terminar, y es 0 mientras el centro de la incursión no está cargado. |
+| `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |

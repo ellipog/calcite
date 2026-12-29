@@ -214,10 +214,12 @@ pub struct RareSettings {
 /// item a vanilla client is shown in its place, and `creative`, whether a creative client's stack
 /// can make it (default true).
 /// `use_duration`, how many ticks a use of it lasts, its `getUseDuration`; `crafting_remainder`, the
-/// item one of it leaves as it's used up, its `getCraftingRemainder`; `swings`, false where the
-/// arm that holds it doesn't swing, and `breaks_blocks`, false where nothing breaks with it in the
-/// main hand, its `canDestroyBlock`; and `callbacks`, a list of
-/// `ITEM_CALLBACK_NAMES` (CAL-2676).
+/// item one of it leaves as it's used up, its `getCraftingRemainder`; `can_fit_inside_container`,
+/// whether putting a stack of it inside a container item such as a shulker box is allowed, its
+/// `canFitInsideContainerItems`, by default false where the block it places is a shulker box and
+/// true otherwise; `swings`, false where the arm that holds it doesn't swing, and `breaks_blocks`,
+/// false where nothing breaks with it in the main hand, its `canDestroyBlock`; and `callbacks`, a
+/// list of `ITEM_CALLBACK_NAMES` (CAL-2676).
 pub struct ItemDef {
     pub reloadable: bool = false
     pub retired: bool = false
@@ -228,6 +230,7 @@ pub struct ItemDef {
     pub creative: bool = true
     pub use_duration: i32? = none
     pub crafting_remainder: String? = none
+    pub can_fit_inside_container: bool? = none
     pub swings: bool = true
     pub breaks_blocks: bool = true
     pub callbacks: u32 = 0
@@ -339,8 +342,7 @@ pub struct DataSlot {
 /// source of lava and flowing lava beside it become; `physics`, `none` where what's in it moves as
 /// in air, else `water` or `lava`; `fall_distance`, the share of a fall that's left after each
 /// move in it, 0 in one like water and a half in one like lava where it's not given; and
-/// `translation_key`, the key a client translates for its display name, by default
-/// `block.<namespace>.<path>` of its own ID.
+/// `translation_key`, the key a client translates for its name, by default its block's.
 pub struct FluidDef {
     pub block: String? = none
     pub bucket: String? = none
@@ -357,30 +359,30 @@ pub struct FluidDef {
 /// The most custom fluids there can be: a set of fluids is 32 bits, with vanilla's 3.
 pub const MAX_FLUIDS: usize = 29
 
-/// The translation key a fluid is shown by: its own `translation_key`, or `block.<namespace>.<path>`
-/// of its ID, as vanilla's fluids use.
-pub fn fluid_translation_key(id: String, given: String?) -> String {
-    if let key = given { return key.copy() }
-    if let (space, path) = id.split_once(":") {
-        return "block.{space}.{path}"
-    }
-    return "block.minecraft.{id}"
+/// The key a client translates for the fluid's name: its own `translation_key`, else its block's or,
+/// without one, its own ID's, as `Util.makeDescriptionId` makes a block's.
+pub fn fluid_translation_key(id: String, def: FluidDef) -> String {
+    if let key = def.translation_key { return key.copy() }
+    let of = def.block.copy() ?? id.copy()
+    let (space, path) = of.split_once(":") ?? (String("minecraft"), of.copy())
+    return "block.{space}.{path.replace("/", ".")}"
 }
 
-/// A fluid's physics name, `none` where its definition leaves it out.
-pub fn fluid_physics(def: FluidDef) -> String {
-    return def.physics.copy() ?? String("none")
-}
+/// What the fluid's `spread` comes to in `FlowingFluid`: how much it drops by in each block.
+pub fn fluid_drop_off(def: FluidDef) -> i32 { return (8 + def.spread) / (def.spread + 1) }
 
-/// The share of a fall left after each move in a fluid, resolved as `OwnFluid` has it.
+/// How many blocks the fluid flows on flat ground. A source is 8 and it stops above 0.
+pub fn fluid_reach(def: FluidDef) -> i32 { return 7 / fluid_drop_off(def) }
+
+/// The share of a fall that's left after each move in the fluid.
 pub fn fluid_fall_distance(def: FluidDef) -> f32 {
     if let left = def.fall_distance { return left }
-    let physics = fluid_physics(def.copy())
-    if physics == "water" { return 0.0f32 }
-    if physics == "lava" { return 0.5f32 }
-    return 1.0f32
+    return match def.physics.copy() ?? String("none") {
+        "water" => 0.0f32,
+        "lava" => 0.5f32,
+        _ => 1.0f32,
+    }
 }
-
 /// A custom menu type, which `open_screen` opens: `slots`, how many it has, and `screen`, the
 /// vanilla menu type a client without the mod is shown, if any.
 pub struct MenuDef {
@@ -1151,6 +1153,8 @@ impl PluginRegistries {
                         if let left = item.crafting_remainder {
                             ext.remainders.insert(e.name.copy(), left.copy())
                         }
+                        let fits = item.can_fit_inside_container ?? not self.is_shulker_box(item.block)
+                        if not fits { ext.unboxed.insert(e.name.copy()) }
                         if item.callbacks & ITEM_DISPENSE != 0 { ext.dispensed.push(e.name.copy()) }
                         if let block = item.block {
                             ext.placed.insert(e.name.copy(), block.copy())
@@ -1757,6 +1761,18 @@ impl PluginRegistries {
         return if at < self.entries[usize(registry)].len() { some(self.entries[usize(registry)][at].copy()) } else { none }
     }
 
+    // Whether the block `name` is a shulker box, vanilla's or a plugin's that behaves as one.
+    fn is_shulker_box(self, name: String?) -> bool {
+        let id = name else return false
+        let as_one = if let e = self.named(REGISTRY_BLOCK, id.copy()) {
+            match e.def {
+                Def.Block(b) => b.template.copy(),
+                _ => id.copy(),
+            }
+        } else { id.copy() }
+        return as_one == "minecraft:shulker_box" or (as_one.starts_with("minecraft:") and as_one.ends_with("_shulker_box"))
+    }
+
     /// The custom entry named `name` in the registry, or none.
     pub fn named(self, registry: u32, name: String) -> Entry? {
         let id = self.resolve(registry, name) else return none
@@ -2054,7 +2070,7 @@ impl PluginRegistries {
         for e in self.entries[usize(REGISTRY_FLUID)] {
             let Def.Fluid(fl) = e.def else continue
             // `getDropOff` 1 is 7 blocks on flat ground, 2 is 3, 3 is 2, and 4 or more 1.
-            var fluid = OwnFluid { drop_off: (8 + fl.spread) / (fl.spread + 1), slope: fl.slope_distance, delay: fl.tick_rate, converts: fl.source_conversion, bucket: fl.bucket.copy() }
+            var fluid = OwnFluid { drop_off: fluid_drop_off(fl), slope: fl.slope_distance, delay: fl.tick_rate, converts: fl.source_conversion, bucket: fl.bucket.copy() }
             if let name = fl.block {
                 if let state = named_state(facts, name) {
                     for level in 0..=8 {
@@ -2531,7 +2547,7 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 12] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "swings", "breaks_blocks", "callbacks", "reloadable", "retired"]
+pub const ITEM_KEYS: [str; 13] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "can_fit_inside_container", "swings", "breaks_blocks", "callbacks", "reloadable", "retired"]
 
 /// The keys `read_def` reads in a fluid's definition. The SDK's `@fluid` takes exactly these as
 /// fields, checked against it as `ITEM_KEYS` is.
@@ -2675,6 +2691,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             i.use_duration = some(ticks)
         }
         i.crafting_remainder = try opt_id(m, "crafting_remainder")
+        i.can_fit_inside_container = try opt_bool(m, "can_fit_inside_container")
         i.swings = try bool_or(m, "swings", true)
         i.breaks_blocks = try bool_or(m, "breaks_blocks", true)
         i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])

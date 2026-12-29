@@ -58,6 +58,8 @@ Weitere Unterbefehle von `/profile`:
 | `/profile xray` | Zeigt für jede Anti-Xray-Komponente Zeitaufwand und Ausführungsort sowie Zähler und Speicherbedarf von Anti-Xray. Die Werte gelten seit Beginn der laufenden Aufzeichnung, sonst seit dem Serverstart. |
 | `/profile monitor [ms\|stop]` | Meldet Ticks, die länger als `ms` dauern (Standardwert 50), höchstens einmal pro Sekunde im Chat oder in der Konsole. |
 
+Dauert bei einem langsamen Tick die Phase `chunks` am längsten, zeigen `/profile spikes` und `/profile monitor` in Klammern an, welcher Teil dieser Phase am meisten Zeit beansprucht hat. Im Bericht von `/diag` und in der Datei `debug/snapshots/stall-<time>.txt` stehen ebenfalls der Name und die Dauer dieses Teils. Diese Zeit ist in der Summe für `chunks` über alle Dimensionen bereits enthalten. Zum Beispiel misst `chunk_unload` das Entladen von Chunks. `tick_and_events` umfasst die Zeit zwischen dem Aktualisieren der Tickets und dem Versenden der Änderungen, einschließlich der Verarbeitung von Chunk-Ticks, fallengelassenen Gegenständen und Ereignissen.
+
 Der Vanilla-Befehl `/perf start|stop` verwendet denselben Profiler für die einzelnen Codeabschnitte. Er schreibt die vollständige hierarchische Aufschlüsselung in `server/profiling.txt` und `server/profile.json` im Archiv `debug/profiling/*.zip`. Das Archiv kannst du direkt auf [`calcitemc.com/profile`](https://calcitemc.com/de/profile) ziehen.
 
 ## Eine Diagnosedatei weitergeben {#a-file-to-hand-over}

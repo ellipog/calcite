@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `particle` | `bytes` | Das Partikel als unbenanntes binäres NBT-Compound mit `type` und den Optionen im Format von `/particle`. |
+| `particle` | `bytes` | Das Partikel als unbenanntes binäres NBT-Compound mit `type` und den Optionen im Format von `/particle`. Ab API 1.97 kann `destination` bei einer Vibration auch eine Entität sein. Ein älterer Server lehnt das mit `bad_argument` ab. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Die Streuung entlang jeder Achse. |
 | `speed` | `f32` | Die Geschwindigkeit. |
@@ -2539,20 +2539,172 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 
 Gibt 1 für ja und 0 für nein zurück.
 
-## live_fluid_info
+## live_raider
 
-Liest die Metadaten einer Flüssigkeit, für Vanilla-Wasser oder -Lava (die fließenden Zustände teilen sich ihren Eintrag) oder die Flüssigkeit eines Plugins. Vanilla-Wasser meldet tick_rate 5, spread 7, slope_distance 4 und source_conversion true; Lava meldet 30, 3, 2 und false. Eine Plugin-Flüssigkeit meldet die Werte ihrer Definition und aufgelöste Standardwerte. Eine leere oder unbekannte Flüssigkeits-ID (`minecraft:empty` ist 0) ergibt `not_found`, und `unsupported`, solange der Server nicht bereit ist.
+Liest den aktuellen Überfall eines geladenen Angreifers. Eine ausstehende Änderung kann `conflict` ergeben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 471 | 1.84 | live | `live` | `live` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Hexe, ein Illager oder ein Verwüster. |
+
+Ergebnis: [`layout:LiveRaider`](types.md#liveraider). Welt und Zugehörigkeit des Angreifers.
+
+## live_raider_join
+
+Nimmt einen Angreifer in die letzte Welle eines Überfalls auf, wie es das Spiel beim Rekrutieren tut. Er führt die Welle nie an. Gibt false zurück, wenn der Überfall ihn bereits mitzählt. Ergibt `not_found`, wenn es den Überfall nicht gibt oder der Chunk des Angreifers oder des Zentrums nicht vollständig geladen ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, ein anderer Überfall den Angreifer mitzählt, der Überfall vorbei, nicht aktiv oder nicht der nächste im Umkreis von 96 Blöcken ist, die Spielregel `raids` aus ist, der Angreifer in einer anderen Welt ist, nicht rekrutiert werden darf oder seit über 2.400 Ticks untätig ist, oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `world` | [`handle:world`](README.md#handles) | Die gemeinsame Welt von Angreifer und Überfall. |
+| `raid` | `i32` | ID des Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_raider_leave
+
+Nimmt einen Angreifer aus seinem Überfall, ohne dass es jemandem angerechnet wird. Gibt false zurück, wenn kein Überfall ihn mitzählte. Ergibt `not_found`, wenn sein Chunk nicht vollständig geladen ist, und `conflict`, wenn eine Schutzregel beim Angreifer oder im Zentrum des Überfalls ablehnt oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `may_rejoin` | `bool` | Ob er wieder rekrutiert werden darf. Mit true kann ihn ein naher Überfall innerhalb einer Sekunde zurückholen. Gilt auch für einen Angreifer außerhalb eines Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_player_hook
+
+Sucht die aktuelle Angel des Spielers in dieser Welt. Ohne ausgeworfene Angel kommt `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Angler. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Der Haken dieses Wurfs.
+
+## live_hook_pull
+
+Zieht den Fang zum Angler, ohne die Leine einzuholen. Ohne Fang kommt false. Eine Leine über ihrer größten Länge ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch zum Angler gehört. Ein Schutzgebiet oder ein unerreichbarer Fang ergibt `conflict`. Ein Haken, den es nicht mehr gibt, ergibt `stale_handle`, eine andere Entität `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_hook_retrieve
+
+Holt den Haken ein und gibt den Haltbarkeitsverlust zurück, ohne die Angel abzunutzen. Fehlt die Angel, kommt `conflict`. Eine Leine über ihrer größten Länge endet ohne Fang und gibt 0 zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch zum Angler gehört. Ein Schutzgebiet oder ein unerreichbarer Fang ergibt `conflict`. Ein Haken, den es nicht mehr gibt, ergibt `stale_handle`, eine andere Entität `bad_argument`. |
+| `hand` | `u32` | Die Hand mit der Angel, 0 für die Haupthand oder 1 für die Nebenhand. |
+
+Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.
+
+## live_craft_preview
+
+Zeigt das Ergebnis einer Herstellung in Rezeptreihenfolge, ohne Inventare zu ändern. Liefert `not_found`, wenn es kein Ergebnis gibt, oder `pending`, wenn die Antwort des zuständigen Plugins auf ein früheres Rezept noch aussteht. Es wird kein Callback ausgeführt. Es ist eine Herstellung im Feld eines Spielers oder an einer Werkbank, nicht in einem Werker.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, aus der Kartenrezepte die Kartendaten lesen. |
+| `width` | `u32` | Die Rasterbreite von 1 bis 16. |
+| `height` | `u32` | Die Rasterhöhe von 1 bis 16. |
+| `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
+
+Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.
+
+## live_item_info
+
+Liest, was die Standardkomponenten eines Gegenstands nicht sagen, bei Vanilla und Plugins gleichermaßen: den Block, den er platziert, und ob er in Behältergegenstände passt. Eine Shulkerkiste passt nicht, ebenso wenig ein Plugin-Gegenstand, dessen Definition das mit `can_fit_inside_container` festlegt oder dessen Block eine Shulkerkiste als `template` hat. Was er beim Herstellen zurücklässt, gibt `item_crafting_remainder`. Gibt `bad_argument` für Luft, `not_found` für einen unbekannten oder zurückgezogenen Gegenstand und `unsupported`, solange der Server nicht bereit ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
+
+Ergebnis: `bytes`. Ein namenloses binäres NBT-Compound: `block` (Long), das `registry_entry`-Handle des Blocks, den er platziert, fehlt, wenn er keinen platziert, und `can_fit_inside_container` (Byte, 0 oder 1), ob er in eine Shulkerkiste oder ein Bündel passt. Spätere Versionen können Schlüssel hinzufügen.
+
+## live_fluid_info
+
+Liest, wie eine Flüssigkeit ist: Wasser, Lava oder die eines Plugins. Mit `world` gelten die Werte so, wie sie in dieser Welt fließt. Lava ist schneller und fließt weiter, wo die Dimension schnelle Lava hat, etwa im Nether, und Spielregeln bestimmen, ob zwei Wasser- oder Lavaquellen eine dritte bilden. Mit 0 gelten die Werte der Oberwelt mit den Standardregeln. Die Flüssigkeit eines Plugins ist in jeder Welt gleich. Gibt `bad_argument` für `minecraft:empty`, `not_found` für eine unbekannte oder ausgemusterte Flüssigkeit, `stale_handle` für eine nicht geladene Welt und `unsupported`, solange der Server nicht bereit ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, in der sie fließt, oder 0 für die Standardwerte. Kann das Null-Handle sein. |
 | `fluid` | `u32` | Die Laufzeit-ID der Flüssigkeit. |
 
-Ergebnis: `bytes`. Ein unbenanntes binäres NBT-Compound: `translation_key` (String); optional `block` und `bucket`, die `registry_entry`-Handles ihres Blocks und Gegenstands als Long, fehlen, wenn sie keine haben; `tick_rate`, `spread` und `slope_distance` (Int); `source_conversion` (Byte, 0 oder 1); `physics` (String: `none`, `water` oder `lava`); und `fall_distance` (Float, der Anteil eines Falls, der nach jeder Bewegung bleibt).
+Ergebnis: `bytes`. Ein unbenanntes binäres NBT-Compound: `translation_key` (String), der Schlüssel, den der Client für den Namen übersetzt; `block` und `bucket` (Long), die `registry_entry`-Handles des Blocks und des Eimers, die fehlen, wenn es keine gibt; `tick_rate` (Int), die Ticks zwischen den Schritten; `spread` (Int), wie viele Blöcke sie auf ebenem Boden fließt; `slope_distance` (Int), wie weit sie nach einem Weg nach unten sucht; `source_conversion` (Byte, 0 oder 1), ob zwei Quellen eine dritte bilden; `physics` (String), `none`, `water` oder `lava`; und `fall_distance` (Float), der Anteil eines Falls, der nach jeder Bewegung darin bleibt. Spätere Versionen können Schlüssel und Arten von `physics` ergänzen.
