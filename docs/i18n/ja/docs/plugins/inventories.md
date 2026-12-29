@@ -190,6 +190,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### 花火の星とロケット花火 {#firework-stars-and-rockets}
+
+`copy_star` は花火の星の効果をロケット花火の効果リストの末尾に追加します。どちらのスロットも変更しません。いずれかのコンポーネントが存在しないか、無効にされている場合は `none` を返します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+花火の星は `FireworkExplosion` と `FireworkShape` で作ります。`colors` と `fade_colors` は符号付き整数の値、重複、順序を保持します。`has_trail` と `has_twinkle` は個別に設定できます。ロケット花火には最大 256 個の効果を設定できます。`flight_duration` の設定範囲は 0 から 255 です。通常のロケット花火は 1 を継承します。空の `Fireworks` コンポーネントでは 0 になります。
+
 ## SDK を使わずにスタックを作る {#building-stacks-without-the-sdk}
 
 | 呼び出し | 動作 | 失敗するステータス |
