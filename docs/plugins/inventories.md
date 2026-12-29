@@ -61,6 +61,7 @@ Register the type during load, with the `registries` capability. Both native and
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 In one region callback, pass the current slot from `inventory_get` to `spend`. Only call `inventory_set` if it returns `some`. `build` checks the whole stack without touching the inventory. Never write back a snapshot from an earlier callback.
 
 `change` inspects the patch. `component` reads the effective value. `unset` masks a default, `reset` restores it, and `copy_component` transfers one resolved value. Use `set` for any saved component its codec accepts. `Tool` rules resolve speed and drops separately in order. `modifier` replaces one attribute and ID pair. `on_consume` appends an effect.
+
+`parry` sets the normal maximum reach to four blocks and halves the damage of eligible hits while blocking. An item without `attack_range` uses the player's `entity_interaction_range`. After `parry` it uses the component's values instead, with a hitbox margin of 0.3 and a creative reach of 5. `read` includes inherited values and returns `none` for an absent component. `set` replaces just that component. All matching rules in `damage_reductions` contribute in order. An empty list blocks no damage. Use a `RegistrySet` of `REGISTRY_DAMAGE_TYPE` for `types` or `bypassed_by`, `BlockingWear` for item wear and `SoundEvent` for sounds.
 
 `put_data` and `put_tag` store namespaced, client-visible `custom_data`. Never trust it for charges or ownership. A private component stays on the server and is readable by other server plugins.
 
@@ -189,6 +203,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
     try gains.apply(ctx, e)
 }
 ```
+
+### Firework stars and rockets
+
+`copy_star` appends a star’s effect to a rocket. It leaves both slots untouched. If either component is missing or masked, it returns `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Create a star with `FireworkExplosion` and a `FireworkShape`. Its `colors` and `fade_colors` keep signed integers, duplicates and order. Set `has_trail` and `has_twinkle` independently. A rocket accepts up to 256 effects. Its `flight_duration` is a setting from 0 to 255. An ordinary rocket inherits 1. An empty `Fireworks` component uses 0.
 
 ## Building stacks without the SDK
 

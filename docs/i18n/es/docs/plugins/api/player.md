@@ -420,7 +420,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_entity
 
-Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove` y `entity_nbt_merge`, que devuelven `denied` para un jugador.
+Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove`, `entity_nbt_merge` y `entity_nbt_remove`, que devuelven `denied` para un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

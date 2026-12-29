@@ -61,6 +61,7 @@ Registra el tipo durante la carga con la capacidad `registries`. Los plugins nat
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 En una misma llamada de región, pasa la ranura actual de `inventory_get` a `spend`. Usa `inventory_set` solo si devuelve `some`. `build` valida la pila entera sin modificar el inventario. No escribas datos de una llamada anterior.
 
 `change` consulta el parche y `component` el valor efectivo. `unset` oculta el valor predeterminado, `reset` lo restaura y `copy_component` copia un valor resuelto. `set` acepta los componentes persistentes que valide su códec. Las reglas de `Tool` deciden por separado la velocidad y las recompensas en orden. `modifier` sustituye el par de atributo e ID. `on_consume` añade un efecto.
+
+`parry` fija el alcance máximo normal en cuatro bloques y reduce a la mitad el daño de los golpes que cumplan las condiciones al bloquear. Un objeto sin `attack_range` usa el `entity_interaction_range` del jugador. Después de `parry` usa los valores del componente, con un margen de 0.3 alrededor de la entidad y un alcance de 5 en modo creativo. `read` incluye los valores heredados y devuelve `none` si falta el componente. `set` sustituye solo ese componente. En `damage_reductions` se aplican en orden todas las reglas que coincidan. Una lista vacía no bloquea ningún daño. Usa un `RegistrySet` de `REGISTRY_DAMAGE_TYPE` para `types` o `bypassed_by`, `BlockingWear` para el desgaste del objeto y `SoundEvent` para los sonidos.
 
 `put_data` y `put_tag` guardan `custom_data` con espacio de nombres visible para el cliente. No lo uses para comprobar cargas ni propietarios. Los demás plugins del servidor pueden leer los componentes privados, que no se envían al cliente.
 
@@ -189,6 +203,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
     try gains.apply(ctx, e)
 }
 ```
+
+### Estrellas de fuegos artificiales y cohetes {#firework-stars-and-rockets}
+
+`copy_star` añade el efecto de una estrella al final de la lista de efectos de un cohete. Las dos ranuras quedan intactas. Si falta algún componente o está oculto, devuelve `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Crea una estrella con `FireworkExplosion` y una forma `FireworkShape`. Las listas `colors` y `fade_colors` conservan los enteros con signo, las repeticiones y el orden. Configura `has_trail` y `has_twinkle` por separado. Un cohete admite hasta 256 efectos. El valor de `flight_duration` va de 0 a 255. Un cohete normal hereda el valor 1. Un componente `Fireworks` vacío usa 0.
 
 ## Crear stacks sin el SDK {#building-stacks-without-the-sdk}
 

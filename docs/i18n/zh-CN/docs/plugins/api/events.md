@@ -83,7 +83,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
-| `cause` | [`enum:QuitCause`](types.md#quitcause) | 否 | 本次会话结束的原因。自 1.92 起可用。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | 否 | 本次会话结束的原因。自 1.99 起可用。 |
 
 ## player_kick
 
@@ -128,6 +128,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | 否 | 初始的相对标志。`to` 中始终使用绝对坐标。 |
 
 ## player_change_world
 
@@ -1677,3 +1678,20 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `index` | `i32` | 否 | 这只幻翼在原始群体中的序号，从零开始。 |
 | `count` | `i32` | 否 | 取消任何一次尝试之前随机选出的幻翼数量。 |
 | `abort_group` | `bool` | 是 | 设为 true 并取消事件可跳过这名玩家这群幻翼的其余成员。默认为 false。其他玩家仍会轮到各自的生成尝试。 |
+
+## entity_effect_tick
+
+一个生效中的状态效果即将起作用。取消只会跳过本次作用，计时仍会继续。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受影响的玩家、生物或盔甲架。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 当前生效的状态效果。 |
+| `duration` | `i32` | 否 | 本次作用前的剩余刻数，-1 表示无限。 |
+| `amplifier` | `i32` | 否 | 效果等级减一。 |
+| `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |

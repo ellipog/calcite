@@ -83,7 +83,7 @@ Gracz opuścił serwer.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `message` | `text` | tak | Wiadomość o opuszczeniu serwera. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
-| `cause` | [`enum:QuitCause`](types.md#quitcause) | nie | Dlaczego ta sesja się zakończyła. Od wersji 1.92. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nie | Dlaczego ta sesja się zakończyła. Od wersji 1.99. |
 
 ## player_kick
 
@@ -128,6 +128,7 @@ Gracz ma zostać teleportowany.
 | `to` | `vec3` | tak | Docelowa pozycja gracza. |
 | `to_world` | [`handle:world`](README.md#handles) | tak | Świat docelowy gracza. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nie | Przyczyna teleportacji gracza. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nie | Początkowe flagi wartości względnych. Współrzędne w `to` są zawsze bezwzględne. |
 
 ## player_change_world
 
@@ -1677,3 +1678,20 @@ Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utw
 | `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
 | `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
 | `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |
+
+## entity_effect_tick
+
+Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas nadal upływa.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Gracz, mob lub stojak na zbroję objęty efektem. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Aktywny efekt statusu. |
+| `duration` | `i32` | nie | Liczba pozostałych ticków przed tym działaniem lub -1 dla efektu bez limitu czasu. |
+| `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
+| `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
+| `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
