@@ -182,21 +182,42 @@ pub fn tick_fluid_with<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules
     var h_states: [u32; 4] = [0u32; 4]
     var below_state: u32? = none
     if not here.source {
-        let (new, above_state, b_state, hs) = try new_liquid_with_above(f, w, level, x, y, z, state)
-        let delay = try spread_delay(f, w, mut level, x, y, z, here, new, above_state)
-        if new.fluid == EMPTY_FLUID {
-            fluid_now = new
-            now = f.ids.air_state
-            _ = level.set_block_limited(x, y, z, now, UPDATE_ALL, UPDATE_LIMIT)
-        } else if new.fluid != here.fluid or new.amount != here.amount or new.source != here.source {
-            fluid_now = new
-            now = try legacy(f, new)
-            _ = level.set_block_limited(x, y, z, now, UPDATE_ALL, UPDATE_LIMIT)
-            level.schedule_fluid_in(new.fluid, x, y, z, delay)
-        } else {
-            have_horiz = true
-            h_states = hs
-            below_state = b_state
+        var steady_falling = false
+        if is_falling(here) and (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 {
+            let above = try level.state(f, x, y + 1, z)
+            if f.fluid(above) == w.fluid and f.passes_wall(UP, x, y, z, state, above) {
+                if not w.converts {
+                    steady_falling = true
+                } else {
+                    let below = try level.state(f, x, y - 1, z)
+                    below_state = some(below)
+                    if not (f.is_solid(below) or f.is_source_of(below, w.fluid)) {
+                        steady_falling = true
+                    }
+                }
+            }
+        }
+        if not steady_falling {
+            let (new, above_state, b_state, hs) = try new_liquid_with_above(f, w, level, x, y, z, state)
+            let delay = try spread_delay(f, w, mut level, x, y, z, here, new, above_state)
+            if new.fluid == EMPTY_FLUID {
+                fluid_now = new
+                now = f.ids.air_state
+                _ = level.set_block_limited(x, y, z, now, UPDATE_ALL, UPDATE_LIMIT)
+                below_state = none
+            } else if new.fluid != here.fluid or new.amount != here.amount or new.source != here.source {
+                fluid_now = new
+                now = try legacy(f, new)
+                _ = level.set_block_limited(x, y, z, now, UPDATE_ALL, UPDATE_LIMIT)
+                level.schedule_fluid_in(new.fluid, x, y, z, delay)
+                below_state = none
+            } else {
+                have_horiz = true
+                h_states = hs
+                if b_state != none {
+                    below_state = b_state
+                }
+            }
         }
     }
     try spread<L, R, ROUTED>(e, w, mut level, mut rules, x, y, z, now, fluid_now, have_horiz, h_states, below_state)
@@ -260,6 +281,29 @@ fn new_liquid_with_above<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y:
 
 // `getNewLiquid` when the block directly above `(x, y, z)` is already known (`spread` downward).
 fn new_liquid_known_above<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i32, state: u32, above: u32) -> Liquid ! Thrown {
+    let up_fl = f.fluid(above)
+    let has_above = up_fl != EMPTY_FLUID and up_fl == w.fluid and f.passes_wall(UP, x, y, z, state, above)
+    if has_above and (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 {
+        if not w.converts {
+            return Liquid { fluid: w.fluid, amount: 8, source: false }
+        }
+        let below = try level.state(f, x, y - 1, z)
+        if not (f.is_solid(below) or f.is_source_of(below, w.fluid)) {
+            return Liquid { fluid: w.fluid, amount: 8, source: false }
+        }
+        var sources = 0
+        for i in 0..4 {
+            let d = horizontal(i)
+            let there = try level.state(f, x + step_x(d), y, z + step_z(d))
+            if f.is_source_of(there, w.fluid) and f.passes_wall(d, x, y, z, state, there) {
+                sources += 1
+                if sources >= 2 {
+                    return Liquid { fluid: w.fluid, amount: 8, source: true }
+                }
+            }
+        }
+        return Liquid { fluid: w.fluid, amount: 8, source: false }
+    }
     var most = 0
     var sources = 0
     for i in 0..4 {
@@ -280,8 +324,7 @@ fn new_liquid_known_above<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y
             return Liquid { fluid: w.fluid, amount: 8, source: true }
         }
     }
-    let up_fl = f.fluid(above)
-    if up_fl != EMPTY_FLUID and up_fl == w.fluid and f.passes_wall(UP, x, y, z, state, above) {
+    if has_above {
         return Liquid { fluid: w.fluid, amount: 8, source: false }
     }
     let amount = most - w.drop_off
@@ -313,6 +356,14 @@ fn spread<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules, const ROUTE
     }
     let under = liquid_of(f, below)
     if can_maybe_pass(f, w, x, y, z, state, DOWN, below, under) {
+        let same_unreplaceable = under.fluid == w.fluid and (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and
+            (if w.fluid > LAVA_FLUID { true } else if w.fluid == WATER_FLUID { f.fluid_in_water_tag(w.fluid) } else { not f.fluid_in_water_tag(w.fluid) })
+        if same_unreplaceable {
+            if here.source {
+                try spread_to_sides<L, R, ROUTED>(e, w, mut level, mut rules, x, y, z, here, state, have_horiz, h_states)
+            }
+            return
+        }
         let new = try new_liquid_known_above(f, w, level, x, y - 1, z, below, state)
         if try replaced_with_known(f, level, under, x, y - 1, z, new, DOWN, some(state), false) and holds_this(f, below, new) {
             if ROUTED == FLUID_VANILLA or rules.spread(unsafe { u64(addr_of(mut level).addr()) }, FluidCell { x: x, y: y, z: z, state: state }, FluidCell { x: x, y: y - 1, z: z, state: below }, new, DOWN) {
@@ -356,7 +407,8 @@ fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules, co
     }
 }
 
-// 4-slot direct-mapped chunk cache for `ray_block_fast`: collision-free for any search radius <= 7.
+// 4-slot direct-mapped chunk cache for `ray_block_fast`: collision-free up to radius 7
+// (larger radii alias safely via the key check inside `ray_block_fast`).
 // Used only when a slope BFS crosses chunk borders where `level.state`'s 1-slot cache thrashes.
 struct ChunkCache {
     keys: [i64; 4] = [0i64; 4]
@@ -543,9 +595,10 @@ fn search_ways<L: BlockAccess + BlockLevel, const WIDTH: usize, const CELLS: usi
     if not any_picked {
         return (picked, liquids, side_states)
     }
-    // A drop next to the origin already wins. If every side rejects
-    // replacement, choosing the shortest path cannot change the result.
-    if bounded and best != 0 {
+    // A drop next to the origin already wins, and a single open direction cannot
+    // be narrowed further. If every side rejects replacement, choosing the
+    // shortest path cannot change the result.
+    if bounded and best != 0 and (start_mask & (start_mask - 1u8)) != 0u8 {
         var search = Slopes<CELLS, QUEUE> {}
         search.states[CELLS / 2] = state
         search.directions[CELLS / 2] = CLOSED | CACHED
@@ -701,6 +754,10 @@ impl<const CELLS: usize, const QUEUE: usize> Slopes<CELLS, QUEUE> {
         // it from the blocks a fluid can wash away.
         let air = f.ids.air_state
         let open_air = f.holds_fluid(air)
+        let pure_base = if w.fluid == WATER_FLUID { f.ids.water_state } else if w.fluid == LAVA_FLUID { f.ids.lava_state } else { u32.MAX }
+        let open_pure = pure_base != u32.MAX and open_air and f.holds_fluid(pure_base + 1u32) and holds_falling(f, pure_base + 1u32)
+        let pure_flow = if open_pure { pure_base + 1u32 } else { 0u32 }
+        let pure_end = if open_pure { pure_base + 16u32 } else { 0u32 }
         let want = i32(start_mask)
         var head = 0usize
         let w_i = i32.wrap(WIDTH)
@@ -726,7 +783,7 @@ impl<const CELLS: usize, const QUEUE: usize> Slopes<CELLS, QUEUE> {
                     continue
                 }
                 let at_state = self.states[at]
-                let at_air = at_state == air
+                let at_open = at_state == air or (open_pure and at_state >= pure_flow and at_state < pure_end)
                 let bx = x + cell / w_i - half
                 let bz = z + cell % w_i - half
                 for dir_i in 0usize..4usize {
@@ -742,6 +799,8 @@ impl<const CELLS: usize, const QUEUE: usize> Slopes<CELLS, QUEUE> {
                         self.states[k] = there
                         let admits = if there == air {
                             open_air
+                        } else if open_pure and there >= pure_flow and there < pure_end {
+                            true
                         } else if there == last_admit_no0 or there == last_admit_no1 {
                             false
                         } else {
@@ -759,12 +818,13 @@ impl<const CELLS: usize, const QUEUE: usize> Slopes<CELLS, QUEUE> {
                         dk = CACHED
                         self.directions[k] = CACHED
                     }
+                    let there_open = there == air or (open_pure and there >= pure_flow and there < pure_end)
                     // A blocked face rules out only this approach to the cell.
-                    if (there != air or not at_air) and not f.passes_wall(d_dirs[dir_i], bx, y, bz, at_state, there) { continue }
+                    if (not there_open or not at_open) and not f.passes_wall(d_dirs[dir_i], bx, y, bz, at_state, there) { continue }
                     let flags = dk & 31u8
                     if flags == 0u8 {
                         let below = try fast_state(f, level, mut cc, nx, y - 1, nz, below_in_world)
-                        let is_h = if there == air and below == air {
+                        let is_h = if there_open and (below == air or (open_pure and below >= pure_base and below < pure_end)) {
                             open_air
                         } else if below == last_non_hole0 or below == last_non_hole1 {
                             false
@@ -961,6 +1021,10 @@ fn source_neighbours<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32
 fn spread_to<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, d: i32, new: Liquid) ! Thrown {
     let Env { facts: f, .. } = e
     if level.change_refused(x, y, z, state) { return }
+    if state == f.ids.air_state and not (w.lava and d == DOWN and f.fluid_in_water_tag(EMPTY_FLUID)) {
+        _ = level.set_block_limited(x, y, z, try legacy(f, new), UPDATE_ALL, UPDATE_LIMIT)
+        return
+    }
     let block = f.block(state)
     if w.lava and d == DOWN and f.fluid_in_water_tag(f.fluid(state)) {
         // The water turning to stone, not the lava coming in, is what a guard's asked of.

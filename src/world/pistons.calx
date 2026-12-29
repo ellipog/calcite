@@ -677,7 +677,7 @@ fn has_vanilla_signal_at<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: 
             }
         }
     }
-    if f.passes_power(state) and redstone_conductor_at(f, r, state, x, y, z) {
+    if redstone_conductor_at(f, r, state, x, y, z) and f.passes_power(state) {
         for sd in 0..6 {
             let sx = x + step_x(sd)
             let sy = y + step_y(sd)
@@ -727,16 +727,14 @@ fn neighbour_signal<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, 
             return true
         }
     }
-    for d in 0..6 {
-        if d != DOWN {
-            let nx = x + step_x(d)
-            let ny = y + 1 + step_y(d)
-            let nz = z + step_z(d)
-            let ns = try r.state(f, nx, ny, nz)
-            let kd = if have_up { opposite(d) } else { -1 }
-            if try has_vanilla_signal_at(f, r, ns, nx, ny, nz, d, kd, up_state) {
-                return true
-            }
+    for d in 1..6 {
+        let nx = x + step_x(d)
+        let ny = y + 1 + step_y(d)
+        let nz = z + step_z(d)
+        let ns = try r.state(f, nx, ny, nz)
+        let kd = if have_up { opposite(d) } else { -1 }
+        if try has_vanilla_signal_at(f, r, ns, nx, ny, nz, d, kd, up_state) {
+            return true
         }
     }
     return false
@@ -962,6 +960,12 @@ struct ResolveBuf {
     push_pack: [i64; 12] = [0i64; 12]
     push_state: [u32; 12] = [0u32; 12]
     push_len: usize = 0
+    min_x: i32 = i32.MAX
+    max_x: i32 = i32.MIN
+    min_y: i32 = i32.MAX
+    max_y: i32 = i32.MIN
+    min_z: i32 = i32.MAX
+    max_z: i32 = i32.MIN
     branched: u32 = 0u32
     has_branches: bool = false
     track_destroy: bool = true
@@ -977,6 +981,27 @@ impl ResolveBuf {
         }
         return -1
     }
+
+    fn contains_pos(self, x: i32, y: i32, z: i32, pk: i64) -> bool {
+        if self.push_len == 0 or x < self.min_x or x > self.max_x or y < self.min_y or y > self.max_y or z < self.min_z or z > self.max_z {
+            return false
+        }
+        return self.index_of_pack(pk) >= 0
+    }
+
+    fn push_block(mut self, pos: BlockPos, pk: i64, st: u32) {
+        let idx = self.push_len
+        self.push_pos[idx] = pos
+        self.push_pack[idx] = pk
+        self.push_state[idx] = st
+        self.push_len = idx + 1
+        if pos.x < self.min_x { self.min_x = pos.x }
+        if pos.x > self.max_x { self.max_x = pos.x }
+        if pos.y < self.min_y { self.min_y = pos.y }
+        if pos.y > self.max_y { self.max_y = pos.y }
+        if pos.z < self.min_z { self.min_z = pos.z }
+        if pos.z > self.max_z { self.max_z = pos.z }
+    }
 }
 
 // Zero-allocation extend feasibility check for `check_if_extend`: handles air, popped, blocked,
@@ -989,18 +1014,18 @@ fn can_resolve_extend<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y
     var cy = y + dy
     var cz = z + dz
     var state = try level.state(f, cx, cy, cz)
+    if not level.in_height(cy) or not level.in_border(cx, cz) {
+        return f.push_reaction(f.block(state)) == POPPED
+    }
     if f.is_air(state) {
         return true
     }
-    if not level.in_height(cy) or not level.in_border(cx, cz) {
-        return false
-    }
     if (facing == DOWN and not level.in_height(cy - 1)) or (facing == UP and not level.in_height(cy + 1)) {
-        return false
+        return f.push_reaction(f.block(state)) == POPPED
     }
     let first_push = push_of_non_air(f, state)
     if first_push == IMMOVEABLE {
-        return false
+        return f.push_reaction(f.block(state)) == POPPED
     }
     if first_push == POPPED {
         return true
@@ -1138,113 +1163,152 @@ fn add_line<L: BlockAccess + BlockLevel>(f: Facts, level: L, r: mut ResolveBuf, 
     if not already_pushable and not is_pushable(f, level, state, origin.x, origin.y, origin.z, r.push, false, d) {
         return true
     }
-    if origin_pk == r.piston_pack or r.index_of_pack(origin_pk) >= 0 {
+    if origin_pk == r.piston_pack or r.contains_pos(origin.x, origin.y, origin.z, origin_pk) {
         return true
     }
-    if r.push_len > 0 {
+    let prev_len = r.push_len
+    let pmin_x = r.min_x
+    let pmax_x = r.max_x
+    let pmin_y = r.min_y
+    let pmax_y = r.max_y
+    let pmin_z = r.min_z
+    let pmax_z = r.max_z
+    if prev_len > 0 {
         r.has_branches = true
     }
-    var back_pos: [BlockPos; 12] = [BlockPos { x: 0, y: 0, z: 0 }; 12]
-    var back_pack: [i64; 12] = [0i64; 12]
-    var back_state: [u32; 12] = [0u32; 12]
-    back_pos[0] = origin
-    back_pack[0] = origin_pk
-    back_state[0] = state
-    var count: usize = 1
-    if count + r.push_len > MAX_PUSH {
-        return false
-    }
-    let back = opposite(r.push)
-    let bdx = step_x(back)
-    let bdy = step_y(back)
-    let bdz = step_z(back)
-    var bx = origin.x
-    var by = origin.y
-    var bz = origin.z
-    while is_sticky(f, state) {
-        let sticky_blk = f.block(state)
-        bx += bdx
-        by += bdy
-        bz += bdz
-        let behind = BlockPos { x: bx, y: by, z: bz }
-        let behind_pk = behind.pack()
-        state = try move_state(f, level, r, behind, behind_pk)
-        if f.is_air(state) or not stick_with_sticky(f, sticky_blk, state) or not is_pushable(f, level, state, bx, by, bz, r.push, false, back) or behind_pk == r.piston_pack {
-            break
-        }
-        if count + r.push_len >= MAX_PUSH {
+    var added: i32 = 0
+    if not is_sticky(f, state) {
+        if prev_len >= MAX_PUSH {
             return false
         }
-        back_pos[count] = behind
-        back_pack[count] = behind_pk
-        back_state[count] = state
-        count += 1
-    }
-    var added: i32 = 0
-    var j = count
-    while j > 0 {
-        j -= 1
-        let idx = r.push_len
-        r.push_pos[idx] = back_pos[j]
-        r.push_pack[idx] = back_pack[j]
-        r.push_state[idx] = back_state[j]
-        r.push_len = idx + 1
-        added += 1
+        r.push_block(origin, origin_pk, state)
+        added = 1
+    } else {
+        var back_pos: [BlockPos; 12] = [BlockPos { x: 0, y: 0, z: 0 }; 12]
+        var back_pack: [i64; 12] = [0i64; 12]
+        var back_state: [u32; 12] = [0u32; 12]
+        back_pos[0] = origin
+        back_pack[0] = origin_pk
+        back_state[0] = state
+        var count: usize = 1
+        if count + prev_len > MAX_PUSH {
+            return false
+        }
+        let back = opposite(r.push)
+        let bdx = step_x(back)
+        let bdy = step_y(back)
+        let bdz = step_z(back)
+        var bx = origin.x
+        var by = origin.y
+        var bz = origin.z
+        while is_sticky(f, state) {
+            let sticky_blk = f.block(state)
+            bx += bdx
+            by += bdy
+            bz += bdz
+            let behind = BlockPos { x: bx, y: by, z: bz }
+            let behind_pk = behind.pack()
+            state = try move_state(f, level, r, behind, behind_pk)
+            if f.is_air(state) or not stick_with_sticky(f, sticky_blk, state) or not is_pushable(f, level, state, bx, by, bz, r.push, false, back) or behind_pk == r.piston_pack {
+                break
+            }
+            if count + prev_len >= MAX_PUSH {
+                return false
+            }
+            back_pos[count] = behind
+            back_pack[count] = behind_pk
+            back_state[count] = state
+            count += 1
+        }
+        var j = count
+        while j > 0 {
+            j -= 1
+            r.push_block(back_pos[j], back_pack[j], back_state[j])
+            added += 1
+        }
     }
     let fdx = step_x(r.push)
     let fdy = step_y(r.push)
     let fdz = step_z(r.push)
+    let has_pulled = r.has_pulled_head
+    let px = r.piston.x
+    let py = r.piston.y
+    let pz = r.piston.z
     var fx = origin.x
     var fy = origin.y
     var fz = origin.z
+    var last_push_pull = u32.MAX
     loop {
         fx += fdx
         fy += fdy
         fz += fdz
-        let next = BlockPos { x: fx, y: fy, z: fz }
-        let next_pk = next.pack()
-        let collision = r.index_of_pack(next_pk)
-        if collision > -1 {
-            reorder_buf(mut r, added, collision)
-            var l = 0
-            while l <= collision + added {
-                let lu = usize.wrap(l)
-                let bit = 1u32 << u32.wrap(lu)
-                if (r.branched & bit) == 0u32 {
-                    let st = r.push_state[lu]
-                    if is_sticky(f, st) {
-                        let pos = r.push_pos[lu]
-                        if not try add_branches(f, level, mut r, pos, st) {
-                            return false
+        var next_pk = 0i64
+        var have_pk = false
+        if prev_len > 0 and fx >= pmin_x and fx <= pmax_x and fy >= pmin_y and fy <= pmax_y and fz >= pmin_z and fz <= pmax_z {
+            next_pk = BlockPos { x: fx, y: fy, z: fz }.pack()
+            have_pk = true
+            let collision = r.index_of_pack(next_pk)
+            if collision > -1 {
+                reorder_buf(mut r, added, collision)
+                var l = 0
+                while l <= collision + added {
+                    let lu = usize.wrap(l)
+                    let bit = 1u32 << u32.wrap(lu)
+                    if (r.branched & bit) == 0u32 {
+                        let st = r.push_state[lu]
+                        if is_sticky(f, st) {
+                            let pos = r.push_pos[lu]
+                            if not try add_branches(f, level, mut r, pos, st) {
+                                return false
+                            }
+                            r.branched = r.branched | bit
                         }
-                        r.branched = r.branched | bit
                     }
+                    l += 1
                 }
-                l += 1
+                return true
             }
-            return true
         }
-        state = try move_state(f, level, r, next, next_pk)
+        if has_pulled {
+            if not have_pk {
+                next_pk = BlockPos { x: fx, y: fy, z: fz }.pack()
+                have_pk = true
+            }
+            state = if next_pk == r.pulled_head_pack { f.ids.air_state } else { try level.state(f, fx, fy, fz) }
+        } else {
+            state = try level.state(f, fx, fy, fz)
+        }
         if f.is_air(state) {
             return true
         }
-        if not is_pushable(f, level, state, fx, fy, fz, r.push, true, r.push) or next_pk == r.piston_pack {
+        if (fx == px and fy == py and fz == pz) or (fdy != 0 and not level.in_height(fy)) or not level.in_border(fx, fz) {
             return false
         }
-        if f.push_reaction(f.block(state)) == POPPED {
-            if r.track_destroy {
-                r.to_destroy.push(next)
+        if (r.push == DOWN and not level.in_height(fy - 1)) or (r.push == UP and not level.in_height(fy + 1)) {
+            return false
+        }
+        if state != last_push_pull {
+            let kind = push_of_non_air(f, state)
+            if kind == IMMOVEABLE {
+                return false
             }
-            return true
+            if kind == POPPED {
+                if r.track_destroy {
+                    r.to_destroy.push(BlockPos { x: fx, y: fy, z: fz })
+                }
+                return true
+            }
+            if kind == PUSH_PULL {
+                last_push_pull = state
+            }
         }
         if r.push_len >= MAX_PUSH {
             return false
         }
-        let idx = r.push_len
-        r.push_pos[idx] = next
-        r.push_pack[idx] = next_pk
-        r.push_state[idx] = state
-        r.push_len = idx + 1
+        if not have_pk {
+            next_pk = BlockPos { x: fx, y: fy, z: fz }.pack()
+        }
+        r.push_block(BlockPos { x: fx, y: fy, z: fz }, next_pk, state)
         added += 1
     }
 }
