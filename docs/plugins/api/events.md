@@ -1533,3 +1533,21 @@ A projectile crossed into water or lava. Reports each entry along its movement, 
 | `pos` | `block_pos` | no | The first block of this run of liquid. |
 | `fluid` | `str` | no | minecraft:water or minecraft:lava. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
+
+## jukebox_playlist_advance
+
+A jukebox is about to swap discs with the container above it. Cancelling keeps both stacks in place. The cursor stays on the selected slot. A jukebox that was going to replay its old disc does so. An empty one may try again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The jukebox. |
+| `playlist` | `block_pos` | no | The container above it. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot of the playlist, valid only in this handler. For a double chest, only the half above the jukebox. |
+| `slot` | `i32` | no | The chosen slot in the playlist, starting at zero. |
+| `next_disc` | `item` | no | The disc in that slot. |
+| `current_disc` | `item` | no | The disc in the jukebox, left out when empty. Optional. |

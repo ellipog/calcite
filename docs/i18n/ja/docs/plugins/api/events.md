@@ -1533,3 +1533,21 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 連続する液体の区間で最初に入ったブロック。 |
 | `fluid` | `str` | いいえ | `minecraft:water` または `minecraft:lava`。 |
 | `shooter` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体の所有者である生物エンティティ。このワールドで取得できる場合のみ。 省略できます。 |
+
+## jukebox_playlist_advance
+
+ジュークボックスが真上のコンテナとレコードを交換する直前に発火します。キャンセルすると両方のスタックはそのまま残り、カーソルは選んだスロットにとどまります。前のレコードをもう一度再生する予定だった場合は、再生します。空の場合は次のティックで再試行できます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ジュークボックス。 |
+| `playlist` | `block_pos` | いいえ | 真上のコンテナ。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | このハンドラー内だけで有効な、読み取り専用のプレイリストのスナップショット。ラージチェストの場合は、ジュークボックスの真上の半分だけです。 |
+| `slot` | `i32` | いいえ | 選んだスロット。0 から数える。 |
+| `next_disc` | `item` | いいえ | そのスロットにあるレコード。 |
+| `current_disc` | `item` | いいえ | ジュークボックス内のレコード。空なら省略する。 省略できます。 |
