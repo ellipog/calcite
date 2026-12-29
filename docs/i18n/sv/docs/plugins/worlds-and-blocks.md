@@ -296,6 +296,25 @@ Formen är blockets egen, utan hänsyn till det som finns runt om. I världen st
 
 Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
 
+### Vätskehöjd {#fluid-height}
+
+`FluidState.of(info)` läser ett `BlockInfo` utan att anropa servern. I ett torrt block är `entry` lika med `none` och `amount` lika med 0. Både en källa (`source`) och en fallande vätska har mängden 8. Använd `is_falling()` för att se om vätskan faller.
+
+`own_height()` anger mängden i niondelar av ett block. `height(above)` ger 1 om blocket direkt ovanför innehåller samma vätska, annars vätskans egen höjd i blocket. Källan och vätskans flödande tillstånd delar en post i registret. Vatten i ett vattenfyllt block räknas också som vatten.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.
