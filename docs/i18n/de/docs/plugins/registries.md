@@ -87,6 +87,20 @@ Das Compound `properties` enthält unter `properties` die Wertelisten aller Eige
 
 `id_resolve` findet eigene Einträge wie Vanilla-Einträge anhand ihres Namens.
 
+Ein `calcite.registry_sets.RegistrySet` enthält Einträge einer Registry in der Reihenfolge, in der du sie hinzugefügt hast. `add` und `add_entry` geben bei Duplikaten false zurück. `names` gibt eine Momentaufnahme, `entries` löst die Namen für den aktuellen Aufruf auf.
+
+Verwende `from_nbt` und `to_nbt` für Prädikate, die einen Namen, eine Namensliste oder ein Tag wie `#minecraft:logs` erwarten. Ein Tag bleibt ein Tag. `contains` prüft mit `id_in_tag` die aktuellen Pakete. Beim Laden oder bei einem unbekannten Tag kann die Prüfung fehlschlagen. Bei Tags liefert `names` den Wert `none` und `entries` den Fehler `unsupported`.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## Registrierbare Einträge {#what-can-be-registered}
 
 | Registry | Schlüssel der Definition |

@@ -87,6 +87,20 @@ grant = ["registries"]
 
 `id_resolve` 按名称查找自定义条目，与查找原版条目相同。
 
+`calcite.registry_sets.RegistrySet` 按添加顺序保存同一注册表中的条目。遇到重复条目时，`add` 和 `add_entry` 返回 false。`names` 返回名称快照，`entries` 在当前调用中解析这些名称。
+
+对于接受单个名称、名称列表或 `#minecraft:logs` 等标签的谓词，请使用 `from_nbt` 和 `to_nbt`。标签会原样保留。`contains` 通过 `id_in_tag` 查询当前数据包。加载期间或标签未知时，查询可能失败。对于标签，`names` 返回 `none`，`entries` 返回 `unsupported`。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## 可以注册的内容 {#what-can-be-registered}
 
 | 注册表 | 定义键 |

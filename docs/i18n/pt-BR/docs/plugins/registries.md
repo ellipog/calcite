@@ -87,6 +87,20 @@ Estas chamadas só funcionam na instância global enquanto o plugin carrega. `re
 
 `id_resolve` encontra as entradas personalizadas pelo nome, como encontra as do vanilla.
 
+Um `calcite.registry_sets.RegistrySet` guarda entradas de um registro na ordem em que foram adicionadas. `add` e `add_entry` retornam false se a entrada já existir. `names` dá uma cópia dos nomes. `entries` resolve os nomes para a chamada atual.
+
+Use `from_nbt` e `to_nbt` para predicados que aceitam um nome, uma lista de nomes ou uma tag como `#minecraft:logs`. A tag é preservada. `contains` consulta os pacotes atuais por meio de `id_in_tag`. A consulta pode falhar durante o carregamento ou se a tag for desconhecida. Para uma tag, `names` retorna `none` e `entries` retorna `unsupported`.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## O que pode ser registrado {#what-can-be-registered}
 
 | Registro | Chaves da definição |

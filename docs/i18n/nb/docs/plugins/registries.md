@@ -87,6 +87,20 @@ Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `r
 
 `id_resolve` finner egendefinerte oppføringer etter navn på samme måte som vanilla-oppføringer.
 
+Et `calcite.registry_sets.RegistrySet` lagrer oppføringer fra ett register i den rekkefølgen de ble lagt til. `add` og `add_entry` gir false for duplikater. `names` gir et øyeblikksbilde. `entries` slår opp navnene for dette kallet.
+
+Bruk `from_nbt` og `to_nbt` for predikater som tar et navn, en navneliste eller en tagg som `#minecraft:logs`. Taggen beholdes. `contains` sjekker gjeldende pakker med `id_in_tag`. Det kan feile under lasting eller hvis taggen er ukjent. For en tagg gir `names` verdien `none` og `entries` gir `unsupported`.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## Dette kan du registrere {#what-can-be-registered}
 
 | Register | Nøkler i definisjonen |

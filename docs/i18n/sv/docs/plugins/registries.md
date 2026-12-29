@@ -87,6 +87,20 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 
 `id_resolve` hittar egna poster via namn, som den hittar vanilla-poster.
 
+Ett `calcite.registry_sets.RegistrySet` sparar poster från ett register i den ordning du lade till dem. `add` och `add_entry` ger false för dubbletter. `names` ger en ögonblicksbild. `entries` slår upp namnen för det aktuella anropet.
+
+Använd `from_nbt` och `to_nbt` för predikat som tar ett namn, en lista med namn eller en tagg som `#minecraft:logs`. Taggen bevaras. `contains` kontrollerar de aktuella paketen med `id_in_tag`. Det kan misslyckas under inläsning eller om taggen är okänd. För taggar ger `names` värdet `none` och `entries` ger `unsupported`.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## Vad som kan registreras {#what-can-be-registered}
 
 | Register | Definitionsnycklar |

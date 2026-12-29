@@ -87,6 +87,20 @@ grant = ["registries"]
 
 `id_resolve` は、バニラのエントリと同じようにカスタムエントリを名前で検索します。
 
+`calcite.registry_sets.RegistrySet` は一つのレジストリのエントリを追加順に保持します。重複すると `add` と `add_entry` は false を返します。`names` はその時点の名前の一覧を返し、`entries` は現在の呼び出しで名前を解決します。
+
+名前、名前のリスト、または `#minecraft:logs` のようなタグを受け取る述語には `from_nbt` と `to_nbt` を使います。タグはそのまま保持されます。`contains` は `id_in_tag` で現在のパックを調べます。ロード中やタグが不明な場合は失敗することがあります。タグの場合、`names` は `none`、`entries` は `unsupported` を返します。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
