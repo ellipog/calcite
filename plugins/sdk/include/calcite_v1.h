@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 84u
-#define CALCITE_V1_ABI_VERSION 0x10054u
-#define CALCITE_V1_FN_COUNT 474u
+#define CALCITE_V1_ABI_MINOR 85u
+#define CALCITE_V1_ABI_VERSION 0x10055u
+#define CALCITE_V1_FN_COUNT 475u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2500,6 +2500,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_raider)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_raider_join)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
     int32_t (*live_raider_leave)(void* host, uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+    int32_t (*player_spin_attack)(void* host, uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4843,6 +4844,10 @@ CALCITE_V1_IMPORT("live_raider_join") int32_t calcite_v1_live_raider_join(uint64
  * the raid's center refuses or a region turn is using it. (ID 473)
  */
 CALCITE_V1_IMPORT("live_raider_leave") int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+/* Starts a player's spin attack after a successful call, or ends it. A trident's push, lift and
+ * sound are separate. Returns `denied` for a spectator or a riding player. (ID 474)
+ */
+CALCITE_V1_IMPORT("player_spin_attack") int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

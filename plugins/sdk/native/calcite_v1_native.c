@@ -3832,4 +3832,12 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
     return t->live_raider_leave(t->host, ctx, entity, may_rejoin);
 }
 
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 474u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_spin_attack) + sizeof(t->player_spin_attack) || t->player_spin_attack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_spin_attack(t->host, ctx, player, ticks, damage, item_ptr, item_len);
+}
+
 #endif
