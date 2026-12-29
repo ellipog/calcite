@@ -38,6 +38,7 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLO
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
+import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
@@ -3623,6 +3624,20 @@ fn mail_host(name: str, got: own Sender<u64>) -> PluginHost {
 }
 
 @test
+fn a_playlist_observer_cannot_block_an_oversize_swap() {
+    let rx = Receiver<u64>()
+    var host = mail_host("playlist-observer", rx.sender())
+    assert(not host.guards_playlist())
+    host.subscribe_at(0, EVENT_JUKEBOX_PLAYLIST_ADVANCE, 1u32 << PRIORITY_OBSERVE)
+    assert(not host.guards_playlist())
+    host.unsubscribe(0)
+    host.subscribe_at(0, EVENT_JUKEBOX_PLAYLIST_ADVANCE, 1)
+    assert(host.guards_playlist())
+    host.plugins[0].enabled = false
+    assert(not host.guards_playlist())
+}
+
+@test
 fn only_inventory_listeners_need_to_opt_in() {
     let rx = Receiver<u64>()
     var host = mail_host("loot-listeners", rx.sender())
@@ -4590,7 +4605,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_PLAYER_MOVE | EVENT_PLAYER_MOVE_BLOCK | EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
         EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_ATTACK_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SLOT_CHANGE => true,
         EVENT_PLAYER_USE_ITEM | EVENT_PLAYER_CRAFTED | EVENT_PLAYER_BREAK_RESULT | EVENT_PLAYER_EFFECT_REMOVED | EVENT_PLAYER_LEVEL_CHANGE => true,
-        EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START => true,
+        EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START | EVENT_JUKEBOX_PLAYLIST_ADVANCE => true,
         EVENT_ITEM_DROP | EVENT_ITEM_PICKUP | EVENT_ITEM_PICKUP_COMMITTED | EVENT_ITEM_CONSUMED => true,
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM | EVENT_RECIPE_BOOK_PLACE => true,
         // Asked for a click or a name typed, or between ticks after a reload.
@@ -7984,6 +7999,18 @@ impl PluginHost {
         return false
     }
 
+    /// If the proposed stacks don't fit in an event, only a handler with a
+    /// decision to make may keep the discs where they are.
+    pub fn guards_playlist(self) -> bool {
+        let at = usize(EVENT_JUKEBOX_PLAYLIST_ADVANCE)
+        if at < self.events.len() {
+            for (i, mask) in self.events[at] {
+                if mask & ((1u32 << PRIORITY_OBSERVE) - 1) != 0 and self.calls_run(i) { return true }
+            }
+        }
+        return false
+    }
+
     /// Only the owner sees private results. A callback never opens a physical window.
     pub fn dispatch_reserved(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, id: String) -> EventOutcome {
         let plugin = self.find(id) else return EventOutcome()
@@ -8057,6 +8084,7 @@ impl PluginHost {
         // An ordinary inventory, a result and the virtual open reporting it
         // have no decision to edit. Cancellation is independent of approval.
         let loot_event = event == EVENT_CONTAINER_OPEN or event == EVENT_INVENTORY_CLICK
+        let playlist = event == EVENT_JUKEBOX_PLAYLIST_ADVANCE
         var reserved = false
         var approver: String? = none
         var presenter: String? = none
@@ -8114,7 +8142,10 @@ impl PluginHost {
                     fields.insert(String("inventory"), Tag.Long(i64.wrap(h.raw)))
                     call_input = match frame_event(fields) {
                         ok(bytes) => bytes,
-                        err(_) => return outcome,
+                        err(_) => {
+                            if playlist and self.guards_playlist() { outcome.cancelled = true }
+                            return outcome
+                        },
                     }
                     snapshot = some((h, slots.copy()))
                 }
@@ -8155,13 +8186,14 @@ impl PluginHost {
                 // One that can cancel it is asked however late the tick is, or what it would refuse
                 // happens (CAL-3388, D2716).
                 let refuses = info.cancellable and cancellable and not observe
+                let playlist_check = playlist and not observe and self.calls_run(plugin)
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited and not refuses)
                 self.bindings.event = none
                 self.bindings.reserved_player = kept_player
                 if chunk != none {
                     if let services = mut self.services { services.value.end_chunk_event() }
                 }
-                if (mining_check(event) or reserved) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
+                if (mining_check(event) or reserved or playlist_check) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
                     unjudged = true
                     if mining_check(event) { outcome.check_failed = true }
                 }
@@ -8177,7 +8209,7 @@ impl PluginHost {
                         outcome.item_plan = some((plugin, Box(plan.copy())))
                     }
                 }
-                if unjudged and (mining_check(event) or reserved) { outcome.cancelled = true }
+                if unjudged and (mining_check(event) or reserved or playlist) { outcome.cancelled = true }
                 if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
                     for (slot, stack) in out.effects.container_slots {

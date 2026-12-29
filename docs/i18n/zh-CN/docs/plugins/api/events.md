@@ -1534,13 +1534,31 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `fluid` | `str` | 否 | `minecraft:water` 或 `minecraft:lava`。 |
 | `shooter` | [`handle:entity`](README.md#handles) | 否 | 拥有该弹射物的生物实体，仅在当前世界中可获取时提供。 可选。 |
 
+## jukebox_playlist_advance
+
+唱片机即将与上方的容器交换唱片。取消后两个物品堆都留在原处，游标停在所选槽位。如果原本应重播旧唱片，就会继续重播。空唱片机可以在下一刻重试。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 唱片机。 |
+| `playlist` | `block_pos` | 否 | 上方的容器。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 播放列表的只读快照，仅在当前处理器中有效。对于大箱子，只包含唱片机上方的那一半。 |
+| `slot` | `i32` | 否 | 所选槽位，从零开始计数。 |
+| `next_disc` | `item` | 否 | 该槽位中的唱片。 |
+| `current_disc` | `item` | 否 | 唱片机中的唱片，空时省略。 可选。 |
+
 ## experience_orb_rules
 
 设置所有世界在本游戏刻内合并和拾取经验球的规则。每个游戏刻开始时都会恢复原版默认值。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 97 | 1.73 | global | 否 | `core` |
+| 98 | 1.74 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
