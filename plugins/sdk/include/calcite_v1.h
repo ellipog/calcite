@@ -4796,11 +4796,12 @@ CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t
  */
 CALCITE_V1_IMPORT("live_player_hook") int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
 /* Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked.
- * (ID 470)
+ * A line past its longest length gives `conflict`. (ID 470)
  */
 CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
 /* Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A
- * missing rod gives `conflict`. (ID 471)
+ * missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+ * (ID 471)
  */
 CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
 

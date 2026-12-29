@@ -2539,7 +2539,7 @@ Resultado: [`handle:entity`](README.md#handles). El anzuelo de este lance.
 
 ## live_hook_pull
 
-Acerca la captura al pescador sin recoger el sedal. Devuelve false si no hay nada enganchado.
+Acerca la captura al pescador sin recoger el sedal. Devuelve false si no hay nada enganchado. Un sedal que supera su longitud máxima da `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2551,13 +2551,13 @@ int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. Un anzuelo que ya no existe da `stale_handle` y otra entidad da `bad_argument`. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_hook_retrieve
 
-Recoge el anzuelo y devuelve el coste en durabilidad sin desgastar la caña. Si falta la caña, da `conflict`.
+Recoge el anzuelo y devuelve el coste en durabilidad sin desgastar la caña. Si falta la caña, da `conflict`. Un sedal que supera su longitud máxima termina sin captura y devuelve 0.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2569,7 +2569,7 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. Un anzuelo que ya no existe da `stale_handle` y otra entidad da `bad_argument`. |
 | `hand` | `u32` | La mano que lleva la caña, 0 para la principal o 1 para la secundaria. |
 
 Devuelve la cantidad. El coste en puntos de durabilidad.

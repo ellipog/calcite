@@ -1071,7 +1071,7 @@ Was der Angelhaken gerade tut.
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
 | `flying` | 0 | Der Haken fliegt. |
-| `hooked` | 1 | Der Haken hängt an einem Objekt. |
+| `hooked` | 1 | Der Haken hängt an einer Entität. |
 | `bobbing` | 2 | Der Haken schwimmt im Wasser. |
 
 ## Layouts {#layouts}

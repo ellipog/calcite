@@ -2539,7 +2539,7 @@ Resultat: [`handle:entity`](README.md#handles). Kroken fra dette kastet.
 
 ## live_hook_pull
 
-Drar fangsten mot fiskeren uten å sveive inn snøret. Gir false når kroken er tom.
+Drar fangsten mot fiskeren uten å sveive inn snøret. Gir false når kroken er tom. Et snøre som er lengre enn største lengde, gir `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2551,13 +2551,13 @@ int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortsatt tilhører fiskeren. Vern eller en utilgjengelig fangst gir `conflict`. |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortsatt tilhører fiskeren. Vern eller en utilgjengelig fangst gir `conflict`. En krok som er borte, gir `stale_handle`, og en annen entitet gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.
 
 ## live_hook_retrieve
 
-Sveiver inn kroken og gir slitasjen uten å slite på stanga. Manglende stang gir `conflict`.
+Sveiver inn kroken og gir slitasjen uten å slite på stanga. Manglende stang gir `conflict`. Et snøre som er lengre enn største lengde, ender uten fangst og gir 0.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2569,7 +2569,7 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortsatt tilhører fiskeren. Vern eller en utilgjengelig fangst gir `conflict`. |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortsatt tilhører fiskeren. Vern eller en utilgjengelig fangst gir `conflict`. En krok som er borte, gir `stale_handle`, og en annen entitet gir `bad_argument`. |
 | `hand` | `u32` | Hånden med fiskestanga, 0 for hovedhånden eller 1 for den andre. |
 
 Returnerer antallet. Kostnaden i holdbarhetspoeng.

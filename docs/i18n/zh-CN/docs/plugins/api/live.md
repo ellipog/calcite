@@ -2539,7 +2539,7 @@ int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out
 
 ## live_hook_pull
 
-将钩住的实体拉向玩家，但不收竿。未钩住实体时返回 false。
+将钩住的实体拉向玩家，但不收竿。未钩住实体时返回 false。鱼线超过最大长度时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2551,13 +2551,13 @@ int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。 |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
 
 是则返回 1，否则返回 0。
 
 ## live_hook_retrieve
 
-收回浮漂并返回应消耗的耐久度，不会磨损钓鱼竿。没有钓鱼竿时返回 `conflict`。
+收回浮漂并返回应消耗的耐久度，不会磨损钓鱼竿。没有钓鱼竿时返回 `conflict`。鱼线超过最大长度时会直接收回，没有渔获，并返回 0。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2569,7 +2569,7 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。 |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
 | `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
 
 返回数量。 应消耗的耐久度点数。

@@ -2539,7 +2539,7 @@ Resultat: [`handle:entity`](README.md#handles). Kroken från det här kastet.
 
 ## live_hook_pull
 
-Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom.
+Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom. En lina som är längre än sin största längd ger `conflict`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2551,13 +2551,13 @@ int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
 
 Returnerar 1 för ja och 0 för nej.
 
 ## live_hook_retrieve
 
-Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`.
+Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`. En lina som är längre än sin största längd slutar utan fångst och ger 0.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2569,7 +2569,7 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
 | `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
 
 Returnerar antalet. Kostnaden i hållbarhetspoäng.

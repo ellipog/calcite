@@ -733,7 +733,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 `"projectile_enter_liquid"` 在 `"projectile_hit"` 所涵盖的弹射物进入水或熔岩时触发。将 `projectile` 与 `"projectile_fired"` 中的句柄匹配，即可确定所用的物品。它在同一段移动末尾的命中之前触发，但浮漂和羊驼唾沫会先命中。漂浮的浮漂不会再次触发，只是跟随其附着对象的弹射物也不会触发。已经消失的弹射物不会触发，例如在同一刻爆炸的烟花火箭。处理函数对世界所做的更改在命中之后生效。如果该刻内插件已没有剩余时间，则会跳过此调用。
 
-`"fishing_hook_state"` 在鱼钩状态改变前于鱼钩所在的区域触发。可将 `hook` 与 `"projectile_fired"` 中的 `projectile` 对应起来。请将 `before` 和 `after` 读取为 `FishingHookState`。飞行中（`flying`）的鱼钩钩住实体时会变成 `hooked`，到达水面时会变成 `bobbing`。脱离实体后，鱼钩恢复飞行状态。只有钓鱼的玩家仍在同一世界时才提供 `player`。抛竿、收竿和持续漂浮都不会触发通知。所有字段均为只读，且无法取消状态变化。
+`"fishing_hook_state"` 在鱼钩状态改变前于鱼钩所在的区域触发。可将 `hook` 与 `"projectile_fired"` 中的 `projectile` 对应起来。请将 `before` 和 `after` 读取为 `FishingHookState`。飞行中（`flying`）的鱼钩钩住实体时会变成 `hooked`，到达水面时会变成 `bobbing`。脱离实体后，鱼钩恢复飞行状态。只有钓鱼的玩家仍在同一世界时才提供 `player`。抛竿、收竿和持续漂浮都不会触发通知。所有字段均为只读，且无法取消状态变化。如果该刻内插件已没有剩余时间，则会跳过此调用，之后也不会再次通知这次变化。
 
 取消 `"projectile_prepare"` 可在消耗弹药或耐久度之前阻止整轮齐射。服务器跳过已订阅的检查时也会拒绝本次使用。弩取用弹药前的 `phase` 为 `load`，发射前为 `launch`。其他投射物只使用 `launch`。取消 `launch` 会保留弩的装填状态。只有弓会提供 `power`，表示 0.1 到 1 之间的拉弓力度。末影之眼在搜索要塞前询问，即使最后没有找到要塞也会触发。收竿和使用激流不会触发此事件。
 
