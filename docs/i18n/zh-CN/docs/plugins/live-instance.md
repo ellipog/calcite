@@ -403,6 +403,23 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问该存储，不指定面时面为 6，并给出 `StorageKind`。对受保护的方块进行实际移动（`simulate` 为假）时，会在询问所有者之前返回 `conflict`；读取和模拟则不会。应答时不能再查看第三个插件的存储：那样会得到 `not_found`，查看插件自己的存储也一样。`not_found` 也可能表示本刻中用于其他插件存储的时间已用完，请在之后的刻重试。所有者应先检查、最后写入：调用方不能把 `live_storage_move` 返回的 `not_found` 当作没有移动任何内容的证明，因为所有者可能先移动再失败，没有事务可以撤销。访问其他插件的存储从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`（即 1.69）。
 
+访问其他插件存储的插件可以用 `calcite.transfer` 代替字节数据。`ItemStorage`、`FluidStorage` 和 `EnergyStorage` 指定方块和面，`views`、`insert` 和 `extract` 使用带类型的值。组件的顺序不固定，因此请用 `same` 比较变体。要把流体从一个储罐移到另一个，请先对两端进行模拟：
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。
+
 ## 菜单 {#menus}
 
 `live_menu_open(player, menu, title)` 打开菜单并返回其窗口编号。`menu` 可以是任何菜单类型：原版的类型，例如 `REGISTRY_MENU` 中的 `generic_9x1`，对所有客户端都有效。插件自己的类型需要装有该模组的客户端，对其他客户端返回 `unsupported`。标题为空时服务器什么也不发送，供用自己的负载打开界面的插件使用。
@@ -442,6 +459,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_light`、`live_biome` | 某位置的光照和生物群系。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
+| `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
@@ -479,6 +497,10 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_data_fix` | 把旧版本游戏的结构、文本、方块状态或物品堆更新到当前版本。 |
 
 在 `start` 时读取需要的内容，在 `reload` 时再读一次，不要每刻都读。前两个函数可以读取插件自己的、原版用不到的文件，例如自己机器的配方。不存在的名称会返回 `not_found`，而人们很容易只把它记入日志却从不查看，因此请写一个测试，查找代码中提到的每个标签、声音和进度。
+
+在 `calcite.pack_entries` 中，`pack_files(ctx, "recipe")` 按文件 ID 顺序列出所选文件，包括子目录中的文件。每个 ID 只出现一次。将 `probe:recipe/turning/cog.json` 这样的完整 ID 传给 `ctx.live_resource`，即可读取优先级最高的数据包提供的文件。
+
+`pack_keys(ctx, "recipe")` 按相同顺序列出有效的 JSON 条目键，不读取文件内容。上例得到 `probe:turning/cog`。改用 `pack_keys(ctx, "recipe/turning")` 会得到 `probe:cog`，可用 `pack_value(ctx, "recipe/turning", "probe:cog")` 读取。只去掉末尾的 `.json`。空目录返回空列表。
 
 ### 动物变种 {#animal-variants}
 

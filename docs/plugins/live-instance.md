@@ -403,6 +403,23 @@ For another plugin's live instance to reach the plugin's resource storage, the b
 
 The live instances of other plugins reach the storage through `live_storage_read` and `live_storage_move`, with 6 as the side where they name none and a `StorageKind`. A real move (`simulate` false) on a guarded block gives `conflict` before the owner is asked; reads and simulate don't. An answer can't look into a third plugin's storage: that gives `not_found`, as does a storage of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' storage was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_storage_move` as proof that nothing moved, because an owner may move it and then fail; there is no transaction to undo it. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
+A plugin that reaches another plugin's storage can use `calcite.transfer` in place of the bytes. `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side, and `views`, `insert` and `extract` take and give typed values. Compare variants with `same`, as their components come in any order. To move a fluid from one tank to another, simulate both ends first:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep.
+
 ## Menus
 
 `live_menu_open(player, menu, title)` opens a menu and gives its window number. `menu` is any menu type: vanilla's, such as `generic_9x1` from `REGISTRY_MENU`, works for every client. A type of the plugin's own needs a client with the mod, and is `unsupported` for others. With an empty title the server sends nothing, for a plugin that opens the screen with a payload of its own.
@@ -442,6 +459,7 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_light`, `live_biome` | Light and biome at a position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sounds, particles, level events and cracks, for the players near. |
 | `live_game_event`, `live_explode` | Tell sculk sensors, set off an explosion. |
+| `live_minecart_explode` | Sets off a TNT minecart. The damage is credited to `igniter`, or with `none` to whoever lit the cart. `speed` is in blocks per tick, or `-1.0` for the cart's own horizontal speed. With `tnt_explodes` off, the call returns false and removes only primed carts. Damage handlers can run, but the call does not fire a nested `explosion` event. |
 | `live_loot` | Rolls a loot table. |
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
@@ -479,6 +497,10 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 | `live_data_fix` | Brings a structure, a text, a block state or a stack from an older version of the game up to this one's. |
 
 Read what you need at `start` and again at `reload`, not in every tick. Both can read files of the plugin's own that vanilla has no use for, such as recipes of its own machines. A name nothing has gives `not_found`, and it's easy to log that and never look, so have a test look up every tag, sound and advancement the code names.
+
+In `calcite.pack_entries`, `pack_files(ctx, "recipe")` lists each selected file once in file ID order, including subfolders. Give a full ID such as `probe:recipe/turning/cog.json` to `ctx.live_resource` to read the winning file.
+
+`pack_keys(ctx, "recipe")` lists valid JSON entry keys in that same order without reading their contents. The example gives `probe:turning/cog`. With `pack_keys(ctx, "recipe/turning")` it gives `probe:cog`. Pass that key to `pack_value(ctx, "recipe/turning", "probe:cog")`. Only the final `.json` is removed. An empty folder gives an empty list.
 
 ### Animal variants
 

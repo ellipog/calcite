@@ -2518,3 +2518,23 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | 表示先または追跡中のプレイヤーに加えて、攻撃を受けた本人にも表示します。ほかのエンティティでは無視されます。 |
 
 成功時は 0 を返します。
+
+## live_minecart_explode
+
+TNT 付きトロッコを直ちに爆発させます。爆発すると true を返します。威力はトロッコが決めます。点火済みのトロッコはレールやその下のブロックを壊しません。`tnt_explodes` が無効なら爆発せず、点火済みのトロッコだけを削除します。保護ルールが拒否した場合、トロッコがすでに爆発中の場合、このティックで別のリージョンに属している場合、トロッコ自身の動きや威力が有限でない場合は `conflict` になります。完全に読み込まれていないチャンクでは `not_found` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | TNT 付きトロッコ。 |
+| `igniter` | [`handle:entity`](README.md#handles) | ダメージの帰属先。0 の場合はトロッコに点火した者です。 ヌルハンドルを指定できます。 |
+| `speed` | `f64` | 1 ティックあたりのブロック数で表した速度。5 までは、速いほど爆発が強くなります。-1 を渡すとトロッコ自身の水平速度を使います。そのほかの負の値や有限でない値は `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

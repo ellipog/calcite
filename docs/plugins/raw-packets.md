@@ -186,6 +186,28 @@ From a net call, it goes to the call's own connection, in the connection's curre
 | `bad_handle` | `connection` isn't a connection handle. |
 | `budget_exceeded` | The call's queued changes pass 8 MiB. |
 
+### Drawing on a map
+
+Use `calcite.maps` to send one connection a rectangle of pixels. Sending needs `raw_packets` and protocol 779. Decorations and saved map data stay intact. Later server updates can cover the drawing. `filled_map(id)` makes an item for an existing ID. `map_id(ctx, item)` reads it. Take the scale and lock flag from `live_map` in a live instance.
+
+Keep a `Canvas` for each distinct view. `Canvas.new()` starts transparent. `Canvas.new(base)` takes 16,384 bytes in row order. `put` and `fill` take `none` to reveal the base. Bytes 0–3 draw transparent and 248–255 are invalid. `draw` checks the whole source before clipping to coordinates 0–127. `packed` combines a block’s `map_color` with a shade from 0 to 3. For RGB matching, pass your 244 colors for bytes 4–247 in order to `Palette.from_rgb`. `nearest` checks up to 244 colors and returns 0 for alpha below 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` gives a full view. Send it first, also when the canvas has a base. `changes()` gives one rectangle with the pixels between changes too. The canvas doesn't know the saved map's pixels, so without a base those are transparent. Call `acknowledge(patch)` once all intended sends of that patch are queued. Pixels changed after `changes()` stay pending.
+
+A canvas stays in memory only in a live instance or in a Wasm plugin's `Global`. An ordinary native plugin's memory is cleared after each call. Build the canvas again there and send `snapshot()`.
+
 ## Custom payload channels
 
 `channel_register(channel, states)` registers a channel at load, open in the protocol states `states` names, one bit per state: `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` or `PROTOCOL_STATE_PLAY`. Calcite announces the channels open in configuration and in play to each client in `minecraft:register` as it enters those states, and keeps the channels each client announces (up to 256, of up to 128 bytes each).
