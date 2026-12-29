@@ -738,3 +738,23 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 | `from` | `i64` | Anzahl der zu überspringenden Bytes, zuerst 0 und danach so viele, wie bereits gelesen wurden. Lies alle Seiten in einem Aufruf, da jede den zu diesem Zeitpunkt gültigen Stand wiedergibt. |
 
 Ergebnis: `bytes`. Im Little-Endian-Format folgen die `i64`-Gesamtzahl der Bytes und danach bis zu 1 MiB davon ab `from` im Format von `world_guards_set`. Hinter dem Ende folgen keine Daten.
+
+## chunk_entities_loaded
+
+Prüft, ob der Chunk vollständig geladen ist und seine Entitäten bereitstehen. Auch ein pausierter oder leerer Chunk kann bereit sein. Die Abfrage lädt keinen Chunk und stößt keinen Lesevorgang an. Sie bleibt falsch, wenn die gespeicherten Entitäten eines Chunks nicht gelesen werden können. Entitäten können auch verschwinden und neu gelesen werden, während der Chunk geladen bleibt. Prüfe und suche daher im selben Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+
+Gibt 1 für ja und 0 für nein zurück.

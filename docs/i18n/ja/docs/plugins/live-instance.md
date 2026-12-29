@@ -341,7 +341,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 襲撃 ID を使う前に `raid_status` を確認してください。別の襲撃に参加するには先に離脱してください。近くの襲撃に再び参加させないようにするには、`live_raider_leave` に false を渡します。襲撃者の位置か襲撃の中心の保護ルールで変更が拒否されることがあります。 |
-| `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 |
+| `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 `LIVE_SLOT_ITEM` はコンポーネントを含むスタック全体を読み取るか置き換えます。額縁と大小の火の玉は 1 個だけ受け取ります。空にすると、火の玉はファイヤーチャージに、矢やトライデントを拾うときのスタックは既定値に戻ります。アイテムディスプレイの他の設定は変わりません。このスロットから乗り物のインベントリを開くことはできません。1.93 より前は、ドロップしたアイテムとプラグインの型だけが対象でした。それ以外は、他の投げたアイテムも含めて `bad_argument` を返します。飛んでいるトライデントの忠誠と輝きは、投げたときのままです。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | クライアントに伝えること：同期される値、見え始めたときのデータ、MOD 独自のスポーンパケット、プラグインのものではないエンティティの同期値。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
@@ -396,6 +396,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
 | `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
+| `live_craft_preview` | live スタックを行順に並べて `calcite.crafting.preview(ctx, world, width, height, grid)` に渡すと、`recipe`、`result`、1 回のクラフト後の `matrix`、元のマスに収まらない `overflow` (それぞれ `slot` 付き) が得られます。アイテムを移動したりプレイヤーイベントを発生させたりしません。プレイヤーのクラフト欄や作業台でのクラフトを調べます。クラフターはレシピが返すアイテムをすべて排出し、`player_only` の付いたレシピは作りません。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
 
 ホッパー、ドロッパー、クラフターがプラグイン自身のブロックを使えるようにするには、定義に `container: 1b` を入れ、インスタンスで 3 つの呼び出しに対応します。`container_read` には 1 のバイトとその面から届くスロットで、`container_may` にはスタックを出し入れできるかどうかで応答し、`container_set` ではスロットの新しいスタックを受け取ります。`container_fits` にも、1 のバイトと、スタックを入れられて空きもあるすべてのスロットで応答してください。スロットごとの `container_may` の代わりに全スロットで 1 回の呼び出しになり、満杯のコンテナの上のホッパーはこれしか呼び出しません。別のプラグインのライブインスタンスも到達するには、定義に `container_shared: 1b` も必要です。このキーがなければその呼び出しは `not_found` になり、インスタンスにも問い合わせず、ホッパーはそのまま使えます。
@@ -470,6 +471,23 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
 
 `live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
+
+### ブロックの演出 {#block-effects}
+
+`BlockCue` は `live_level_event` を使い、ワールドを変更せずに演出を表示します。`BlockData` には `pos` にあるブロックと異なる状態も指定できます。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+この例では、同じワールド内で距離が 64 ブロック未満のプレイヤーのうち、`player` 以外にブロック破壊時のパーティクルを表示します。`silent` を省略すると音も鳴ります。`some(player)` を省略すると付近の全員が対象になります。`BlockCue.brush_complete(state)` と `BlockCue.bone_meal()` も同じ方法で送れます。どちらも音が鳴ります。骨粉のパーティクルは、クライアント側で `pos` にあるブロックによって決まり、水か骨粉を使えるブロックでなければ表示されません。パケットで表現できる `pos.y` の範囲は -2048 から 2047 までです。
 
 ### 地図の印 {#marks-on-maps}
 
@@ -619,7 +637,7 @@ impl Notes {
 - **クライアントがプラグインに覚えさせられるもの。** ペイロードには、どんな位置、プレイヤー、数値でも書けます。プレイヤーごとに保持する量を制限し、`player_leave` で捨ててください。
 - **古いハンドル。** 別のワールドにいるエンティティのハンドルは別のものです。長く残すものには UUID を持ち、`live_entity_by_uuid` で探してください。
 - **グリッド以外のものにも左右される `craft` の応答。** サーバーは応答をすべて保持します。
-- **プラグイン自身のコードのレシピに `live_craft` を使う。** live 呼び出しの中で別の live 呼び出しはできないので、`live_craft` は `craft` に尋ねず、`recipe_serializer` に `crafting` があるレシピは見つかりません。自分でクラフトするプラグインは、それらも試す必要があります。同じ理由で、`entity_save` と `block_entity_read` は呼び出しの間には届きません。`live_entity_read` は最後に残されたものを返します。
+- **`craft` ハンドラーを使うレシピ。** どちらの呼び出しもサーバーに保存済みの回答を使います。`live_craft` は未回答のレシピを飛ばします。`live_craft_preview` は最初の未回答レシピで停止して `pending` を返します。通常のクラフトで回答が得られるため、誰かがその並びを試すまで `pending` が続くことがあります。live 呼び出しの中で別の live 呼び出しはできません。同じ理由で、`entity_save` と `block_entity_read` は呼び出しの間には届きません。`live_entity_read` は最後に残されたものを返します。
 - **デバッグビルドをそのまま使う。** [上限](#limits)を参照してください。
 
 ## テスト {#testing}

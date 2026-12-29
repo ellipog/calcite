@@ -1012,7 +1012,7 @@ Wo sich ein Stapel an einer Entität befindet.
 | `head` | 5 | Kopf. |
 | `body` | 6 | Körper, etwa für eine Pferderüstung. |
 | `saddle` | 7 | Sattel. |
-| `item` | 8 | Der Stapel einer Gegenstandsentität oder der erste Eintrag `item` in `data` eines vom Plugin definierten Typs. |
+| `item` | 8 | Ein fallengelassener Gegenstand, der Gegenstand einer Anzeige oder eines Rahmens, der aufhebbare Stapel eines Pfeils oder Dreizacks, der Stapel eines kleinen oder großen Feuerballs oder das erste `item`-Feld eines Plugin-Typs. Vor 1.93 nur der fallengelassene Gegenstand und der Plugin-Typ: die anderen ergaben `bad_argument`. |
 
 ### LiveActKind
 

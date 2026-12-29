@@ -1012,7 +1012,7 @@ Hvor en entitet har en stabel.
 | `head` | 5 | Hodet. |
 | `body` | 6 | Kroppen, for eksempel rustningen til en hest. |
 | `saddle` | 7 | Salen. |
-| `item` | 8 | Stabelen en item-entitet er, eller den første `item` i `data` for en av pluginens typer. |
+| `item` | 8 | En sluppet gjenstand, gjenstanden i en visning eller ramme, stabelen som plukkes opp fra en pil eller trefork, stabelen til en liten eller stor ildkule eller det første `item`-feltet i en plugintype. Før 1.93 bare den slupne gjenstanden og plugintypen: de andre ga `bad_argument`. |
 
 ### LiveActKind
 

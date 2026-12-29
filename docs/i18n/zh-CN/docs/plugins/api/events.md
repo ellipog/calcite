@@ -369,6 +369,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
+| `parent` | [`handle:entity`](README.md#handles) | 否 | 潜影贝复制自身时设置，指向已经传送的原潜影贝。取消后不会生成新的潜影贝，原来的潜影贝仍在传送目的地。以后的版本可能会为其他生成设置它，因此请检查实体的类型。 可选。 |
 
 ## entity_remove
 
@@ -1659,3 +1660,37 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `position` | `vec3` | 否 | 重定向后玩家双脚的位置。 可选。 |
 | `yaw` | `f32` | 否 | 最终偏航角，单位为度。 可选。 |
 | `pitch` | `f32` | 否 | 最终俯仰角，单位为度。 可选。 |
+
+## phantom_spawn
+
+服务器已为玩家失眠引来的幻翼群找到位置。在生成整群幻翼前，服务器会逐只询问。取消可跳过其中一只。每只实际生成的幻翼仍会触发 entity_spawn。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 因长时间没有休息而引来这群幻翼的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 整群幻翼共用的预定生成方块。 |
+| `index` | `i32` | 否 | 这只幻翼在原始群体中的序号，从零开始。 |
+| `count` | `i32` | 否 | 取消任何一次尝试之前随机选出的幻翼数量。 |
+| `abort_group` | `bool` | 是 | 设为 true 并取消事件可跳过这名玩家这群幻翼的其余成员。默认为 false。其他玩家仍会轮到各自的生成尝试。 |
+
+## entity_effect_tick
+
+一个生效中的状态效果即将起作用。取消只会跳过本次作用，计时仍会继续。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受影响的玩家、生物或盔甲架。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 当前生效的状态效果。 |
+| `duration` | `i32` | 否 | 本次作用前的剩余刻数，-1 表示无限。 |
+| `amplifier` | `i32` | 否 | 效果等级减一。 |
+| `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |

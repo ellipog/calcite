@@ -1012,7 +1012,7 @@ Miejsce, w którym byt przechowuje stos.
 | `head` | 5 | Głowa. |
 | `body` | 6 | Ciało, np. miejsce na zbroję konia. |
 | `saddle` | 7 | Siodło. |
-| `item` | 8 | Stos reprezentowany przez byt przedmiotu lub pierwsze pole `item` w sekcji `data` jednego z typów wtyczki. |
+| `item` | 8 | Upuszczony przedmiot, przedmiot na wyświetlaczu lub w ramce, stos podnoszony ze strzały lub trójzębu, stos małej lub dużej kuli ognia albo pierwsze pole `item` typu wtyczki. Przed 1.93 tylko upuszczony przedmiot i typ wtyczki: pozostałe dawały `bad_argument`. |
 
 ### LiveActKind
 
