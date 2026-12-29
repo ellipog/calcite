@@ -4,17 +4,21 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ABSTRACT_APPENDER, APPENDER_LOGGING_EXCEPTION, DEFAULT_ERROR_HANDLER, LIFE_CYCLE_STATE, LOG_APPENDER, LOG_APPENDERS, LOG4J_CONFIG, LOG4J_PROPERTY, LOG4J_PROPERTY_ARRAY, RUNTIME_EXCEPTION}
 import jrt.data.{Data}
 import jrt.enums_bukkit.{known}
-import jrt.log_events.{new_event, value_of_kind}
+import jrt.happenings.{Happening}
+import jrt.log_events.{event_of_others, new_event, value_of_kind}
 import jrt.log_filters.{filter_all, has_filters, is_denied}
 import jrt.log_levels.{is_below}
 import jrt.maps.{new_hash_map, put}
 import jrt.threads.{current_thread}
 import jrt.throwable.{init_cause, stack_text}
 import jrt.vm.{Vm}
+import std.nbt.{Tag}
 
 // Log4j's appenders. A plugin puts one on the root logger to get the server's log, as those do that show the console
-// in Discord. It gets every line the plugins log, on the thread that logs it, once the server's log has it. The lines
-// of the server's own that no plugin logs don't come here.
+// in Discord. It gets every line the plugins of its bundle log, on the thread that logs it, once the server's log has
+// it. The lines of the server's own and those of other plugins the server tells of as its loop ends a turn, with the
+// event `log_lines`, for which the plugin has to have the right `server_log`. It's only asked to while an appender is
+// on.
 
 const FILTER: usize = 0
 const NAME: usize = 1
@@ -64,6 +68,71 @@ pub fn log_as(vm: mut Vm, kind: str, name: String, text: String, thrown: Ref) ! 
     let below = if thrown == NULL { String() } else { "\n{try stack_text(mut vm, thrown)}" }
     vm.host.log(kind, if is_servers { "{text}{below}" } else { "[{name}] {text}{below}" })
     if is_heard { try append_all(mut vm, name, value, event) }
+}
+
+// The logger that a line of the server's own comes from on Paper, by what it says. Most are `MinecraftServer`'s, chat
+// and who comes and goes too.
+const SOURCES: [(str, str); 6] = [
+    (" issued server command: ", "net.minecraft.server.network.ServerGamePacketListenerImpl"),
+    (" lost connection: ", "net.minecraft.server.network.ServerGamePacketListenerImpl"),
+    (" moved too quickly! ", "net.minecraft.server.network.ServerGamePacketListenerImpl"),
+    (" moved wrongly!", "net.minecraft.server.network.ServerGamePacketListenerImpl"),
+    (" logged in with entity id ", "net.minecraft.server.players.PlayerList"),
+    ("UUID of player ", "net.minecraft.server.network.ServerLoginPacketListenerImpl"),
+]
+const MOST_SOURCES: str = "net.minecraft.server.MinecraftServer"
+
+fn source_of(text: String) -> str {
+    // What a player says can have any words in it.
+    if text.starts_with("<") or text.starts_with("[") { return MOST_SOURCES }
+    for (words, name) in SOURCES {
+        if if words.starts_with(" ") { text.contains(words) } else { text.starts_with(words) } { return name }
+    }
+    return MOST_SOURCES
+}
+
+fn text_in(line: LinkedMap<String, Tag>, name: str) -> String {
+    return if let String(s) = line.find(name) { s.copy() } else { String() }
+}
+
+/// Hands the server's own lines and those of plugins outside the bundle to the appenders. The bundle's own have had
+/// theirs already.
+//@on log_lines =log_appenders.add_appender =log_appenders.add_config_appender =log_appenders.add_loggers_appender
+pub fn hear_log(vm: mut Vm, e: Happening) {
+    let List(lines) = e.tag("lines") else return
+    let mine = vm.host.own_id()
+    for l in lines {
+        let Compound(line) = l else continue
+        if text_in(line, "plugin") == mine or not has_any(mut vm) { continue }
+        let level = if let Int(n) = line.find("level") { n } else { 2 }
+        let kind = if level >= 4 { "ERROR" } else if level == 3 { "WARN" } else { "INFO" }
+        let at = if let Long(t) = line.find("time") { t } else { vm.now_millis() }
+        if let err(why) = hear_line(mut vm, kind, text_in(line, "name"), text_in(line, "text"), text_in(line, "thread"), at) {
+            // On Paper it's thrown where the server logs the line, which is no place of a plugin's.
+            let o = vm.caught(why)
+            let stack = match stack_text(mut vm, o) {
+                ok(t) => t,
+                err(_) => vm.class_name(vm.class_at(o)),
+            }
+            vm.host.log("ERROR", "An appender couldn't take a line of the server's log\n{stack}")
+        }
+    }
+}
+
+fn hear_line(vm: mut Vm, kind: str, whose: String, text: String, thread: String, at: i64) ! Thrown {
+    let value = value_of_kind(kind)
+    let name = if whose.is_empty() { String(source_of(text)) } else { whose.copy() }
+    if is_below(mut vm, name, value) { return }
+    let event = event_of_others(mut vm, kind, name, text, thread, at)
+    if try is_denied(mut vm, name, event) { return }
+    try append_all(mut vm, name, value, event)
+}
+
+// Has the server tell of its log from now on, or no more.
+fn hear_from_server(vm: mut Vm, on: bool) {
+    if vm.hears_log == on { return }
+    vm.hears_log = on
+    vm.listeners_changed = true
 }
 
 // Whether what's on the logger `whose` gets the lines of the one called `name`.
@@ -162,6 +231,7 @@ fn put_on(vm: mut Vm, whose: String, appender: Ref, level: Ref, filter: Ref) ! T
     all.push(one)
     vm.log_line = some(log_as)
     keep(mut vm, all)
+    hear_from_server(mut vm, true)
 }
 
 // Takes off those on the logger `whose` that are called `name`.
@@ -172,7 +242,9 @@ fn take_off(vm: mut Vm, whose: String, name: String) ! Thrown {
         let is_it = (try vm.text(vm.peek_r(one, WHOSE))) == whose and (try shown_name(mut vm, appender)) == name
         if not is_it { kept.push(one) }
     }
+    let is_last = kept.is_empty()
     keep(mut vm, kept)
+    if is_last { hear_from_server(mut vm, false) }
 }
 
 // The appenders on the logger `whose`, or on any, by their names.
