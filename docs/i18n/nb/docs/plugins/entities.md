@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
 
+## Sladder blant landsbyboere {#villager-gossip}
+
+Les dataene til en landsbyboer eller zombielandsbyboer i en region eller med `whole_world`. En live-instans kan bruke `VillagerGossip.live(ctx, entity)`. Begge kallene leser hele NBT-strukturen til entiteten én gang. Ta vare på resultatet for å slå opp flere UUID-er.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` tar imot en lagret NBT-struktur du allerede har lest. Mangler feltet `Gossips`, får du `none`. En tom liste gir en tom `by_target`-tabell. Ugyldige oppføringer gir `bad_layout`. Sladdertyper som SDK-en din ikke kjenner, hoppes over. Lesekallene gir `budget_exceeded` ved mer enn 1 MiB.
+
+Hver `Reputation` inneholder de opprinnelige poengene. `weighted()` vekter `major_negative` med −5, `minor_negative` med −1, `minor_positive` med 1, `major_positive` med 5 og `trading` med 1. Summen er en `i64`. Prisene avhenger også av handelstilbudet og andre effekter.
+
 ## Kall {#calls}
 
 Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er borte, og `bad_handle` for et handle som ikke tilhører en entitet. Kall som endrer noe, krever `world_write`. En entitet som spawnes av et kall, kan endres senere i det samme kallet.

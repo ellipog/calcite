@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` aceita valores de -32768 a 32767. Aos 6000 ticks o item desaparece. `FROZEN_AGE` interrompe o envelhecimento. `pickup_delay` aceita de 0 a 32767 ticks. Algumas criaturas também verificam esse tempo de espera. `NEVER_PICKUP` interrompe a contagem regressiva. Os dois valores especiais impedem a união de pilhas. Defina o campo correspondente como 0 para reiniciar o tempo de vida ou encerrar a espera. Uma instância ao vivo pode alterar os tempos imediatamente com `live_set_age` e `live_set_pickup_delay`.
 
+## Fofocas dos aldeões {#villager-gossip}
+
+Leia os dados de um aldeão ou aldeão zumbi em uma região ou com `whole_world`. Uma instância ao vivo pode usar `VillagerGossip.live(ctx, entity)`. Ambas as chamadas leem o composto NBT completo da entidade uma vez. Guarde o resultado para consultar vários UUIDs.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` aceita um composto salvo que você já leu. Se o campo `Gossips` estiver ausente, o resultado será `none`. Uma lista vazia gera um mapa `by_target` vazio. Registros malformados geram `bad_layout`. Tipos de fofoca que o seu SDK não conhece são ignorados. Acima de 1 MiB, as funções de leitura retornam `budget_exceeded`.
+
+Cada `Reputation` contém os pontos originais. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 e `trading` por 1. A soma tem o tipo `i64`. Os preços também dependem da oferta e de outros efeitos.
+
 ## Chamadas {#calls}
 
 Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para uma que não existe mais e com `bad_handle` para um handle que não é de uma entidade. As chamadas que alteram algo exigem `world_write`, e uma entidade que uma chamada cria pode ser alterada mais adiante nessa mesma chamada.
