@@ -58,6 +58,8 @@ Calcite には、内蔵プロファイラー、常時動作するラグスパイ
 | `/profile xray` | アンチ X-ray の部分ごとの時間とそれぞれが動く場所、数えた件数、メモリ。記録中は記録開始以降、それ以外はサーバーの起動以降の分を表示します |
 | `/profile monitor [ms\|stop]` | `ms`（既定値 50）を超えた遅いティックをチャットまたはコンソールに流します（最大で 1 秒に 1 回） |
 
+遅いティックで `chunks` が最も時間のかかったフェーズなら、`/profile spikes` と `/profile monitor` はその中で最も時間のかかった処理を括弧内に表示します。この時間は全ディメンションの `chunks` の合計に含まれています。例えば `chunk_unload` はチャンクのアンロードにかかった時間です。`tick_and_events` はチケットの更新から変更の配信までの時間で、チャンクのティック、ドロップ、イベントの処理を含みます。
+
 バニラの `/perf start|stop` も同じプロファイラーを使い、階層ごとの詳しい内訳を `debug/profiling/*.zip` の中の `server/profiling.txt` と `server/profile.json` に書き出します（この zip は `calcitemc.com/profile` にそのままドロップできます）。
 
 ## 調査用のファイル {#a-file-to-hand-over}

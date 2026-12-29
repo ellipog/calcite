@@ -58,6 +58,8 @@ Andra underkommandon till `/profile`:
 | `/profile xray` | Anti-xrays tid per del och var varje del körs, vad den räknat och dess minne; medan en profil körs, sedan den startade, annars sedan servern startade |
 | `/profile monitor [ms\|stop]` | Strömmar långsamma tickar över `ms` (standard 50) till chatten eller konsolen (högst en gång per sekund) |
 
+När `chunks` är den längsta fasen i en långsam tick visar `/profile spikes` och `/profile monitor` inom parentes vilken del av fasen som tog längst tid. Den tiden ingår redan i summan för `chunks` för alla dimensioner. Till exempel mäter `chunk_unload` hur lång tid det tar att ta bort chunks ur minnet. `tick_and_events` täcker tiden från det att biljetterna uppdateras tills ändringarna skickas ut, inklusive hanteringen av chunk-tickar, släppta föremål och händelser.
+
 Vanillas `/perf start|stop` använder samma profilerare, och skriver fullständiga hierarkiska uppdelningar till `server/profiling.txt` och `server/profile.json` i `debug/profiling/*.zip` (som kan släppas direkt på `calcitemc.com/profile`).
 
 ## En fil att lämna över {#a-file-to-hand-over}

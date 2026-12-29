@@ -58,6 +58,8 @@ Calcite 还会测量填满游戏刻其余时间的步骤，例如轮到各插件
 | `/profile xray` | 反矿透各部分的耗时及其运行位置、统计的内容和内存占用；性能分析录制期间自录制开始算起，否则自服务端启动算起 |
 | `/profile monitor [ms\|stop]` | 将耗时超过 `ms`（默认 50）的游戏刻持续输出到聊天栏或控制台（每秒最多一次） |
 
+如果某个慢刻中耗时最长的阶段是 `chunks`，`/profile spikes` 和 `/profile monitor` 会在括号内显示该阶段最耗时的环节。这个时间已计入所有维度的 `chunks` 总耗时。例如，`chunk_unload` 表示卸载区块的耗时。`tick_and_events` 表示从更新区块票到广播变更之间的耗时，包括区块刻、掉落物和事件的处理时间。
+
 原版的 `/perf start|stop` 使用同一个性能分析器，会在 `debug/profiling/*.zip` 内写入 `server/profiling.txt` 和 `server/profile.json`，其中包含完整的分层耗时明细（该压缩包可直接拖到 `calcitemc.com/profile`）。
 
 ## 用于排查的文件 {#a-file-to-hand-over}
