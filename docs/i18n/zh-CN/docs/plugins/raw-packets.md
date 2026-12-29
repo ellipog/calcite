@@ -9,12 +9,13 @@ description: 拦截客户端发送和接收的数据包、自定义负载通道�
 
 ## 示例 {#example}
 
-某个模组公布通道 `hello_mod:version`。拥有该模组的客户端在配置期间会收到服务器端的模组版本。
+声明了 `hello_mod:version` 的客户端必须在同一频道发回服务器的版本字节。其他客户端可以直接加入。
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
 @plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-插件在 `plugin.toml` 中申请 `modded_clients`。设为 `require-trusted-plugins=true` 时，还需要管理员在 `plugins/capabilities.toml` 中授予。拥有该模组的客户端会收到一个字节，即服务器端的模组版本，所有客户端随后都会继续进入游戏。SDK 目前还没有用于 net 调用的属性，因此该组件手动实现 `Part`。
+插件在 `plugin.toml` 中申请 `modded_clients`。设为 `require-trusted-plugins=true` 时，还需要管理员在 `plugins/capabilities.toml` 中授予。
+
+将 `Part.part_call` 收到的原始字节传入 `NetPayload.from_input(ctx, data)`，或用 `NetPayload.read(ctx)` 从宿主读取。同一串字节可能表示频道列表，也可能表示回复。仅在网络调用期间使用 `current_connection()`。
 
 ## net 作用域 {#the-net-scope}
 
@@ -77,7 +79,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`net_payload_kind`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
@@ -245,12 +247,13 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 客户端在插件的通道上、在该通道开放的状态中发送的负载，会以 net 作用域中的 `CALL_KIND_MESSAGE` 调用到达，负载作为其输入。插件自己的配置任务运行期间，负载改为交给该任务（见下文）。没有任何插件注册的通道上的负载会被丢弃，与原版相同。
 
-在登录阶段，插件发送的负载以登录查询的形式发出。客户端的答复以同一通道上的消息调用到达；客户端无法理解该查询时，输入为空。
+登录时，服务器将载荷作为查询发出。客户端拒绝时得到 `NetPayload.LoginDeclined`，答复时即使回复为零字节也得到 `NetPayload.LoginReply`。两者都包含频道名。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `channel_register(channel, states)` | 在加载时注册一个通道。没有命名空间的名称会加上 `minecraft:`。以相同的状态再次注册同一通道不起作用。 | 名称不是命名空间 ID、没有状态，或状态不是登录、配置和游戏之一时返回 `bad_argument`。通道属于其他插件、同一通道使用了其他状态，或为 `minecraft:register`、`minecraft:unregister`、`minecraft:brand` 和 `velocity:player_info` 时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `custom_payload_channel()` | 读取当前收到的消息的完整频道名称。数字目标和字节内容保持不变。 | 在此插件自身频道的网络消息之外调用时返回 `wrong_phase`。 |
+| `net_payload_kind()` | 在不改变输入的情况下，区分任务开始、任务回复、登录查询结果以及配置或游戏阶段的消息。 | `wrong_phase` 在本插件的任务或消息回调之外调用。 |
 | `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
 | `connection_player(connection)` | 返回游戏阶段当前连接上的玩家，例如发送负载的人。 | 不在游戏阶段时返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
 

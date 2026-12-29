@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 117u
-#define CALCITE_V1_ABI_VERSION 0x10075u
-#define CALCITE_V1_FN_COUNT 496u
+#define CALCITE_V1_ABI_MINOR 118u
+#define CALCITE_V1_ABI_VERSION 0x10076u
+#define CALCITE_V1_FN_COUNT 497u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -737,6 +737,12 @@ extern "C" {
 #define CALCITE_V1_HEAL_SOURCE_FOOD 5u
 #define CALCITE_V1_HEAL_SOURCE_INTERACTION 6u
 #define CALCITE_V1_HEAL_SOURCE_WITHER_SKULL 7u
+#define CALCITE_V1_NET_PAYLOAD_KIND_TASK_START 1u
+#define CALCITE_V1_NET_PAYLOAD_KIND_TASK_REPLY 2u
+#define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_DECLINED 3u
+#define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_REPLY 4u
+#define CALCITE_V1_NET_PAYLOAD_KIND_CONFIG_PAYLOAD 5u
+#define CALCITE_V1_NET_PAYLOAD_KIND_PLAY_PAYLOAD 6u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2565,6 +2571,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
     int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+    int32_t (*net_payload_kind)(void* host, uint64_t ctx, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5023,6 +5030,11 @@ CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint
 CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
 /* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
 CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+/* Identifies the input of the current `config_task` or `message` callback. Leaves the target and
+ * input bytes unchanged. Returns `wrong_phase` outside the plugin's own payload or task callback.
+ * (ID 496)
+ */
+CALCITE_V1_IMPORT("net_payload_kind") int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -4008,4 +4008,12 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
     return t->player_remove_ally_rule(t->host, ctx, player, key_ptr, key_len);
 }
 
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 496u || (size_t)t->struct_size < offsetof(CalciteHostV1, net_payload_kind) + sizeof(t->net_payload_kind) || t->net_payload_kind == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->net_payload_kind(t->host, ctx, out);
+}
+
 #endif

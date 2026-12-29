@@ -9,12 +9,13 @@ description: クライアントが送受信するパケットの傍受と、Mod 
 
 ## 例 {#example}
 
-ある Mod がチャンネル `hello_mod:version` を通知します。そのチャンネルを持つクライアントには、コンフィグレーション中にサーバー側の Mod のバージョンが送られます。
+`hello_mod:version` を通知したクライアントは、サーバーのバージョンを示す 1 バイトを同じチャンネルに送り返す必要があります。他のクライアントはすぐに参加できます。
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
 @plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-プラグインは `plugin.toml` で `modded_clients` を要求します。`require-trusted-plugins=true` では、サーバー管理者が `plugins/capabilities.toml` でそれを付与する必要もあります。Mod を持つクライアントはサーバー側の Mod のバージョンを表す 1 バイトを受け取り、すべてのクライアントがそのままゲームに入ります。SDK にはまだ net の呼び出し用の属性がないため、部品は `Part` を手で実装しています。
+プラグインは `plugin.toml` で `modded_clients` を要求します。`require-trusted-plugins=true` では、サーバー管理者が `plugins/capabilities.toml` でそれを付与する必要もあります。
+
+`Part.part_call` に渡されたバイト列をそのまま `NetPayload.from_input(ctx, data)` に渡すか、`NetPayload.read(ctx)` でホストから読み取ります。同じバイト列がチャンネル一覧と応答のどちらも表すことがあります。`current_connection()` はネットワーク呼び出し中だけ使います。
 
 ## net スコープ {#the-net-scope}
 
@@ -77,7 +79,7 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | 呼び出し | 権限 | 機能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`net_payload_kind`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
@@ -245,12 +247,13 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 クライアントがプラグインのチャンネルで、そのチャンネルが開いている状態で送ったペイロードは、net スコープの `CALL_KIND_MESSAGE` 呼び出しとして、ペイロードを入力として届きます。プラグイン自身のコンフィグレーションタスクの実行中は、代わりにそのタスクに届きます（下記参照）。誰も登録していないチャンネルのペイロードは、バニラと同じように破棄されます。
 
-ログインでは、プラグインが送ったペイロードはログインクエリとして送られます。クライアントの応答は同じチャンネルのメッセージ呼び出しとして届き、クライアントがクエリを理解しなかった場合は入力が空になります。
+ログイン時にはサーバーがペイロードを問い合わせとして送ります。クライアントが拒否した場合は `NetPayload.LoginDeclined`、応答した場合は 0 バイトでも `NetPayload.LoginReply` になります。どちらにもチャンネル名が含まれます。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `channel_register(channel, states)` | 読み込み時に、チャンネルを登録します。名前空間のない名前には `minecraft:` が付きます。同じチャンネルを同じ状態で再度登録しても何も起きません。 | 名前空間付き ID でない名前、状態がない場合、またはログイン、コンフィグレーション、プレイ以外の状態は `bad_argument`。ほかのプラグインのチャンネル、別の状態での同じチャンネル、`minecraft:register`、`minecraft:unregister`、`minecraft:brand`、`velocity:player_info` は `conflict`。読み込み後は `wrong_phase`。 |
 | `custom_payload_channel()` | 受信したペイロードの完全なチャンネル名を取得します。数値の宛先とバイト列は変わりません。 | 自分のチャンネルのネットワークメッセージ以外では `wrong_phase`。 |
+| `net_payload_kind()` | 入力を変えずに、タスク開始、タスクへの応答、ログイン時の問い合わせ結果、設定中またはプレイ中のメッセージを区別します。 | `wrong_phase` 自分のプラグイン宛てのタスクまたはメッセージ以外の呼び出し。 |
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 | `connection_player(connection)` | プレイ中の現在の接続のプレイヤー（ペイロードを送ったプレイヤーなど）を返します。 | プレイ以外では `wrong_phase`。別の接続には `stale_handle`。 |
 

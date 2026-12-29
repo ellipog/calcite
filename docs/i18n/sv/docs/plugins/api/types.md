@@ -1153,6 +1153,19 @@ Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till 
 | `interaction` | 6 | En spelare matar eller reparerar en mobb. |
 | `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
 
+### NetPayloadKind
+
+Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurationsuppgift börjar. Indata listar de kanaler som klienten har anmält, åtskilda av NUL-byte. |
+| `task_reply` | 2 | En konfigurationsuppgift tar emot kanalen som en protokollsträng följd av nyttolasten. |
+| `login_declined` | 3 | Klienten avböjde en fråga vid inloggning. Indata är tomma. |
+| `login_reply` | 4 | Klienten besvarade en fråga vid inloggning. Nyttolasten kan vara tom. |
+| `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
+| `play_payload` | 6 | En kanal tog emot data under spel. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

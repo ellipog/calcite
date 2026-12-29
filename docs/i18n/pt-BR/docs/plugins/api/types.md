@@ -1153,6 +1153,19 @@ O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outro
 | `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
 | `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
 
+### NetPayloadKind
+
+Origem da chamada de rede. Versões futuras podem incluir mais casos.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Uma tarefa de configuração começa. A entrada lista os canais anunciados pelo cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Uma tarefa de configuração recebe o canal como uma string do protocolo seguida pelos dados. |
+| `login_declined` | 3 | O cliente recusou uma consulta de login. A entrada está vazia. |
+| `login_reply` | 4 | O cliente respondeu a uma consulta de login. A resposta pode estar vazia. |
+| `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
+| `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

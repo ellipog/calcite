@@ -647,3 +647,17 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 | `highest_section` | `i32` | Współrzędna Y najwyższej sekcji. Sekcja tuż nad światem też ma oświetlenie, a wszystko powyżej jest pomijane. |
 
 W razie powodzenia zwraca 0.
+
+## net_payload_kind
+
+Określa dane wejściowe bieżącego wywołania `config_task` lub `message`. Zachowuje cel i bajty wejściowe. Zwraca `wrong_phase` poza wywołaniami dla własnych kanałów lub zadań wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | net | `modded_clients` | `modded_clients` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Wynik: [`enum:NetPayloadKind`](types.md#netpayloadkind). Rodzaj danych wejściowych tego wywołania.

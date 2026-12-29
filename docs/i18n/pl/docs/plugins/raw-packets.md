@@ -9,12 +9,13 @@ Te wywołania pozwalają obsługiwać połączenie klienta przed rozpoczęciem t
 
 ## Przykład {#example}
 
-Mod zgłasza kanał `hello_mod:version`. Podczas konfiguracji klienci z tym modem otrzymują informację o jego wersji na serwerze.
+Klient zgłaszający `hello_mod:version` musi odesłać bajt wersji serwera tym samym kanałem. Pozostali mogą dołączyć od razu.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
 @plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-Wtyczka prosi o uprawnienie `modded_clients` w pliku `plugin.toml`. Jeśli obowiązuje ustawienie `require-trusted-plugins=true`, operator musi jej dodatkowo przyznać to uprawnienie w pliku `plugins/capabilities.toml`. Klient z modem otrzymuje jeden bajt z numerem wersji moda na serwerze. Wszyscy klienci przechodzą do gry. SDK nie udostępnia jeszcze atrybutu dla wywołań sieciowych, więc w przykładzie implementujemy `Part` ręcznie.
+Wtyczka prosi o uprawnienie `modded_clients` w pliku `plugin.toml`. Jeśli obowiązuje ustawienie `require-trusted-plugins=true`, operator musi jej dodatkowo przyznać to uprawnienie w pliku `plugins/capabilities.toml`.
+
+Przekaż oryginalne bajty z `Part.part_call` do `NetPayload.from_input(ctx, data)` lub odczytaj je z hosta za pomocą `NetPayload.read(ctx)`. Te same bajty mogą oznaczać listę kanałów lub odpowiedź. Używaj `current_connection()` tylko w trakcie wywołania sieciowego.
 
 ## Zakres sieciowy {#the-net-scope}
 
@@ -77,7 +79,7 @@ Każdy pakiet wysłany przez klienta powoduje wywołanie sieciowe. Czas wywołan
 | Wywołania | Uprawnienie | Funkcja |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 Wywołanie `connection_player` nie wymaga uprawnień. W [dokumentacji API](api/net.md) znajdziesz wymagane uprawnienia dla poszczególnych operacji na połączeniach i ramkach, z których korzysta translator protokołu.
@@ -245,12 +247,13 @@ Wywołanie `channel_register(channel, states)` rejestruje kanał podczas ładowa
 
 Jeśli w bieżącym stanie kanał wtyczki jest otwarty, wysłanie nim danych przez klienta powoduje wywołanie `CALL_KIND_MESSAGE` w zakresie sieciowym. Przesłana zawartość stanowi dane wejściowe wywołania. Jeśli trwa zadanie konfiguracyjne tej wtyczki, dane trafiają do niego (zobacz poniżej). Calcite odrzuca dane z niezarejestrowanych kanałów, tak jak w grze bez modyfikacji.
 
-Podczas logowania wtyczka wysyła dane w postaci zapytania logowania. Odpowiedź klienta trafia do wtyczki jako wywołanie obsługujące wiadomość na tym samym kanale. Jeśli klient nie zrozumiał zapytania, dane wejściowe są puste.
+Przy logowaniu serwer wysyła dane jako zapytanie. Jeśli klient odmówi, otrzymasz `NetPayload.LoginDeclined`. Odpowiedź, nawet o długości zero bajtów, daje `NetPayload.LoginReply`. Oba warianty zawierają nazwę kanału.
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Rejestruje kanał podczas ładowania. Nazwa bez przestrzeni nazw otrzymuje przedrostek `minecraft:`. Ponowna rejestracja tego samego kanału z tymi samymi stanami niczego nie zmienia. | `bad_argument`, jeśli nazwa nie jest prawidłowym identyfikatorem z przestrzenią nazw, nie podano stanów lub wskazano stan inny niż logowanie, konfiguracja lub gra. `conflict` dla kanału innej wtyczki, tego samego kanału z innymi stanami oraz kanałów `minecraft:register`, `minecraft:unregister`, `minecraft:brand` i `velocity:player_info`. `wrong_phase` po załadowaniu wtyczki. |
 | `custom_payload_channel()` | Odczytuje pełną nazwę kanału, którym nadeszły bieżące dane. Liczbowa wartość celu i bajty danych pozostają bez zmian. | `wrong_phase` poza obsługą wiadomości sieciowej na własnym kanale tej wtyczki. |
+| `net_payload_kind()` | Rozróżnia początek zadania, odpowiedź w zadaniu, wynik zapytania przy logowaniu i wiadomości podczas konfiguracji lub gry. Nie zmienia danych wejściowych. | `wrong_phase` Poza zadaniem lub wiadomością dla danej wtyczki. |
 | `custom_payload_send(connection, channel, payload)` | Wysyła dane na jednym z kanałów wtyczki. W przypadku wywołania sieciowego dane trafiają do sieci po jego zakończeniu. | `bad_argument` powyżej 1 MiB. `not_found`, jeśli żadna wtyczka nie zarejestrowała kanału. `denied` dla kanału innej wtyczki. W wywołaniu sieciowym także `wrong_phase`, jeśli kanał nie jest otwarty w bieżącym stanie połączenia, oraz `stale_handle` dla innego połączenia. |
 | `connection_player(connection)` | W stanie gry zwraca gracza korzystającego z bieżącego połączenia, na przykład nadawcę danych. | `wrong_phase` poza stanem gry. `stale_handle` dla innego połączenia. |
 

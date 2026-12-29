@@ -1153,6 +1153,19 @@ What restores health in `entity_heal`. Later versions may add more.
 | `interaction` | 6 | A player feeds or repairs a mob. |
 | `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
 
+### NetPayloadKind
+
+What started a network callback. Later versions can add more cases.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `task_start` | 1 | A configuration task starts. Its input lists the channels announced by the client, separated by NUL bytes. |
+| `task_reply` | 2 | A configuration task receives a channel as a protocol string followed by its payload. |
+| `login_declined` | 3 | The client declined a login query. The input is empty. |
+| `login_reply` | 4 | The client answered a login query. Its payload may be empty. |
+| `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
+| `play_payload` | 6 | A channel received a payload in play. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

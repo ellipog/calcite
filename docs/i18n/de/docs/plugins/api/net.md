@@ -647,3 +647,17 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 | `highest_section` | `i32` | Die Y-Koordinate des höchsten Abschnitts. Auch der Abschnitt direkt über der Welt hat Licht. Was darüber liegt, entfällt. |
 
 Gibt bei Erfolg 0 zurück.
+
+## net_payload_kind
+
+Kennzeichnet die Eingabe des aktuellen Aufrufs `config_task` oder `message`. Ziel und Eingabebytes bleiben unverändert. Außerhalb eines Aufrufs für eigene Nutzdaten oder Aufgaben wird `wrong_phase` zurückgegeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | net | `modded_clients` | `modded_clients` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Ergebnis: [`enum:NetPayloadKind`](types.md#netpayloadkind). Die Art der Eingabe für diesen Aufruf.

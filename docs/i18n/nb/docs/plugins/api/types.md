@@ -1153,6 +1153,19 @@ Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
 | `interaction` | 6 | En spiller mater eller reparerer en mob. |
 | `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
 
+### NetPayloadKind
+
+Årsaken til nettverkskallet. Senere versjoner kan legge til flere tilfeller.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurasjonsoppgave starter. Inndataene viser kanalene klienten har meldt fra om, skilt med NUL-byte. |
+| `task_reply` | 2 | En konfigurasjonsoppgave mottar kanalen som en protokollstreng etterfulgt av nyttelasten. |
+| `login_declined` | 3 | Klienten avslo en forespørsel ved innlogging. Inndataene er tomme. |
+| `login_reply` | 4 | Klienten svarte på en forespørsel ved innlogging. Nyttelasten kan være tom. |
+| `config_payload` | 5 | En kanal mottok data under konfigurasjon utenfor eierens pågående oppgave. |
+| `play_payload` | 6 | En kanal mottok data under spill. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

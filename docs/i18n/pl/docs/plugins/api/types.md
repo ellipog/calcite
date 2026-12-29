@@ -1153,6 +1153,19 @@ Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojaw
 | `interaction` | 6 | Gracz karmi lub naprawia moba. |
 | `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
 
+### NetPayloadKind
+
+Powód wywołania sieciowego. Kolejne wersje mogą dodać więcej przypadków.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `task_start` | 1 | Rozpoczyna się zadanie konfiguracji. Na wejściu są kanały zgłoszone przez klienta, rozdzielone bajtami NUL. |
+| `task_reply` | 2 | Zadanie konfiguracji otrzymuje kanał w postaci ciągu protokołu, a po nim dane. |
+| `login_declined` | 3 | Klient odrzucił zapytanie przy logowaniu. Wejście jest puste. |
+| `login_reply` | 4 | Klient odpowiedział na zapytanie przy logowaniu. Odpowiedź może być pusta. |
+| `config_payload` | 5 | Kanał otrzymał dane w trakcie konfiguracji poza trwającym zadaniem właściciela. |
+| `play_payload` | 6 | Kanał otrzymał dane w trakcie gry. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
