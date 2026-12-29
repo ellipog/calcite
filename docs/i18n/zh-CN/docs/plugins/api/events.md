@@ -4517,7 +4517,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## mob_target
 
-生物即将选定目标，或放弃现有目标。取消会让它保持原样，处理函数也可以给它换一个目标。猪灵、村民等依靠记忆行动的生物不会触发。
+生物即将选定目标，或放弃现有目标。取消会让它保持原样，处理函数也可以给它换一个目标。猪灵、村民等依靠记忆行动的生物不会触发。生物跟随玩家手中的食物之前也会触发，每次寻找时一次，即每两刻一次；经验球飞向玩家之前也会触发。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物或经验球。 |
 | `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
 | `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。 可选。 |
-| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。 可选。 |
+| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target` 或 `tempt`（食物）；放弃目标时为 `forgot_target` 或 `target_died`。 可选。 |
 
 ## explosion_blocks
 

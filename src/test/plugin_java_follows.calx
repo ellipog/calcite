@@ -1,0 +1,114 @@
+/// Who follows whom, for a converted plugin on a live server (CAL-2839): a mob that follows the food in a player's hand
+/// asks each time it looks for one, every other tick, and an experience orb asks once for each player it goes to, both as
+/// recorded on Paper. That one a listener refuses stays where it is isn't recorded: it's what the event's documentation
+/// says of a refusal, that the entity keeps the target it had.
+module test.plugin_java_follows
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String does
+enable
+  does = "nothing"
+on EntityTargetLivingEntityEvent
+  if Objects.nonNull(e.getTarget())
+    log "aims", e.getEntity().getType(), e.getReason(), e.getTarget().getName(), e.isCancelled()
+  end
+  if does.equals("refuse")
+    e.setCancelled(true)
+  end
+  if does.equals("nobody")
+    e.setTarget(null)
+  end
+command refuse
+  does = "refuse"
+command nobody
+  does = "nobody"
+command nothing
+  does = "nothing"
+"#
+
+const COW: str = "aims COW TEMPT Ann false"
+const ORB: str = "aims EXPERIENCE_ORB CLOSEST_PLAYER Ann false"
+
+fn told(s: mut Server, lines: List<str>, ticks: i32) -> List<String> {
+    s.log.clear()
+    for l in lines { s.rig.console(l) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[follows] ")).map(|l| l.trim_prefix("[follows] ").copy())
+}
+
+fn count(all: List<String>, line: str) -> usize {
+    return all.filter(|l| l == line).len()
+}
+
+// How many of `kind` are within `far` blocks of Ann.
+fn near(s: mut Server, kind: str, far: str) -> bool {
+    return answer_fast(mut s.rig, "execute at Ann if entity @e[type=minecraft:{kind},distance=..{far}]").contains("passed")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Follows.jar")
+    write(jar, plugin_jar("Follows", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "follows.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    _ = s.join("Ann")
+    s.rig.tick_n(5)
+    s.rig.console("tp Ann 0.5 -60 0.5")
+    s.rig.accept_pending(0)
+    let clear = "kill @e[type=!minecraft:player]"
+    let cow = "summon minecraft:cow 7.5 -60 0.5"
+    let orb = "summon minecraft:experience_orb 5.5 -60 0.5 \{Value:3\}"
+
+    let without = told(mut s, [cow], 20)
+    s.want(count(without, COW) == 0, "a cow and a player without food: {without}")
+
+    // Every other tick, and it comes up to her.
+    let looks = told(mut s, ["item replace entity Ann weapon.mainhand with minecraft:wheat"], 20)
+    s.want(count(looks, COW) >= 8 and count(looks, COW) <= 11, "a cow that sees wheat for a second: {looks}")
+    _ = told(mut s, [], 60)
+    let came = near(mut s, "cow", "3.5")
+    s.want(came, "the cow came to her")
+
+    // Refused, and with nobody in her place.
+    for how in ["refuse", "nobody"] {
+        _ = told(mut s, [clear, how], 2)
+        let asked = told(mut s, [cow], 60)
+        s.want(count(asked, COW) >= 25, "{how}: it's asked again each time: {count(asked, COW)}")
+        let close = near(mut s, "cow", "3.5")
+        s.want(not close, "{how}: the cow came all the same")
+    }
+
+    // An orb asks once.
+    _ = told(mut s, [clear, "nothing"], 2)
+    let goes = told(mut s, [orb], 12)
+    s.want(count(goes, ORB) == 1, "an orb near her: {goes}")
+    _ = told(mut s, [], 60)
+    let left = near(mut s, "experience_orb", "20")
+    s.want(not left, "she took the orb in")
+    _ = told(mut s, ["refuse"], 2)
+    let stays = told(mut s, [orb], 60)
+    s.want(count(stays, ORB) >= 1, "an orb that's refused: {stays}")
+    let (there, close) = (near(mut s, "experience_orb", "8"), near(mut s, "experience_orb", "3"))
+    s.want(there and not close, "a refused orb stays where it is: {there}, {close}")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -4517,7 +4517,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## mob_target
 
-モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。
+モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。プレイヤーが手に持つ食べ物にモブがついていく前にも、相手を探すたび（2 ティックごと）に発生し、経験値オーブがプレイヤーに向かう前にも発生します。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブまたは経験値オーブ。 |
 | `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
 | `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。 省略できます。 |
-| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。 省略できます。 |
+| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`、食べ物なら `tempt`。あきらめるときは `forgot_target` か `target_died`。 省略できます。 |
 
 ## explosion_blocks
 

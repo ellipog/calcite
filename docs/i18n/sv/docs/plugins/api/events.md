@@ -4517,7 +4517,7 @@ En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller 
 
 ## mob_target
 
-En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter det vara som förut, och en hanterare kan ge den ett annat. Mobbar som styrs av minnen, till exempel piglins och bybor, meddelas inte.
+En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter det vara som förut, och en hanterare kan ge den ett annat. Mobbar som styrs av minnen, till exempel piglins och bybor, meddelas inte. Händelsen kommer också innan en mobb följer efter maten i en spelares hand, varje gång den letar efter en, vartannat tick, och innan en erfarenhetskula rör sig mot en spelare.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -4525,10 +4525,10 @@ En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter 
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben eller erfarenhetskulan. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nya målet, utelämnat för inget. Valfritt. |
 | `was` | [`handle:entity`](README.md#handles) | nej | Målet den har, utelämnat för inget. Valfritt. |
-| `why` | `str` | nej | Varför: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` när den ger upp ett. Valfritt. |
+| `why` | `str` | nej | Varför: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` eller `tempt`, för mat, eller `forgot_target` eller `target_died` när den ger upp ett. Valfritt. |
 
 ## explosion_blocks
 
