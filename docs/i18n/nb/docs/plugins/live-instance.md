@@ -490,7 +490,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_text_resolve` | Fyller inn poeng, selektorer og NBT i en tekst. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Stedet og målestokken til et kart, og pluginens merker på det. |
 
-Med `live_particles` kan en vibrasjon følge en enhet i bevegelse. Bruk `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med enhetens UUID i `destination` og et positivt heltall i `arrival_in_ticks`. Standardhøyden er øyehøyden ved sending. Sett `y_offset` i målet for å angi en endelig høyde fra føttene. Målet må være i denne verdenen. Også med `far` eller `only` kan bare spillere som sporer enheten og målspilleren selv se partikkelen.
+Fra og med API 1.97 kan en vibrasjon fra `live_particles` følge en enhet i bevegelse. Bruk `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med enhetens UUID i `destination` og et positivt heltall i `arrival_in_ticks`. Den går til føttene. Sett `y_offset` i `destination` for å angi en høyde over dem, for eksempel 1.62 for øynene til en stående spiller. Målet må være i denne verdenen. Også med `far` eller `only` kan bare spillere som sporer enheten og målspilleren selv se partikkelen.
 
 `live_portal_exit` må kanskje laste chunker, og det kan ikke skje under et kall. Første gang gir den `conflict`, og det samme kallet gir svaret fra slutten av den ticken og i 100 tick. Husk derfor ønsket, og spør igjen neste tick.
 

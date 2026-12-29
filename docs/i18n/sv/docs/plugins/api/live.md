@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. |
+| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. Från API 1.97 kan `destination` för en vibration också vara en entitet. En äldre server nekar det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `speed` | `f32` | Deras hastighet. |

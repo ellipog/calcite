@@ -490,7 +490,7 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 
-Mit `live_particles` kann eine Vibration einer bewegten Entität folgen. Setze `destination` auf `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` mit ihrer UUID und `arrival_in_ticks` auf eine positive ganze Zahl. Voreingestellt ist die Augenhöhe beim Senden. Mit `y_offset` im Ziel kannst du eine endliche Höhe über den Füßen angeben. Das Ziel muss in dieser Welt sein. Auch mit `far` oder `only` sehen nur Spieler, die das Ziel verfolgen, und der Zielspieler selbst das Partikel.
+Ab API 1.97 kann eine Vibration mit `live_particles` einer bewegten Entität folgen. Setze `destination` auf `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` mit ihrer UUID und `arrival_in_ticks` auf eine positive ganze Zahl. Sie führt zu den Füßen. Mit `y_offset` in `destination` kannst du eine Höhe darüber angeben, zum Beispiel 1.62 für die Augen eines stehenden Spielers. Das Ziel muss in dieser Welt sein. Auch mit `far` oder `only` sehen nur Spieler, die das Ziel verfolgen, und der Zielspieler selbst das Partikel.
 
 Für `live_portal_exit` muss der Server unter Umständen Chunks laden. Während eines Aufrufs ist das nicht möglich. Beim ersten Versuch erhältst du dann `conflict`. Ab dem Ende dieses Ticks liefert derselbe Aufruf 100 Ticks lang das Ergebnis. Merke dir daher die Anfrage und wiederhole sie im nächsten Tick.
 
