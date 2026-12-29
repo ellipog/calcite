@@ -46,6 +46,7 @@ export const CAPABILITIES = {
 	hold_tick: 'trusted',
 	web: 'trusted',
 	live: 'trusted',
+	ore_settings: 'owner',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

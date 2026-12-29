@@ -103,6 +103,7 @@ export const STORE_PT: StoreDict = {
 		capabilities: 'Capacidades',
 		grant: '(exige concessão com require-trusted-plugins ligado, a menos que o plugin seja confiável)',
 		ownerGrant: '(exige concessão com require-trusted-plugins ligado)',
+		alwaysGrant: '(sempre exige permissão explícita do dono do servidor)',
 	},
 	capabilities: {
 		events: 'Reage a eventos do jogo',
@@ -139,6 +140,7 @@ export const STORE_PT: StoreDict = {
 		hold_tick: 'Pode segurar o servidor por até 5 segundos de cada vez',
 		web: 'Publica no endereço do servidor páginas web de um programa desta máquina',
 		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
+		ore_settings: 'Altera a forma de ocultar minérios no servidor a partir da próxima inicialização',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

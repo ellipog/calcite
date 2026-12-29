@@ -5,7 +5,7 @@ description: Hvilke rettigheter pluginen ber om, hvor mye tid og minne hvert kal
 
 # Rettigheter og budsjetter
 
-En plugin ber om rettigheter i `plugin.toml`. Som standard (`require-trusted-plugins=false`) får plugins rettighetene de oppgir, med mindre de står i `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` krever utvidede rettigheter eksplisitt godkjenning. Hvert kall til pluginen har et tidsbudsjett og en minnegrense. Panikk og overskridelser av budsjettet teller som feil. En plugin med for mange feil slås av til serveren starter på nytt.
+En plugin ber om rettigheter i `plugin.toml`. Hvert kall til pluginen har et tidsbudsjett og en minnegrense. Panikk og overskridelser av budsjettet teller som feil. En plugin med for mange feil slås av til serveren starter på nytt.
 
 ## Rettigheter {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
+Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings) og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi `ore_settings` uttrykkelig, også til betrodde plugins. For denne rettigheten går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 34 rettigheter på forespørsel, mens de andre 25 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 35 rettigheter på forespørsel, mens de andre 26 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
 

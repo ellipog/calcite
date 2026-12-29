@@ -40,3 +40,22 @@ int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, s
 | `toml` | `str` | La configuración por defecto en formato TOML. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## ore_setting
+
+Encola un ajuste desde el controlador de un comando. Si el comando termina sin errores ni respuestas de fallo, guarda todos los cambios juntos fuera del tick. El registro muestra los valores anteriores y nuevos o el error de escritura. Devuelve `wrong_phase` fuera de un comando o en uno `live`, `denied` si no se puede escribir o al grabar o reproducir entradas, `conflict` si se repite una clave o hay una escritura pendiente, `bad_argument` si la clave o el valor no son válidos y `not_found` si se desconoce el bloque.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `key` | `str` | Una de estas claves es válida, `hide-ores`, `hide-ores-raycast`, `hide-ores-decoys` o `hide-ores-extra-blocks`. |
+| `value` | `str` | `true` o `false`. Para los señuelos, `false`, `veins` (`true`) o `full`. Para los bloques adicionales, hasta 64 IDs de bloque separados por comas o una cadena vacía para borrar la lista. Máximo de 4096 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.

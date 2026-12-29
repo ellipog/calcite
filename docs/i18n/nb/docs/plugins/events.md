@@ -206,7 +206,7 @@ Alle håndterere krever `events`. Hendelsene nedenfor krever én rettighet til, 
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Som standard gir serveren pluginen det manifestet ber om, med mindre operatøren nekter det. Med `require-trusted-plugins=true` må `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` og `mine_from_origin` hver ha en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
+Som standard gir serveren rettighetene pluginen ber om for disse hendelsene, med mindre operatøren nekter dem. Med `require-trusted-plugins=true` må `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` og `mine_from_origin` hver ha en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
 
 ## Hendelser {#events}
 

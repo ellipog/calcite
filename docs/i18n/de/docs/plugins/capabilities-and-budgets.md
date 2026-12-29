@@ -5,7 +5,7 @@ description: Welche Berechtigungen Plugins anfordern, wie viel Zeit und Speicher
 
 # Berechtigungen und Budgets
 
-In `plugin.toml` fordert ein Plugin die Berechtigungen an, die es braucht. Standardmäßig (`require-trusted-plugins=false`) erhält es alle angeforderten Berechtigungen, die du in `plugins/capabilities.toml` nicht ausdrücklich verweigerst. Mit `require-trusted-plugins=true` musst du erweiterte Berechtigungen ausdrücklich erteilen. Für jeden Plugin-Aufruf gelten Zeit- und Speichergrenzen. Eine Panic oder eine Zeitüberschreitung zählt als Fehler. Treten zu viele Fehler auf, deaktiviert der Server das Plugin bis zum nächsten Neustart.
+In `plugin.toml` fordert ein Plugin die Berechtigungen an, die es braucht. Für jeden Plugin-Aufruf gelten Zeit- und Speichergrenzen. Eine Panic oder eine Zeitüberschreitung zählt als Fehler. Treten zu viele Fehler auf, deaktiviert der Server das Plugin bis zum nächsten Neustart.
 
 ## Plugin-Berechtigungen {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Standardmäßig (`require-trusted-plugins=false`) erhält das Plugin jede bekannte Berechtigung aus `plugin.toml`, sofern sie nicht unter `deny` in `plugins/capabilities.toml` steht. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
+Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings) und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für diese Berechtigung hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
 
-Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 34 Berechtigungen auf Anfrage. Die übrigen 25 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
+Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 35 Berechtigungen auf Anfrage. Die übrigen 26 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit acht Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
+Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit zehn Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
 
 Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es. In der Konsole siehst du, welche Berechtigungen fehlen. Für sie liefert `has_capability` den Wert false. Jede Funktion, die eine solche Berechtigung braucht, gibt `missing_capability` zurück. Würde die neue Version andere Berechtigungen erhalten, lehnt der Server das [Neuladen](reloading.md) ab. Dann musst du ihn neu starten.
 

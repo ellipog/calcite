@@ -5,7 +5,7 @@ description: Behörigheterna som en plugin ber om, tiden och minnet som vart och
 
 # Behörigheter och budgetar
 
-En plugin ber om behörigheter i sin `plugin.toml`. Som standard (`require-trusted-plugins=false`) får pluginer de behörigheter de deklarerar om de inte nekas i `plugins/capabilities.toml`; med `require-trusted-plugins=true` kräver utökade behörigheter uttryckliga tilldelningar. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
+En plugin ber om behörigheter i sin `plugin.toml`. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
 
 ## Behörigheter {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
+Som standard (`require-trusted-plugins=false`) beviljar Calcite de kända behörigheterna i `plugin.toml` utom [`ore_settings`](data-and-config.md#server-ore-settings) och de som står under `deny` i `plugins/capabilities.toml`. Ägaren måste uttryckligen bevilja `ore_settings` även för betrodda pluginer. För den här behörigheten går `deny` före `grant`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 34 behörigheterna på begäran, och de övriga 25 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 35 behörigheterna på begäran, och de övriga 26 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
 

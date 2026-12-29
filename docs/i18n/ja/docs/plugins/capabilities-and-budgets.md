@@ -5,7 +5,7 @@ description: プラグインが要求する権限、各呼び出しに与えら�
 
 # 権限と予算
 
-プラグインは `plugin.toml` で権限を要求します。デフォルト（`require-trusted-plugins=false`）では、`plugins/capabilities.toml` の `deny` で拒否されない限り宣言された権限がそのまま付与されます。`require-trusted-plugins=true` にすると昇格権限には明示的な許可が必要になります。プラグインへの各呼び出しは、時間の予算とメモリの上限の中で実行されます。パニックしたり予算を超えたりした呼び出しは障害になり、障害が多すぎるプラグインはサーバーが再起動するまで無効化されます。
+プラグインは `plugin.toml` で権限を要求します。プラグインへの各呼び出しは、時間の予算とメモリの上限の中で実行されます。パニックしたり予算を超えたりした呼び出しは障害になり、障害が多すぎるプラグインはサーバーが再起動するまで無効化されます。
 
 ## 権限 {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に記載された既知の権限は `plugins/capabilities.toml` の `deny` に含まれない限り付与されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
+デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に宣言された既知の権限のうち、[`ore_settings`](data-and-config.md#server-ore-settings) と `plugins/capabilities.toml` の `deny` に指定した権限を除くすべてが付与されます。信頼されたプラグインでも `ore_settings` はサーバー所有者が明示的に付与する必要があります。この権限では `grant` より `deny` が優先されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 34 個の権限のうち 9 個が要求で付与され、残り 25 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 35 個の権限のうち 9 個が要求で付与され、残り 26 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 10 個は引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 

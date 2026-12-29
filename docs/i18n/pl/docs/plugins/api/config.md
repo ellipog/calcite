@@ -40,3 +40,22 @@ int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, s
 | `toml` | `str` | Domyślna konfiguracja w formacie TOML. |
 
 W razie powodzenia zwraca 0.
+
+## ore_setting
+
+Zleca zmianę jednego ustawienia przy obsłudze polecenia. Gdy polecenie zakończy się pomyślnie i nie zwróci błędu, serwer zapisze zmiany razem poza tickiem. Stare i nowe wartości lub błąd zapisu znajdziesz w dzienniku. Zwraca `wrong_phase` poza poleceniem lub w poleceniu `live`, `denied` przy wyłączonym zapisie lub podczas nagrywania albo odtwarzania wejścia, `conflict` dla powtórzonego klucza lub trwającego zapisu, `bad_argument` dla błędnego klucza lub wartości i `not_found` dla nieznanego bloku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `key` | `str` | Dozwolone klucze to `hide-ores`, `hide-ores-raycast`, `hide-ores-decoys` lub `hide-ores-extra-blocks`. |
+| `value` | `str` | `true` lub `false`. Dla atrap wybierz `false`, `veins` (`true`) lub `full`. Dla dodatkowych bloków podaj do 64 identyfikatorów oddzielonych przecinkami lub pusty ciąg, aby wyczyścić listę. Maksymalnie 4096 bajtów. |
+
+W razie powodzenia zwraca 0.

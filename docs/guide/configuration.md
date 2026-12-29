@@ -113,6 +113,15 @@ What a chunk hides depends only on its blocks, never on who's looking, so its pa
 
 A change takes effect at the next start, and the server says what's on as it starts. While anti-xray is on, `/mspt` has a line with its time.
 
+A plugin can change just these four settings in `calcite.properties`. It must request `ore_settings` in `plugin.toml`, and you must grant it in `plugins/capabilities.toml` even with `require-trusted-plugins=false` or a trusted plugin. Replace `oretools` with its ID.
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+A matching `deny` wins. Restart to apply a new grant. Check the log for the plugin ID and old and new values or a write error. Saved changes take effect on the following start. Use an existing, writable UTF-8 `calcite.properties` file up to 256 KiB. Keep each edited key on one line and define it only once.
+
 ## Seed cracking
 
 A world's seed decides where its ores, structures and loot are. Anyone who knows the seed, or works it out from what their game client sees, can map the whole world offline and go straight to the diamonds, strongholds and ancient cities. Calcite is open source, so how it turns a seed into a world is no secret either.
@@ -216,7 +225,7 @@ Set `require-trusted-plugins=true` for strict mode: refuse unlisted prebuilt nat
 
 To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console warns once if it runs native. `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
 
-A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=true`, a trusted one still gets every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only native plugins load a bundled `data/` pack. It also runs differently:
+A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=true`, a trusted one still gets every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only native plugins load a bundled `data/` pack. It also runs differently:
 
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
@@ -235,7 +244,7 @@ Budgets count the CPU time a plugin's calls take on their thread, so time the ma
 
 `plugin-terrain-tickets` limits the total number of pending and active [terrain requests](../plugins/api/world.md#terrain_request) across all plugins. The default is 16 and the minimum is 1. Each ticket waits up to 100 ticks for its chunk to become full. Once the chunk is full, `plugin-terrain-ready-ticks` (default 100, minimum 1) controls how long the ticket stays active: values of 100 or less cap the remaining lifetime without extending it, while values above 100 keep the full chunk loaded for that many ticks. Short lifetimes suit background generation but can unload a chunk before a plugin reads it. Raising either setting allows more chunks to stay loaded or generate concurrently and can increase memory use and world size.
 
-By default (`require-trusted-plugins=false`), plugins get the known capabilities declared in `plugin.toml` unless listed under `deny`, and elevated capabilities are logged at startup. With `require-trusted-plugins=true`, elevated capabilities are granted in `plugins/capabilities.toml`, which can also revoke capabilities or give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
+By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except `ore_settings` and those listed under `deny`. Calcite logs elevated grants at startup. With `require-trusted-plugins=true`, elevated capabilities are granted in `plugins/capabilities.toml`, which can also revoke capabilities or give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
 
 ```toml
 [plugins.homes]
@@ -247,7 +256,7 @@ heap-mb = 512
 
 A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service whose CPU time ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows), and so is one that takes more than four times its cap in real time, and at least 50 ms. That real-time limit counts the service's own services' real time too, and is never more than what its caller has left of its own four times its budget, which the real time of the caller's earlier services counts toward, nor less than 2 ms past its cap, and a caller with none of it left has its service calls refused. The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
 
-Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library and logs any elevated capabilities granted automatically when `require-trusted-plugins=false`. Add an ID to `trusted-plugins` only if you trust its binary. In strict mode (`require-trusted-plugins=true`), unlisted plugins get only the 9 capabilities granted on request or explicit entries in `plugins/capabilities.toml`, while listed plugins get every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
+Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library and logs any elevated capabilities granted automatically when `require-trusted-plugins=false`. Add an ID to `trusted-plugins` only if you trust its binary. In strict mode (`require-trusted-plugins=true`), unlisted plugins get only the 9 capabilities granted on request or explicit entries in `plugins/capabilities.toml`, while listed plugins get every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 

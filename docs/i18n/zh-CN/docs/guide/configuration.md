@@ -113,6 +113,15 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 
 修改在下次启动时生效，服务器启动时会说明开启了哪些。反矿透开启时，`/mspt` 会多一行显示它的耗时。
 
+插件只能更改 `calcite.properties` 中的这四项设置。插件必须在 `plugin.toml` 中申请 `ore_settings`，你还必须在 `plugins/capabilities.toml` 中显式授予此能力，即使设置了 `require-trusted-plugins=false` 或插件已受信任。请将 `oretools` 换成插件的 ID。
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+若同时列在 `deny` 中，则拒绝优先。重启后新授权生效。日志会记录插件 ID 和新旧值，或写入错误。已保存的更改在下次启动时生效。请使用已有且可写的 UTF-8 文件 `calcite.properties`，大小最多 256 KiB。每个要修改的键只能定义一次，并且必须写在一行内。
+
 ## 种子破解 {#seed-cracking}
 
 世界的种子决定了矿石、结构和战利品的位置。只要知道种子，或者根据游戏客户端看到的内容把它推算出来，就能离线绘制整个世界的地图，直奔钻石、要塞和远古城市。Calcite 是开源的，它如何由种子生成世界也不是秘密。
@@ -216,7 +225,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 若要改用插件的 `plugin.wasm`，把它的 ID 加入 `wasm-plugins`（以逗号分隔）。这样即使它有原生构建或不在 `trusted-plugins` 中，也会以 WASM 运行；列出的插件若没有 `plugin.wasm`，则不会加载。`wasm-plugins=*` 对所有带 `plugin.wasm` 的插件生效。没有它的插件按没有此设置时的方式加载，控制台会提及一次（“以原生方式运行：它没有可供 wasm-plugins=* 使用的 WASM 构建”）。`*` 和 ID 可以同时使用：列出但没有 `plugin.wasm` 的 ID 仍会被拒绝。
 
-强制以 WASM 运行的插件保留其权限：在 `require-trusted-plugins=true` 下，与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有原生插件才会加载包内的 `data/` 包。它的运行方式还有以下不同：
+强制以 WASM 运行的插件保留其权限：在 `require-trusted-plugins=true` 下，与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有原生插件才会加载包内的 `data/` 包。它的运行方式还有以下不同：
 
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
@@ -235,7 +244,7 @@ Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，�
 
 `plugin-terrain-tickets` 限制所有插件共享的待处理和生效中的[地形请求](../plugins/api/world.md#terrain_request)总数，默认值为 16，最小值为 1。每张票据最多等待 100 刻让目标区块完全加载。区块完全加载后，`plugin-terrain-ready-ticks`（默认 100，最小 1）控制票据的保留时长：设为 100 或更小时，会缩短剩余时间但不会延长；设为大于 100 时，会将已加载的区块保持对应刻数。较短的保留时间适合后台生成，但也可能导致插件尚未读取区块，区块就已卸载。调高这两项设置会允许同时生成或保留更多区块，也可能增加内存占用和世界存档大小。
 
-默认情况下（`require-trusted-plugins=false`），只要未被 `deny` 拒绝，插件就会获得 `plugin.toml` 中声明的所有已知权限，自动授予的高权限能力会在启动时记录。设为 `require-trusted-plugins=true` 时，高权限能力在 `plugins/capabilities.toml` 中授予；该文件也可用于收回权限或为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
+默认情况下（`require-trusted-plugins=false`），Calcite 会授予 `plugin.toml` 中声明的已知能力，但 `ore_settings` 和 `deny` 中列出的能力除外。Calcite 会在启动时记录授予的高权限能力。设为 `require-trusted-plugins=true` 时，高权限能力在 `plugins/capabilities.toml` 中授予；该文件也可用于收回权限或为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
 
 ```toml
 [plugins.homes]
@@ -247,7 +256,7 @@ heap-mb = 512
 
 导出服务的插件在其他插件的调用中运行，任何插件都可以调用它。对服务的每次调用都在上限处被停止，上限是该服务的 tick 预算与调用方剩余量减去 1 ms 两者中较小的那个，调用方最多为此付出这么多。CPU 时间超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束的服务算服务出错，而不是调用方出错；实际耗时超过上限四倍（且不少于 50 ms）的服务也是如此。这个实际耗时（包括该服务自己调用的服务的实际耗时）的上限不会超过调用方自身预算四倍中剩余的部分（调用方此前调用的服务的实际耗时也计入其中），也不会少于超过上限 2 ms；这部分用完后，调用方的服务调用会被拒绝。不过 tick 会等到服务停止：WebAssembly 服务在超过上限约 1 ms 内被停止，在系统计时器以 15.6 ms 为步长的 Windows 上为 16 ms 内；原生服务在燃料耗尽时被停止，其代码相对燃料运行得越慢，停止得越晚。像休眠的原生服务那样超过上限更多而出错的服务，每次都会让 tick 停顿更久，直到它的出错次数使其插件被禁用：按默认设置，一分钟内 5 次即被禁用。
 
-打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。未列入信任列表的原生插件也在没有沙箱的情况下运行，Calcite 会在加载未列入的原生库时记录警告，并在 `require-trusted-plugins=false` 自动授予高权限能力时在启动日志中列出它们。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。在严格模式（`require-trusted-plugins=true`）下，未列入的插件只获得 9 项基础权限或 `plugins/capabilities.toml` 中显式授予的权限，受信任的插件则获得除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `protect_mining` 外的所有请求权限，这 9 项必须在 `plugins/capabilities.toml` 中显式授予。
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。未列入信任列表的原生插件也在没有沙箱的情况下运行，Calcite 会在加载未列入的原生库时记录警告，并在 `require-trusted-plugins=false` 自动授予高权限能力时在启动日志中列出它们。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。在严格模式（`require-trusted-plugins=true`）下，未列入的插件只获得 9 项基础权限或 `plugins/capabilities.toml` 中显式授予的权限，受信任的插件则获得除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` 和 `protect_mining` 外的所有请求权限，这 10 项必须在 `plugins/capabilities.toml` 中显式授予。
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 

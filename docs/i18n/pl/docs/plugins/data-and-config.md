@@ -120,6 +120,16 @@ Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wer
 | `config_read()` | Zwraca treść pliku `config.toml` obowiązującą w bieżącym ticku. Dostępne w regionie i w instancji globalnej. | |
 | `config_write_default(toml)` | Jeśli plik jeszcze nie istnieje, zapisuje `toml` jako konfigurację. W przeciwnym razie dopisuje tylko te klucze, których brakuje w pliku. Zapis następuje po pomyślnym wczytaniu wtyczki. Z tej funkcji korzysta `@config`. Dostępne tylko w instancji globalnej w fazie wczytywania. | `bad_argument`, jeśli `toml` nie jest poprawnym dokumentem TOML. `io_error`, jeśli nie można odczytać istniejącego pliku. Jeśli pliku nie można zapisać, host odnotowuje to w dzienniku. `wrong_phase` po zakończeniu wczytywania. |
 
+## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
+
+Poproś o `commands` i `ore_settings` w `plugin.toml` (`api_version = "1.68"`), a właściciela poproś o [jawne nadanie uprawnienia](../guide/configuration.md#anti-xray). Zezwól na wykonywanie polecenia tylko administratorom. W funkcji obsługi polecenia w zakresie regionu, globalnym lub serwera użyj `try ctx.ore_setting("hide-ores", "true")`. Każdy klucz podaj najwyżej raz w jednym poleceniu.
+
+`hide-ores` i `hide-ores-raycast` przyjmują `true` lub `false`. Dla `hide-ores-decoys` dozwolone są `false`, `veins`, `true` (tak samo jak `veins`) lub `full`. `hide-ores-extra-blocks` przyjmuje do 64 identyfikatorów zarejestrowanych bloków oddzielonych przecinkami, np. `vault,trial_spawner`. Pusty ciąg znaków czyści listę. Limit wynosi 4096 bajtów z przestrzeniami nazw.
+
+Udane wywołanie dodaje zmianę do kolejki. Jeśli funkcja obsługi zakończy się pomyślnie bez odpowiedzi z błędem, Calcite zapisze zmiany razem poza wątkiem ticków. Zaczną obowiązywać od następnego uruchomienia. Sprawdź w dzienniku poprzednie i nowe wartości lub błąd zapisu.
+
+Powtórzony klucz albo trwający zapis powoduje `conflict`. Nieprawidłowy klucz lub wartość zwraca `bad_argument`, nieznany blok zwraca `not_found`, a wywołanie poza poleceniem, także podczas podpowiadania, zwraca `wrong_phase`. Podczas nagrywania, odtwarzania lub zamykania serwera albo przy wyłączonym zapisie wywołanie zwraca `denied`. Serwer odrzuca ustawienia kontrolowane przez zmienne środowiskowe i niejednoznaczne wpisy w pliku.
+
 ## Katalog danych {#the-data-folder}
 
 Wtyczka przeniesiona z Javy może nadal przechowywać pliki w `plugins/<Name>/` oraz odczytywać je i zapisywać bezpośrednio w trakcie wykonywania kodu. W polu `data_folder` w pliku `plugin.toml` wskaż jeden katalog w `plugins/`. Poniższe funkcje działają w tym katalogu i od razu zwracają wynik, również w `on_load`.

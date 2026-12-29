@@ -1,0 +1,331 @@
+/// Plugin changes to the four ore settings. They take effect at the next start. The host
+/// checks the owner's grant, resolves the block names and commits a successful call once.
+module server.ore_settings
+
+import java.properties.{Properties}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale, ore_setting_changed}
+import server.log.{Entry, Look}
+import server.written.{Written}
+import std.env.{variable}
+import std.fs.{Kind, create_new, kind, make_dir_all, metadata, read_part, remove_dir_all, remove_file, rename_synced, temp_dir, write_text}
+import std.path.{join}
+import world.anti_xray.{FAKE_ORES_OFF, KEY_EXTRA_BLOCKS, KEY_FAKE_ORES, KEY_LINE_OF_SIGHT, KEY_ON, Settings}
+
+const MAX_FILE: usize = 262144
+const MAX_VALUE: usize = 4096
+const MAX_BLOCKS: usize = 64
+
+/// Only normalized values of the requested keys may reach the audit log.
+pub struct Change {
+    pub key: String
+    pub old: String
+    pub new: String
+    pub changed: bool
+}
+
+/// Checks the entire value, including characters that Java properties would treat specially.
+/// A block without a namespace is in minecraft. Empty clears the extra blocks.
+pub fn validate(key: String, value: String) -> String ! String {
+    if value.len() > MAX_VALUE { fail String("value too long") }
+    for i in 0..value.len() {
+        let c = value.byte_at(i)
+        if c < 32 or c > 126 { fail String("expected a single printable ASCII value") }
+    }
+    if key == KEY_ON or key == KEY_LINE_OF_SIGHT {
+        let flag = value.to_lower_root()
+        if flag == "true" or flag == "false" { return flag }
+        fail String("expected true or false")
+    }
+    if key == KEY_FAKE_ORES {
+        var settings = Settings()
+        if not settings.fake_ores(value) { fail String("expected false, true, veins or full") }
+        return if settings.scatter { settings.fake_ores_text() } else { String(FAKE_ORES_OFF) }
+    }
+    if key != KEY_EXTRA_BLOCKS { fail String("unknown ore setting") }
+    if value.is_empty() { return String() }
+    if value.starts_with(",") or value.ends_with(",") { fail String("invalid block ID") }
+    var names = List<String>()
+    let parts = value.split(",")
+    if parts.len() > MAX_BLOCKS { fail String("too many extra blocks") }
+    for part in parts {
+        let id = part.trim().to_lower_root()
+        if id.is_empty() or id.starts_with(":") or id.ends_with(":") { fail String("invalid block ID") }
+        let name = match Identifier.parse(id) {
+            ok(block) => block.to_string(),
+            err(_) => fail String("invalid block ID"),
+        }
+        if not names.contains(name.copy()) { names.push(name) }
+    }
+    let result = names.join(",")
+    if result.len() > MAX_VALUE { fail String("extra block list too long") }
+    return result
+}
+
+fn checked(entries: List<(String, String)>) -> List<Change> ! String {
+    if entries.is_empty() or entries.len() > 4 { fail String("expected one to four settings") }
+    var changes = List<Change>()
+    for (key, value) in entries {
+        let new = try validate(key.copy(), value.copy())
+        for c in changes {
+            if c.key == key { fail String("duplicate ore setting") }
+        }
+        let old = if key == KEY_EXTRA_BLOCKS { String() } else { String("false") }
+        changes.push(Change { key: key.copy(), old: old, new: new, changed: false })
+    }
+    return changes
+}
+
+// Find one logical line at a time. The standard reader recognizes every spelling of the
+// key, including escapes. Preserve other settings verbatim, including their continuations.
+fn edit(text: String, changes: mut List<Change>) -> String ! String {
+    var seen: [bool; 4] = [false; 4]
+    var out = String()
+    var start: usize = 0
+    var at: usize = 0
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    while at < text.len() {
+        let line = at
+        while at < text.len() and text.byte_at(at) != 10 and text.byte_at(at) != 13 { at += 1 }
+        let stop = at
+        if at < text.len() and text.byte_at(at) == 13 { at += 1 }
+        if at < text.len() and text.byte_at(at) == 10 { at += 1 }
+        var first = line
+        while first < stop and (text.byte_at(first) == 32 or text.byte_at(first) == 9 or text.byte_at(first) == 12) { first += 1 }
+        if line == start and (first == stop or text.byte_at(first) == 35 or text.byte_at(first) == 33) {
+            out.push_str(text[start..at])
+            start = at
+            continue
+        }
+        var slash = stop
+        while slash > line and text.byte_at(slash - 1) == 92 { slash -= 1 }
+        if (stop - slash) % 2 == 1 {
+            if at == text.len() { fail String("unfinished setting") }
+            continue
+        }
+        let row = match Properties.parse(text[start..at]) {
+            ok(p) => p,
+            err(_) => fail String("invalid properties file"),
+        }
+        var replaced = false
+        for i in 0..changes.len() {
+            let key = changes[i].key.copy()
+            let raw = row.get(key.copy()) else continue
+            if seen[i] or start != line or not text[first..stop].starts_with(key) {
+                fail String("duplicate, escaped or continued ore setting")
+            }
+            seen[i] = true
+            let old = match validate(key.copy(), raw) {
+                ok(value) => value,
+                err(why) => fail "{key} in the settings file: {why}",
+            }
+            if old != changes[i].new {
+                out.push_str(text[start..first])
+                out.push_str("{key}={changes[i].new}")
+                out.push_str(text[stop..at])
+                replaced = true
+            }
+            changes[i].old = old
+        }
+        if not replaced { out.push_str(text[start..at]) }
+        start = at
+    }
+    for i in 0..changes.len() {
+        let changed = changes[i].old != changes[i].new
+        changes[i].changed = changed
+        if changed and not seen[i] {
+            if not out.is_empty() and not out.ends_with("\n") and not out.ends_with("\r") { out.push_str(end) }
+            out.push_str("{changes[i].key}={changes[i].new}{end}")
+        }
+    }
+    if out.len() > MAX_FILE { fail String("updated settings file too large") }
+    return out
+}
+
+fn snapshot(path: String) -> (String, u32) ! String {
+    match kind(path.copy()) {
+        ok(some(Kind.File)) => {},
+        _ => fail String("expected an existing regular settings file"),
+    }
+    let info = match metadata(path.copy()) {
+        ok(m) => m,
+        err(_) => fail String("could not check settings file"),
+    }
+    if info.size > u64(MAX_FILE) { fail String("settings file too large") }
+    let bytes = match read_part(path, 0, MAX_FILE + 1) {
+        ok(b) => b,
+        err(_) => fail String("could not read settings file"),
+    }
+    if u64(bytes.len()) != info.size { fail String("settings file changed while reading") }
+    let text = String.from_utf8(bytes) else fail String("expected UTF-8 settings")
+    return (text, info.mode)
+}
+
+fn replace_file(path: String, before: String, after: String, mode: u32) ! String {
+    if mode & 0o200 == 0 { fail String("settings file is read-only") }
+    let temp = "{path}.ore-settings.tmp"
+    // A server that was killed while writing leaves its file behind. Only one write runs at a time.
+    if let ok(some(Kind.File)) = kind(temp.copy()) {
+        if let err(_) = remove_file(temp.copy()) {}
+    }
+    let file = match create_new(temp.copy(), mode & 0o777) {
+        ok(f) => f,
+        err(_) => fail "could not create {temp}",
+    }
+    let wrote = match file.write_parts([(0u64, after.to_bytes())], true) { ok => true, err(_) => false }
+    let closed = match file.close() { ok => true, err(_) => false }
+    if not wrote or not closed {
+        if let err(_) = remove_file(temp) {}
+        fail String("could not save settings temporary file")
+    }
+    // Don't overwrite edits made by an operator or the updater while the file was staged.
+    let same = match snapshot(path.copy()) {
+        ok((now, bits)) => now == before and bits == mode,
+        err(_) => false,
+    }
+    if not same {
+        if let err(_) = remove_file(temp) {}
+        fail String("settings file changed during update")
+    }
+    if let err(_) = rename_synced(temp.copy(), path) {
+        if let err(_) = remove_file(temp) {}
+        fail String("could not confirm settings replacement")
+    }
+}
+
+fn save_at(path: String, changes: own List<Change>) -> List<Change> ! String {
+    let (before, mode) = try snapshot(path.copy())
+    var pending = changes
+    let after = try edit(before.copy(), mut pending)
+    if after != before { try replace_file(path, before, after, mode) }
+    return pending
+}
+
+/// Write the whole callback's changes together. The Docker entrypoint reapplies its
+/// overrides on every start, so a plugin can't promise to change those settings.
+pub fn save_all(folder: String, entries: List<(String, String)>) -> List<Change> ! String {
+    if folder.is_empty() { fail String("server folder unavailable") }
+    let changes = try checked(entries)
+    for change in changes {
+        let name = change.key.to_upper_root().replace("-", "_")
+        if variable("CALCITE_PROPERTY_{name}") != none { fail String("setting controlled by environment") }
+    }
+    return try save_at(join(folder, "calcite.properties"), changes)
+}
+
+pub struct OreJob {
+    pub folder: String
+    pub plugin: String
+    pub locale: Locale
+    pub entries: List<(String, String)>
+}
+
+/// One file replacement for all the command's changes. Report only keys that changed.
+pub fn write_ores(job: own OreJob) -> Written {
+    let changes = match save_all(job.folder, job.entries) {
+        ok(done) => done,
+        err(why) => return Written { why: some(why) },
+    }
+    var lines = List<Entry>()
+    for c in changes {
+        if not c.changed { continue }
+        let said = ore_setting_changed(Locale.En, job.plugin, c.key, c.old, c.new)
+        let shown = ore_setting_changed(job.locale, job.plugin, c.key, c.old, c.new)
+        lines.push(Entry.info(said).calcite(Look.Words(shown)).diagnostic())
+    }
+    return Written { path: String("calcite.properties"), lines: lines }
+}
+
+@test
+fn only_ore_values() {
+    assert(validate(KEY_ON, "True")! == "true")
+    assert(validate(KEY_LINE_OF_SIGHT, "FALSE")! == "false")
+    assert(validate(KEY_FAKE_ORES, "true")! == "veins")
+    assert(validate(KEY_FAKE_ORES, "Full")! == "full")
+    assert(validate(KEY_FAKE_ORES, "false")! == "false")
+    assert(validate(KEY_EXTRA_BLOCKS, "")!.is_empty())
+    assert(validate(KEY_EXTRA_BLOCKS, "vault, minecraft:vault, trial_spawner")! == "minecraft:vault,minecraft:trial_spawner")
+    for key in ["velocity-secret", "hide-ores-extra", "hide-ores\n", "hide-ores-raycast:foo", ""] {
+        assert(match validate(key, "true") { ok(_) => false, err(_) => true })
+    }
+    for bad in ["", "on", "1", "true ", "true\nx=y", "true\\", "false\r", "TRUE\u{0}"] {
+        assert(match validate(KEY_ON, bad) { ok(_) => false, err(_) => true })
+    }
+    for bad in ["", "no", "off", "false\n", "lots"] {
+        assert(match validate(KEY_FAKE_ORES, bad) { ok(_) => false, err(_) => true })
+    }
+    for bad in [",", ":vault", "mod:", "a:b:c", "vault,", "a,,b", "a\nx=y", "a\\", "a\u{2028}", "a=b", "a b"] {
+        assert(match validate(KEY_EXTRA_BLOCKS, bad) { ok(_) => false, err(_) => true })
+    }
+    assert(match validate(KEY_EXTRA_BLOCKS, "{"a,".repeat(MAX_BLOCKS)}a") { ok(_) => false, err(_) => true })
+    assert(match validate(KEY_EXTRA_BLOCKS, "x".repeat(MAX_VALUE)) { ok(_) => false, err(_) => true })
+    assert(match validate(KEY_EXTRA_BLOCKS, "x".repeat(MAX_VALUE + 1)) { ok(_) => false, err(_) => true })
+}
+
+@test
+fn changes_preserve_the_other_settings() {
+    let keep = "# hide-ores=false\r\n! comment\\\r\n\tname:a\\\r\n   hide-ores=false\r\n  language=pl\r\n"
+    let text = "{keep}  hide-ores : false\r\nhide-ores-decoys=true\r\nother=last"
+    var pending = checked([(String(KEY_ON), String("true")), (String(KEY_FAKE_ORES), String("veins")), (String(KEY_LINE_OF_SIGHT), String("true")), (String(KEY_EXTRA_BLOCKS), String("vault"))])!
+    let edited = edit(text, mut pending)!
+    assert(edited == "{keep}  hide-ores=true\r\nhide-ores-decoys=true\r\nother=last\r\nhide-ores-raycast=true\r\nhide-ores-extra-blocks=minecraft:vault\r\n")
+    assert(pending[0].old == "false" and pending[0].new == "true" and pending[0].changed)
+    assert(not pending[1].changed and pending[1].old == "veins")
+    assert(pending[2].changed and pending[2].old == "false")
+    assert(pending[3].changed and pending[3].old.is_empty())
+    let p = Properties.parse(edited)!
+    assert(p.get(String(KEY_ON)) == some(String("true")))
+    assert(p.get(String("name")) == some(String("ahide-ores=false")))
+    var defaults = checked([(String(KEY_ON), String("false")), (String(KEY_EXTRA_BLOCKS), String())])!
+    assert(edit("language=en", mut defaults)! == "language=en")
+    assert(not defaults[0].changed and not defaults[1].changed)
+}
+
+@test
+fn ambiguous_or_invalid_changes_stop_the_whole_batch() {
+    let edits: List<(String, String)> = [(String(KEY_ON), String("true")), (String(KEY_LINE_OF_SIGHT), String("true"))]
+    for bad in ["hide-ores-raycast=false\nhide-ores-raycast=true", "hide-\\u006fres-raycast=false", "hide-ores-\\\nraycast=false", "hide-ores-raycast=fa\\\nlse", "hide-ores-raycast=unknown", "other=bad\\u0", "other=tail\\"] {
+        var pending = checked(edits)!
+        assert(match edit("hide-ores=false\n{bad}", mut pending) { ok(_) => false, err(_) => true })
+    }
+    assert(match checked([(String(KEY_ON), String("true")), (String(KEY_ON), String("false"))]) { ok(_) => false, err(_) => true })
+    assert(match checked([(String(KEY_ON), String("true")), (String("other"), String("false"))]) { ok(_) => false, err(_) => true })
+}
+
+@test
+fn one_replacement_or_none() {
+    let folder = temp_dir()!
+    let path = join(folder.copy(), "calcite.properties")
+    let temp = "{path}.ore-settings.tmp"
+    let before = "hide-ores=false\nhide-ores-decoys=veins\n"
+    let after = "hide-ores=true\nhide-ores-decoys=full\n"
+    let edits: List<(String, String)> = [(String(KEY_ON), String("true")), (String(KEY_FAKE_ORES), String("full"))]
+    assert(match save_all(String(), edits) { ok(_) => false, err(_) => true })
+    assert(match save_at(path.copy(), checked(edits)!) { ok(_) => false, err(_) => true })
+    assert(match snapshot(folder.copy()) { ok(_) => false, err(_) => true })
+    assert(kind(path.copy())! == none and kind(temp.copy())! == none)
+    write_text(path.copy(), "hide-ores=false\nhide-ores-decoys=veins\nhide-ores-decoys=full\n")!
+    assert(match save_at(path.copy(), checked(edits)!) { ok(_) => false, err(_) => true })
+    assert(snapshot(path.copy())!.0 == "hide-ores=false\nhide-ores-decoys=veins\nhide-ores-decoys=full\n")
+    assert(kind(temp.copy())! == none)
+    write_text(path.copy(), before)!
+    make_dir_all(temp.copy())!
+    assert(match save_at(path.copy(), checked(edits)!) { ok(_) => false, err(_) => true })
+    let (unchanged, mode) = snapshot(path.copy())!
+    assert(unchanged == before)
+    assert(kind(temp.copy())! == some(Kind.Dir))
+    remove_dir_all(temp.copy())!
+    assert(match replace_file(path.copy(), "stale", after, mode) { ok => false, err(_) => true })
+    assert(snapshot(path.copy())!.0 == before and kind(temp.copy())! == none)
+    // What a killed server left behind doesn't stop the next write.
+    write_text(temp.copy(), "hide-o")!
+    let done = save_at(path.copy(), checked(edits)!)!
+    assert(done[0].changed and done[1].changed)
+    assert(snapshot(path.copy())!.0 == after and kind(temp.copy())! == none)
+    // If the no-op went through replacement, the folder in the temporary file's place would stop it.
+    make_dir_all(temp.copy())!
+    let repeat = save_at(path.copy(), checked(edits)!)!
+    assert(not repeat[0].changed and not repeat[1].changed)
+    assert(snapshot(path)!.0 == after and kind(temp)! == some(Kind.Dir))
+    remove_dir_all(folder)!
+}

@@ -164,6 +164,7 @@ export const STORE_DE: StoreDict = {
 		capabilities: 'Berechtigungen',
 		grant: '(bei aktivem require-trusted-plugins ist eine Freigabe nötig, außer das Plugin ist vertrauenswürdig)',
 		ownerGrant: '(bei aktivem require-trusted-plugins ist eine Freigabe nötig)',
+		alwaysGrant: '(erfordert immer die ausdrückliche Freigabe durch den Serverbetreiber)',
 	},
 	capabilities: {
 		events: 'Reagiert auf Spielereignisse',
@@ -200,6 +201,7 @@ export const STORE_DE: StoreDict = {
 		hold_tick: 'Kann den Server jeweils bis zu 5 Sekunden aufhalten',
 		web: 'Stellt Webseiten eines Programms auf diesem Rechner unter der Adresse des Servers bereit',
 		live: 'Liest und verändert die Welt, ihre Entitäten und Spieler direkt aus dem eigenen Speicher heraus',
+		ore_settings: 'Ändert ab dem nächsten Start, wie der Server Erze verbirgt',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
