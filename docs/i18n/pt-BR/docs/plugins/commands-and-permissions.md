@@ -62,6 +62,7 @@ O plugin solicita a capacidade `commands` em `plugin.toml`, que é concedida med
 - Os demais são os argumentos do comando, em ordem. Um argumento de tipo opcional (`Player?`) ou com valor padrão pode ser omitido, e todo argumento depois dele também precisa ser opcional.
 - `requires: "node"` nomeia o nó de permissão de que ela precisa, e `aliases: "a, b"` registra o mesmo comando com outros nomes.
 - O nome e cada alias podem ter até oito palavras. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registra três caminhos com o mesmo tratador, argumentos, sugestões e permissão. `/help trip show` só mostra o texto se o remetente puder executar o comando.
+- `@command` verifica o texto de ajuda durante a compilação. O servidor o verifica ao registrar o comando.
 
 A função não retorna nada ou retorna um `Text`, que quem enviou o comando vê como resposta. Ela falha com um `Text`, que quem enviou vê em vermelho. Uma chamada ao host que falha dentro dela, repassada com `try`, aparece como "the server refused it" com o nome do status.
 
@@ -114,7 +115,7 @@ Use um composto NBT para definir regras mais precisas para os argumentos, como l
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
 | `scope` | `"region"` só para jogadores, na região deles, `"global"` para a instância global, também com o console e o RCON, ou `"live"` para o mesmo na [instância live](live-instance.md#the-calls-it-gets) do plugin. |
 | `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. Os nomes do próprio Calcite não podem ser tomados. |
-| `help` | Texto simples opcional para `/help`, com até oito linhas e 2048 bytes. Separe as linhas apenas com LF. |
+| `help` | Texto simples opcional para `/help`, com até oito linhas e 2048 bytes em UTF-8. O único caractere de controle dos grupos C0 e C1 permitido é LF. Não use tabulações, DEL nem o sinal de parágrafo (`U+00A7`) que inicia os códigos de cor. |
 
 Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 

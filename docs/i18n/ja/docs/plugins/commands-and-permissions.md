@@ -62,6 +62,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 - 残りのパラメーターはコマンドの引数で、順番どおりです。型が省略可能（`Player?`）な引数や既定値を持つ引数は省略でき、その後に続く引数もすべて省略可能でなければなりません。
 - `requires: "node"` は必要なパーミッションノードを指定し、`aliases: "a, b"` は同じコマンドを別の名前でも登録します。
 - 名前や別名には最大 8 語を使えます。`@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` は 3 つのパスを登録します。どのパスでも同じハンドラー、引数、補完、権限が使われます。`/help trip show` が説明を表示するのは、送信者がそのコマンドを実行できる場合だけです。
+- ビルド時に `@command` が、コマンドの登録時にホストがヘルプの内容を検査します。
 
 関数は何も返さないか、`Text` を返します。`Text` は送信者に応答として表示されます。関数は `Text` で失敗でき、送信者にはそれが赤字で表示されます。関数内でホストの呼び出しが失敗し、`try` でそのまま返された場合は、ステータス名とともに「the server refused it」と表示されます。
 
@@ -114,7 +115,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`、同じことをプラグインの [live インスタンス](live-instance.md#the-calls-it-gets)で行うなら `"live"`。 |
 | `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
-| `help` | `/help` に表示する任意のプレーンテキスト。最大 8 行、2048 バイトで、行の区切りには LF のみ使えます。 |
+| `help` | `/help` に表示する任意のプレーンテキスト。最大 8 行、UTF-8 で 2048 バイトまでです。C0 と C1 の制御文字のうち、使えるのは改行文字 LF だけです。タブ、DEL、色コードの先頭に使うセクション記号（`U+00A7`）は使えません。 |
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 

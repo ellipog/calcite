@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）、`global`（控制台也可运行）或 `live`（两者皆可，由插件的 live 实例运行）。另有 `replace`（布尔值，用于占用原版已有的名称，需要 `whole_world`）。 `help` — 可选的 `/help` 纯文本，最多八行、2048 字节。行之间只能用换行符 LF 分隔。 |
+| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）、`global`（控制台也可运行）或 `live`（两者皆可，由插件的 live 实例运行）。另有 `replace`（布尔值，用于占用原版已有的名称，需要 `whole_world`）。 还可以设置 `help`，即用于 `/help` 的可选纯文本，最多八行，按 UTF-8 编码计算不超过 2048 字节。C0 和 C1 控制字符中只允许换行符 LF。禁止使用制表符、DEL 和用作颜色代码前缀的分节号（`U+00A7`）。`@command` 在构建时检查帮助文本，宿主在注册命令时检查。 |
 
 结果： [`handle:command`](README.md#handles). 命令。
 

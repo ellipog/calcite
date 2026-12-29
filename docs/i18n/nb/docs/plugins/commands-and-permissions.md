@@ -62,6 +62,7 @@ Sett `@command("name")` på en funksjon for å registrere den som `/name` når p
 - Resten er kommandoens argumenter i rekkefølge. Argumenter med valgfri type (`Player?`) eller standardverdi kan utelates. Alle etterfølgende argumenter må også være valgfrie.
 - `requires: "node"` angir hvilken tillatelsesnode som kreves, og `aliases: "a, b"` registrerer samme kommando under flere navn.
 - Et navn eller alias kan ha opptil åtte ord. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registrerer tre stier med samme funksjon, argumenter, forslag og tillatelse. `/help trip show` viser teksten bare hvis avsenderen kan kjøre kommandoen.
+- `@command` sjekker hjelpeteksten når pluginen bygges. Verten sjekker den når kommandoen registreres.
 
 Funksjonen returnerer ingenting eller en `Text` som avsenderen får som svar. Ved feil gir den en `Text` som avsenderen ser i rødt. Sender du en feil fra et host-kall videre med `try`, vises «the server refused it» sammen med navnet på statusen.
 
@@ -114,7 +115,7 @@ Bruk en sammensatt NBT-tagg for mer presise regler for argumenter, for eksempel 
 | `permission` | Noden kommandoen krever, eller en tom streng. |
 | `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. `"live"` for det samme i pluginens [live-instans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
-| `help` | Valgfri ren tekst for `/help` på opptil åtte linjer og 2048 byte. Bare LF kan skille linjene. |
+| `help` | Valgfri ren tekst for `/help` på opptil åtte linjer og 2048 byte i UTF-8. Av kontrolltegnene i C0 og C1 er bare linjeskiftet LF tillatt. Tabulatortegn, DEL og paragraftegnet (`U+00A7`) som innleder fargekoder, er forbudt. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 

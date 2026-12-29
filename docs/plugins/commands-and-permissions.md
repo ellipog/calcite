@@ -62,6 +62,7 @@ The plugin requests the `commands` capability in `plugin.toml`, which is granted
 - The rest are the command's arguments, in order. An argument whose type is optional (`Player?`) or that has a default may be left out, and every argument after it must be optional too.
 - `requires: "node"` names the permission node it needs, and `aliases: "a, b"` registers the same command under other names.
 - A name or alias can contain up to eight words. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registers three paths. Each runs the same handler, with the same arguments, completions and permission. `/help trip show` displays the text only if the sender can run that command.
+- `@command` checks the help text at build time. The host checks it when registering the command.
 
 The function returns nothing or a `Text`, which the sender sees as the reply. It fails with a `Text`, which the sender sees in red. A failed host call inside it, passed on with `try`, shows as "the server refused it" with the status's name.
 
@@ -114,7 +115,7 @@ Use an NBT compound to give a command more precise argument rules, such as numer
 | `permission` | The node it needs, or an empty string. |
 | `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
 | `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
-| `help` | Optional plain text for `/help`, up to eight lines and 2048 bytes. Only a line feed may separate lines. |
+| `help` | Optional plain text for `/help`, up to eight lines and 2048 UTF-8 bytes. LF is the only C0 or C1 control character allowed. Tabs, DEL and the section sign (`U+00A7`) used for color codes are forbidden. |
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
 
