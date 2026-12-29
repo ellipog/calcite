@@ -417,12 +417,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-最後の `insert` で入った量が取り出した量より少ない場合や、失敗した場合は、残りを戻すか保持するのはプラグインの役目です。
+シミュレーションはほかのプラグインの保護を確認しないので、取り出す前に `guarded` を呼んでください。最後の `insert` で入った量が取り出した量より少ない場合や、失敗した場合は、残りを戻すか保持するのはプラグインの役目です。エネルギーには `calcite.energy` があります。`move(ctx, from, to, most)` は、届いた量の `amount` と、どちらの側も確認していない量の `unconfirmed` を返します。元に戻すのは、移動先が受け取っていないと確実に分かる場合だけです。
 
 ## メニュー {#menus}
 

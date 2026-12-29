@@ -417,12 +417,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Om den sista `insert` tar emot mindre än vad som togs ut, eller misslyckas, får pluginen lägga tillbaka resten eller behålla den.
+Simulering kontrollerar inte andra plugins skydd, så fråga `guarded` innan du tar ut något. Om den sista `insert` tar emot mindre än vad som togs ut, eller misslyckas, får pluginen lägga tillbaka resten eller behålla den. För energi gör `calcite.energy` detta: `move(ctx, from, to, most)` ger `amount` som kom fram och hur mycket som är `unconfirmed`, alltså det ingen av ändarna svarar för. Den lägger tillbaka energi bara när det är säkert att målet inte lagrade den.
 
 ## Menyer {#menus}
 
