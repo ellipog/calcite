@@ -168,6 +168,7 @@ import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
+import world.effects.{ActiveEffect}
 import world.living.{CombatAsks, CombatCalls, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
 import math.mth.{floor as mth_floor}
 import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
@@ -3818,10 +3819,10 @@ fn old_replay_uses_the_last_recorded_hopper_turn() {
         level.current_ticker_pos = 1
         level.sleep_hopper_cooldown(pos, 0, 10)
         var turns = Hoppers()
-        turns.ticked.insert(pos.pack(), 4)
+        turns.record(pos.pack(), 4)
         level.restore_hopper_turn(pos.pack(), mut turns)
         let expected: i64 = if old { 4 } else { 5 }
-        assert(turns.ticked.get(pos.pack()) == some(expected))
+        assert(turns.last(pos.pack()) == some(expected))
     }
 }
 
@@ -3852,6 +3853,12 @@ fn cancelled_hopper_cooldowns_stay_bounded() {
 
 @test
 fn unloaded_hoppers_forget_their_last_turn() {
+    for recorded in [false, true] {
+        check_hopper_unload(recorded)
+    }
+}
+
+fn check_hopper_unload(recorded: bool) {
     var level = Level.new(0, 0)
     let gone = BlockPos { x: 2, y: 8, z: 3 }
     let stay = BlockPos { x: 18, y: 8, z: 3 }
@@ -3861,15 +3868,16 @@ fn unloaded_hoppers_forget_their_last_turn() {
         level.add_ticker(pos, 0, HOPPER_TICKER)
         level.tickers[idx].first = false
         level.sleep_hopper(pos, idx)
-        turns.ticked.insert(pos.pack(), 4)
+        // The turn restored on wake can be the first recorded in the chunk.
+        if recorded or pos == stay { turns.record(pos.pack(), 4) }
     }
     level.be_ticked_time = 6
     level.hoppers = some(turns)
     level.drop_tickers(gone.chunk().pack())
     let kept = level.hoppers ?? Hoppers()
-    assert(kept.ticked.get(gone.pack()) == none)
-    assert(kept.ticked.get(stay.pack()) == some(4))
-    assert(kept.ticked.len() == level.hopper_pos_set.len())
+    assert(kept.last(gone.pack()) == none)
+    assert(kept.last(stay.pack()) == some(4))
+    assert(kept.len() == level.hopper_pos_set.len())
     assert(level.hopper_sleep.len() == 1 and level.hopper_sleep.contains(stay.pack()))
 }
 
@@ -5730,10 +5738,12 @@ pub struct Level {
     /// The ops plugins' `combat` claims ask of hurts in it this tick, by the victim's type, set as
     /// the tick starts; empty without any (CAL-2186).
     pub combat_claims: CombatAsks = CombatAsks()
+    /// The entity types whose effects' actions have a listener.
+    pub effect_tick_types: KindSet = KindSet()
     /// The entity types whose landings have a listener.
     pub landing_types: KindSet = KindSet()
     /// What plugins are asked about in the middle of a turn here this tick, as the bits
-    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND` and `HEARS_BODY_WEAR` (CAL-2822).
+    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
     /// Mobs that can ask are kept on the server thread.
     pub hears: u32 = 0
     /// What calls plugins' `combat` ops for hurts in it, which the network lends it around what
@@ -19200,7 +19210,7 @@ impl Level {
             self.mark_terrain_be_at(k, pos)
         }
         if let h = mut self.hoppers {
-            h.ticked.insert(p, ticked_at)
+            h.record(p, ticked_at)
         } else {
             self.woken_hopper_times.push((p, ticked_at))
         }
@@ -19798,9 +19808,9 @@ impl Level {
         // Ordinary transfers used only the turns already in the map.
         if self.replay_old_saves { return }
         if let idx = self.hopper_sleep.get(p) {
-            hoppers.ticked.insert(p, self.hopper_last_tick(some(idx)))
+            hoppers.record(p, self.hopper_last_tick(some(idx)))
         } else if let (_, idx) = self.hopper_cool_until.get(p) {
-            hoppers.ticked.insert(p, self.hopper_last_tick(some(idx)))
+            hoppers.record(p, self.hopper_last_tick(some(idx)))
         }
     }
 
@@ -19809,7 +19819,7 @@ impl Level {
             return
         }
         for (hp, t) in self.woken_hopper_times {
-            hoppers.ticked.insert(hp, t)
+            hoppers.record(hp, t)
         }
         self.woken_hopper_times.clear()
     }
@@ -19898,7 +19908,7 @@ impl Level {
         self.wake_active_ticker(some(idx))
         let ticked_at = self.hopper_last_tick(some(idx))
         if let h = mut self.hoppers {
-            h.ticked.insert(p, ticked_at)
+            h.record(p, ticked_at)
         } else {
             self.woken_hopper_times.push((p, ticked_at))
         }
@@ -20368,9 +20378,7 @@ impl Level {
 
     fn restore_hopper_times(mut self, hoppers: mut Hoppers) {
         let ticked = self.batch_ticked.take() else return
-        for time in mut hoppers.ticked.values() {
-            time = ticked
-        }
+        hoppers.set_all(ticked)
     }
 
     /// A registry reload can change item limits between two transfers.
@@ -20727,7 +20735,7 @@ impl Level {
     fn hopper_pass(self, f: Facts) -> HopperBatch? {
         let h = self.hoppers else return none
         let count = self.hopper_pos_set.len()
-        if h.ticked.len() != count or not self.pending_tickers.is_empty() or self.region != none or self.post_center != none {
+        if h.len() != count or not self.pending_tickers.is_empty() or self.region != none or self.post_center != none {
             return none
         }
         // Never move a transfer past another ticker. Only share a clock if
@@ -20749,7 +20757,7 @@ impl Level {
             let pos = t.pos
             let p = pos.pack()
             let k = pos.chunk().pack()
-            if t.first or t.logged_invalid or not in_valid_across(pos.x, pos.z) or h.ticked.get(p) != some(self.game_time) or not self.ticks_block_entity_in(pos, k) {
+            if t.first or t.logged_invalid or not in_valid_across(pos.x, pos.z) or h.last(p) != some(self.game_time) or not self.ticks_block_entity_in(pos, k) {
                 return none
             }
             let binding = self.bindings.get(p) else return none
@@ -21312,14 +21320,12 @@ impl Level {
                         self.sleep_hopper_cooldown(t.pos, cur_idx, wheel_wake)
                     } else if let h = mut self.hoppers {
                         if let bt = self.batch_ticked.take() {
-                            for time in mut h.ticked.values() {
-                                time = bt
-                            }
+                            h.set_all(bt)
                         }
-                        h.ticked.insert(p, self.game_time)
+                        h.record(p, self.game_time)
                     } else {
                         var h = Hoppers()
-                        h.ticked.insert(p, self.game_time)
+                        h.record(p, self.game_time)
                         self.hoppers = some(h)
                     }
                     if self.profile_be {
@@ -22234,7 +22240,7 @@ impl Level {
         _ = self.wide_spawners.remove(p)
         if let h = self.hoppers.take() {
             var kept = h
-            _ = kept.ticked.remove(p)
+            kept.forget(p)
             self.hoppers = some(kept)
         }
     }
@@ -22385,13 +22391,7 @@ impl Level {
             self.active_tickers_valid = false
         }
         if let h = self.hoppers {
-            if not h.ticked.is_empty() {
-                for (p, _) in h.ticked {
-                    if BlockPos.unpack(p).chunk().pack() == k {
-                        kept_by.push(p)
-                    }
-                }
-            }
+            h.collect_in(k, mut kept_by)
         }
         for p in kept_by {
             self.forget_unsaved(p)
@@ -38922,6 +38922,12 @@ impl Warding for Level {
         let calls = self.plugin_combat else return some(amount)
         return calls.heal(unsafe { u64(addr_of(self).addr()) }, mob, victim, amount, reason)
     }
+
+    fn allow_effect_tick(self, mob: u64, victim: Victim, effect: ActiveEffect) -> bool {
+        if not self.effect_tick_types.has(victim.kind) { return true }
+        let calls = self.plugin_combat else return true
+        return calls.effect_tick(unsafe { u64(addr_of(self).addr()) }, mob, victim, effect)
+    }
 }
 
 impl Rain for Level {
@@ -39799,7 +39805,7 @@ impl Level {
 
     fn record_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos, reset_timer: bool = false) {
         var hoppers = self.begin_hopper_turn(f, state, pos)
-        hoppers.ticked.insert(pos.pack(), self.game_time)
+        hoppers.record(pos.pack(), self.game_time)
         if reset_timer { _ = self.tick_hopper_cooldown(pos) }
         self.drain_woken_hopper_times(mut hoppers)
         self.hoppers = some(hoppers)
@@ -40073,10 +40079,10 @@ impl Level {
             }
             let from_p = pos.pack()
             if let h = mut self.hoppers {
-                h.ticked.insert(from_p, self.game_time)
+                h.record(from_p, self.game_time)
             } else {
                 var h = Hoppers()
-                h.ticked.insert(from_p, self.game_time)
+                h.record(from_p, self.game_time)
                 self.hoppers = some(h)
             }
             if not old {
@@ -40170,7 +40176,7 @@ impl Level {
                             if not old and not self.profile_be { cooling_into = some((wake, ci)) }
                             ci < self.current_ticker_pos
                         } else if let h = self.hoppers {
-                            (h.ticked.get(into_p) ?? 0) >= self.game_time
+                            (h.last(into_p) ?? 0) >= self.game_time
                         } else {
                             false
                         }
@@ -40247,10 +40253,10 @@ impl Level {
         let from_p = pos.pack()
         let into_p = into.pack()
         if let h = mut self.hoppers {
-            h.ticked.insert(from_p, self.game_time)
+            h.record(from_p, self.game_time)
         } else {
             var h = Hoppers()
-            h.ticked.insert(from_p, self.game_time)
+            h.record(from_p, self.game_time)
             self.hoppers = some(h)
         }
         if mode == 0 {

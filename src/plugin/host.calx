@@ -118,6 +118,7 @@ import std.text.mutf8.{encoded_len}
 import std.thread.{sleep}
 import world.advancements.{Advancements}
 import world.attributes.{broken}
+import world.crafting.{crafting_remainder_item}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
@@ -725,7 +726,11 @@ pub interface LentWorlds {
     /// The lowest Y of world `dim` and one above its highest, none for no such world.
     fn height(self, dim: usize) -> (i32, i32)?
     /// Whether the chunk `cx`, `cz` of world `dim` is full.
-    fn full(self, dim: usize, cx: i32, cz: i32) -> bool
+    fn full(self, dim: usize, cx: i32, cz: i32) -> bool {
+        return self.chunk_ready(dim, cx, cz, false)
+    }
+    /// Require the entity read as well as terrain when `with_entities` is set.
+    fn chunk_ready(self, dim: usize, cx: i32, cz: i32, with_entities: bool) -> bool
     fn writable(self, dim: usize, cx: i32, cz: i32) -> bool {
         return self.full(dim, cx, cz)
     }
@@ -6427,6 +6432,22 @@ fn edits_queued_before_the_next_tick_take_room() {
 }
 
 impl CoreHost {
+    fn chunk_ready(self, world: AbiHandle, chunk_x: i32, chunk_z: i32, with_entities: bool) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let frame = s.value.bindings {
+            if chunk_box(chunk_x, 0, chunk_z) == none {
+                STATUS_BAD_ARGUMENT
+            } else {
+                match terrain_destination(frame, world, 0, 0) {
+                    ok((levels, dim)) => if levels.chunk_ready(dim, chunk_x, chunk_z, with_entities) { 1 } else { 0 },
+                    err(code) => code,
+                }
+            }
+        } else { STATUS_UNSUPPORTED }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     // `entities_in_box` in the server scope (CAL-2839): every player and entity in the box, of
     // whichever regions, where this call's orders and those before it leave them.
     fn whole_box(self, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
@@ -6497,15 +6518,11 @@ impl HostV1 for CoreHost {
     }
 
     fn chunk_loaded(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
-        let s = unsafe { state_at(self.state) }
-        let b = s.value.bindings.copy()
-        unsafe { _ = s.into_ptr() }
-        let frame = b else return STATUS_UNSUPPORTED
-        if chunk_box(chunk_x, 0, chunk_z) == none { return STATUS_BAD_ARGUMENT }
-        return match terrain_destination(frame, world, 0, 0) {
-            ok((levels, dim)) => if levels.full(dim, chunk_x, chunk_z) { 1 } else { 0 },
-            err(status) => status,
-        }
+        return self.chunk_ready(world, chunk_x, chunk_z, false)
+    }
+
+    fn chunk_entities_loaded(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
+        return self.chunk_ready(world, chunk_x, chunk_z, true)
     }
 
     // Loads a chunk while the call waits, and the server with it (CAL-2839). What that takes is kept
@@ -7201,6 +7218,19 @@ impl HostV1 for CoreHost {
         let value = codecs.value.component(given, name) else return STATUS_OK
         if let err(_) = value.write_any(mut out) { return STATUS_INTERNAL }
         return STATUS_OK
+    }
+
+    fn item_crafting_remainder(mut self, ctx: CtxToken, item: AbiHandle, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (registry, _) = entry_of(item) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_ITEM { return STATUS_BAD_HANDLE }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var name = String()
+        let status = self.id_name(ctx, item, mut name)
+        if status != STATUS_OK { return status }
+        let left = crafting_remainder_item(name, codecs.value) else return STATUS_NOT_FOUND
+        // A retired item can still have a slot in the save codec.
+        return self.id_resolve(ctx, REGISTRY_ITEM, left, mut out)
     }
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {

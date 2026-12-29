@@ -541,6 +541,22 @@ Varför en spelare rörde sig. `player_move_block` rapporterar bara `walk` i dag
 | `vehicle` | 2 | Ett fordon som spelaren åker i. |
 | `pushed` | 3 | Knuffad av en entitet, en kolv eller vatten. |
 
+### TeleportRelative
+
+Vilka delar av teleporteringen som är relativa när händelsen börjar. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `x` | 1 | Flytta i förhållande till spelarens nuvarande X-koordinat. |
+| `y` | 2 | Flytta i förhållande till spelarens nuvarande Y-koordinat. |
+| `z` | 4 | Flytta i förhållande till spelarens nuvarande Z-koordinat. |
+| `yaw` | 8 | Vrid i förhållande till spelarens nuvarande blickvinkel i sidled. |
+| `pitch` | 16 | Vrid i förhållande till spelarens nuvarande blickvinkel i höjdled. |
+| `velocity_x` | 32 | Behåll hastigheten längs X-axeln. |
+| `velocity_y` | 64 | Behåll hastigheten längs Y-axeln. |
+| `velocity_z` | 128 | Behåll hastigheten längs Z-axeln. |
+| `rotate_velocity` | 256 | Rotera hastighetsvektorn efter ändringen av blickvinkeln i sidled och höjdled innan hastigheten förs över. |
+
 ### TeleportCause
 
 Varför en spelare teleporteras utanför återuppståndelse.
@@ -996,7 +1012,7 @@ Var en entitet har en stack.
 | `head` | 5 | Huvudet. |
 | `body` | 6 | Kroppen, till exempel en hästs rustning. |
 | `saddle` | 7 | Sadeln. |
-| `item` | 8 | Stacken som en föremålsentitet är, eller den första `item` i `data` för en av pluginens typer. |
+| `item` | 8 | Ett släppt föremål, föremålet i en visning eller ram, stapeln som plockas upp från en pil eller treudd, stapeln för ett litet eller stort eldklot eller det första `item`-fältet i en plugintyp. Före 1.93 bara det släppta föremålet och plugintypen: de andra gav `bad_argument`. |
 
 ### LiveActKind
 

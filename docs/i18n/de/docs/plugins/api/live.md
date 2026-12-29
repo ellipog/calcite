@@ -2650,3 +2650,24 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Die Hand mit der Angel, 0 für die Haupthand oder 1 für die Nebenhand. |
 
 Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.
+
+## live_craft_preview
+
+Zeigt das Ergebnis einer Herstellung in Rezeptreihenfolge, ohne Inventare zu ändern. Liefert `not_found`, wenn es kein Ergebnis gibt, oder `pending`, wenn die Antwort des zuständigen Plugins auf ein früheres Rezept noch aussteht. Es wird kein Callback ausgeführt. Es ist eine Herstellung im Feld eines Spielers oder an einer Werkbank, nicht in einem Werker.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, aus der Kartenrezepte die Kartendaten lesen. |
+| `width` | `u32` | Die Rasterbreite von 1 bis 16. |
+| `height` | `u32` | Die Rasterhöhe von 1 bis 16. |
+| `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
+
+Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.
