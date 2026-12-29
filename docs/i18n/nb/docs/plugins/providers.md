@@ -457,6 +457,8 @@ Leverandør 8, operasjon 0 (`roll`), kjører etter at serveren har trukket fra e
 
 Serveren trekker før den spør, så en registrering endrer aldri trekningene i vanilla. Deleger én gang med de opprinnelige inndataene. `provider_call_next` går til neste lag eller til vanilla, og `provider_call_vanilla` returnerer stablene som allerede er trukket.
 
+Etter `import calcite.loot_roll.{LootRoll}` bruker du `try LootRoll.read(op, input)` i en `@override`-behandler eller `try LootRoll.from_input(input)` for hele bufferen fra `invocation_input`. Både det lagrede verktøyet `tool` og hver entitetsrolle er valgfrie i øyeblikksbildet. For eksempel kan `attacking_player` mangle, og profilen `player` kan også mangle. Ukjente felt blir ignorert. Feil operasjon, ugyldige felt eller ekstra byte på slutten gir `bad_layout`. Send de opprinnelige bytene uendret videre.
+
 Inndataene er operasjons-ID-en som en `u32` i little-endian-rekkefølge, fulgt av en navnløs NBT-compound. Felter som trekningen ikke har, er utelatt.
 
 | Felt | Type | Hva det er |

@@ -336,6 +336,32 @@ Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl
 
 Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
 
+### Eine Teilmenge übertragen {#planning-a-partial-transfer}
+
+Übergib `StoragePlan.of` die unveränderten Ergebnisse von `inventory_get` für einen einzigen Spieler. Wähle aus den Plätzen 0 bis 35 jeden höchstens einmal und in der gewünschten Reihenfolge. Lass reservierte Plätze aus. Dieses Beispiel versucht, 80 Äpfel auf nur drei Plätzen unterzubringen.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` füllt zuerst passende Stapel auf und belegt dann leere Plätze. Es gilt der kleinere Wert aus `max_stack_size` des Gegenstands und dem optionalen Limit je Platz (1 bis 99, Vorgabe 99). `remove` entnimmt passende Gegenstände in der angegebenen Reihenfolge. Beide verwenden die angeforderte Menge, ignorieren die Anzahl im Muster und geben die übertragene Menge zurück. Private Daten, Mengen enthaltener Gegenstände und inaktive Verzauberungen müssen übereinstimmen. `stack(slot)` liest den geplanten Stapel.
+
+Der Plan ändert kein Inventar. Ohne Änderungen gibt `transaction()` den Wert `none` zurück. Erstelle andernfalls die Anfrage und übergib sie für denselben Spieler an `player_item_transaction`. Nur geänderte Plätze werden mit der Momentaufnahme verglichen. Jede Momentaufnahme darf höchstens 262144 Byte umfassen. Für die gesamte Anfrage gilt weiterhin das obige Limit.
+
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` gibt einem Spieler mehrere Stapel auf einmal. Passen sie nicht alle ins Inventar, erhält er keinen davon. Der Aufruf funktioniert nur in einem Befehl, den der Spieler in seiner eigenen Region ausführt (sonst `denied`), und benötigt `world_write`.

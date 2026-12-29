@@ -8,7 +8,7 @@
 module test.plugin_projectile_hit
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{EVENT_PROJECTILE_ENTER_LIQUID}
+import plugin.abi_v1.{EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID}
 import plugin.async_io.{IoTape}
 import plugin.bundle.{native_ext}
 import plugin.hooks.{ActiveHooks}
@@ -37,18 +37,19 @@ const ID: str = "butts"
 // it takes it out, and in lane 29 or -29 it changes the block. In lane 24 it keeps a projectile from
 // a portal and sends it up.
 const BUTTS: str = #"
-import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, Vec3}
+import calcite.{AbiError, BlockPos, EVENT_FLAG_CANCELLABLE, Entity, FISHING_HOOK_STATE_BOBBING, FISHING_HOOK_STATE_FLYING, FISHING_HOOK_STATE_HOOKED, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED, Vec3}
 import calcite.attrs.{Priority, entity_filter, on, plugin}
-import calcite.kit.{Event}
+import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "butts", api: "1.71")
+@plugin(id: "butts", api: "1.87")
 pub struct Butts {
     hit: Hit
     seen: Seen
     trip: Trip
     shots: Shots
     entered: Entered
+    changed: Changed
 }
 
 fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
@@ -68,6 +69,32 @@ pub fn entered(ctx: RegionCtx, e: Event) ! AbiError {
     let kind = try kind_of(ctx, e.get<u64>("projectile")!)
     let by = if let shooter = e.get<u64>("shooter") { try kind_of(ctx, shooter) } else { String("-") }
     try ctx.log(LOG_LEVEL_INFO, "{kind} {fluid} {at.x} {by}")
+}
+
+@on("fishing_hook_state")
+pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
+    assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE == 0)
+    let err(denied) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    for key in ["hook", "world", "player", "before", "after"] {
+        let err(fixed) = ctx.event_set_field(key, to_bytes(e.fields[key])) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED)
+    }
+    assert((try kind_of(ctx, e.get<u64>("hook")!)) == "fishing_bobber")
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert(e.get<u64>("world") == some(world.raw))
+    let name = try ctx.player_name(e.player("player")!)
+    let before = e.get<u32>("before")!
+    let after = e.get<u32>("after")!
+    if after == FISHING_HOOK_STATE_FLYING {
+        assert(before == FISHING_HOOK_STATE_HOOKED)
+        try ctx.log(LOG_LEVEL_INFO, "hook {name} released")
+    } else {
+        assert(before == FISHING_HOOK_STATE_FLYING)
+        assert(after == FISHING_HOOK_STATE_BOBBING or after == FISHING_HOOK_STATE_HOOKED)
+        let state = if after == FISHING_HOOK_STATE_BOBBING { "bobbing" } else { "hooked" }
+        try ctx.log(LOG_LEVEL_INFO, "hook {name} {state}")
+    }
 }
 
 @on("projectile_hit")
@@ -328,6 +355,15 @@ fn thrown(rig: mut Rig, trace: mut List<String>, steve: usize) {
         check(cows.join(", ") == "fishing_bobber cow {z < 0}" and got[0] == cows[0], "the hook's hits in lane {z}: {got}")
         passes(mut rig, "as @e[type=fishing_bobber] at @s {if z < 0 { "unless" } else { "if" }} entity @e[type=cow,distance=..2]")
         trace.extend(got)
+        // A refused hit never attaches the hook. A successful hit is followed by one
+        // change of state, then another when the target dies, without reeling in.
+        let changes = got.filter(|l| l.starts_with("hook "))
+        check(changes.join(", ") == (if z > 0 { "hook Steve hooked" } else { "" }), "lane {z}: {got}")
+        rig.console("kill @e[type=cow]")
+        rig.tick_n(2)
+        let lost = heard(mut rig)
+        check(lost.filter(|l| l.starts_with("hook ")).join(", ") == (if z > 0 { "hook Steve released" } else { "" }), "lost target in lane {z}: {lost}")
+        trace.extend(lost)
         clear(mut rig, mut trace)
     }
     steve_to(mut rig, steve, "0.5 -60 0.5")
@@ -429,7 +465,7 @@ fn liquid_shots(rig: mut Rig, trace: mut List<String>, steve: usize) {
 }
 
 // Shots through water into a mob or the wall in one movement, and a hook that floats, with a plugin
-// that hears of the liquid only, or of nothing: all else is the same, each packet too.
+// that hears only of liquid entries and changes of hook state, or of nothing. Compare each packet.
 fn alone(dir: String, listens: bool) {
     set_workers(1)
     var tape = LiveInputs {}
@@ -447,7 +483,10 @@ fn alone(dir: String, listens: bool) {
     {
         let d = mut rig.server.driver.value else panic("no plugins")
         var hooks = ActiveHooks()
-        if listens { assert(hooks.add(EVENT_PROJECTILE_ENTER_LIQUID)) }
+        if listens {
+            assert(hooks.add(EVENT_PROJECTILE_ENTER_LIQUID))
+            assert(hooks.add(EVENT_FISHING_HOOK_STATE))
+        }
         d.host.hooks = hooks
     }
     rig.server.reseed_levels(0, 2763)
@@ -482,7 +521,11 @@ fn alone(dir: String, listens: bool) {
     rig.tick_n(200)
     passes(mut rig, "if entity @e[type=fishing_bobber]")
     let bobbed = heard(mut rig)
-    check(bobbed.len() == (if listens { 1usize } else { 0 }), "{name}: a floating hook's entries: {bobbed}")
+    check(bobbed.len() == (if listens { 2usize } else { 0 }), "{name}: a floating hook's entries: {bobbed}")
+    if listens {
+        check(bobbed.filter(|l| l == "hook Steve bobbing").len() == 1, "one change while bobbing: {bobbed}")
+        check(bobbed.filter(|l| l.starts_with("fishing_bobber minecraft:water ")).len() == 1, "one entry: {bobbed}")
+    }
     if let sent = rig.clients[steve].play_bytes {
         let names = packet_names(State.Play, Bound.Clientbound)
         for (id, body) in sent { trace.push("{names[usize.wrap(id)]} {sha256(body)}") }
@@ -730,6 +773,19 @@ fn split(dir: String) {
         trace.push("after {tick}: {heard(mut rig).join(", ")}")
     }
     kept_back(mut rig, mut trace, threads)
+
+    // Each region owns a separate hook. Compare notice order, packets and random state.
+    for x in [0, APART] { rig.console("fill {x + 2} -62 -3 {x + 9} -61 3 minecraft:water") }
+    for name in ["West", "East"] { rig.console("item replace entity {name} weapon.mainhand with minecraft:fishing_rod") }
+    rig.tick()
+    for at in [west, east] { rig.send(at, use_item(1, -90.0f32, 15.0f32)) }
+    rig.tick_n(30)
+    let hooks = heard(mut rig)
+    for name in ["West", "East"] {
+        check(hooks.filter(|l| l == "hook {name} bobbing").len() == 1, "{threads} workers, {name}: {hooks}")
+    }
+    trace.extend(hooks)
+    walks_agree(mut rig, "{threads} workers, fishing")
     let names = packet_names(State.Play, Bound.Clientbound)
     for at in [west, east] {
         if let sent = rig.clients[at].play_bytes {
@@ -770,7 +826,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.71"), String("building butts needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.87"), String("building butts needs calx"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         for threads in [1usize, 4] { run_child_on("plugin_projectile_hit", "CALCITE_HITS_RECORD", dir.copy(), threads, true) }

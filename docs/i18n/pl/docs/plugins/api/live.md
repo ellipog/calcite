@@ -2518,3 +2518,135 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
 
 W razie powodzenia zwraca 0.
+
+## live_minecart_explode
+
+Natychmiast detonuje wagonik z TNT. Zwraca true, jeśli doszło do wybuchu. Wagonik określa siłę wybuchu. Wagonik z zapalonym lontem oszczędza tory i podtrzymujące je bloki. Przy wyłączonym `tnt_explodes` nie dochodzi do wybuchu i usuwany jest tylko wagonik z zapalonym lontem. Daje `conflict`, gdy odmówi reguła ochrony, wagonik już wybucha, w tym ticku należy do innego regionu albo jego własny ruch lub siła nie są skończone. Daje `not_found` w chunku, który nie jest w pełni wczytany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | Komu przypisać obrażenia, lub 0 dla tego, kto podpalił lont. Może to być uchwyt null. |
+| `speed` | `f64` | Prędkość w blokach na tick. Większa prędkość daje silniejszy wybuch, najwyżej do 5. Podaj -1, aby użyć własnej prędkości poziomej wagonika. Inna wartość ujemna lub nieskończona daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_raider
+
+Odczytuje bieżący najazd wczytanego najeźdźcy. Oczekująca zmiana może dać `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Wiedźma, złosadnik lub dewastator. |
+
+Wynik: [`layout:LiveRaider`](types.md#liveraider). Świat najeźdźcy i jego udział w najeździe.
+
+## live_raider_join
+
+Dodaje najeźdźcę do ostatniej fali najazdu, tak jak robi to gra przy rekrutacji. Nigdy nie zostaje on dowódcą fali. Zwraca false, jeśli najazd już go uwzględnia. Daje `not_found`, gdy nie ma takiego najazdu albo chunk najeźdźcy lub środka najazdu nie jest w pełni wczytany. Daje `conflict`, gdy odmówi reguła ochrony, najeźdźcę uwzględnia inny najazd, najazd się skończył, nie jest aktywny lub nie jest najbliższy w promieniu 96 bloków, reguła `raids` jest wyłączona, najeźdźca jest w innym świecie, nie może być rekrutowany lub jest bezczynny od ponad 2400 ticków albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym znajdują się najeźdźca i najazd. |
+| `raid` | `i32` | Identyfikator najazdu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_raider_leave
+
+Wycofuje najeźdźcę z najazdu, nie przypisując nikomu zasługi. Zwraca false, jeśli żaden najazd go nie uwzględniał. Daje `not_found`, gdy jego chunk nie jest w pełni wczytany, a `conflict`, gdy odmówi reguła ochrony na pozycji najeźdźcy lub w centrum najazdu albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `may_rejoin` | `bool` | Czy można go ponownie zrekrutować. Przy wartości true pobliski najazd może go odzyskać w ciągu sekundy. Dotyczy to też najeźdźcy poza najazdem. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_hook
+
+Znajduje haczyk gracza w tym świecie. Zwraca `not_found`, jeśli gracz nie zarzucił wędki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Wędkarz. |
+
+Wynik: [`handle:entity`](README.md#handles). Haczyk z tego rzutu.
+
+## live_hook_pull
+
+Przyciąga zdobycz do wędkarza bez zwijania żyłki. Zwraca false, jeśli nic nie jest zaczepione. Żyłka dłuższa niż jej największa długość zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_retrieve
+
+Zwija żyłkę i zwraca koszt wytrzymałości bez zużycia wędki. Brak wędki zwraca `conflict`. Żyłka dłuższa niż jej największa długość kończy się bez zdobyczy i zwraca 0.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+| `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
+
+Zwraca liczbę elementów. Koszt w punktach wytrzymałości.

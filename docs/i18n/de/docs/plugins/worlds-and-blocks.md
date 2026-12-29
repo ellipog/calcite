@@ -296,6 +296,25 @@ Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der W
 
 Beim ersten dieser Aufrufe berechnet der Server einmalig alle Zustände. Diese Zeit zählt nicht zum Tick-Budget des Plugins.
 
+### Flüssigkeitshöhe {#fluid-height}
+
+`FluidState.of(info)` liest ein `BlockInfo` ohne Serveraufruf aus. Bei einem trockenen Block ist `entry` gleich `none` und `amount` gleich 0. Sowohl eine Quelle (`source`) als auch eine fallende Flüssigkeit haben die Menge 8. Mit `is_falling()` prüfst du, ob die Flüssigkeit fällt.
+
+`own_height()` gibt die Menge in Neunteln eines Blocks an. `height(above)` liefert 1, wenn der Block direkt darüber dieselbe Flüssigkeit enthält, sonst die eigene Flüssigkeitshöhe des Blocks. Eine Quelle und ihre fließenden Zustände teilen sich einen Registereintrag. Auch Wasser in einem gefluteten Block zählt als Wasser.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## Wann der Server Blöcke setzt {#when-blocks-are-set}
 
 Während eines Aufrufs prüft der Host jeden Schreibzugriff sofort und merkt ihn für diesen Aufruf vor. Er setzt die Blöcke erst, wenn der Aufruf erfolgreich war. Gibt der Aufruf einen Fehler zurück, tritt ein Laufzeitfehler auf oder läuft die Zeit ab, entfällt der gesamte Schreibvorgang dieses Aufrufs. Änderungen aus einem früheren erfolgreichen Aufruf im selben Schritt bleiben erhalten.
@@ -496,6 +515,10 @@ Jede Welt hat ein eigenes, fortlaufend nummeriertes Protokoll, das der Server ni
 In `Edit` sammelst du Blöcke für `queue`. Diese Funktion verteilt die Arbeit auf mehrere Ticks und lädt die benötigten Chunks. Gib jeden Block nur einmal an, da Teile einer großen Bearbeitung parallel laufen. `read_edit` liefert den Fortschritt und nach Abschluss die Zeilen zum Rückgängigmachen. Mit `queue_rows` wendest du sie an. Inzwischen veränderte Blöcke bleiben dabei unberührt. Hat eine Bearbeitung manche Blöcke zweimal gesetzt und umfasst das Rückgängigmachen mehr als eine Seite, merke jede Seite erst vor, wenn die Bearbeitung der vorigen abgeschlossen ist. Sonst bleiben einige dieser Blöcke unverändert. Beim Herunterfahren des Servers gehen laufende Bearbeitungen verloren. Verhindert ein Schutzbereich eines anderen Plugins eine Blockänderung, zählt das als Konflikt. Ab API 1.31 zählt `refused` ausschließlich diese Konflikte, allerdings nur mit `stream: true`. Sonst bleibt der Wert 0. `set_line` und `fill` benötigen für jede nach Osten verlaufende Zeile nur so viel Speicher wie ein einzelner Block. Mit `set_biome` setzt du Biome, mit `add_entity` und `remove_entity` fügst du Entitäten hinzu oder entfernst sie. Auch diese Änderungen kannst du rückgängig machen. Kann eine Bearbeitung mit Rückgängig-Zeilen die NBT-Daten einer Blockentität nicht schreiben, lässt sie den Block unverändert und zählt in `failed` einen Fehlschlag. Nur mit `stream: true` überspringt sie auch Blöcke und Entitäten, deren Rückgängig-Zeile zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde, und zählt dafür jeweils einen Fehlschlag. Was neben einer Bearbeitung zerbricht, kannst du mit ihren Zeilen nicht wiederherstellen. Das betrifft etwa eine Fackel an einer entfernten Wand oder die andere Hälfte einer Tür. Übergib `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`, damit solche Blöcke unverändert bleiben.
 
 `copy_area` kopiert einen beliebig weit entfernten Quader mit bis zu 268.435.456 Blöcken einschließlich der Blockentitätsdaten und auf Wunsch auch der Biome und Entitäten. Lies die Zeilen nach Abschluss mit `read_edit` aus und füge jede Seite mit `paste` um den gewünschten Abstand versetzt ein. Mit `rows_in` kannst du die Zeilen vorher durchlaufen, drehen oder filtern. Solange in einer Welt eine Bearbeitung oder ein Kopiervorgang läuft, fallen Gemälde und Rahmen dort auch ohne Wand nicht herunter. Du kannst sie also vor der Wand einfügen. Pro Plugin und Welt stehen für Kopien, Bearbeitungen und Zeilen zum Rückgängigmachen zusammen höchstens 64 MiB zur Verfügung. Reicht der Platz nicht mehr aus, endet der laufende Vorgang an dieser Stelle mit `EDIT_STOPPED`. Mit `stream: true` stoppt die Kopie vor einer Zeile, die zusammen mit dem 64 Byte großen Seitenkopf 1 MiB überschreiten würde. Die Abfrage eines Schutzbereichs dauert unabhängig von der Zahl der Bereiche deutlich weniger als eine Mikrosekunde. Die Überwachung verursacht bei jeder Blockänderung einen geringen Mehraufwand. Beobachtet kein Plugin eine Welt, zeichnet der Server dort nichts auf.
+
+Jede Zeile aus `rows_in` lässt sich mit `edit.row(row)` übernehmen oder überspringen. Überspringe `ROW_ADD_ENTITY`, um eine kopierte Entität wegzulassen. Bei mindestens fünf Blöcken in einer Reihe übernimmt `edit.row(try row.block_span(3, 2))` den vierten und fünften Block, vor der Drehung nach Osten gezählt. Mit `edit.row(try row.block_span(3, 1, some(stone)))` ersetzt du den vierten. Ein einzelner Block hat den Offset 0. Das Ergebnis behält `expect` und lässt die Daten der Blockentität nur bei einem Zustandswechsel weg. Um eine Truhe zu drehen und ihre Gegenstände zu behalten, setze die Daten mit `data: row.data.copy()` wieder ein.
+
+`tree_rows(bytes, origin)` aus `calcite.world_tools` liest ein vorhandenes Ergebnis von `live_tree` der Reihe nach, einschließlich Luft. Gib die Position des Setzlings als `origin` an, um Weltkoordinaten zu erhalten. Ohne sie erhältst du relative Positionen. Ein Aufruf von `live_tree` lässt den Zufallsgenerator der Welt weiterlaufen. Beim Lesen der Zeilen bleibt sein Zustand erhalten. Die Zeilen enthalten nur Blockzustände, ein Bienennest ist darin also leer.
 
 Um einen Bereich in seinen ursprünglich generierten Zustand zurückzuversetzen, öffne mit `world_like` eine temporäre Welt. Die Funktion setzt in den oben beschriebenen Einstellungen das Feld `like`. Kopiere dort mit `copy_area` denselben Quader. Füge die Zeilen ohne Versatz in die eigentliche Welt ein und entferne die temporäre Welt mit `world_delete`. Dafür brauchst du `dynamic_worlds`.
 
@@ -890,6 +913,12 @@ Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an
 | `chunk_nbt_read(chunk)` | Liefert die NBT-Daten des Chunks im Anvil-Speicherformat in einem temporären Puffer für `scratch_read`. | `out_of_region`, `not_found`. Außerdem `stale_handle` bei einem nicht mehr gültigen Chunk-Handle und `budget_exceeded` bei zu vielen temporären Puffern. |
 
 Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnlichen Regionsaufruf und einen vollständig geladenen Chunk in dieser Region. Schreibzugriffe werden erst nach erfolgreichem Aufruf wirksam. Lesezugriffe liefern die bereits übernommenen Daten. Ein von `chunk_at` zurückgegebenes Handle kannst du über mehrere Aufrufe hinweg behalten. Ein Handle aus einem Chunk-Ereignis gilt nur während des zugehörigen Callbacks. Bei jedem Lesezugriff prüft der Server, ob der Chunk noch vollständig in der aufrufenden Region geladen ist. Lies die unkomprimierten Anvil-NBT-Daten mit `scratch_read` und gib den Puffer mit `scratch_free` frei.
+
+Bei einem Regions- oder `whole_world`-Aufruf speichert `calcite.chunk_view.ChunkView` eine Kopie eines geladenen Chunks. Mit `ChunkView.section(ctx, world, cx, sy, cz)` liest du einen einzelnen Abschnitt bei `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` liest alle Abschnitte der Reihe nach. Beide Aufrufe laden kein Gelände nach. Scheitert ein Lesezugriff, bricht die Aufnahme ab.
+
+`state(x, y, z)` und `biome(x, y, z)` erwarten lokale X- und Z-Koordinaten von 0 bis 15 und die Y-Koordinate der Welt. Außerhalb der Kopie liefern sie `none`. `section_non_air(sy)` zählt die Blöcke im Abschnitt, die keine Luft sind. `contains_state` und `contains_biome` durchsuchen die Kopie. Diese Abfragen greifen nicht erneut auf die Welt zu.
+
+Für die Spaltenhöhen übergib `some(HEIGHTMAP_WORLD_SURFACE)` als letztes Argument an `capture`. Das erfordert 256 weitere Lesezugriffe. `top_y(x, z)` liefert die Y-Koordinate direkt über dem höchsten passenden Block, bei fehlender Höhenkarte oder außerhalb des Chunks `none`.
 
 ## Eine Auswahl spiegeln und drehen {#mirror-and-rotate-a-selection}
 

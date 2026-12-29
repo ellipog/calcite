@@ -27,7 +27,7 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINA
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
@@ -123,6 +123,7 @@ import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.light_again.{LightAgain, add_light}
 import world.pos.{pack_chunk}
+import world.spawn_area.{NATURAL_RADIUS}
 import world.entity_facts.{PEACEFUL, SUMMON, living_type_index, types as type_facts}
 import world.item.{ItemStack, SentStack}
 import world.item_binding.{allowed as binding_allows, bound as soulbound}
@@ -935,6 +936,9 @@ pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
 /// 1.55 can still register an empty definition and expect the original stack.
 pub const ENCHANTMENT_STACKS_MINOR: u32 = 56
 
+// A spinning player isn't checked for floating, so a plugin's spin has an end.
+const MAX_SPIN_TICKS: i32 = 1200
+
 pub enum PlayerChange {
     Create(String)
     Remove(String)
@@ -946,6 +950,8 @@ pub enum PlayerChange {
     Skin(u64, ProfileProperty?)
     Level(u64, i32?)
     Abilities(u64, Abilities)
+    // Player, body, world, ticks (0 ends the spin), base damage and a detached weapon.
+    Spin(u64, u64, u64, i32, f32, Tag?)
     Heal(u64, f32)
     // Experience points, as `/xp add <player> <points> points` gives them.
     Experience(u64, i32)
@@ -1372,7 +1378,7 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
     return (status, stack)
 }
 
-fn read_from_slot(item: List<u8>, codecs: Shared<ItemCodecs>?, previous: Tag?) -> (i32, Tag?, usize) {
+fn read_from_slot(item: List<u8>, codecs: Shared<ItemCodecs>?, previous: Tag?, bill_normalized: bool = false) -> (i32, Tag?, usize) {
     if item.is_empty() { return (STATUS_OK, none, 0) }
     var at: usize = 0
     var accounter = Accounter.new(2097152, MAX_DEPTH)
@@ -1399,7 +1405,8 @@ fn read_from_slot(item: List<u8>, codecs: Shared<ItemCodecs>?, previous: Tag?) -
     at = 0
     if let err(_) = read_any(saved, mut at, mut limit) { return (STATUS_BAD_ARGUMENT, none, 0) }
     // A legacy edit can carry considerably more than its visible bytes.
-    let cost = if previous != none { item.len().max(saved.len()) } else { item.len() }
+    if bill_normalized and saved.len() > MAX_PAYLOAD { return (STATUS_BAD_ARGUMENT, none, 0) }
+    let cost = if bill_normalized or previous != none { item.len().max(saved.len()) } else { item.len() }
     return (STATUS_OK, some(stack), cost)
 }
 
@@ -1506,6 +1513,7 @@ pub enum EntityAction {
     // A private animation keeps both the connection and the viewer's entity generation.
     HurtAnimation(f32, u64, u64, bool)
     Modify(MobOrder)
+    Contact(u64, u64, (f64, f64, f64)?)
     Swing(i32, i32, i32, bool)
     Remove
     Teleport(Location)
@@ -2029,6 +2037,10 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            if call.event == EVENT_PLAYER_NATURAL_SPAWNING and name == "radius" {
+                let Tag.Int(radius) = tag else fail STATUS_BAD_ARGUMENT
+                if radius < 0 or radius > NATURAL_RADIUS { fail STATUS_BAD_ARGUMENT }
+            }
             if call.event == EVENT_PLAYER_SIGN_COMMAND and name == "command" {
                 let Tag.Str(line) = tag else fail STATUS_BAD_ARGUMENT
                 if line.trim().is_empty() or is_illegal(line) or line.utf16_len() > 32767 { fail STATUS_BAD_ARGUMENT }
@@ -2118,6 +2130,10 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             if call.event == EVENT_PLAYER_EXPERIENCE_GAIN or call.event == EVENT_ITEM_DAMAGE or call.event == EVENT_MOB_ITEM_DAMAGE {
                 let Tag.Int(amount) = tag else fail STATUS_BAD_ARGUMENT
                 if amount < 0 { fail STATUS_BAD_ARGUMENT }
+            }
+            if call.event == EVENT_ENTITY_LAND {
+                let Tag.Double(distance) = tag else fail STATUS_BAD_ARGUMENT
+                if not distance.is_finite() or distance < 0.0 { fail STATUS_BAD_ARGUMENT }
             }
             if call.event == EVENT_ENTITY_HEAL {
                 let Tag.Float(amount) = tag else fail STATUS_BAD_ARGUMENT
@@ -2256,6 +2272,7 @@ pub struct OnlinePlayer {
     // Whether the server had no saved data of theirs as they joined.
     pub newcomer: bool = false
     pub gliding: bool = false
+    pub riding: bool = false
     // The snapshot's invisible bit alone cannot distinguish an effect from spectator mode.
     pub invisibility_effect: bool = false
     // Which way they face, for `player_location`. The v1 record has no room for it.
@@ -5267,6 +5284,22 @@ impl CoreHost {
         return self.queue_entity(entity, EntityAction.Modify(order), valid, extra)
     }
 
+    // The type of an entity whose spawn this call queued, which has no snapshot yet.
+    fn staged_kind(self, entity: AbiHandle) -> String? {
+        var s = unsafe { state_at(self.state) }
+        var kind: String? = none
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for order in e.value.entity_orders {
+                if order.target != entity.raw { continue }
+                if let EntityAction.Spawn(spawn) = order.action { kind = some(spawn.kind.copy()) }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return kind
+    }
+
     fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
         var found: (i32, EntitySnapshot)? = none
@@ -7244,6 +7277,25 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Mode(player.raw, GameType.by_id(i32.wrap(mode))), 0)
     }
 
+    fn player_spin_attack(mut self, ctx: CtxToken, player: AbiHandle, ticks: i32, damage: f32, item: List<u8>) -> i32 {
+        if ticks < 0 or ticks > MAX_SPIN_TICKS or not damage.is_finite() or damage < 0.0f32 or item.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing or p.waiting_for_respawn { return STATUS_STALE_HANDLE }
+        if p.entity == 0 { return STATUS_UNSUPPORTED }
+        // A trident doesn't spin a rider either, who would hit what they ride at once.
+        if ticks > 0 and (p.info.game_mode == u32.wrap(GameType.Spectator.id()) or p.riding) { return STATUS_DENIED }
+        var stack: Tag? = none
+        var cost = 0usize
+        if not item.is_empty() {
+            let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+            let (status, read, bytes) = read_from_slot(item, some(codecs), none, bill_normalized: true)
+            if status != STATUS_OK { return status }
+            cost = bytes
+            stack = read
+        }
+        return self.queue_player(PlayerChange.Spin(player.raw, p.entity, p.info.world, ticks, damage, stack), cost, some(player))
+    }
+
     fn player_heal(mut self, ctx: CtxToken, player: AbiHandle, amount: f32) -> i32 {
         if not amount.is_finite() or amount < 0.0f32 { return STATUS_BAD_ARGUMENT }
         if let err(e) = self.local_player(player, true) { return e }
@@ -8304,6 +8356,41 @@ impl HostV1 for CoreHost {
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
+    }
+
+    fn projectile_hit_entity(mut self, ctx: CtxToken, projectile: AbiHandle, target: AbiHandle, use_point: bool, at: Vec3) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        if projectile.raw == target.raw or (use_point and not in_world(at)) { return STATUS_BAD_ARGUMENT }
+        let (world, region, who) = match self.region_entity(projectile) { ok(v) => v, err(e) => return e }
+        if who != 0 { return STATUS_BAD_ARGUMENT }
+        let (other, _, player) = match self.region_entity(target) { ok(v) => v, err(e) => return e }
+        if world != other { return STATUS_OUT_OF_REGION }
+        if use_point and not self.whole() {
+            let s = unsafe { state_at(self.state) }
+            let here = region_at(s.value.bindings!.worlds, s.value.bindings!.owners, world, at.x, at.z)
+            unsafe { _ = s.into_ptr() }
+            if here != region { return STATUS_OUT_OF_REGION }
+        }
+        var named = self.staged_kind(projectile)
+        if named == none {
+            var shot = EntitySnapshot {}
+            let status = self.entity_snapshot(ctx, projectile, mut shot)
+            if status != STATUS_OK { return status }
+            named = self.entry_name(AbiHandle { raw: shot.kind }, REGISTRY_ENTITY_TYPE)
+        }
+        let name = named else return STATUS_BAD_ARGUMENT
+        match name {
+            "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident" => {},
+            "minecraft:ender_pearl" | "minecraft:snowball" | "minecraft:ice_ball" | "minecraft:egg" => {},
+            "minecraft:experience_bottle" | "minecraft:llama_spit" | "minecraft:firework_rocket" => {},
+            "minecraft:fishing_bobber" | "minecraft:lingering_potion" | "minecraft:splash_potion" => {},
+            "minecraft:wither_skull" | "minecraft:shulker_bullet" | "minecraft:wind_charge" => {},
+            "minecraft:breeze_wind_charge" | "minecraft:small_fireball" | "minecraft:fireball" | "minecraft:dragon_fireball" => {},
+            _ => return STATUS_BAD_ARGUMENT,
+        }
+        let point = if use_point { some((at.x, at.y, at.z)) } else { none }
+        return self.queue_entity(projectile, EntityAction.Contact(target.raw, player, point), true)
     }
 
     fn entity_swing(mut self, ctx: CtxToken, entity: AbiHandle, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {
@@ -10920,6 +11007,14 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.permission_register_namespace(token, prefix, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn permission_list(mut self, ctx: CtxToken, in_namespaces: bool, after: String, limit: u32, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.permission_list(token, in_namespaces, after, limit, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }
