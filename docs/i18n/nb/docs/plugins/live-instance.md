@@ -478,6 +478,32 @@ For at et klikk med et kart skal sette eller fjerne et merke, som med et banner,
 
 Les det du trenger ved `start` og på nytt ved `reload`, ikke hver tick. De to første kan lese pluginens egne filer som vanilla ikke bruker, som oppskriftene til egne maskiner. Et navn ingenting har, gir `not_found`, og det er lett å logge det og aldri se etter, så ha en test som slår opp hver tagg, lyd og advancement koden nevner.
 
+### Dyrevarianter {#animal-variants}
+
+Bruk `calcite.variants` for katter, høns, kyr, frosker, griser, ulver og zombienautiluser. Frosker og zombienautiluser har bare utseendevarianter. Ulver bruker `Assets.Wolf` med teksturer for ville, tamme og sinte ulver. Lagre den første JSON-verdien under `Animal.Pig.skin_path("farm:reed")` og den andre under `Animal.Pig.sound_path("farm:reed")`. Legg teksturen i ressurspakken.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Legg til `SpawnRule` i `spawn_conditions` for naturlig spawning. En regel uten vilkår gjelder overalt. Når du lager JSON, brukes verdiene for voksne hvis et påkrevd sett for unger utelates. Et uttrykkelig tomt lydsett for unger forblir tomt. Kyr deler ett lydsett. `SkinVariant.read` og `SoundVariant.read` leser JSON. Metodene `live` leser filen fra den valgte pakken med høyest prioritet som inneholder den. Begge settene må være med ved lesing når formatet krever det.
+
 ## Det vanlige API-et {#the-ordinary-api}
 
 I et live-kall virker også funksjonene i region-scopet og det globale scopet som ikke går etter en region: `log`, `id_resolve`, `player_send`, `data_read` og `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` og så videre. De virker for alle spillere, uansett hvor de er, og trenger de samme rettighetene som ellers. Det de endrer, skjer når kallet er ferdig, og ikke i det hele tatt hvis det feiler.

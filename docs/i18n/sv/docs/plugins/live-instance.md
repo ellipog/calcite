@@ -478,6 +478,32 @@ En plugins mapp `data/` är ett [datapaket](registries.md#in-a-data-pack) med de
 
 Läs det du behöver vid `start` och igen vid `reload`, inte varje tick. De två första kan läsa pluginens egna filer som vanilla inte använder, som recept för dess egna maskiner. Ett namn som inget har ger `not_found`, och det är lätt att logga det och aldrig titta, så ha ett test som slår upp varje tagg, ljud och framsteg som koden anger.
 
+### Djurvarianter {#animal-variants}
+
+Använd `calcite.variants` för katter, höns, kor, grodor, grisar, vargar och zombienautilus. Grodor och zombienautilus har bara utseendevarianter. Vargar använder `Assets.Wolf` med texturer för vilda, tama och arga vargar. Spara det första JSON-värdet under `Animal.Pig.skin_path("farm:reed")` och det andra under `Animal.Pig.sound_path("farm:reed")`. Lägg texturen i resurspaketet.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Lägg till `SpawnRule` i `spawn_conditions` för att djuren ska dyka upp naturligt. En regel utan villkor gäller överallt. När du skapar JSON kopieras de vuxna djurens värden om en obligatorisk uppsättning för ungar saknas. En uttryckligen tom ljuduppsättning för ungar förblir tom. Kor delar en ljuduppsättning. `SkinVariant.read` och `SoundVariant.read` läser JSON. Deras `live`-metoder läser filen från det valda paket med högst prioritet som innehåller den. Vid inläsning krävs båda uppsättningarna om formatet kräver det.
+
 ## Det vanliga API:et {#the-ordinary-api}
 
 I ett liveanrop fungerar också funktioner i region- och det globala scopet som inte går efter en region: `log`, `id_resolve`, `player_send`, `data_read` och `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` och så vidare. De fungerar för vilken spelare som helst, var de än är, och kräver samma behörigheter som annars. Det som de ändrar händer när anropet är slut, och inte alls om det misslyckas.
