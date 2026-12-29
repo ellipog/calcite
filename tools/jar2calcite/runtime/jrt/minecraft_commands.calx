@@ -1,12 +1,13 @@
 module jrt.minecraft_commands
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.brigadier.{EXECUTOR, SENDER, WHERE, add_node, dispatcher, new_source, own_nodes, put_node}
+import jrt.brigadier.{EXECUTOR, SENDER, WHERE, add_node, dispatcher, join_game, new_source, own_nodes, put_node}
 import jrt.classes.{BRIGADIER_COMMAND, BUILD_CONTEXT, LINKED_HASH_MAP, MINECRAFT_COMMANDS, MINECRAFT_FEATURE_FLAGS, MINECRAFT_VEC2, PAPER_COMMANDS, PRIMARY_LEVEL_DATA}
 import jrt.command_checks.{NODE}
-import jrt.command_map.{known_commands}
+import jrt.command_map.{commands_changed, known_commands}
 import jrt.game.{add_to, all_plugins, listed, log_thrown, plugin_of}
 import jrt.iterators.{changes_of}
+import jrt.joined_commands.{changes_under, game_nodes}
 import jrt.locations.{PITCH, YAW, spot}
 import jrt.minecraft_handles.{handle_of}
 import jrt.minecraft_levels.{level_of}
@@ -79,9 +80,11 @@ pub fn vec2_part(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
 
 /// The place of a map from each name in its root to the command that's there for.
 const SHOWN: usize = 0
-/// The places of how often the root's names and the command map had changed when they were last alike.
+/// The places of how often the root's names, the command map and what's under the game's own commands had changed when
+/// they were last alike.
 const NODE_CHANGES: usize = 0
 const MAP_CHANGES: usize = 1
+const GAME_CHANGES: usize = 2
 
 //@ net/minecraft/server/MinecraftServer.getCommands()Lnet/minecraft/commands/Commands;
 pub fn commands_of_server(vm: mut Vm, _this: Ref) -> Ref {
@@ -123,7 +126,8 @@ fn settle_if_changed(vm: mut Vm, this: Ref) ! Thrown {
     let root = try root_of(mut vm)
     let names = try (vm.hooks.nodes_by_name)(mut vm, root)
     let known = known_commands(mut vm)
-    if vm.peek_i(this, NODE_CHANGES) != changes_of(vm, names) or vm.peek_i(this, MAP_CHANGES) != changes_of(vm, known) {
+    let under = changes_under(mut vm)
+    if vm.peek_i(this, NODE_CHANGES) != changes_of(vm, names) or vm.peek_i(this, MAP_CHANGES) != changes_of(vm, known) or vm.peek_i(this, GAME_CHANGES) != under {
         try settle(mut vm, this)
     }
 }
@@ -150,19 +154,29 @@ fn settle(vm: mut Vm, this: Ref) ! Thrown {
     }
     let papers = vm.single(PAPER_COMMANDS)
     let own_ones = own_nodes(mut vm, papers)
+    let game = game_nodes(mut vm)
+    // Whose one is can't be told where nobody asks just now. One that needs others comes last.
+    let caller = plugin_of(mut vm)
+    let all = all_plugins(mut vm)
+    let plugin = if caller != NULL { caller } else { all[all.len() - 1] }
     for (_, node) in try table_entries(vm, nodes) {
-        if not listed(vm, own_ones).contains(node) {
-            // Whose it is can't be told where nobody asks just now. One that needs others comes last.
-            let caller = plugin_of(mut vm)
-            let all = all_plugins(mut vm)
-            let plugin = if caller != NULL { caller } else { all[all.len() - 1] }
+        if game.contains(node) {
+            try join_game(mut vm, plugin, node)
+        } else if not listed(vm, own_ones).contains(node) {
             add_to(mut vm, own_ones, node)
             _ = try add_node(mut vm, plugin, node, NULL, [])
         }
     }
-    for (name, _) in try table_entries(vm, nodes) {
-        // One of Bukkit's has the name now.
+    let under = changes_under(mut vm)
+    if vm.peek_i(this, GAME_CHANGES) != under {
+        vm.put_i(this, GAME_CHANGES, under)
+        commands_changed(mut vm)
+    }
+    for (name, node) in try table_entries(vm, nodes) {
         let command = try table_get(mut vm, known, name)
+        // One of the game's that nobody added to isn't in the map.
+        if command == NULL and game.contains(node) { continue }
+        // One of Bukkit's has the name now.
         if not is_brigadiers(vm, command) {
             for of in [nodes, literals, shown] {
                 _ = try table_remove(mut vm, of, name)

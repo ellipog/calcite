@@ -8,6 +8,7 @@ import jrt.command_checks.{is_of, node_of}
 import jrt.command_map.{wanted}
 import jrt.game.{elements, log_thrown}
 import jrt.happenings.{Happening, Reply}
+import jrt.joined_commands.{has_path, node_at}
 import jrt.players.{player_ref}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -161,6 +162,34 @@ pub fn tree_of(vm: mut Vm, node: Ref, source: Ref) -> List<Tag> ! Thrown {
     return out
 }
 
+/// The nodes of a part that a plugin added to one of the game's commands, `words` words with its own, without the parts
+/// under it that are shown by themselves.
+fn part_of(vm: mut Vm, node: Ref, words: usize, source: Ref) -> List<Tag> ! Thrown {
+    var out: List<Tag> = []
+    // The game's own check stands for its command.
+    if words > 1 and not try is_for(mut vm, node, source) {
+        return out
+    }
+    var walk = Walk {}
+    _ = walk.place(node)
+    let top = try node_tag(mut vm, node, source, NULL, mut walk)
+    let children = try (vm.hooks.node_children)(mut vm, node)
+    var own_ones: Set<u32> = Set()
+    for c in try elements(mut vm, children) {
+        if try has_path(mut vm, c, words) { own_ones.insert(c.id) }
+    }
+    var first = top.copy()
+    if let IntArray(places) = top.find("children") {
+        first.insert("children", Tag.IntArray(places.filter(|p| not own_ones.contains(walk.nodes[usize.wrap(p)].id))))
+    }
+    out.push(Tag.Compound(first))
+    while out.len() < walk.nodes.len() {
+        let next = walk.nodes[out.len()]
+        out.push(Tag.Compound(try node_tag(mut vm, next, source, NULL, mut walk)))
+    }
+    return out
+}
+
 /// A command a player is to be shown as `node` is, whoever's it is.
 pub struct Sent {
     pub node: Ref
@@ -198,24 +227,34 @@ pub fn tree_of_all(vm: mut Vm, sent: List<Sent>) -> Tag ! Thrown {
     return Tag.Compound(out)
 }
 
+fn shown_part(vm: mut Vm, top: Ref, path: List<String>, source: Ref) -> List<Tag> ! Thrown {
+    let node = try node_at(mut vm, top, path)
+    return if node == NULL { [] } else { try part_of(mut vm, node, path.len(), source) }
+}
+
 //@on commands_sent +registrar
 pub fn show_trees(vm: mut Vm, e: Happening, reply: mut Reply) {
     let who = e.player(vm, "player") else return
     // A command under two plugins' names is there twice.
     var commands: List<(Ref, String, List<i64>)> = []
+    var parts: List<(Ref, List<String>, i64)> = []
     for (spec, command) in wanted(mut vm) {
         let node = node_of(vm, command)
         if node == NULL {
             continue
         }
         let handles = vm.host.handles_of(spec).map(|h| i64.wrap(h))
+        for (i, part) in spec.joined.enumerate() {
+            if i < handles.len() { parts.push((node, part.path.copy(), handles[i])) }
+        }
+        if not spec.joined.is_empty() { continue }
         if let at = commands.position(|c| c.0 == node) {
             commands[at].2.extend(handles)
         } else {
             commands.push((node, spec.name.copy(), handles))
         }
     }
-    if commands.is_empty() {
+    if commands.is_empty() and parts.is_empty() {
         return
     }
     let player = player_ref(mut vm, who)
@@ -237,6 +276,17 @@ pub fn show_trees(vm: mut Vm, e: Happening, reply: mut Reply) {
             },
             // It has the one argument it's registered with then.
             err(why) => log_thrown(mut vm, "ERROR", "Could not show a player the arguments of /{name}", why),
+        }
+    }
+    for (top, path, handle) in parts {
+        match shown_part(mut vm, top, path, source) {
+            ok(nodes) => {
+                var one = LinkedMap<String, Tag>()
+                one.insert("commands", Tag.LongArray([handle]))
+                one.insert("nodes", Tag.List(nodes))
+                trees.push(Tag.Compound(one))
+            },
+            err(why) => log_thrown(mut vm, "ERROR", "Could not show a player the arguments of /{path.join(" ")}", why),
         }
     }
     // Of two for a command the later is shown, and what a plugin made of one in Paper's event is there already.
