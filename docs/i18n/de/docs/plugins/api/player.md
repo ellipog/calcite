@@ -1440,3 +1440,24 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
 
 Ergebnis: `bytes`. Alle Werte in Little Endian: die Größe des Kopfs als `u32` (derzeit 32), die Sichtweite als `i32`, das Welt-Handle als `u64`, dann Mitte X, Mitte Z und Breite als `i32` und 4 Nullbytes. Nach dem Kopf folgt ein Bit pro Chunk, das niedrigste Bit jedes Bytes zuerst, auf 8 Bytes aufgefüllt: zeilenweise nach X und innerhalb einer Zeile nach Z, jeweils ab der Mitte minus der halben, abgerundeten Breite. Ein gesetztes Bit steht für einen gesendeten Chunk. Breite 0 heißt, dass es noch keine Ansicht gibt. Eine spätere Version kann den Kopf verlängern, also so viele Bytes überspringen, wie er angibt. `SentChunks.read` liest das.
+
+## player_spin_attack
+
+Startet nach erfolgreichem Aufruf den Drehangriff eines Spielers oder beendet ihn. Schub, Anheben und Klang eines Dreizacks sind davon unabhängig. Gibt bei Zuschauern und reitenden Spielern `denied` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Ein lebender Spieler in dieser Region. |
+| `ticks` | `i32` | Dauer in Ticks, 1 bis 1200, oder 0, um den laufenden Drehangriff zu beenden. |
+| `damage` | `f32` | Endlicher, nicht negativer Grundschaden vor Abklingzeit und weiteren Modifikatoren. |
+| `item` | `bytes` | Ein NBT-Stapel als separate Waffe oder leere Bytes für einen unbewaffneten Angriff. |
+
+Gibt bei Erfolg 0 zurück.

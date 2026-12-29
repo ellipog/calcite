@@ -9,6 +9,10 @@ description: 查找玩家、读取玩家所在的位置，以及向玩家发送�
 
 处于死亡界面的玩家仍然在线。其物品栏、饥饿值、经验和进度可以读取，但在玩家重生之前，更改这些内容或使用玩家实体的调用会以 `stale_handle` 失败。较旧版本的 Calcite 也会拒绝读取。
 
+要查看存活玩家的状态，请导入 `calcite.player_history.{PlayerHistory}`，在区域、服务器或实时处理器中调用 `try PlayerHistory.read(ctx, player)`。结果包括死亡界面显示的分数、睡眠时间、消耗度、已知的上一个游戏模式、是否看过终末之诗后的制作人员名单，以及幽匿尖啸体的警告信息。上次死亡地点和指定的重生点都可能为空。维度 ID 和方块坐标无法保证玩家可以在那里安全重生。
+
+该方法会一次读取整个实体的复合标签，受 `entity_nbt_read` 相同的区域限制和 1 MiB 大小限制。请在本次调用中复用结果。如果已有复合标签，直接使用 `PlayerHistory.from_nbt(tag)`。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -107,6 +111,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 | `player_teleport_cost_points(player, to, points)` | 将花费 `points` 点经验值的传送请求加入队列，点数在任何等级价值都相同。计算的是达到玩家当前等级所需的点数加上经验条中的点数，而不是 `total`。其他方面与 `player_teleport_cost` 相同：只在到达时扣费，需要 `world_write`。 | `player_teleport_cost` 的错误，请求时点数不足返回 `denied`。 |
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |
 | `player_heal(player, amount)` | 调用成功后为本区域内仍存活的玩家恢复生命值，不超过当前上限。需要 `world_write`。变化通过普通生命值数据包发送。可以从 `item_consumed` 调用。 | 负数或非有限数值返回 `bad_argument`。不会复活已死亡的玩家。 |
+| `player_spin_attack(player, ticks, damage, item)` | 调用成功后让存活的玩家开始旋转攻击，持续 1 到 1200 游戏刻。新的旋转会替换之前的旋转，包括三叉戟引起的旋转，传入 0 则结束旋转。基础伤害须为非负有限数。传入 NBT 物品堆，空手攻击时传入空字节序列。副本不会损耗玩家双手的物品。以这种方式传入的斧不会使盾牌失效，空手旋转时主手中的剑仍可能触发横扫攻击。此调用不会产生推进、抬升或音效。撞击、时间耗尽或玩家变为旁观者时结束旋转。需要 `world_write`。 | 玩家是旁观者或正在骑乘时返回 `denied`，传入 0 游戏刻时除外。参数无效时返回 `bad_argument`，字节不是 NBT 时返回 `bad_layout`。玩家已死亡或正在离开时返回 `stale_handle`，不在此处时返回 `out_of_region`，没有实体时返回 `unsupported`。服务器尚不能读取物品堆时返回 `wrong_phase`。调用失败、玩家重生或切换世界时会丢弃请求。 |
 | `player_give_experience(player, points)` | 调用成功后为本区域内仍存活的玩家增加经验值，与 `/xp add <player> <points> points` 相同：等级、经验条和总量会更新并重新发送给客户端。负数 `points` 会扣除经验值，最低到 0。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_give_levels(player, levels)` | 调用成功后增加整数等级，与 `/xp add <player> <levels> levels` 相同。经验条的填充比例不变。负数 `levels` 会扣除等级，最低到 0 级且经验条清空。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_set_experience(player, experience)` | 替换等级、经验条和已保存的总量。传入先前读取的 `ExperienceStatus` 即可原样恢复，例如在小游戏结束后。不会播放升级音效。需要 `world_write`。 | 等级不在 0 到 238609311 之间、进度小于 0 或不小于 1、总量为负时返回 `bad_argument`。 |

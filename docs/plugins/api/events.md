@@ -1596,13 +1596,43 @@ Before each command on the clicked side of an enabled sign. Cancelling stops thi
 | `front` | `bool` | no | True for the front of the sign, false for the back. |
 | `command` | `str` | yes | The command with one leading `/` removed if present. |
 
+## player_natural_spawning
+
+Called at most once a tick for each non-spectator, before natural spawning, and only when a kind of mob is below its cap. A player who is disconnecting isn't asked and counts with the default radius. Cancelling removes this player's contribution for this tick. Another player can still allow the same chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player, including players in creative mode. |
+| `world` | [`handle:world`](README.md#handles) | no | The player's world. |
+| `radius` | `i32` | yes | The radius in chunks, initially 8. Accepts integers from 0 to 8. Zero contributes no chunks. A pack may start only in an eligible chunk whose center is strictly closer horizontally than 16 times the radius in blocks. |
+
+## fishing_hook_state
+
+A fishing hook is about to change state. The notice cannot be cancelled. Casting and removing the hook do not fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The current state. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The next state. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
 ## entity_land
 
 A player or living entity has fallen onto a block. Cancel to skip the block's fall reaction and damage.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 101 | 1.81 | region | yes | `core` |
+| 103 | 1.88 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

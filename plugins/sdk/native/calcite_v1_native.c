@@ -3792,4 +3792,84 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
     return t->game_event_info(t->host, ctx, event, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 469u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_list) + sizeof(t->permission_list) || t->permission_list == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_list(t->host, ctx, in_namespaces, after_ptr, after_len, limit, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 470u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_minecart_explode) + sizeof(t->live_minecart_explode) || t->live_minecart_explode == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_minecart_explode(t->host, ctx, cart, igniter, speed);
+}
+
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 471u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider) + sizeof(t->live_raider) || t->live_raider == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider(t->host, ctx, entity, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 472u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_join) + sizeof(t->live_raider_join) || t->live_raider_join == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider_join(t->host, ctx, entity, world, raid);
+}
+
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 473u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_leave) + sizeof(t->live_raider_leave) || t->live_raider_leave == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider_leave(t->host, ctx, entity, may_rejoin);
+}
+
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 474u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_spin_attack) + sizeof(t->player_spin_attack) || t->player_spin_attack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_spin_attack(t->host, ctx, player, ticks, damage, item_ptr, item_len);
+}
+
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 475u || (size_t)t->struct_size < offsetof(CalciteHostV1, projectile_hit_entity) + sizeof(t->projectile_hit_entity) || t->projectile_hit_entity == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->projectile_hit_entity(t->host, ctx, projectile, target, use_point, at_ptr, at_len);
+}
+
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 476u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_player_hook) + sizeof(t->live_player_hook) || t->live_player_hook == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_player_hook(t->host, ctx, player, out);
+}
+
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 477u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_hook_pull) + sizeof(t->live_hook_pull) || t->live_hook_pull == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_hook_pull(t->host, ctx, hook);
+}
+
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 478u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_hook_retrieve) + sizeof(t->live_hook_retrieve) || t->live_hook_retrieve == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_hook_retrieve(t->host, ctx, hook, hand);
+}
+
 #endif

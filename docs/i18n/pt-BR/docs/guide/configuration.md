@@ -313,9 +313,10 @@ Com `agent-tools=true`, agentes de IA como Claude Code e Codex podem usar o serv
 2. Digite `agents add <name> <level>` no console. A chave é gravada em `agents/<name>.key`.
 3. Passe ao agente o endereço, e a chave como bearer token: `Authorization: Bearer <key>`.
 
-O nível é `look`, `play` ou `full`. Cada um também tem as ferramentas dos anteriores, e `play` ainda não tem nenhuma própria.
+O nível é `look`, `play` ou `full`. Cada um também tem as ferramentas dos anteriores.
 
 - **`look`** mostra como está o servidor e quem está online, os tempos de tick, a memória e quanto cada plugin custa, o log e as configurações, e os blocos, as entidades e um mapa de uma área. Não muda nada.
+- **`play`** também tem um jogador próprio, chamado `AI-<name>`, que entra, olha em volta, anda, conversa no chat, quebra e coloca blocos, usa itens, luta, abre recipientes e fabrica. Ele não precisa de conta do Minecraft nem é conferido na lista de permissões, mas você pode expulsá-lo e bani-lo. Ele não ocupa a vaga de nenhum jogador e não precisa dormir para a noite passar. No máximo 8 jogam ao mesmo tempo. Ele sai quando o agente fica 10 minutos sem usá-lo e quando o servidor reinicia ou volta a um momento. O jogador não vê através das paredes, mas as ferramentas de `look` veem.
 - **`full`** executa comandos como o console, muda configurações e roda ticks. Dê esse nível só a um agente a quem você confiaria o console. Os operadores ficam sabendo o que os comandos dele fazem. Ele não pode usar `/agents`. Como pelo RCON, só pode atualizar o Calcite e mudar plugins com `restart-into-from-rcon=true`. Também pode [salvar um momento](#moments) do servidor e voltar a ele.
 
 - **Quem pode se conectar:** Só programas deste computador. Para outros, defina em `management-server-host` um endereço que eles alcancem e em `management-server-tls-keystore` o seu certificado. Sem TLS, os agentes não conseguem se conectar por ali.
