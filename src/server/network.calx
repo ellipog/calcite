@@ -191598,6 +191598,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_minecart_explode(mut self, ctx: CtxToken, cart: AbiHandle, use_motion: bool, speed_squared: f64) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_minecart_explode(cart, use_motion, speed_squared)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_explode(mut self, ctx: CtxToken, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_explode(world, at, power, fire, blocks, source, damage)
@@ -195892,6 +195899,53 @@ impl Network {
             if self.chunk_tracked(c, ChunkPos { x: chunk_x, z: chunk_z }) { put_u64_le(mut out, plugin_player(c)) }
         }
         return STATUS_OK
+    }
+
+    fn on_live_minecart_explode(mut self, cart: AbiHandle, use_motion: bool, speed_squared: f64) -> i32 {
+        if not (speed_squared >= 0.0 and speed_squared <= 25.0) or (use_motion and speed_squared != 0.0) { return STATUS_BAD_ARGUMENT }
+        let found = self.live_find(cart.raw) else return STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        {
+            let held = self.entities[d] else return STATUS_STALE_HANDLE
+            let es = held.value else return STATUS_STALE_HANDLE
+            if es.list.remote_entity(id) { return STATUS_CONFLICT }
+            let (x, _, z) = es.list.live_place(id) else return STATUS_STALE_HANDLE
+            if es.list.type_named(id) != "minecraft:tnt_minecart" { return STATUS_BAD_ARGUMENT }
+            if not self.levels[d].full(ChunkPos.containing(x, z)) { return STATUS_NOT_FOUND }
+        }
+        if self.live_kept(d, id) { return STATUS_CONFLICT }
+        if let (source, _) = self.blast_source {
+            if source == id { return STATUS_CONFLICT }
+        }
+        let enabled = self.world.explosions.tnt_explodes
+        if enabled {
+            self.give_env(d)
+            if self.living_facts == none or not self.levels[d].has_env() { return STATUS_WRONG_PHASE }
+        }
+        var all = self.take_entities(d)
+        var c = all.list.lend_cart(id) else {
+            self.put_entities(d, all)
+            return STATUS_CONFLICT
+        }
+        c.tnt_explodes = enabled
+        let accepted = c.detonate(if use_motion { none } else { some(speed_squared) })
+        let gone = accepted and c.body.removed
+        var blast = if gone { c.blasts.pop() } else { none }
+        if let b = mut blast { b.source_uuid = some(c.body.uuid) }
+        // A minecart stays in the level through the blast. Removal then dismounts its passengers.
+        if gone { c.body.removed = false }
+        all.list.give_back_cart(c)
+        self.put_entities(d, all)
+        if not accepted { return STATUS_CONFLICT }
+        if not gone { return 0 }
+
+        let lent = self.live_change(d)
+        let before = self.take_entities(d)
+        let after = if let b = blast { self.shown_blew(before, d, id, b) } else { self.gone_now(before, d, id) }
+        self.put_entities(d, after)
+        self.show_outside_tick(d)
+        self.live_changed(d, lent)
+        return if enabled { 1 } else { 0 }
     }
 
     fn on_live_explode(mut self, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String) -> i32 {

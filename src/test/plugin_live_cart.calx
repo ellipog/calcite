@@ -1,0 +1,218 @@
+/// A live plugin sets off a TNT cart. Check what remains, what the client sees and which
+/// other plugin gets a say. Replaying the session must give the same blast.
+module test.plugin_live_cart
+
+import protocol.play.{ClientboundExplode, ClientboundRemoveEntities, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, recorded_server, replaying_server, step}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child, run_child_on}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+const SEED: i64 = 26104
+
+const IMPORTS: str = "AbiError, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE, Vec3"
+
+const CODE: str = #"
+struct Probe {
+    cart: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn summon(ctx: LiveCtx, world: World, name: str, x: f64, tag: String) -> Entity ! AbiError {
+    let at = Location { x: x, y: -52.0, z: 5.5 }
+    return try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(name)), at, nbt(tag))
+}
+
+fn rejected(ctx: LiveCtx, target: Entity, motion: bool, speed: f64) {
+    match ctx.live_minecart_explode(target, motion, speed) {
+        ok(did) => say(ctx, "unexpected success {did}"),
+        err(e) => say(ctx, String(e.name())),
+    }
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            say(ctx, "{world.raw}")
+            return
+        }
+        if n == 1 or n == 2 {
+            let fuse = if n == 1 { -1 } else { 80 }
+            let target = try summon(ctx, world, "tnt_minecart", 10.5, "\{NoGravity:1b,fuse:{fuse},explosion_power:1.25f,explosion_speed_factor:0.25f\}")
+            self.cart = target.raw
+            say(ctx, "{(try ctx.live_entity(target)).id}")
+            return
+        }
+        let cart = Entity { raw: self.cart }
+        if n == 3 {
+            rejected(ctx, Entity { raw: (try ctx.live_player(player)).entity }, true, 0.0)
+            let plain = try summon(ctx, world, "minecart", 14.5, "\{NoGravity:1b\}")
+            rejected(ctx, plain, true, 0.0)
+            try ctx.live_entity_remove(plain, LIVE_REMOVE_DISCARD)
+            rejected(ctx, cart, true, 1.0)
+            for v in [-1.0, 25.001, f64.NAN, f64.INFINITY] { rejected(ctx, cart, false, v) }
+            say(ctx, "still {(try ctx.live_entity(cart)).id}")
+            return
+        }
+        if n == 4 {
+            let rider = try summon(ctx, world, "pig", 11.5, "\{NoGravity:1b,NoAI:1b,Silent:1b\}")
+            let on = try ctx.live_entity_ride(rider, some(cart), true)
+            let did = try ctx.live_minecart_explode(cart, true, 0.0)
+            say(ctx, "mounted {on} exploded {did} off {(try ctx.live_entity(rider)).vehicle == 0}")
+            try ctx.live_entity_remove(rider, LIVE_REMOVE_DISCARD)
+        } else if n == 5 {
+            say(ctx, "exploded {try ctx.live_minecart_explode(cart, true, 0.0)} still {(try ctx.live_entity(cart)).id}")
+            return
+        } else if n == 6 or n == 7 {
+            try ctx.live_entity_motion(cart, Vec3 { x: 3.0, y: 4.0, z: 4.0 }, false)
+            say(ctx, "exploded {try ctx.live_minecart_explode(cart, n == 7, 0.0)}")
+        } else if n == 8 {
+            let pig = try summon(ctx, world, "pig", 11.5, "\{NoGravity:1b,NoAI:1b,Silent:1b\}")
+            let before = (try ctx.live_entity(pig)).health
+            let did = try ctx.live_minecart_explode(cart, false, 25.0)
+            say(ctx, "exploded {did} saved {(try ctx.live_entity(pig)).health == before}")
+        } else if n == 9 {
+            rejected(ctx, cart, false, 0.0)
+            say(ctx, "still {(try ctx.live_entity(cart)).id}")
+            return
+        }
+        rejected(ctx, cart, true, 0.0)
+    }
+}
+"#
+
+const WARD: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, RegistryEntry}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "ward", api: "1.20")
+pub struct Ward {
+    hit: Hit
+    boom: Boom
+}
+
+@on("entity_damage")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let source = try ctx.id_name(RegistryEntry { raw: e.get<u64>("source")! })
+    try ctx.log(LOG_LEVEL_INFO, source)
+    try Event.cancel(ctx, true)
+}
+
+@on("explosion")
+pub fn boom(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "nested explosion")
+}
+"#
+
+fn start(rig: mut Rig) -> usize {
+    let steve = joined(mut rig, "Steve")
+    for _ in 0..6 {
+        rig.tick_n(1)
+        rig.send(steve, chunks_received())
+    }
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: 2.0, y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    return steve
+}
+
+fn cart(rig: mut Rig, steve: usize, primed: bool) -> i32 {
+    let said = step(mut rig, steve, if primed { 2 } else { 1 })
+    assert(said.len() == 1, "{said}")
+    let id = i32.parse(said[0]) else panic("{said}")
+    rig.tick_n(3)
+    return id
+}
+
+// Catch both the order and a second blast or removal in a later tick.
+fn act(rig: mut Rig, steve: usize, id: i32, n: i32, want: List<String>, packets: str) -> f32 {
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    let said = step(mut rig, steve, n)
+    assert(said == want, "step {n}: {said} instead of {want}")
+    rig.tick_n(3)
+    var radius = 0.0f32
+    var seen = List<String>()
+    for (kind, body) in rig.clients[steve].play_bytes.take()! {
+        var r = Reader.new(body.copy())
+        if kind == ClientboundExplode.id(State.Play) {
+            assert(r.f64()! == 10.5 and r.f64()! == -52.0 and r.f64()! == 5.5, "blast position")
+            radius = r.f32()!
+            seen.push("blast")
+        } else if kind == ClientboundRemoveEntities.id(State.Play) {
+            if ClientboundRemoveEntities.read(mut r)!.entity_ids.contains(id) { seen.push("gone") }
+        }
+    }
+    assert(seen.join(" ") == packets, "step {n}: {seen}")
+    return radius
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, ["ward"], SEED)
+    let steve = start(mut rig)
+    rig.console("gamerule tnt_explodes false")
+    let unlit = cart(mut rig, steve, false)
+    let bad = step(mut rig, steve, 3)
+    assert(bad.len() == 8 and bad[7] == "still {unlit}", "{bad}")
+    for i in 0usize..7 { assert(bad[i] == "bad_argument", "{bad}") }
+    assert(act(mut rig, steve, unlit, 5, ["exploded false still {unlit}"], "") == 0.0f32, "unlit")
+    rig.console("gamerule tnt_explodes true")
+    let stationary = act(mut rig, steve, unlit, 6, ["exploded true", "stale_handle"], "blast gone")
+    assert(stationary == 1.25f32, "zero overrides motion: {stationary}")
+    let lit = cart(mut rig, steve, true)
+    rig.console("gamerule tnt_explodes false")
+    _ = act(mut rig, steve, lit, 4, ["mounted true exploded false off true", "stale_handle"], "gone")
+    rig.console("gamerule tnt_explodes true")
+    let fast = cart(mut rig, steve, true)
+    let motion = act(mut rig, steve, fast, 7, ["exploded true", "stale_handle"], "blast gone")
+    assert(motion > 1.25f32 and motion <= 3.125f32, "motion: {motion}")
+    let last = cart(mut rig, steve, false)
+    let chosen = act(mut rig, steve, last, 8, ["minecraft:explosion", "exploded true saved true", "stale_handle"], "blast gone")
+    assert(chosen > 1.25f32 and chosen <= 3.125f32, "speed squared: {chosen}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_CART_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_CART_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, ["ward"], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same(), report.to_string())
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_CART_GUARD") {
+        var rig = probe_server(dir, ID, beside: ["ward"])
+        let steve = start(mut rig)
+        let world = u64.parse(step(mut rig, steve, 0)[0])!
+        let id = cart(mut rig, steve, false)
+        guard(mut rig, world, "ward", GuardBox { min_x: 9, min_y: -64, min_z: 0, max_x: 12, max_y: 0, max_z: 15, deny: cause_bit(CAUSE_PLUGIN) })
+        _ = act(mut rig, steve, id, 9, ["conflict", "still {id}"], "")
+        stopped(mut rig)
+        return
+    }
+    let built = live_fixture("cart", ID, probe(IMPORTS, CODE), "\"live\"", [("ward", String(WARD), "\"events\"")], native: true) else return
+    run_child_on("plugin_live_cart", "CALCITE_LIVE_CART_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_cart", "CALCITE_LIVE_CART_REPLAY", built, workers, true) }
+    run_child("plugin_live_cart", "CALCITE_LIVE_CART_GUARD", built)
+    println("ok")
+}

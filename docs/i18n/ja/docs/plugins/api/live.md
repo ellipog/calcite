@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | 腕を振るプレイヤー本人にも動作を送る。 |
 
 成功時は 0 を返します。
+
+## live_minecart_explode
+
+TNT 付きトロッコを直ちに爆発させます。爆発すると true を返します。威力はトロッコが決め、ダメージは点火した者に帰属します。点火済みのトロッコはレールやその下のブロックを壊しません。`tnt_explodes` が無効なら爆発せず、点火済みのトロッコだけを削除します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 読み込み済みチャンク内の TNT 付きトロッコ。保護ルールにより変更が拒否されると `conflict` になります。 |
+| `use_motion` | `bool` | true の場合はトロッコの現在の水平速度を使います。 |
+| `speed_squared` | `f64` | `use_motion` が true の場合は 0 を渡します。それ以外は 1 ティックあたりのブロック数で表した速度の 2 乗を 0 以上 25 以下で渡します。無効な値は `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

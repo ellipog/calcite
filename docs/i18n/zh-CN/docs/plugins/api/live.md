@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
 
 成功时返回 0。
+
+## live_minecart_explode
+
+立即引爆 TNT 矿车。发生爆炸时返回 true。爆炸威力由矿车决定，伤害仍归于点燃者。已点燃的矿车不会炸毁铁轨和支撑铁轨的方块。关闭 `tnt_explodes` 时不会发生爆炸，且只移除已点燃的矿车。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 已加载区块中的 TNT 矿车。保护规则可拒绝更改并返回 `conflict`。 |
+| `use_motion` | `bool` | 设为 true 时使用矿车当前的水平速度。 |
+| `speed_squared` | `f64` | 启用 `use_motion` 时传入零。否则传入以格每刻为单位的速度的平方，范围为 0 到 25，含两端。无效值会返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。

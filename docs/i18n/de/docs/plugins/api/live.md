@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_minecart_explode
+
+Lässt eine TNT-Lore sofort explodieren. Gibt bei einer Explosion true zurück. Die Lore bestimmt die Stärke. Der Schaden wird weiterhin dem Zünder zugerechnet. Eine gezündete Lore verschont Schienen und die Blöcke darunter. Ist `tnt_explodes` aus, explodiert die Lore nicht und wird nur entfernt, wenn sie bereits gezündet ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Eine TNT-Lore in einem geladenen Chunk. Eine Schutzregel kann die Änderung mit `conflict` ablehnen. |
+| `use_motion` | `bool` | Bei true gilt die aktuelle horizontale Geschwindigkeit der Lore. |
+| `speed_squared` | `f64` | Bei `use_motion` den Wert null übergeben. Sonst die Geschwindigkeit in Blöcken pro Tick quadrieren und einen Wert von 0 bis einschließlich 25 übergeben. Ungültige Werte ergeben `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.

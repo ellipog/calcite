@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_minecart_explode
+
+Hace explotar una vagoneta con TNT de inmediato. Devuelve true si explota. La vagoneta determina la potencia y el daño se atribuye a quien encendió la mecha. Si la mecha está encendida, se conservan los raíles y los bloques que los sostienen. Con `tnt_explodes` desactivado, no hay explosión y solo se retira la vagoneta si la mecha está encendida.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Una vagoneta con TNT en un chunk cargado. Una regla de protección puede rechazar el cambio con `conflict`. |
+| `use_motion` | `bool` | Con true se usa la velocidad horizontal actual de la vagoneta. |
+| `speed_squared` | `f64` | Pasa cero si activas `use_motion`. En caso contrario, pasa el cuadrado de la velocidad en bloques por tick, entre 0 y 25 inclusive. Los valores no válidos dan `bad_argument`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

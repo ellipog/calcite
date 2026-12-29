@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Enviar a animação também ao jogador que move o braço. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_minecart_explode
+
+Detona imediatamente um carrinho com TNT. Retorna true se houver uma explosão. O carrinho determina a potência, e o dano continua atribuído a quem acendeu o pavio. Um carrinho com o pavio aceso preserva os trilhos e os blocos que os sustentam. Com `tnt_explodes` desativado, não há explosão e só são removidos carrinhos com o pavio aceso.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Um carrinho com TNT em um chunk carregado. Uma regra de proteção pode recusar a mudança com `conflict`. |
+| `use_motion` | `bool` | Se for true, usa a velocidade horizontal atual do carrinho. |
+| `speed_squared` | `f64` | Passe zero com `use_motion` ativado. Caso contrário, passe o quadrado da velocidade em blocos por tick, entre 0 e 25 inclusive. Valores inválidos resultam em `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

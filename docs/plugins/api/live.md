@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
 
 Returns 0 on success.
+
+## live_minecart_explode
+
+Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast power and keeps its igniter. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed cart is removed and there is no blast.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | A TNT minecart in a loaded chunk. A guard can refuse the change with `conflict`. |
+| `use_motion` | `bool` | True to use the cart's current horizontal speed. |
+| `speed_squared` | `f64` | Pass zero with `use_motion`. Otherwise pass the square of the speed in blocks per tick, from 0 through 25. Invalid values give `bad_argument`. |
+
+Returns 1 for yes and 0 for no.

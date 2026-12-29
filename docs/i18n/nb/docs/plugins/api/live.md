@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Send også bevegelsen til spilleren som svinger armen. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_minecart_explode
+
+Sprenger en TNT-gruvevogn med én gang. Gir true hvis den eksploderer. Vognen bestemmer styrken, og skaden tilskrives fortsatt den som tente lunten. En vogn med tent lunte skåner skinnene og blokkene under dem. Når `tnt_explodes` er slått av, skjer det ingen eksplosjon, og bare vogner med tent lunte fjernes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvevogn i en innlastet chunk. En beskyttelsesregel kan avvise endringen med `conflict`. |
+| `use_motion` | `bool` | Med true brukes vognens nåværende vannrette fart. |
+| `speed_squared` | `f64` | Oppgi null når `use_motion` er på. Oppgi ellers kvadratet av farten i blokker per tikk, fra 0 til og med 25. Ugyldige verdier gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.

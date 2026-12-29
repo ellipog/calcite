@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 74u
-#define CALCITE_V1_ABI_VERSION 0x1004au
-#define CALCITE_V1_FN_COUNT 463u
+#define CALCITE_V1_ABI_MINOR 75u
+#define CALCITE_V1_ABI_VERSION 0x1004bu
+#define CALCITE_V1_FN_COUNT 464u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2451,6 +2451,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_resend_post_effects)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*entity_swing)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
     int32_t (*live_entity_swing_animation)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+    int32_t (*live_minecart_explode)(void* host, uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4733,6 +4734,11 @@ CALCITE_V1_IMPORT("entity_swing") int32_t calcite_v1_entity_swing(uint64_t ctx, 
  * and base duration you choose. (ID 462)
  */
 CALCITE_V1_IMPORT("live_entity_swing_animation") int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+/* Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast
+ * power and keeps its igniter. A primed cart spares rails and their supports. With `tnt_explodes`
+ * off, only a primed cart is removed and there is no blast. (ID 463)
+ */
+CALCITE_V1_IMPORT("live_minecart_explode") int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

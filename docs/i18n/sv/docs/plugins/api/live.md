@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Skicka även rörelsen till spelaren som svingar armen. |
 
 Returnerar 0 vid framgång.
+
+## live_minecart_explode
+
+Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan och skadan tillskrivs fortfarande den som tände stubinen. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvvagn i en inläst chunk. En skyddsregel kan neka ändringen med `conflict`. |
+| `use_motion` | `bool` | Med true används vagnens aktuella horisontella hastighet. |
+| `speed_squared` | `f64` | Ange noll när `use_motion` är på. Ange annars kvadraten på hastigheten i block per tick, från 0 till och med 25. Ogiltiga värden ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.

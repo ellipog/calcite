@@ -2478,3 +2478,23 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
 
 W razie powodzenia zwraca 0.
+
+## live_minecart_explode
+
+Natychmiast detonuje wagonik z TNT. Zwraca true, jeśli doszło do wybuchu. Wagonik określa siłę wybuchu, a obrażenia nadal przypisuje się temu, kto podpalił lont. Wagonik z zapalonym lontem oszczędza tory i podtrzymujące je bloki. Przy wyłączonym `tnt_explodes` nie dochodzi do wybuchu i usuwany jest tylko wagonik z zapalonym lontem.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.75 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z TNT we wczytanym chunku. Reguła ochrony może odrzucić zmianę z błędem `conflict`. |
+| `use_motion` | `bool` | Wartość true oznacza użycie bieżącej prędkości poziomej wagonika. |
+| `speed_squared` | `f64` | Jeśli `use_motion` jest włączone, podaj zero. W przeciwnym razie podaj kwadrat prędkości wyrażonej w blokach na tick, od 0 do 25 włącznie. Nieprawidłowa wartość daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
