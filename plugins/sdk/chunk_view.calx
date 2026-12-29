@@ -1,0 +1,140 @@
+/// The block states and biome cells of a loaded chunk or one of its sections.
+/// Only capture needs a context. Later reads use the copy even if the chunk changes.
+module chunk_view
+
+import block_data.{BlockCtx}
+import calcite.{
+    AbiError, BlockPos, ChunkSection, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES,
+    HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_WORLD_SURFACE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT,
+    STATUS_STALE_HANDLE, World,
+}
+
+/// X and Z are local block coordinates from 0 to 15. Y is a world block coordinate.
+/// State and biome IDs refer to the registries at capture.
+pub struct ChunkView {
+    dimension: String
+    tick: i64
+    cx: i32
+    cz: i32
+    first: i32
+    sections: List<ChunkSection>
+    map: u32? = none
+    tops: List<i32> = []
+}
+
+impl ChunkView {
+    /// Capture just one section. As in chunk_section_read, section_y is the world Y shifted right by four.
+    pub fn section<C: BlockCtx>(c: C, world: World, chunk_x: i32, section_y: i32, chunk_z: i32) -> ChunkView ! AbiError {
+        let ctx = c.blocks_ctx()
+        let part = try ctx.chunk_section_read(world, chunk_x, section_y, chunk_z)
+        return ChunkView {
+            dimension: try ctx.world_name(world),
+            tick: try ctx.server_tick(),
+            cx: chunk_x,
+            cz: chunk_z,
+            first: section_y,
+            sections: [part],
+        }
+    }
+
+    /// Read every section, from the world's minimum Y up. With a heightmap, also
+    /// read the 256 column tops. Any failed read fails the whole capture.
+    pub fn capture<C: BlockCtx>(c: C, world: World, chunk_x: i32, chunk_z: i32, heightmap: u32? = none) -> ChunkView ! AbiError {
+        if let kind = heightmap {
+            if kind != HEIGHTMAP_WORLD_SURFACE and kind != HEIGHTMAP_OCEAN_FLOOR and kind != HEIGHTMAP_MOTION_BLOCKING and kind != HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES {
+                fail AbiError { code: STATUS_BAD_ARGUMENT }
+            }
+        }
+        let ctx = c.blocks_ctx()
+        for info in try ctx.server_worlds() {
+            if info.world != world.raw { continue }
+            if info.min_y % 16 != 0 or info.height % 16 != 0 or info.height < 16 or info.height > 4064 {
+                fail AbiError { code: STATUS_BAD_LAYOUT }
+            }
+            let first = info.min_y >> 4
+            var view = try ChunkView.section(c, world, chunk_x, first, chunk_z)
+            for sy in first + 1..first + info.height / 16 {
+                view.sections.push(try ctx.chunk_section_read(world, chunk_x, sy, chunk_z))
+            }
+            if let kind = heightmap {
+                view.map = some(kind)
+                for z in 0..16 {
+                    for x in 0..16 {
+                        view.tops.push(try ctx.world_top_y(world, chunk_x * 16 + x, chunk_z * 16 + z, kind))
+                    }
+                }
+            }
+            return view
+        }
+        fail AbiError { code: STATUS_STALE_HANDLE }
+    }
+
+    /// The dimension ID at capture.
+    pub fn world_name(self) -> String { return self.dimension.copy() }
+    /// The game tick at capture.
+    pub fn server_tick(self) -> i64 { return self.tick }
+
+    pub fn chunk_x(self) -> i32 { return self.cx }
+    pub fn chunk_z(self) -> i32 { return self.cz }
+    pub fn min_y(self) -> i32 { return self.first * 16 }
+    pub fn height(self) -> i32 { return i32.wrap(self.sections.len()) * 16 }
+
+    fn index(self, section_y: i32) -> usize? {
+        let at = usize.try_from(i64(section_y) - i64(self.first)) else return none
+        return if at < self.sections.len() { some(at) } else { none }
+    }
+
+    /// How many blocks other than air a section has, or none outside the capture. section_y is
+    /// the world Y shifted right by four.
+    pub fn section_non_air(self, section_y: i32) -> u32? {
+        let i = self.index(section_y) else return none
+        return some(self.sections[i].non_air)
+    }
+
+    /// Turn a point in the capture into a world block position.
+    pub fn position(self, x: i32, y: i32, z: i32) -> BlockPos? {
+        if not inside(x, z) or self.index(y >> 4) == none { return none }
+        return some(BlockPos { x: self.cx * 16 + x, y: y, z: self.cz * 16 + z })
+    }
+
+    pub fn state(self, x: i32, y: i32, z: i32) -> u32? {
+        if not inside(x, z) { return none }
+        let i = self.index(y >> 4) else return none
+        return some(self.sections[i].states[usize.wrap(((y & 15) * 16 + z) * 16 + x)])
+    }
+
+    /// The biome ID of the 4 by 4 by 4 cell containing this block.
+    pub fn biome(self, x: i32, y: i32, z: i32) -> u32? {
+        if not inside(x, z) { return none }
+        let i = self.index(y >> 4) else return none
+        let at = (((y & 15) >> 2) * 4 + (z >> 2)) * 4 + (x >> 2)
+        return some(self.sections[i].biomes[usize.wrap(at)])
+    }
+
+    pub fn contains_state(self, state: u32) -> bool {
+        for part in self.sections {
+            if part.states.contains(state) { return true }
+        }
+        return false
+    }
+
+    pub fn contains_biome(self, biome: u32) -> bool {
+        for part in self.sections {
+            if part.biomes.contains(biome) { return true }
+        }
+        return false
+    }
+
+    pub fn heightmap(self) -> u32? { return self.map }
+
+    /// The Y one above the highest matching block, as in world_top_y.
+    /// An empty column gives the world's minimum Y. No map or an invalid column gives none.
+    pub fn top_y(self, x: i32, z: i32) -> i32? {
+        if self.map == none or not inside(x, z) { return none }
+        return some(self.tops[usize.wrap(z * 16 + x)])
+    }
+}
+
+fn inside(x: i32, z: i32) -> bool {
+    return x >= 0 and x < 16 and z >= 0 and z < 16
+}

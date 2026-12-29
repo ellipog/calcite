@@ -458,7 +458,7 @@ Pone en cola el impacto de un proyectil contra una entidad. Aunque se acepte la 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 468 | 1.80 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);

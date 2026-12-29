@@ -109,6 +109,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
 
+## Visnings- och interaktionsentiteter {#displays-and-interactions}
+
+`calcite.displays` ändrar sparade entiteter för alla som ser dem. Använd `RegionCtx` eller `ServerCtx` med `whole_world`. Att skapa och ändra entiteter kräver `world_write` och ändringarna träder i kraft när steget tar slut. Använd ett virtuellt objekt om bara en spelare ska se det.
+
+`DisplayState.read` ger transformationen, ljuset och innehållet. Visningsentitetens bredd och höjd styr när klienten slutar rita den. För en interaktion ändrar måtten träffytan. `Interaction.read` ger även det senaste angreppet och den senaste användningen om de finns, båda med spelarens UUID och tidpunkten i speltick.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Det sista argumentet till `DisplayEdit.apply` anger en ny fördröjning i tick innan interpoleringen börjar. Servern skickar den till alla som ser entiteten men sparar den inte. `teleport_duration` tar 0 till 59 tick. `Brightness` anger blockljus och himmelsljus från 0 till 15 vardera. `clear_brightness` tar bort inställningen, så att världen lyser upp entiteten igen. Redigeraren avvisar negativa mått och varaktigheter, transformationer med icke-ändliga värden och rotationskvaternioner med längden noll.
+
+Använd `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` för en `ItemEdit`. Senare ändringar kan byta `item_display` och behålla stapeln. Att slå samman föremålskomponenter ersätter inte säkert hela stapeln. För en blockvisning anger du ett uppslaget `BlockData`.
+
 ## Order till mobbar {#mob-orders}
 
 En plugin kan säga åt en mobb vad den ska göra utan att ersätta dess AI. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` och `mob_attack` fungerar på vilken mobb som helst i regionen från händelser, uppgifter och kommandon, med behörigheten `providers` på värdar från 1.45. Den här pluginen skickar järngolemer efter en spelare som attackerar en annan:
@@ -145,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Mobben följer en order en gång, nästa gång den tänker. Dess egna mål eller Brain fortsätter att köras och kan ändra dess väg eller mål efter det, så ge ordern igen för att hålla mobben till den. Den sista ordern av varje sort räknas. Om en [`"mob_ai"`-leverantör](providers.md#mob-ai) ersätter eller omsluter typen går det som dess `act` beordrar före en order av samma sort som ges här.
 
 En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, eller om dess chunk inte tickar entiteter. Den väntar medan `/tick freeze` är på. Det som inte är en mobb returnerar `unsupported`, liksom en enderdrake och en skyltdocka. En mobb i en annan region returnerar `out_of_region`. Vilka mål en mobb tar och vad `mob_attack` kan träffa är samma som i [Mobb-AI](providers.md#mob-ai).
+
+## Rustningsställ {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` ger de sex rotationerna, inklusive standardvärdena som skiljer sig från noll för armar och ben, och flaggorna `small`, `arms`, `base_plate`, `visible` och `marker`. Använd en `RegionCtx` eller en `ServerCtx` med `whole_world`. Ändringar kräver `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Ange ändliga vinkelvärden i grader. Alla tre vinklar ställs in för varje kroppsdel som du anger. Utelämnade axlar får värdet noll. Övriga kroppsdelar och utrustningen förblir oförändrade. Använd `edit.spawn(ctx, world, at)` för att skapa ett nytt ställ. Läs eller redigera det i ett senare anrop. Hela varv tas bort, så 405 läses som 45.
+
+`state.locked(slot, lock)` kontrollerar ett uttryckligt lås på en hand- eller rustningsplats. Med `Disabled` hoppas platsen över när spelet väljer var ett föremål ska placeras. `Add` hindrar att en tom plats fylls och `RemoveOrReplace` skyddar en upptagen plats. Dolda armar och markörläget påverkar också hur spelare kan använda stället. Kommandon kan fortfarande ändra utrustningen. Utskjutare kontrollerar bara `Disabled`, som inte håller kvar ett föremål i huvudhanden: använd `RemoveOrReplace` till det. Skicka `false` till `set_lock` för att ta bort ett lås. Samla alla låsändringar i en redigering eftersom de lagras i samma tal. En andra redigering i samma anrop utgår från de gamla låsen och upphäver låsändringarna från den första.
 
 ## Egna entitetstyper {#custom-entity-types}
 

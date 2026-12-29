@@ -497,6 +497,10 @@ Hver verden har sin egen endringslogg med egne numre, og den lagres ikke på dis
 
 `copy_area` kopierer en boks på opptil 268 435 456 blokker, nær eller fjern, med blokkentitetsdataene og, om du ber om det, biomene og entitetene. Les radene med `read_edit` når den er ferdig, og lim inn hver side med `paste`, flyttet så langt du vil, eller gå via `rows_in` for å snu eller filtrere dem først. Mens en redigering eller kopiering pågår i en verden, faller ikke malerier og rammer der ned om veggen mangler, så de kan limes inn før den. En plugins kopier, redigeringer og angrerader tar høyst 64 MiB i en verden, og en som ikke finner mer plass, stopper der med `EDIT_STOPPED`. Med `stream: true` stopper kopien før en rad som sammen med sidehodet på 64 byte ville overskride 1 MiB. Å spørre boksene tar langt under et mikrosekund uansett hvor mange de er, overvåking legger litt til hver blokkendring, og ingenting loggføres i en verden ingen plugin overvåker.
 
+Behold en rad fra `rows_in` med `edit.row(row)` eller hopp over den. Hopp over `ROW_ADD_ENTITY` for å utelate en kopiert entitet. I en rad med minst fem blokker beholder `edit.row(try row.block_span(3, 2))` den fjerde og femte blokken, telt østover før rotasjonen. Bytt ut den fjerde med `edit.row(try row.block_span(3, 1, some(stone)))`. En enkelt blokk har forskyvning 0. Resultatet beholder `expect` og fjerner bare dataene til blokkentiteten hvis tilstanden endres. For å snu en kiste og beholde innholdet legger du dataene tilbake med `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` i `calcite.world_tools` leser et eksisterende resultat fra `live_tree` i rekkefølge, inkludert luft. Oppgi posisjonen til ungtreet som `origin` for å få verdenskoordinater, eller utelat den for å få relative posisjoner. Et kall til `live_tree` fører verdens slumptallsgenerator videre. Å lese radene påvirker den ikke. Radene inneholder bare blokktilstander, så et bibol blir tomt.
+
 For å sette et område tilbake slik det ble generert, åpner du en midlertidig verden med `world_like`, som setter `like` i innstillingene over, og bruker `copy_area` på den med samme boks. Lim inn radene i den ekte verdenen uten å flytte dem, og fjern den midlertidige verdenen med `world_delete`. Dette krever rettigheten `dynamic_worlds`.
 
 ```calx
@@ -890,6 +894,12 @@ Den ber om `commands`, `permissions`, `persistence` og `world_write`.
 | `chunk_nbt_read(chunk)` | NBT-dataene til chunken slik Anvil lagrer dem, i en midlertidig buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for et chunkhandle som ikke lenger er gyldig. `budget_exceeded` ved for mange midlertidige buffere. |
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.
+
+I et regionkall eller et `whole_world`-kall lagrer `calcite.chunk_view.ChunkView` en kopi av en innlastet chunk. Bruk `ChunkView.section(ctx, world, cx, sy, cz)` for én seksjon der `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` leser alle seksjonene etter tur. Ingen av kallene laster inn terreng. Hvis en lesing mislykkes, avbrytes kopieringen.
+
+`state(x, y, z)` og `biome(x, y, z)` tar lokale X- og Z-koordinater fra 0 til 15 og verdens Y-koordinat. De gir `none` utenfor kopien. `section_non_air(sy)` teller blokker i seksjonen som ikke er luft. `contains_state` og `contains_biome` søker i kopien. Disse kallene leser aldri fra verden på nytt.
+
+For å få kolonnehøyder angir du `some(HEIGHTMAP_WORLD_SURFACE)` som siste argument til `capture`. Det gir 256 ekstra lesinger. `top_y(x, z)` gir Y-koordinaten rett over den høyeste blokken som oppfyller vilkåret, eller `none` hvis høydekartet mangler eller kolonnen er utenfor chunken.
 
 ## Speilvend og roter et utvalg {#mirror-and-rotate-a-selection}
 

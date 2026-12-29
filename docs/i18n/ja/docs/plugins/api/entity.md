@@ -458,7 +458,7 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 468 | 1.80 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);

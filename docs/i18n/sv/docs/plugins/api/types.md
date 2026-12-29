@@ -1064,6 +1064,18 @@ Vad spelaren ska göra med föremålet.
 | `load` | 0 | Ladda ett armborst. |
 | `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
 
+### LiveRaidStatus
+
+Hur det står till med en angripares räd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Inte med i någon räd. |
+| `ongoing` | 1 | Pågår fortfarande. |
+| `victory` | 2 | Spelarna vann. |
+| `loss` | 3 | Angriparna vann. |
+| `stopped` | 4 | Avbruten. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -1861,3 +1873,26 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 | `modified` | `i64` | 8 | När den senast ändrades, i millisekunder sedan 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Noll. |
+
+### GameEventInfo
+
+Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radien i block som används för att hitta sektioner med lyssnare. Varje lyssnare kontrollerar också sin egen räckvidd. |
+| `frequency` | `i32` | 4 | Vibrationsfrekvensen från 1 till 15, eller 0 för en händelse utan vibrationsfrekvens. |
+
+### LiveRaider
+
+En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handtaget till den värld där rädens id gäller. |
+| `raid` | `i32` | 8 | Rädens id. Kontrollera `raid_status` först eftersom noll kan vara ett id. |
+| `wave` | `i32` | 12 | Vågen som angriparen anslöt sig till, eller noll utanför en räd. |
+| `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Är `none` om ingen räd räknar med angriparen. |
+| `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
+| `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
+| `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |

@@ -109,6 +109,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
 
+## Byty wyświetlające i interaktywne {#displays-and-interactions}
+
+`calcite.displays` zmienia zapisywane byty dla wszystkich graczy, którzy je widzą. Użyj `RegionCtx` lub `ServerCtx` z `whole_world`. Tworzenie i zmiany wymagają `world_write` i wchodzą w życie z końcem kroku. Dla obiektu widocznego tylko dla jednego gracza użyj obiektu wirtualnego.
+
+`DisplayState.read` zwraca przekształcenie, oświetlenie i zawartość. Szerokość i wysokość bytu wyświetlającego decydują o tym, kiedy klient pomija jej rysowanie. W bycie interaktywnym zmieniają pole trafienia. `Interaction.read` zwraca też ostatni atak i ostatnie użycie, o ile je zapisano, każde z UUID gracza i numerem taktu gry.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Ostatni argument `DisplayEdit.apply` wyznacza nowe opóźnienie rozpoczęcia interpolacji w taktach. Serwer wysyła je do obserwatorów i pomija przy zapisie. `teleport_duration` przyjmuje od 0 do 59 taktów. `Brightness` ustawia światło bloków i nieba, każde od 0 do 15. `clear_brightness` usuwa to ustawienie i przywraca oświetlenie świata. Edytor odrzuca ujemne wymiary i czasy trwania, przekształcenia z wartościami nieskończonymi lub NaN oraz kwaterniony obrotu o zerowej długości.
+
+Dla `ItemEdit` użyj `DisplayEdit.spawn` z `DisplayKind.Item(some(stack))`. Potem możesz zmienić `item_display` i zachować stos. Scalanie komponentów przedmiotu nie gwarantuje zastąpienia całego stosu. Aby wyświetlić blok, podaj ustalony stan `BlockData`.
+
 ## Polecenia dla mobów {#mob-orders}
 
 Wtyczka może powiedzieć mobowi, co ma zrobić, bez zastępowania jego sztucznej inteligencji. Funkcje `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` i `mob_attack` działają w zdarzeniach, zadaniach i poleceniach serwera dla dowolnego moba w regionie. Wymagają uprawnienia `providers` i hosta w wersji co najmniej 1.45. Ta wtyczka wysyła żelazne golemy za graczem, który zaatakował innego gracza:
@@ -145,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. Jego własne cele lub Brain działają dalej i mogą potem zmienić ścieżkę albo cel ataku, więc wydaj polecenie ponownie, jeśli mob ma się go trzymać. Liczy się ostatnie polecenie każdego rodzaju. Jeśli [dostawca `"mob_ai"`](providers.md#mob-ai) zastępuje lub opakowuje dany typ, polecenia z jego `act` mają pierwszeństwo przed poleceniem tego samego rodzaju wydanym tutaj.
 
 Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, np. z `NoAI`, lub jeśli jego chunk nie aktualizuje bytów. Czeka, dopóki działa `/tick freeze`. Byt, który nie jest mobem, zwraca `unsupported`, podobnie jak smok Endu i manekin. Mob w innym regionie zwraca `out_of_region`. To, jakie cele mob przyjmuje i co może trafić `mob_attack`, opisuje sekcja [Sztuczna inteligencja mobów](providers.md#mob-ai).
+
+## Stojaki na zbroję {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` zwraca obroty sześciu części ciała, w tym niezerowe wartości domyślne dla rąk i nóg, oraz flagi `small`, `arms`, `base_plate`, `visible` i `marker`. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Zmiany wymagają `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Podaj skończone wartości kątów w stopniach. Dla każdej wskazanej części ciała ustawiane są wszystkie trzy kąty. Pominięte osie przyjmują wartość zero. Pozostałe części ciała i wyposażenie nie zmieniają się. Aby utworzyć nowy stojak, użyj `edit.spawn(ctx, world, at)`. Odczytaj go lub edytuj w kolejnym wywołaniu. Pełne obroty są pomijane, więc 405 zostanie odczytane jako 45.
+
+`state.locked(slot, lock)` sprawdza konkretną blokadę miejsca na przedmiot w dłoni lub na element zbroi. `Disabled` pomija to miejsce przy wyborze miejsca na przedmiot. `Add` uniemożliwia zajęcie pustego miejsca, a `RemoveOrReplace` chroni zajęte miejsce. Ukryte ręce i tryb znacznika również wpływają na interakcję gracza ze stojakiem. Polecenia nadal mogą zmieniać wyposażenie. Dozowniki sprawdzają tylko `Disabled`, a ta blokada nie zatrzymuje przedmiotu w głównej ręce: użyj do tego `RemoveOrReplace`. Przekaż `false` do `set_lock`, aby usunąć blokadę. Zmień wszystkie blokady w jednej edycji, ponieważ są zapisane w jednej liczbie. Druga edycja w tym samym wywołaniu wychodzi od starych blokad i cofa zmiany blokad z pierwszej.
 
 ## Własne typy bytów {#custom-entity-types}
 

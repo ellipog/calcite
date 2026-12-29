@@ -109,6 +109,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede pasarse de ella, y entonces `entities_in_box` falla con `out_of_region`.
 
+## Entidades de visualización e interacción {#displays-and-interactions}
+
+`calcite.displays` modifica entidades guardadas para todos los jugadores que las ven. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Crear y editar requiere `world_write` y los cambios se aplican al final del paso. Para que solo un jugador vea el objeto, usa uno virtual.
+
+`DisplayState.read` devuelve la transformación, la iluminación y el contenido. El ancho y la altura de una entidad de visualización determinan cuándo deja de dibujarse. En una interacción cambian su zona de detección. `Interaction.read` también devuelve el último ataque y el último uso, cada uno con el UUID del jugador y el tick de juego si existe.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+El último argumento de `DisplayEdit.apply` fija un nuevo retardo en ticks para iniciar la interpolación. El servidor lo envía a los espectadores y lo omite al guardar. `teleport_duration` admite de 0 a 59 ticks. `Brightness` fija la luz de bloque y la del cielo, ambas de 0 a 15. `clear_brightness` elimina el ajuste y la entidad vuelve a usar la luz del mundo. El editor rechaza dimensiones y duraciones negativas, transformaciones con valores no finitos y cuaterniones de rotación de longitud cero.
+
+Usa `DisplayEdit.spawn` con `DisplayKind.Item(some(stack))` para un `ItemEdit`. Las ediciones posteriores permiten cambiar `item_display` y conservar la pila. Combinar componentes de objetos no garantiza que se reemplace la pila entera. Para mostrar un bloque, proporciona un `BlockData` resuelto.
+
 ## Órdenes a mobs {#mob-orders}
 
 Un plugin puede decirle a un mob qué hacer sin reemplazar su IA. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` funcionan con cualquier mob de la región desde eventos, tareas y comandos, con la capacidad `providers`, en servidores desde 1.45. Este plugin manda a los gólems de hierro contra un jugador que ataca a otro:
@@ -145,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 El mob cumple una orden una vez, la próxima vez que piensa. Sus propias metas o su Brain siguen ejecutándose y pueden cambiar después su ruta o su objetivo, así que repite la orden para que la mantenga. Cuenta la última orden de cada tipo. Si un [proveedor `"mob_ai"`](providers.md#mob-ai) reemplaza o envuelve el tipo, lo que ordena su `act` va antes que una orden del mismo tipo dada aquí.
 
 Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`, o si su chunk no procesa entidades. Espera mientras `/tick freeze` está activo. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. Un mob de otra región devuelve `out_of_region`. Los objetivos que toma un mob y lo que puede golpear `mob_attack` son los mismos que en la [IA de mobs](providers.md#mob-ai).
+
+## Soportes para armaduras {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` devuelve las seis rotaciones, incluidos los valores predeterminados distintos de cero de brazos y piernas, y los indicadores `small`, `arms`, `base_plate`, `visible` y `marker`. Usa un `RegionCtx` o un `ServerCtx` con `whole_world`. Los cambios requieren `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Indica ángulos finitos en grados. Cada parte que modifiques recibe los tres ángulos. Los ejes omitidos toman el valor cero. Las demás partes y el equipo se conservan. Usa `edit.spawn(ctx, world, at)` para crear un soporte. Léelo o edítalo en una llamada posterior. Las vueltas completas se descartan, así que 405 se lee como 45.
+
+`state.locked(slot, lock)` comprueba un bloqueo explícito en una ranura de mano o armadura. `Disabled` excluye la ranura al elegir dónde va un objeto. `Add` impide ocupar una ranura vacía y `RemoveOrReplace` protege una ocupada. Ocultar los brazos o usar el soporte como marcador también afecta a la interacción. Los comandos aún pueden cambiar el equipo. Los dispensadores solo comprueban `Disabled`, que no retiene un objeto en la mano principal: usa `RemoveOrReplace` para eso. Pasa `false` a `set_lock` para quitar un bloqueo. Agrupa los cambios de bloqueo en una sola edición porque se guardan en el mismo número. Una segunda edición en la misma llamada parte de los bloqueos anteriores y deshace los cambios de bloqueo de la primera.
 
 ## Tipos de entidad personalizados {#custom-entity-types}
 

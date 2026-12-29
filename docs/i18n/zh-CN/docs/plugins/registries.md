@@ -87,6 +87,26 @@ grant = ["registries"]
 
 `id_resolve` 按名称查找自定义条目，与查找原版条目相同。
 
+`calcite.registry_sets.RegistrySet` 按添加顺序保存同一注册表中的条目。遇到重复条目时，`add` 和 `add_entry` 返回 false。`names` 返回名称快照，`entries` 在当前调用中解析这些名称。
+
+对于接受单个名称、名称列表或 `#minecraft:logs` 等标签的谓词，请使用 `from_nbt` 和 `to_nbt`。标签会原样保留。`contains` 通过 `id_in_tag` 查询当前数据包。加载期间或标签未知时，查询可能失败。对于标签，`names` 返回 `none`，`entries` 返回 `unsupported`。如果重新加载后其中某个名称不再存在，`entries` 会返回 `not_found`，而 `contains` 对其余名称仍然有效。在[live 实例](live-instance.md)中，`live_tag` 可列出标签的内容。在 `"feature"` 回调中只能检查方块标签，不存在的标签视为空。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## 游戏事件 {#game-events}
+
+在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
+
+范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。查询插件自定义的事件会返回 `unsupported`。
+
 ## 可以注册的内容 {#what-can-be-registered}
 
 | 注册表 | 定义键 |
@@ -109,7 +129,7 @@ grant = ["registries"]
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
-定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。
+定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
 
 ### 会旋转的方块 {#blocks-that-turn}
 

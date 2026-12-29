@@ -83,6 +83,9 @@ fn plugin_source(storage_format: u32) -> String {
     let code = String(#"
 import calcite.abi
 import calcite.{Abilities, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import calcite.{AbiError, REGISTRY_BLOCK, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+import calcite.handshake.{server_hostname, set_server_hostname}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import calcite.{CALL_KIND_ASYNC, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, PROVIDER_AUTH, STATUS_DENIED}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
@@ -326,6 +329,69 @@ impl Sessions for FixtureSessions {
     }
 }
 
+fn registry_sets(ctx: GlobalCtx, loading: bool) ! AbiError {
+    let stone = try ctx.id_resolve(REGISTRY_BLOCK, "stone")
+    let item = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone")
+    var blocks = RegistrySet.empty(REGISTRY_BLOCK)
+    assert(blocks.registry() == REGISTRY_BLOCK and blocks.names()!.is_empty())
+    assert(blocks.to_nbt() == Tag.List([]))
+    assert(try blocks.add(ctx, "stone"))
+    assert(not (try blocks.add(ctx, "minecraft:stone")))
+    assert(not (try blocks.add_entry(ctx, stone)))
+    assert(blocks.to_nbt() == Tag.String("minecraft:stone"))
+    let err(mixed) = blocks.add_entry(ctx, item) else panic("added a different registry")
+    assert(mixed.code == STATUS_BAD_ARGUMENT)
+    let err(wrong) = blocks.contains(ctx, item) else panic("matched a different registry")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    let err(unknown) = blocks.add(ctx, "testmod:missing") else panic("added a missing block")
+    assert(unknown.code == STATUS_NOT_FOUND)
+    let names = blocks.names()!
+    assert(try blocks.add(ctx, "oak_log"))
+    assert(names.len() == 1 and names[0] == "minecraft:stone")
+    let logs = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, Tag.String("\u{23}logs"))
+    assert(logs.tag_name() == some(String("minecraft:logs")) and logs.names() == none)
+    assert(logs.to_nbt() == Tag.String("\u{23}minecraft:logs"))
+    if loading {
+        let err(early) = logs.contains(ctx, stone) else panic("tag resolved during load")
+        assert(early.code == STATUS_WRONG_PHASE)
+        return
+    }
+    let log = try ctx.id_resolve(REGISTRY_BLOCK, "oak_log")
+    assert(try logs.contains(ctx, log))
+    assert(not (try logs.contains(ctx, stone)))
+    let err(unnamed) = logs.entries(ctx) else panic("enumerated a tag as an empty list")
+    assert(unnamed.code == STATUS_UNSUPPORTED)
+    var editing = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let err(modify) = editing.add(ctx, "stone") else panic("edited a tag")
+    assert(modify.code == STATUS_BAD_ARGUMENT)
+    let missing = try RegistrySet.tag(REGISTRY_BLOCK, "testmod:no_such_tag")
+    let err(absent) = missing.contains(ctx, log) else panic("unknown tag")
+    assert(absent.code == STATUS_NOT_FOUND)
+    let lamp = try ctx.id_resolve(REGISTRY_BLOCK, "testmod:lamp")
+    assert(try blocks.add_entry(ctx, lamp))
+    let saved = blocks.to_nbt()
+    assert(saved == Tag.List([Tag.String("minecraft:stone"), Tag.String("minecraft:oak_log"), Tag.String("testmod:lamp")]))
+    let round = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, saved)
+    let values = try round.entries(ctx)
+    assert(values.len() == 3 and values[0].raw == stone.raw and values[1].raw == log.raw and values[2].raw == lamp.raw)
+    assert(try round.contains(ctx, lamp))
+    // The handle an enchantment of the plugin's own had while it loaded is still good.
+    let glow = try ctx.id_resolve(REGISTRY_ENCHANTMENT, "testmod:glow")
+    let kept = RegistryEntry { raw: (glow.raw & 0xffffffff00000000) | 0x80000000 }
+    var charms = RegistrySet.empty(REGISTRY_ENCHANTMENT)
+    assert(kept.raw != glow.raw and try charms.add_entry(ctx, kept))
+    assert(try charms.contains(ctx, kept) and try charms.contains(ctx, glow) and not (try charms.add_entry(ctx, glow)))
+    assert(charms.to_nbt() == Tag.String("testmod:glow"))
+    let one = try RegistrySet.from_nbt(ctx, REGISTRY_ITEM, Tag.String("stone"))
+    assert(try one.contains(ctx, item))
+    let many = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, Tag.List([Tag.String("stone"), Tag.String("minecraft:stone")]))
+    assert(many.to_nbt() == Tag.String("minecraft:stone"))
+    for bad in [Tag.Int(3), Tag.List([Tag.Byte(1)]), Tag.List([Tag.String("oak_log"), Tag.String("\u{23}logs")]), Tag.String("\u{23}"), Tag.String("\u{23}bad name"), Tag.String("\u{23}ns:"), Tag.String("\u{23}a:b:c"), Tag.String("\u{23}..:logs")] {
+        let err(e) = RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, bad) else panic("accepted an invalid set")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
     var subscription = 0u64
@@ -442,6 +508,7 @@ fn on_load(ctx: u64) -> i32 {
     }
     // Tags aren't answered while loading: pack selection can still move synced and world
     // entries and their tags.
+    registry_sets(GlobalCtx { token: ctx }, true)!
     if abi.id_in_tag(ctx, stone, "minecraft:logs") != STATUS_WRONG_PHASE { return -40 }
     if abi.registry_register(ctx, 0, "lamp", [10, 3, 0, 5, 108, 105, 103, 104, 116, 0, 0, 0, 9, 0], mut block) != 0 {
         return -2
@@ -932,6 +999,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             global.log(1, "pinned world pending")!
             return 0
         }
+        registry_sets(global, false)!
         global.team_create("first_tick")!
         for info in global.server_players()! {
             let player = Player { raw: info.player }
@@ -982,6 +1050,8 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         var body = List<u8>()
         let read = abi.handshake_read(ctx, mut body)
         if read == STATUS_WRONG_PHASE {
+            let err(phase) = server_hostname(NetCtx { token: ctx }) else return -25
+            if phase.code != STATUS_WRONG_PHASE { return -26 }
             // A chat command: `cancel` is dropped, and `rewrite` sends a payload and becomes `list`.
             // The system chat the server answers `list` with becomes plain `listed`.
             if abi.packet_read(ctx, mut body) <= 0 { return -29 }
@@ -1002,6 +1072,16 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         var found = 0u64
         if abi.player_by_name(ctx, "Nobody", mut found) != STATUS_NOT_FOUND { return -19 }
         if read <= 0 { return -2 }
+        let net = NetCtx { token: ctx }
+        let ok(host) = server_hostname(net) else return -22
+        if host == "lobby.example" {
+            let err(invalid) = set_server_hostname(net, "bad?x") else return -23
+            if invalid.code != STATUS_BAD_ARGUMENT { return -24 }
+            return match set_server_hostname(net, "events.example") {
+                ok => 0,
+                err(e) => e.code,
+            }
+        }
         if body[body.len() - 1] == 1 {
             if abi.player_by_name(ctx, "Sam", mut found) != 0 or abi.player_online(ctx, found) != 0 { return -20 }
             if abi.player_by_name(ctx, "Old", mut found) != STATUS_NOT_FOUND { return -21 }
@@ -2693,6 +2773,13 @@ fn exercise(dir: String, wasm: bool, parity: String) {
     var con = ConnHooks { handle: connection_handle(5, 6).raw }
     let client = ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
     check(hooks.handshake_with(mut driver, mut con, client).host_name == "x", "handshake replaced")
+    for intent in [ClientIntent.Status, ClientIntent.Login, ClientIntent.Transfer] {
+        var route = ConnHooks { handle: connection_handle(6, 7).raw }
+        let suffix = "?group=blue\u{0}m\u{0}\u{0}"
+        let request = ClientIntention { protocol_version: 778, host_name: "lobby.example{suffix}", port: 24512, intention: intent }
+        let after = hooks.handshake_with(mut driver, mut route, request)
+        check(after.host_name == "events.example{suffix}" and after.protocol_version == 778 and after.port == 24512 and after.intention == intent, "only the virtual host changes")
+    }
     hooks.begin_configuration(mut con)
     _ = hooks.next_task_with(mut driver, mut con, 0)
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")

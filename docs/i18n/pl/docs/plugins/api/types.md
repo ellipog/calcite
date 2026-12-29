@@ -1064,6 +1064,18 @@ Co gracz zamierza zrobić z przedmiotem.
 | `load` | 0 | Załadować kuszę. |
 | `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
 
+### LiveRaidStatus
+
+Stan najazdu, w którym bierze udział najeźdźca.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `none` | 0 | Poza najazdem. |
+| `ongoing` | 1 | Nadal trwa. |
+| `victory` | 2 | Wygrali gracze. |
+| `loss` | 3 | Wygrali najeźdźcy. |
+| `stopped` | 4 | Przerwany. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
@@ -1861,3 +1873,26 @@ Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
 | `modified` | `i64` | 8 | Czas ostatniej zmiany w milisekundach od początku 1970 roku. |
 | `kind` | `u32` | 16 | Rodzaj wpisu typu `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Wartość zerowa. |
+
+### GameEventInfo
+
+Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Promień w blokach, w którym serwer szuka sekcji z odbiorcami. Każdy odbiorca sprawdza też własny zasięg. |
+| `frequency` | `i32` | 4 | Częstotliwość wibracji od 1 do 15 lub 0 dla zdarzenia bez częstotliwości wibracji. |
+
+### LiveRaider
+
+Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Uchwyt świata, w którym obowiązuje identyfikator najazdu. |
+| `raid` | `i32` | 8 | Identyfikator najazdu. Najpierw sprawdź `raid_status`, bo zero też może być identyfikatorem. |
+| `wave` | `i32` | 12 | Fala, do której dołączył najeźdźca, lub zero poza najazdem. |
+| `raid_status` | `u32` | 16 | Wartość `LiveRaidStatus`. Wynosi `none`, jeśli żaden najazd nie uwzględnia tego najeźdźcy. |
+| `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
+| `active` | `u32` | 24 | 1, jeśli najazd trwa. Przez pewien czas po jego zakończeniu nadal wynosi 1, a gdy środek najazdu nie jest wczytany, wynosi 0. |
+| `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |

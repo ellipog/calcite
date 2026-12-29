@@ -109,6 +109,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 展示实体与交互实体 {#displays-and-interactions}
+
+`calcite.displays` 编辑会随世界保存的实体，所有追踪该实体的玩家都能看到更改。使用 `RegionCtx` 或具有 `whole_world` 权限的 `ServerCtx`。生成和编辑需要 `world_write`，在当前步骤结束时生效。如果只想让一位玩家看到，请使用虚拟对象。
+
+`DisplayState.read` 返回变换、光照和展示内容。展示实体的宽度和高度用于判断是否剔除渲染。交互实体的宽度和高度则会改变判定箱。`Interaction.read` 还会返回上一次攻击和使用的记录，每条已有记录都含有玩家 UUID 和发生时的游戏刻。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+每次调用 `DisplayEdit.apply` 时，最后一个参数都会重新指定插值开始前的延迟，单位为游戏刻。服务器将此值发送给观察者，但不会保存。`teleport_duration` 接受 0 到 59 游戏刻。`Brightness` 分别设置方块光照和天空光照，取值范围均为 0 到 15。`clear_brightness` 会移除该设置，让展示实体重新使用世界光照。编辑器会拒绝负的尺寸和持续时间、包含非有限值的变换以及长度为零的旋转四元数。
+
+要使用 `ItemEdit`，请将 `DisplayKind.Item(some(stack))` 传给 `DisplayEdit.spawn`。之后可以修改 `item_display` 并保留物品堆。合并物品组件无法保证完整替换物品堆。展示方块时请传入已解析的 `BlockData`。
+
 ## 给生物的命令 {#mob-orders}
 
 插件不必替换生物的 AI，也能告诉它做什么。在事件、任务和命令中，`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack` 可用于区域内的任何生物，需要 `providers` 能力和 1.45 及以后的宿主。下面的插件会让铁傀儡追击攻击其他玩家的玩家：
@@ -145,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 生物会在下一次思考时执行命令一次。它自己的 goal 或 Brain 仍会运行，之后可能改变它的路径或目标，所以要让它一直照做，就再次给出命令。每种命令只有最后一次有效。如果有 [`"mob_ai"` 提供者](providers.md#mob-ai)替换或包装了该类型，其 `act` 给出的命令优先于在这里给出的同种命令。
 
 如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
+
+## 盔甲架 {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` 返回六个部位的旋转角度，包括手臂和腿部的非零默认值，以及 `small`、`arms`、`base_plate`、`visible` 和 `marker` 标志。使用 `RegionCtx` 或拥有 `whole_world` 权限的 `ServerCtx`。修改需要 `world_write` 权限。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+角度以度为单位，必须是有限值。每个指定的部位都会设置三个轴的角度，省略的轴默认为零。其他部位和装备保持原样。使用 `edit.spawn(ctx, world, at)` 创建盔甲架，在后续调用中读取或编辑它。整圈会被去掉，因此 405 读回时为 45。
+
+`state.locked(slot, lock)` 检查手部或盔甲槽位上明确设置的锁。`Disabled` 让游戏在选择物品放置位置时跳过该槽位。`Add` 禁止向空槽位放入物品，`RemoveOrReplace` 保护已有物品的槽位。隐藏手臂和标记模式也会影响玩家交互。命令仍然可以更换装备。发射器只检查 `Disabled`，而它无法保护主手中的物品：请为此使用 `RemoveOrReplace`。向 `set_lock` 传入 `false` 即可解除锁定。所有锁都保存在同一个整数中，请在一次编辑中完成所有锁定更改。同一回调中的第二次编辑以原来的锁为基础，会撤销第一次编辑对锁的更改。
 
 ## 自定义实体类型 {#custom-entity-types}
 

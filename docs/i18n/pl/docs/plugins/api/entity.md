@@ -458,7 +458,7 @@ Dodaje do kolejki trafienie pociskiem w byt. Nawet po przyjęciu żądania możn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 468 | 1.80 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);

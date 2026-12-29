@@ -87,6 +87,26 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 `id_resolve` finds custom entries by name, as it finds vanilla ones.
 
+A `calcite.registry_sets.RegistrySet` holds entries from one registry, in the order you added them. `add` and `add_entry` return false for a duplicate. `names` gives a snapshot. `entries` resolves the names for the current call.
+
+Use `from_nbt` and `to_nbt` for predicates that take one name, a list of names or a tag like `#minecraft:logs`. A tag stays a tag. `contains` checks the current packs through `id_in_tag`. It can fail during load or for an unknown tag. For a tag, `names` gives `none` and `entries` gives `unsupported`. `entries` gives `not_found` if a reload took away one of its names. `contains` still works for the others. In a [live instance](live-instance.md), `live_tag` lists what a tag holds. In a `"feature"` callback only block tags can be tested, and a tag that doesn't exist holds nothing.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## Game events
+
+In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
+
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+
 ## What can be registered
 
 | Registry | Definition keys |
@@ -109,7 +129,7 @@ Keys an entry doesn't have take their defaults, and keys the host doesn't know a
 
 A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
 
-A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories. A plugin on the calling side can use the typed storages in [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Blocks that turn
 

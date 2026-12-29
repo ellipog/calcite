@@ -207,6 +207,9 @@ pub struct Pois {
     replay: bool = false
     pub replay_answers: Deque<List<(ChunkPos, Tag)>> = Deque<List<(ChunkPos, Tag)>>()
     pub disk_reads: List<List<(ChunkPos, Tag)>> = List<List<(ChunkPos, Tag)>>()
+    // Per-chunk bitmask of populated section indices (`0..sections`) when `sections <= 32`,
+    // allowing spatial queries to visit only non-empty sections in bottom-to-top order.
+    chunk_sections: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
 }
 
 impl Pois {
@@ -349,6 +352,7 @@ impl Pois {
         }
         self.loaded.remove(k)
         self.holding.remove(k)
+        _ = self.chunk_sections.remove(k)
         self.empty_read.remove(k)
         for i in 0..self.sections {
             let key = section_key(pos.x, self.min_section + i, pos.z)
@@ -480,8 +484,10 @@ impl Pois {
                     pending.push((key, cost))
                     needed += cost
                 }
+                let sy = self.min_section + i
                 self.stored.insert(key, some(s))
                 self.holding.insert(pos.pack())
+                self.mark_section(pos.pack(), sy)
                 // `onSectionLoad`.
                 self.recheck(key)
             }
@@ -519,12 +525,19 @@ impl Pois {
                 var fixed = section
                 self.forget_order(key)
                 fixed.refresh(if s.may { s.points.copy() } else { List<PoiRecord>() })
+                let empty = fixed.len() == 0
                 self.stored.insert(key, some(fixed))
+                if empty {
+                    self.unmark_section(pos.pack(), s.y)
+                } else {
+                    self.mark_section(pos.pack(), s.y)
+                }
                 self.set_dirty(pos)
                 self.recheck(key)
             } else if s.may {
                 self.stored.insert(key, some(PoiSection.new(true)))
                 self.holding.insert(pos.pack())
+                self.mark_section(pos.pack(), s.y)
                 for r in s.points {
                     _ = self.add(r.pos, i32.wrap(r.kind), mut lines)
                 }
@@ -616,6 +629,7 @@ impl Pois {
         let added = section.add(PoiRecord { pos: pos, kind: u32.wrap(kind), free_tickets: max_tickets(kind) }, mut lines)
         self.stored.insert(key, some(section))
         self.holding.insert(chunk.pack())
+        self.mark_section(chunk.pack(), sy)
         if added {
             self.forget_order(key)
             self.set_dirty(chunk)
@@ -667,32 +681,87 @@ impl Pois {
         return kind >= 0 and kind < i32.wrap(wanted.len()) and wanted[usize.wrap(kind)]
     }
 
-    /// `getInChunk`: the records of the types `wanted` holds that `occupancy` counts in the chunk
-    /// at `pos`, its sections from the bottom, loading the chunk from disk on demand if needed.
-    pub fn in_chunk(mut self, wanted: List<bool>, pos: ChunkPos, occupancy: Occupancy) -> List<PoiRecord> {
-        self.ensure_loaded(pos)
-        var out = List<PoiRecord>()
-        if not self.holding.contains(pos.pack()) {
-            return out
+    fn mark_section(mut self, k: i64, sy: i32) {
+        if self.sections <= 32 {
+            let bit = 1u32 << u32.wrap(sy - self.min_section)
+            let cur = self.chunk_sections.get(k) ?? 0u32
+            if (cur & bit) == 0u32 {
+                self.chunk_sections.insert(k, cur | bit)
+            }
         }
-        for i in 0..self.sections {
-            let key = section_key(pos.x, self.min_section + i, pos.z)
-            if let opt = self.stored.find(key) {
-                if let section = opt {
-                    for r in section.records_of(wanted) {
-                        if counts(r, occupancy) {
-                            out.push(r)
-                        }
-                    }
+    }
+
+    fn unmark_section(mut self, k: i64, sy: i32) {
+        if self.sections <= 32 {
+            if let cur = self.chunk_sections.get(k) {
+                let next = cur & ~(1u32 << u32.wrap(sy - self.min_section))
+                if next == 0u32 {
+                    _ = self.chunk_sections.remove(k)
+                } else if next != cur {
+                    self.chunk_sections.insert(k, next)
                 }
             }
         }
+    }
+
+    fn push_section_records(self, key: i64, wanted: List<bool>, occupancy: Occupancy, center: BlockPos?, radius: i32, max_dist_sqr: i64?, tmp: mut List<PoiRecord>, out: mut List<PoiRecord>) {
+        let opt = self.stored.find(key) else return
+        let section = opt else return
+        tmp.clear()
+        section.push_records_of(wanted, mut tmp)
+        for r in tmp {
+            if not counts(r, occupancy) {
+                continue
+            }
+            if let c = center {
+                if (r.pos.x - c.x).abs() > radius or (r.pos.z - c.z).abs() > radius {
+                    continue
+                }
+                if let most = max_dist_sqr {
+                    if dist_sqr(r.pos, c) > most {
+                        continue
+                    }
+                }
+            }
+            out.push(r)
+        }
+    }
+
+    fn push_chunk(mut self, wanted: List<bool>, pos: ChunkPos, occupancy: Occupancy, center: BlockPos?, radius: i32, max_dist_sqr: i64?, tmp: mut List<PoiRecord>, out: mut List<PoiRecord>) {
+        if self.has_loader() {
+            self.ensure_loaded(pos)
+        }
+        let k = pos.pack()
+        if self.sections <= 32 {
+            var mask = self.chunk_sections.get(k) ?? 0u32
+            if mask == 0u32 {
+                return
+            }
+            while mask != 0u32 {
+                let i = mask.trailing_zeros()
+                mask = mask & (mask - 1u32)
+                self.push_section_records(section_key(pos.x, self.min_section + i, pos.z), wanted, occupancy, center, radius, max_dist_sqr, mut tmp, mut out)
+            }
+            return
+        }
+        if not self.holding.contains(k) {
+            return
+        }
+        for i in 0..self.sections {
+            self.push_section_records(section_key(pos.x, self.min_section + i, pos.z), wanted, occupancy, center, radius, max_dist_sqr, mut tmp, mut out)
+        }
+    }
+
+    /// `getInChunk`: the records of the types `wanted` holds that `occupancy` counts in the chunk
+    /// at `pos`, its sections from the bottom, loading the chunk from disk on demand if needed.
+    pub fn in_chunk(mut self, wanted: List<bool>, pos: ChunkPos, occupancy: Occupancy) -> List<PoiRecord> {
+        var out = List<PoiRecord>()
+        var tmp = List<PoiRecord>()
+        self.push_chunk(wanted, pos, occupancy, none, 0, none, mut tmp, mut out)
         return out
     }
 
-    /// `getInSquare`: those in the chunks within `radius` blocks across of `center`, a chunk more
-    /// each way, in `ChunkPos.rangeClosed`'s order, then within `radius` of it each way across.
-    pub fn in_square(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
+    fn in_square_filtered(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy, max_dist_sqr: i64?) -> List<PoiRecord> {
         let r = floor_div(radius, 16) + 1
         let c = center.chunk()
         if self.has_loader() {
@@ -710,16 +779,19 @@ impl Pois {
             }
         }
         var out = List<PoiRecord>()
+        var tmp = List<PoiRecord>()
         for z in (c.z - r)..(c.z + r + 1) {
             for x in (c.x - r)..(c.x + r + 1) {
-                for record in self.in_chunk(wanted, ChunkPos { x: x, z: z }, occupancy) {
-                    if (record.pos.x - center.x).abs() <= radius and (record.pos.z - center.z).abs() <= radius {
-                        out.push(record)
-                    }
-                }
+                self.push_chunk(wanted, ChunkPos { x: x, z: z }, occupancy, some(center), radius, max_dist_sqr, mut tmp, mut out)
             }
         }
         return out
+    }
+
+    /// `getInSquare`: those in the chunks within `radius` blocks across of `center`, a chunk more
+    /// each way, in `ChunkPos.rangeClosed`'s order, then within `radius` of it each way across.
+    pub fn in_square(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
+        return self.in_square_filtered(wanted, center, radius, occupancy, none)
     }
 
     /// The nearest record of the types `wanted` holds to `center`, whatever its tickets, for
@@ -757,14 +829,7 @@ impl Pois {
 
     /// `getInRange`: those of the square within `radius` of `center`, `distSqr`.
     pub fn in_range(mut self, wanted: List<bool>, center: BlockPos, radius: i32, occupancy: Occupancy) -> List<PoiRecord> {
-        let most = i64(radius) * i64(radius)
-        var out = List<PoiRecord>()
-        for record in self.in_square(wanted, center, radius, occupancy) {
-            if dist_sqr(record.pos, center) <= most {
-                out.push(record)
-            }
-        }
-        return out
+        return self.in_square_filtered(wanted, center, radius, occupancy, some(i64(radius) * i64(radius)))
     }
 
     /// `take`: the first record in range with a ticket free that `filter_pos` names, or the first
