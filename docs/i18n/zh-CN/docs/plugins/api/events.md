@@ -1732,3 +1732,16 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
 | `pos` | `block_pos` | 否 | 玩家接触的方块。 |
 | `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+
+## player_spin_contact
+
+在旋转中的玩家即将击中其他玩家、生物或盔甲架时触发。取消会跳过这个目标，旋转仍可在同一刻击中下一个目标。允许击中则照常结束旋转并使玩家反向移动。客户端仍可能预测回弹。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |

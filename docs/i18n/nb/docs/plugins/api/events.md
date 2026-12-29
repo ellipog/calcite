@@ -1732,3 +1732,16 @@ En spiller berører en av de innebygde blokkene som står i hendelsesguiden, for
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Blokken spilleren berørte. |
 | `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+
+## player_spin_contact
+
+Før en spiller i spinn treffer en annen spiller, en skapning eller et rustningsstativ. Avbryt for å hoppe over dette målet. Spinnet kan treffe neste mål i samme tikk. Et tillatt treff avslutter spinnet og snur bevegelsen som vanlig. Klienten kan fortsatt forutsi et tilbakesprett.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |

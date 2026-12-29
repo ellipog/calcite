@@ -1732,3 +1732,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `pos` | `block_pos` | いいえ | プレイヤーが触れたブロック。 |
 | `state` | `u32` | いいえ | ブロック状態の実行時 ID。 |
+
+## player_spin_contact
+
+回転中のプレイヤーが他のプレイヤー、Mob、防具立てを攻撃する直前に発生します。キャンセルするとその対象を飛ばし、同じティックで次の対象に当たることがあります。攻撃を許可すると通常どおり回転が終わり、移動方向が反転します。クライアント側では跳ね返りを予測することがあります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |

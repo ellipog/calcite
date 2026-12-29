@@ -1732,3 +1732,16 @@ Um jogador toca um dos blocos nativos listados no guia de eventos, como fogo ou 
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `pos` | `block_pos` | não | O bloco tocado pelo jogador. |
 | `state` | `u32` | não | O ID de execução do estado do bloco. |
+
+## player_spin_contact
+
+Antes que um jogador em rotação atinja outro jogador, uma criatura ou um suporte de armaduras. Cancele para pular esse alvo. A rotação pode atingir o próximo no mesmo tick. Um golpe permitido encerra a rotação e inverte o movimento como de costume. O cliente ainda pode prever um rebote.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |

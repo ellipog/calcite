@@ -1732,3 +1732,16 @@ Un jugador toca uno de los bloques integrados que enumera la guía de eventos, c
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `pos` | `block_pos` | no | El bloque que tocó el jugador. |
 | `state` | `u32` | no | El identificador de ejecución del estado del bloque. |
+
+## player_spin_contact
+
+Antes de que un jugador que gira golpee a otro jugador, una criatura o un soporte para armaduras. Cancela para omitir ese objetivo. El giro puede alcanzar al siguiente en el mismo tick. Un golpe permitido termina el giro e invierte el movimiento como de costumbre. El cliente aún puede predecir un rebote.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |

@@ -1732,3 +1732,16 @@ En spelare vidrör ett av de inbyggda block som står i händelseguiden, till ex
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `pos` | `block_pos` | nej | Blocket som spelaren vidrörde. |
 | `state` | `u32` | nej | Blocktillståndets ID under körning. |
+
+## player_spin_contact
+
+Innan en snurrande spelare träffar en annan spelare, en varelse eller ett rustningsställ. Avbryt för att hoppa över det målet. Snurren kan träffa nästa mål under samma tick. En tillåten träff avslutar snurren och vänder rörelsen som vanligt. Klienten kan fortfarande förutse en studs.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |

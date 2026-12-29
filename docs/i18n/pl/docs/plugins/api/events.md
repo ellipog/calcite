@@ -1732,3 +1732,16 @@ Gracz dotyka jednego z wbudowanych bloków wymienionych w przewodniku po zdarzen
 | `world` | [`handle:world`](README.md#handles) | nie | Świat. |
 | `pos` | `block_pos` | nie | Blok dotknięty przez gracza. |
 | `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+
+## player_spin_contact
+
+Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego się gracza. Anulowanie pomija ten cel. W tym samym ticku można trafić następny. Dozwolone trafienie jak zwykle kończy obrót i odwraca ruch gracza. Klient może nadal przewidzieć odbicie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |

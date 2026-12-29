@@ -1732,3 +1732,16 @@ Ein Spieler berührt einen der eingebauten Blöcke, die im Ereignisleitfaden auf
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `pos` | `block_pos` | nein | Der berührte Block. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+
+## player_spin_contact
+
+Bevor ein Spieler beim Drehen einen Spieler, eine Kreatur oder einen Rüstungsständer trifft. Abbrechen überspringt dieses Ziel. Die Drehung kann im selben Tick das nächste Ziel erreichen. Ein zugelassener Treffer beendet die Drehung und kehrt die Bewegung wie gewohnt um. Der Client kann trotzdem einen Rückstoß vorhersagen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
