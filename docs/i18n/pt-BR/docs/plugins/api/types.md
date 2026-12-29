@@ -1973,3 +1973,13 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
 | `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |
+
+### SoundOptions
+
+Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Com o bit 1, use esta semente, inclusive zero, sem consumir a sequência aleatória do mundo. |
+| `range` | `f32` | 8 | Com o bit 4, raio finito e não negativo em blocos. Requer o bit 2. |
+| `flags` | `u32` | 12 | Combine 1 para a semente, 2 para enviar a definição completa mesmo com um ID conhecido e 4 para um alcance fixo. Os demais bits são inválidos. |

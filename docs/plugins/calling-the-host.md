@@ -161,7 +161,30 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `world_uuid` | A world's own UUID, the same after a restart. Bukkit's `uid.dat` in the world's folder gives it where there is one. Also in the region and global scopes. | `wrong_phase` during the load. `stale_handle` |
 | `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region and global scopes. | `wrong_phase` during the load. |
 | `player_sound`, `world_sound` | Play a sound named as `/playsound` names it, under a `SOUND_CATEGORY_*` slider. Also in the region scope. | `bad_argument` for a name that isn't an ID or an unknown slider. |
+| `player_sound_with`, `world_sound_with` | Append `SoundOptions` to the corresponding sound call. Available in `RegionCtx`, `ServerCtx` and `LiveCtx`. | `bad_argument` for invalid flags, range or unused fields. |
 | `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `bad_argument` for a default above 6. `denied` inside a permissions provider's own check. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region and global scopes. | `wrong_phase` during the load. |
+
+## Positional sounds
+
+In `RegionCtx` or `ServerCtx`, use `calcite.sounds.SoundEvent`. `play_to` uses `at` in the player’s world and sends the preview to that player without a server distance check. `play_at` sends the bell to players strictly within 24 blocks in `world`. The client controls playback.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    }
+}
+```
+
+The default radius for `SoundEvent.Named` and inline sounds without a fixed range is `16 × max(1, volume)` blocks. `SoundEvent.Inline` can fix the radius even for a built-in sound. Volume and pitch default to 1. An explicit `i64` seed, including zero, lets the client repeat a variant without drawing from the world’s random stream. Omit it for one server draw per sound.
+
+For the raw calls, combine bits in `SoundOptions.flags` (`u32`). Set `1` for an explicit `seed`, `2` for an inline sound and `4` for a fixed `range` in blocks (finite, nonnegative `f32`). Bit `4` requires `2`. Leave unused fields and bits at zero.
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

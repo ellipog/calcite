@@ -133,7 +133,7 @@ Text fields take strings or text components. Updates can omit unchanged fields b
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0 to 6, 0 to 4 and 0 to 7 respectively.
 - `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0 to 15), and up to 64 distinct score holder names in `members` (40 bytes each). `mode: list` and `mode: below_name` take `title` and a `scores` compound of up to 64 score holder names (up to 40 bytes each) mapped to NBT ints. The highest handle wins independently per display slot. Removing it restores the next overlay or the current world objective.
-- `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
+- For `VIRTUAL_KIND_TAB_LIST`, creating an entry (`mode: entry`) requires `label`. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
 
 `mode: sidebar` also accepts up to 15 `entries` instead of `lines`. Each compound has a text `label`, an NBT int `score` (negative values allowed), and an optional `number_format`: `{mode:"blank"}` hides the number, `{mode:"styled",style:{bold:1b}}` styles it, and `{mode:"fixed",text:"Points"}` replaces it with text. Without a format the number is shown as a plain integer. An update that sets `entries` replaces `lines`, and vice versa.
 
@@ -166,6 +166,35 @@ An update keeps omitted fields. `progress` must be finite and between 0 and 1 in
 Use `calcite.scoreboards` to build a scoreboard. Start with `Sidebar.plain` for simple lines or `SidebarRows.Entries` for individual scores and number formats. Use `ScoreView` with `ScoreSlot.PlayerList` or `ScoreSlot.BelowName` for scores next to player names.
 
 For a team, start with `var team = TeamView.named("Blue")` and set `team.members = some(["Alex"])`. Pass `VIRTUAL_KIND_SCOREBOARD` and `try team.spec()` to `virtual_create`. Show the team to a player with `virtual_show`. To hide the name tags, set `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` and pass the handle and `try patch.spec()` to `virtual_update`. Omitting `members` keeps Alex on the team. Setting `members: some(List<String>())` clears the overlay’s membership.
+
+With the `virtual` grant, use `calcite.tab_list` to build a tab list for one viewer. Create a separate object for each mode with `VIRTUAL_KIND_TAB_LIST` and `.spec()`. Use `TabEntry` for an entry, `TabHeader` for the header and footer, and `HiddenPlayers` for the players to hide. Updates must keep the same mode.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Pass the handle of a `TabHeader` object to `clear_tab_footer`. Omitting `header` keeps it unchanged. Set either field to `some(Tag.String(""))` to clear it. For `set_hidden_players`, pass the handle of a `HiddenPlayers` object and up to 64 distinct `calcite.Uuid` values (`most` and `least`). Each update replaces the list. An empty list reveals anyone this object alone hid. `hidden.spec()` encodes each UUID as a string.
 
 `mode: hidden_players` takes `players`, a list of up to 64 distinct player UUID strings. Each UUID stays unlisted for this viewer while any shown object hides it, including when that player rejoins. Hiding a tab entry does not remove the profile or affect the entity or its skin. Hiding or destroying the last such object, or reloading its plugin, restores the entry. A hot restart keeps the hides of loaded plugins and restores entries hidden only by plugins that did not load.
 

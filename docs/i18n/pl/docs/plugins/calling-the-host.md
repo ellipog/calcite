@@ -161,7 +161,30 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | `world_uuid` | UUID świata, który pozostaje taki sam po ponownym uruchomieniu serwera. Jeśli w katalogu świata istnieje plik `uid.dat` z serwera Bukkit, to z niego pochodzi UUID. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. `stale_handle` |
 | `player_op_level` | Poziom operatora o podanym UUID, nawet jeśli nie ma go teraz na serwerze. Dla pozostałych graczy zwraca 0. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `player_sound`, `world_sound` | Odtwarzają dźwięk o nazwie podanej jak w poleceniu `/playsound`. Jego głośność reguluje suwak wskazany przez `SOUND_CATEGORY_*`. Funkcje dostępne także w zakresie regionalnym. | `bad_argument`, jeśli nazwa nie jest identyfikatorem lub wskazano nieznany suwak. |
+| `player_sound_with`, `world_sound_with` | Przyjmują `SoundOptions` jako ostatni argument odpowiedniego wywołania. Dostępne w `RegionCtx`, `ServerCtx` i `LiveCtx`. | `bad_argument` przy błędnych flagach, zasięgu lub wartościach nieużywanych pól. |
 | `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym i globalnym. | `bad_handle`, jeśli uchwyt nie należy do gracza. `stale_handle`, jeśli serwer nie zna gracza. `bad_argument`, jeśli wartość domyślna przekracza 6. `denied` przy wywołaniu w trakcie sprawdzania uprawnień przez samego dostawcę. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | Wartości ustawień `online-mode`, `max-players` i `level-name`. Funkcje dostępne także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
+
+## Dźwięki pozycyjne {#positional-sounds}
+
+Użyj `calcite.sounds.SoundEvent` w `RegionCtx` lub `ServerCtx`. `play_to` wysyła odsłuch jednemu graczowi bez sprawdzania odległości przez serwer. Pozycja `at` odnosi się do świata tego gracza. `play_at` wysyła dźwięk dzwonu do graczy w `world` oddalonych od źródła o mniej niż 24 bloki. Odtwarzaniem steruje klient.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    }
+}
+```
+
+Promień dla `SoundEvent.Named` i dźwięków zdefiniowanych bezpośrednio bez stałego zasięgu wynosi `16 × max(1, volume)` bloków. `SoundEvent.Inline` pozwala ustalić stały promień również dla wbudowanego dźwięku. Domyślna głośność i wysokość dźwięku wynoszą 1. Jawne ziarno typu `i64`, także zero, pozwala klientowi powtórzyć wariant bez pobierania liczby z generatora świata. Jeśli je pominiesz, serwer losuje jedną liczbę na dźwięk.
+
+W bezpośrednich wywołaniach połącz bity `SoundOptions.flags` (`u32`). Ustaw `1` dla jawnego `seed`, `2` dla dźwięku zdefiniowanego bezpośrednio i `4` dla stałego zasięgu `range` w blokach (skończona, nieujemna wartość `f32`). Bit `4` wymaga `2`. Pozostaw zera w nieużywanych polach i bitach.
 
 Sygnatury funkcji, zakresy i układy danych znajdziesz w dokumentacji API w rozdziałach [Podstawy](api/core.md), [Serwer, czas i losowość](api/server.md), [Identyfikatory z przestrzenią nazw](api/id.md) oraz [Tekst](api/text.md).

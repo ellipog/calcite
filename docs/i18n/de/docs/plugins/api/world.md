@@ -758,3 +758,27 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## world_sound_with
+
+Wie `world_sound` mit optionalen Einstellungen. Eine feste Reichweite ersetzt den von der Lautstärke abhängigen Radius. Nur Spieler innerhalb des Radius, ohne den Rand, hören den Ton.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.118 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt dieser Region. |
+| `sound` | `str` | Die Sound-ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Der zugehörige Lautstärkeregler. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position. |
+| `volume` | `f32` | Lautstärke, 1 für normale Lautstärke. Werte über 1 erhöhen die Reichweite. |
+| `pitch` | `f32` | Tonhöhe, 1 für die normale Tonhöhe. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. |
+
+Gibt bei Erfolg 0 zurück.

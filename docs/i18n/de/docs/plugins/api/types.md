@@ -1973,3 +1973,13 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### SoundOptions
+
+Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Mit Bit 1 diesen Startwert, auch null, verwenden, ohne eine Zufallszahl der Welt zu verbrauchen. |
+| `range` | `f32` | 8 | Mit Bit 4 ein endlicher, nicht negativer Radius in Blöcken. Erfordert Bit 2. |
+| `flags` | `u32` | 12 | 1 für den Startwert, 2 für die vollständige Definition auch bei bekannter ID und 4 für eine feste Reichweite kombinieren. Andere Bits sind ungültig. |

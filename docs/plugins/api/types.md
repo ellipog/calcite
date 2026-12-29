@@ -1973,3 +1973,13 @@ A raider's membership in its world's raids. 32 bytes, aligned to 8.
 | `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
 | `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
 | `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |
+
+### SoundOptions
+
+Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | With bit 1, use this seed, including zero, without drawing from the level’s random sequence. |
+| `range` | `f32` | 8 | With bit 4, a finite nonnegative radius in blocks. Requires bit 2. |
+| `flags` | `u32` | 12 | Combine 1 for a seed, 2 to send the full definition even for a known ID, and 4 for a fixed range. Other bits are invalid. |

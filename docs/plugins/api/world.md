@@ -758,3 +758,27 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | The chunk's Z. |
 
 Returns 1 for yes and 0 for no.
+
+## world_sound_with
+
+Like `world_sound` with optional playback settings. A fixed range replaces the volume-based radius. Only players strictly inside it hear the sound.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.118 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, this region's. |
+| `sound` | `str` | The sound's ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. Above 1 it carries further. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.

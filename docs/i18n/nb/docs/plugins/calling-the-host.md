@@ -161,7 +161,30 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `world_uuid` | UUID-en til en verden, den samme etter en omstart. Den kommer fra Bukkits `uid.dat` i verdensmappen når filen finnes. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. `stale_handle` |
 | `player_op_level` | Nivået til en operatør etter UUID, pålogget eller ikke, og 0 for alle andre. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 | `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |
+| `player_sound_with`, `world_sound_with` | Legger til `SoundOptions` sist i det tilsvarende lydkallet. Tilgjengelig i `RegionCtx`, `ServerCtx` og `LiveCtx`. | `bad_argument` ved ugyldige flagg, ugyldig rekkevidde eller feil verdier i ubrukte felt. |
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `bad_argument` for en standardverdi over 6. `denied` i tillatelsesleverandørens egen sjekk. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+
+## Lyder fra en bestemt posisjon {#positional-sounds}
+
+Bruk `calcite.sounds.SoundEvent` i `RegionCtx` eller `ServerCtx`. `play_to` lar én spiller forhåndslytte uten at serveren sjekker avstanden. Posisjonen `at` gjelder i spillerens verden. `play_at` sender klokkelyden til spillere i `world` som er mindre enn 24 blokker unna. Klienten styrer avspillingen.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    }
+}
+```
+
+Standardradien for `SoundEvent.Named` og direkte definerte lyder uten fast rekkevidde er `16 × max(1, volume)` blokker. `SoundEvent.Inline` kan du angi en fast radius også for innebygde lyder. Volum og tonehøyde har standardverdien 1. Med en eksplisitt startverdi av typen `i64`, også null, kan klienten gjenta en variant uten å trekke fra verdens tilfeldige tallrekke. Utelater du den, trekker serveren ett tall per lyd.
+
+Ved direkte kall kombinerer du bitene i `SoundOptions.flags` (`u32`). Sett `1` for en angitt `seed`, `2` for en lyd som er definert direkte, og `4` for fast `range` i blokker (en endelig, ikke-negativ `f32`). Bit `4` krever `2`. La ubrukte felt og biter stå på null.
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](api/core.md), [serveren, tid og tilfeldige tall](api/server.md), [ID-er med navnerom](api/id.md) og [tekst](api/text.md).

@@ -758,3 +758,27 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | O Z do chunk. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## world_sound_with
+
+Como `world_sound` com opções de reprodução. O alcance fixo substitui o raio baseado no volume. Só os jogadores a uma distância menor que o raio recebem o som.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.118 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo, o desta região. |
+| `sound` | `str` | O ID do som. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | O controle de volume com que ele toca. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Onde. |
+| `volume` | `f32` | Volume, 1 para o normal. Acima de 1, chega mais longe. |
+| `pitch` | `f32` | Tom, 1 para o normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. |
+
+Retorna 0 se a operação for bem-sucedida.

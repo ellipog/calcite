@@ -1973,3 +1973,13 @@ Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
 | `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
 | `active` | `u32` | 24 | 1, jeśli najazd trwa. Przez pewien czas po jego zakończeniu nadal wynosi 1, a gdy środek najazdu nie jest wczytany, wynosi 0. |
 | `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |
+
+### SoundOptions
+
+Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Z bitem 1 użyj tego ziarna, także zera, bez pobierania liczby losowej ze świata. |
+| `range` | `f32` | 8 | Z bitem 4 skończony, nieujemny promień w blokach. Wymaga bitu 2. |
+| `flags` | `u32` | 12 | Połącz 1 dla ziarna, 2 dla pełnej definicji nawet przy znanym identyfikatorze i 4 dla stałego zasięgu. Inne bity są nieprawidłowe. |

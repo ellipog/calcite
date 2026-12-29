@@ -1556,3 +1556,27 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
 
 Returns 0 on success.
+
+## player_sound_with
+
+Like `player_sound` with optional playback settings. A fixed range travels in the packet. The server sends it to the target at any distance.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `sound` | `str` | The sound's ID, such as `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where in the player's world. |
+| `volume` | `f32` | Volume, 1 for normal. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.

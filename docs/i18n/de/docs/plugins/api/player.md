@@ -1556,3 +1556,27 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_sound_with
+
+Wie `player_sound` mit optionalen Einstellungen. Das Paket enthält die feste Reichweite. Der Server sendet es unabhängig von der Entfernung an den Zielspieler.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `sound` | `str` | Die Sound-ID, etwa `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Der zugehörige Lautstärkeregler. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position in der Welt des Spielers. |
+| `volume` | `f32` | Lautstärke, 1 für normale Lautstärke. |
+| `pitch` | `f32` | Tonhöhe, 1 für die normale Tonhöhe. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. |
+
+Gibt bei Erfolg 0 zurück.

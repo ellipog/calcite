@@ -1973,3 +1973,13 @@ En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
 | `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
 | `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
 | `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |
+
+### SoundOptions
+
+Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 används detta frö, även noll, utan att förbruka ett slumptal från världen. |
+| `range` | `f32` | 8 | Med bit 4 en ändlig, icke-negativ radie i block. Kräver bit 2. |
+| `flags` | `u32` | 12 | Kombinera 1 för frö, 2 för att skicka hela definitionen även för ett känt ID och 4 för fast räckvidd. Övriga bitar är ogiltiga. |

@@ -1556,3 +1556,27 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | En nøkkel i navnerommet til denne pluginen, på opptil 128 byte. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_sound_with
+
+Som `player_sound` med valgfrie innstillinger. Pakken inneholder den faste rekkevidden. Serveren sender den til spilleren uansett avstand.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `sound` | `str` | ID-en til lyden, for eksempel `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor i verdenen til spilleren. |
+| `volume` | `f32` | Volum, 1 for normalt. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. |
+
+Returnerer 0 når kallet lykkes.

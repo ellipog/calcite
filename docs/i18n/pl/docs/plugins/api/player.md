@@ -1556,3 +1556,27 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | Klucz w przestrzeni nazw tej wtyczki, do 128 bajtów. |
 
 W razie powodzenia zwraca 0.
+
+## player_sound_with
+
+Jak `player_sound` z opcjami odtwarzania. Pakiet zawiera stały zasięg. Serwer wysyła go do odbiorcy niezależnie od odległości.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `sound` | `str` | Identyfikator dźwięku, np. `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Suwak regulujący głośność tego dźwięku. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w świecie gracza. |
+| `volume` | `f32` | Głośność. Wartość 1 oznacza normalną głośność. |
+| `pitch` | `f32` | Wysokość dźwięku. Wartość 1 oznacza normalną wysokość. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. |
+
+W razie powodzenia zwraca 0.

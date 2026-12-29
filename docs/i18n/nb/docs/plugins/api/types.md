@@ -1973,3 +1973,13 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 | `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
 | `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
 | `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |
+
+### SoundOptions
+
+Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 brukes dette frøet, også null, uten å trekke et tilfeldig tall fra verdenen. |
+| `range` | `f32` | 8 | Med bit 4 en endelig, ikke-negativ radius i blokker. Krever bit 2. |
+| `flags` | `u32` | 12 | Kombiner 1 for frø, 2 for å sende hele definisjonen selv for en kjent ID og 4 for fast rekkevidde. Andre biter er ugyldige. |

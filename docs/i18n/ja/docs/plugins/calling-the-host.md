@@ -161,7 +161,30 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
+| `player_sound_with`、`world_sound_with` | 対応するサウンド呼び出しの末尾に `SoundOptions` を追加します。`RegionCtx`、`ServerCtx`、`LiveCtx` で使えます。 | フラグ、範囲、未使用フィールドの値が無効な場合は `bad_argument`。 |
 | `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。6 を超える既定値は `bad_argument`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+
+## 位置を指定したサウンド {#positional-sounds}
+
+`RegionCtx` または `ServerCtx` で `calcite.sounds.SoundEvent` を使います。`play_to` はサーバー側で距離を判定せず、指定したプレイヤーだけに試聴用の音を送ります。`at` はそのプレイヤーのワールド内の位置です。`play_at` は `world` 内で音源から 24 ブロック未満の距離にいるプレイヤーに鐘の音を送ります。再生はクライアントが制御します。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    }
+}
+```
+
+`SoundEvent.Named` と範囲を固定していないインラインサウンドの半径は `16 × max(1, volume)` ブロックです。`SoundEvent.Inline` を使うと、組み込みの音でも半径を固定できます。音量とピッチの既定値は 1 です。ゼロを含む `i64` のシードを指定すると、ワールドの乱数を消費せずにクライアントが同じバリエーションを選べます。省略するとサーバーが音ごとに乱数を一つ取得します。
+
+直接呼び出す場合は `SoundOptions.flags`（`u32`）のビットを組み合わせます。`seed` を指定する場合は `1`、音をインラインで定義する場合は `2`、`range` をブロック単位で固定する場合は `4` を設定します。距離は有限で非負の `f32` です。`4` には `2` も必要です。未使用のフィールドとビットはゼロにします。
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

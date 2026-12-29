@@ -758,3 +758,27 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Chunkens Z. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## world_sound_with
+
+Som `world_sound` med valfria inställningar. Fast räckvidd ersätter den volymbaserade radien. Bara spelare med ett avstånd mindre än radien får ljudet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.118 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen, den här regionens. |
+| `sound` | `str` | Ljudets ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Reglaget det spelas under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var. |
+| `volume` | `f32` | Volym, 1 för normal. Över 1 hörs det längre bort. |
+| `pitch` | `f32` | Tonhöjd, 1 för normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. |
+
+Returnerar 0 vid framgång.

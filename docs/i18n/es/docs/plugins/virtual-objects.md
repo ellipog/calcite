@@ -133,7 +133,7 @@ Los textos aceptan cadenas o componentes. Una actualización puede omitir campos
 
 - `VIRTUAL_KIND_BOSS_BAR`: Requiere `title`. `progress` es un flotante de 0 a 1 (predeterminado 1). Los enteros `color`, `overlay` y `flags` valen 0 por defecto y admiten de 0 a 6, de 0 a 4 y de 0 a 7, respectivamente.
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (predeterminado) acepta `title` y hasta 15 `lines` de texto. `mode: team` acepta `title`, `prefix` y `suffix` opcionales, el entero `color` (-1 sin color, o de 0 a 15) y hasta 64 nombres distintos en `members` (40 bytes cada uno). `mode: list` y `mode: below_name` aceptan `title` y un compuesto `scores` con hasta 64 nombres (hasta 40 bytes cada uno) asociados a enteros NBT. En cada ranura gana el identificador más alto. Al retirarlo se restaura la siguiente superposición o el objetivo actual del mundo.
-- `VIRTUAL_KIND_TAB_LIST`: Requiere `label`. Los enteros `latency` (milisegundos) y `order` no pueden ser negativos y valen 0 por defecto. `mode: header_footer` acepta `header` y `footer`. Gana el identificador más alto. Al retirarlo se restaura la siguiente superposición o se borran ambos campos.
+- Al crear una entrada (`mode: entry`) de `VIRTUAL_KIND_TAB_LIST` se requiere `label`. Los enteros `latency` (milisegundos) y `order` no pueden ser negativos y valen 0 por defecto. `mode: header_footer` acepta `header` y `footer`. Gana el identificador más alto. Al retirarlo se restaura la siguiente superposición o se borran ambos campos.
 
 `mode: sidebar` también admite hasta 15 `entries` en lugar de `lines`. Cada compuesto incluye un `label` de texto, un `score` entero NBT (puede ser negativo) y un `number_format` opcional: `{mode:"blank"}` oculta el número, `{mode:"styled",style:{bold:1b}}` le da estilo y `{mode:"fixed",text:"Points"}` lo sustituye por texto. Sin formato se muestra el entero sin estilo. Una actualización que define `entries` sustituye a `lines`, y viceversa.
 
@@ -166,6 +166,35 @@ Al actualizar se conservan los campos omitidos. `progress` debe ser un número f
 Usa `calcite.scoreboards` para crear un marcador. Elige `Sidebar.plain` para líneas sencillas o `SidebarRows.Entries` para dar a cada entrada su propia puntuación y formato numérico. Usa `ScoreView` con `ScoreSlot.PlayerList` o `ScoreSlot.BelowName` para mostrar puntuaciones junto a los nombres de los jugadores.
 
 Para crear un equipo, empieza con `var team = TeamView.named("Blue")` y asigna `team.members = some(["Alex"])`. Pasa `VIRTUAL_KIND_SCOREBOARD` y `try team.spec()` a `virtual_create`. Muestra el equipo a un jugador con `virtual_show`. Para ocultar las etiquetas de nombre, define `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` y pasa el identificador y `try patch.spec()` a `virtual_update`. Si omites `members`, Alex sigue en el equipo. Con `members: some(List<String>())` se eliminan todos los miembros del equipo virtual.
+
+Con el permiso `virtual`, usa `calcite.tab_list` para personalizar la lista que ve un jugador. Crea un objeto por modo con `VIRTUAL_KIND_TAB_LIST` y `.spec()`. Usa `TabEntry` para una entrada, `TabHeader` para el encabezado y el pie, y `HiddenPlayers` para los jugadores que quieras ocultar. Al actualizar un objeto debes conservar su modo.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Pasa a `clear_tab_footer` el identificador de un objeto `TabHeader`. Si omites `header`, el encabezado se conserva. Asigna `some(Tag.String(""))` al campo que quieras borrar. Pasa a `set_hidden_players` el identificador de un objeto `HiddenPlayers` y hasta 64 valores `calcite.Uuid` distintos (`most` y `least`). Cada actualización reemplaza la lista. Una lista vacía vuelve a mostrar a los jugadores que solo ocultaba este objeto. `hidden.spec()` codifica cada UUID como una cadena.
 
 `mode: hidden_players` recibe `players`, una lista de hasta 64 UUID distintos de jugadores como cadenas. Cada UUID queda fuera de la lista para ese espectador mientras algún objeto mostrado lo oculte, incluso si el jugador vuelve a entrar. No se elimina el perfil ni se cambia la entidad o su aspecto. La entrada vuelve al ocultar o destruir el último objeto que la oculta o al recargar su plugin. Un reinicio en caliente conserva las ocultaciones de los plugins que se cargan y restaura las entradas ocultas solo por plugins que no se cargaron.
 

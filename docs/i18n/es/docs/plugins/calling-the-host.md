@@ -161,7 +161,30 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `world_uuid` | El UUID propio de un mundo, el mismo tras un reinicio. Lo da el `uid.dat` de Bukkit en la carpeta del mundo, si existe. También en los ámbitos de región y global. | `wrong_phase` durante la carga. `stale_handle` |
 | `player_op_level` | El nivel de un operador por su UUID, conectado o no, y 0 para cualquier otro. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 | `player_sound`, `world_sound` | Reproducen un sonido con el nombre que usa `/playsound`, en un control `SOUND_CATEGORY_*`. También en el ámbito de región. | `bad_argument` para un nombre que no es un ID o un control desconocido. |
+| `player_sound_with`, `world_sound_with` | Añaden `SoundOptions` al final de la llamada de sonido correspondiente. Disponibles en `RegionCtx`, `ServerCtx` y `LiveCtx`. | `bad_argument` si los indicadores, el alcance o los campos sin usar tienen valores no válidos. |
 | `permission_check_default` | `permission_check`, con el valor por defecto de quien llama para un nodo que ningún plugin registró. También en los ámbitos de región y global. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `bad_argument` para un valor predeterminado mayor que 6. `denied` dentro de la propia comprobación de un proveedor de permisos. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` y `level-name`. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+
+## Sonidos posicionales {#positional-sounds}
+
+Usa `calcite.sounds.SoundEvent` en `RegionCtx` o `ServerCtx`. `play_to` envía la prueba a un solo jugador en la posición `at` de su mundo, sin que el servidor compruebe la distancia. `play_at` envía la campanada a los jugadores de `world` que estén a menos de 24 bloques. El cliente controla la reproducción.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    }
+}
+```
+
+El radio de `SoundEvent.Named` y de los sonidos definidos directamente sin alcance fijo es de `16 × max(1, volume)` bloques. `SoundEvent.Inline` permite fijar el radio incluso para un sonido integrado. El volumen y el tono valen 1 por defecto. Una semilla `i64` explícita, incluido el cero, permite al cliente repetir una variante sin consumir números aleatorios del mundo. Si la omites, el servidor genera un número por sonido.
+
+En las llamadas directas, combina los bits de `SoundOptions.flags` (`u32`). Activa `1` para indicar `seed`, `2` para un sonido definido directamente y `4` para fijar `range` en bloques (un `f32` finito y no negativo). El bit `4` requiere `2`. Deja a cero los campos y bits sin usar.
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).

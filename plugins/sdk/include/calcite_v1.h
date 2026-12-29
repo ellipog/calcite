@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 117u
-#define CALCITE_V1_ABI_VERSION 0x10075u
-#define CALCITE_V1_FN_COUNT 496u
+#define CALCITE_V1_ABI_MINOR 118u
+#define CALCITE_V1_ABI_VERSION 0x10076u
+#define CALCITE_V1_FN_COUNT 498u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2058,6 +2058,19 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, leader) == 20, "CalciteV1
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, active) == 24, "CalciteV1LiveRaider.active is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, can_join) == 28, "CalciteV1LiveRaider.can_join is at 28");
 
+/* Optional control over the sound variant, encoding and hearing distance. Set unused fields to
+ * zero.
+ */
+typedef struct CalciteV1SoundOptions {
+    int64_t seed;
+    float range;
+    uint32_t flags;
+} CalciteV1SoundOptions;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1SoundOptions) == 16, "CalciteV1SoundOptions is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, seed) == 0, "CalciteV1SoundOptions.seed is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, range) == 8, "CalciteV1SoundOptions.range is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, flags) == 12, "CalciteV1SoundOptions.flags is at 12");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2565,6 +2578,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
     int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+    int32_t (*player_sound_with)(void* host, uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+    int32_t (*world_sound_with)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5023,6 +5038,14 @@ CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint
 CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
 /* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
 CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+/* Like `player_sound` with optional playback settings. A fixed range travels in the packet. The
+ * server sends it to the target at any distance. (ID 496)
+ */
+CALCITE_V1_IMPORT("player_sound_with") int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+/* Like `world_sound` with optional playback settings. A fixed range replaces the volume-based
+ * radius. Only players strictly inside it hear the sound. (ID 497)
+ */
+CALCITE_V1_IMPORT("world_sound_with") int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
