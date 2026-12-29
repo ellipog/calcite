@@ -2595,3 +2595,79 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Czy można go ponownie zrekrutować. Przy wartości true pobliski najazd może go odzyskać w ciągu sekundy. Dotyczy to też najeźdźcy poza najazdem. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_hook
+
+Znajduje haczyk gracza w tym świecie. Zwraca `not_found`, jeśli gracz nie zarzucił wędki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Wędkarz. |
+
+Wynik: [`handle:entity`](README.md#handles). Haczyk z tego rzutu.
+
+## live_hook_pull
+
+Przyciąga zdobycz do wędkarza bez zwijania żyłki. Zwraca false, jeśli nic nie jest zaczepione. Żyłka dłuższa niż jej największa długość zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_retrieve
+
+Zwija żyłkę i zwraca koszt wytrzymałości bez zużycia wędki. Brak wędki zwraca `conflict`. Żyłka dłuższa niż jej największa długość kończy się bez zdobyczy i zwraca 0.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+| `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
+
+Zwraca liczbę elementów. Koszt w punktach wytrzymałości.
+
+## live_craft_preview
+
+Sprawdza wynik pojedynczego wytworzenia zgodnie z kolejnością receptur, bez zmiany ekwipunku. Zwraca `not_found`, gdy nie ma wyniku, lub `pending`, gdy wcześniejsza receptura czeka na odpowiedź swojej wtyczki. Nie uruchamia wywołań zwrotnych. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym, a nie w wytwarzaczu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, z którego receptura mapy odczytuje dane map. |
+| `width` | `u32` | Szerokość siatki od 1 do 16. |
+| `height` | `u32` | Wysokość siatki od 1 do 16. |
+| `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
+
+Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.

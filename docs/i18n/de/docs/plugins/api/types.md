@@ -996,7 +996,7 @@ Wo sich ein Stapel an einer Entität befindet.
 | `head` | 5 | Kopf. |
 | `body` | 6 | Körper, etwa für eine Pferderüstung. |
 | `saddle` | 7 | Sattel. |
-| `item` | 8 | Der Stapel einer Gegenstandsentität oder der erste Eintrag `item` in `data` eines vom Plugin definierten Typs. |
+| `item` | 8 | Ein fallengelassener Gegenstand, der Gegenstand einer Anzeige oder eines Rahmens, der aufhebbare Stapel eines Pfeils oder Dreizacks, der Stapel eines kleinen oder großen Feuerballs oder das erste `item`-Feld eines Plugin-Typs. Vor 1.93 nur der fallengelassene Gegenstand und der Plugin-Typ: die anderen ergaben `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,16 @@ Was der Spieler mit dem Gegenstand vorhat.
 | --- | --- | --- |
 | `load` | 0 | Eine Armbrust laden. |
 | `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
+
+### FishingHookState
+
+Was der Angelhaken gerade tut.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `flying` | 0 | Der Haken fliegt. |
+| `hooked` | 1 | Der Haken hängt an einer Entität. |
+| `bobbing` | 2 | Der Haken schwimmt im Wasser. |
 
 ### LiveRaidStatus
 

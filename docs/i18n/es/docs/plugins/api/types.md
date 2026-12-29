@@ -996,7 +996,7 @@ Dónde tiene una pila una entidad.
 | `head` | 5 | Su cabeza. |
 | `body` | 6 | Su cuerpo, como la armadura de un caballo. |
 | `saddle` | 7 | Su silla de montar. |
-| `item` | 8 | La pila que es una entidad de objeto, o el primer `item` de `data` en uno de los tipos del plugin. |
+| `item` | 8 | Un objeto tirado, el de un visualizador o marco, la pila que se recoge de una flecha o un tridente, la de una bola de fuego pequeña o grande o el primer campo `item` de un tipo del plugin. Antes de 1.93, solo el objeto tirado y el tipo del plugin: los demás daban `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,16 @@ Qué va a hacer el jugador con el objeto.
 | --- | --- | --- |
 | `load` | 0 | Cargar una ballesta. |
 | `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
+
+### FishingHookState
+
+Lo que hace el anzuelo.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | El anzuelo está en vuelo. |
+| `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
+| `bobbing` | 2 | El anzuelo está flotando. |
 
 ### LiveRaidStatus
 

@@ -368,6 +368,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
+| `parent` | [`handle:entity`](README.md#handles) | nie | Ustawione przy podziale shulkera: pierwotny shulker, który już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Późniejsze wersje mogą ustawiać je także dla innych bytów, więc sprawdź typ bytu. Opcjonalne. |
 
 ## entity_remove
 
@@ -1609,3 +1610,69 @@ Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed n
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
 | `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |
+
+## fishing_hook_state
+
+Haczyk za chwilę zmieni stan. Zmiany nie można anulować. Zarzucenie wędki ani usunięcie haczyka nie wywołuje powiadomienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Obecny stan. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Następny stan. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |
+
+## entity_land
+
+Gracz lub żywa istota spadła na blok. Anuluj, aby pominąć reakcję bloku na upadek i obrażenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Istota, która wylądowała. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok pod istotą. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+| `distance` | `f64` | tak | Wysokość upadku w blokach, skończona i nieujemna. |
+
+## player_teleport_result
+
+Wynik trafia tylko do instancji wtyczki, która wywołała `player_teleport_request`. Wymaga `world_write`. Miejsce docelowe jest podane tylko po udanej teleportacji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Numer zwrócony przez wywołanie. |
+| `reason` | `str` | nie | `moved` po udanej teleportacji, `unavailable`, gdy gracz wyszedł, nie żyje lub się odradza albo brakuje świata, `unloaded` przy braku chunków lub `denied` w razie odmowy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat po teleportacji. Opcjonalne. |
+| `position` | `vec3` | nie | Położenie stóp po przekierowaniach. Opcjonalne. |
+| `yaw` | `f32` | nie | Końcowy kąt obrotu w poziomie w stopniach. Opcjonalne. |
+| `pitch` | `f32` | nie | Końcowy kąt nachylenia w stopniach. Opcjonalne. |
+
+## phantom_spawn
+
+Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utworzeniem grupy pyta o każdego fantoma z osobna. Anulowanie pomija jednego z nich. Każdy utworzony fantom nadal wywołuje entity_spawn.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, którego brak snu wywołał pojawienie się grupy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Proponowany blok wspólny dla całej grupy. |
+| `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
+| `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
+| `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |

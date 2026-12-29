@@ -996,7 +996,7 @@ Var en entitet har en stack.
 | `head` | 5 | Huvudet. |
 | `body` | 6 | Kroppen, till exempel en hästs rustning. |
 | `saddle` | 7 | Sadeln. |
-| `item` | 8 | Stacken som en föremålsentitet är, eller den första `item` i `data` för en av pluginens typer. |
+| `item` | 8 | Ett släppt föremål, föremålet i en visning eller ram, stapeln som plockas upp från en pil eller treudd, stapeln för ett litet eller stort eldklot eller det första `item`-fältet i en plugintyp. Före 1.93 bara det släppta föremålet och plugintypen: de andra gav `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,16 @@ Vad spelaren ska göra med föremålet.
 | --- | --- | --- |
 | `load` | 0 | Ladda ett armborst. |
 | `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
+
+### FishingHookState
+
+Vad fiskekroken gör.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `flying` | 0 | Kroken är i luften. |
+| `hooked` | 1 | Kroken har fastnat i en entitet. |
+| `bobbing` | 2 | Kroken guppar i vattnet. |
 
 ### LiveRaidStatus
 

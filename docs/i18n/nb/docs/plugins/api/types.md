@@ -996,7 +996,7 @@ Hvor en entitet har en stabel.
 | `head` | 5 | Hodet. |
 | `body` | 6 | Kroppen, for eksempel rustningen til en hest. |
 | `saddle` | 7 | Salen. |
-| `item` | 8 | Stabelen en item-entitet er, eller den første `item` i `data` for en av pluginens typer. |
+| `item` | 8 | En sluppet gjenstand, gjenstanden i en visning eller ramme, stabelen som plukkes opp fra en pil eller trefork, stabelen til en liten eller stor ildkule eller det første `item`-feltet i en plugintype. Før 1.93 bare den slupne gjenstanden og plugintypen: de andre ga `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,16 @@ Hva spilleren skal gjøre med gjenstanden.
 | --- | --- | --- |
 | `load` | 0 | Lade en armbrøst. |
 | `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
+
+### FishingHookState
+
+Hva fiskekroken gjør.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `flying` | 0 | Kroken er i lufta. |
+| `hooked` | 1 | Kroken har festet seg i en entitet. |
+| `bobbing` | 2 | Kroken flyter i vannet. |
 
 ### LiveRaidStatus
 
