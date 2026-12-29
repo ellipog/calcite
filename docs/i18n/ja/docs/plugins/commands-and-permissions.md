@@ -121,13 +121,16 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 
-各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
+各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
 
 `props` はパーサーによって異なります：
 
 - `integer`、`long`、`float`、`double` は、パーサー自身の型の `min` と `max` を受け取ります。どちらも有限で、`min` は `max` 以下でなければなりません。範囲外の数値は、送信前にクライアントが拒否します。
 - `entity` は、バイトの `single`（一致は 1 つだけ）と `players`（プレイヤーのみ）を受け取ります。
 - `resource` は、ID が属していなければならないレジストリ `registry` を受け取ります。
+- `pattern` はクライアントとサーバーで `props.pattern` を検証します。省略可能な `props.error` には UTF-8 で最大 256 バイトのマークアップ付きテキストを指定できます。SDK の `pattern_arg(name, pattern, error, ask_server)` は `Text` または `none` を受け取り、既定では補完候補を要求しません。クライアントとサーバーが `props.error` を表示するのは、引数の先頭で何も一致しないときです。`vault:main!` のように最初の部分だけが一致した場合は、空白がないことを示す Minecraft 自体のメッセージを表示します。一致した文字列は `arg_text` で読み取り、`arg_parsed<T>` で変換できます。入力途中の文字列を解析する前に、補完要求に応答してください。
+
+  パターンと一致する最長の文字列はそれぞれ ASCII 128 文字までです。英字、数字、`_`、`-`、`:`、`/`、`#` を使えます。文字クラス `[...]` 内では `.` と、`a-z`、`A-Z`、`0-9` のいずれかに収まる昇順の範囲も使えます。ハイフン自体を指定するときはクラスの末尾に置きます。文字やクラスの繰り返しは `{n}` または `{min,max}` で指定します。回数は先頭にゼロのない正の十進整数で、`min` は `max` 以下です。回数が可変の場合、直後の文字やクラスと一致する文字が重なってはいけません。たとえば `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` は `vault:main/blue-2.0` に一致します。
 
 次の部品は、個数が 1 から 64 の `/kit give <player> <count>` を登録します：
 
@@ -285,11 +288,14 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 6 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_set_default(node, granted_to)` | プラグインの読み込み後に同じことをします。プレイヤーに見えるコマンドも含めてすぐに反映され、呼び出しが失敗すると元に戻ります。リージョン、グローバルインスタンス、ネット。 | `permission_register` と同じですが、`wrong_phase` にはなりません。サーバーのノードが 65536 個に達すると `budget_exceeded`。 |
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 6 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
+| `permission_list(in_namespaces, after, limit)` | 登録済みのノード、名前空間の順に、それぞれの登録元プラグインの ID と宣言された既定値を添えて列挙します。SDK の `calcite.permissions.registrations` をグローバル、サーバー、ライブのいずれかの呼び出しで使うと、1 回につき最大 128 行を読み取れます。最初は `false` と空の名前を指定し、以降は空のページが返るまで、最後の行の `is_namespace` と `name` を渡します。プラグインの読み込み中は、その時点までに登録されたものだけが含まれます。 | 上限が 1～128 の範囲外の場合、または空でない名前が無効な場合は `bad_argument`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net、server、live。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `player_set_permissions(player, nodes)` | ほかの設定に関係なく、プレイヤーにノードを与えるか取り上げます。`nodes` はノードごとに 1 か 0 の byte を持つ NBT compound です。プラグインがそのプレイヤーについて前に指定したものをすべて置き換えるため、空の compound で取り消せます。プラグイン同士で食い違う場合は、最後の呼び出しが優先されます。プレイヤーが退出するか、プラグインが再読み込みされるまで有効です。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 無効なノードは `bad_argument`。4096 個を超えると `budget_exceeded`。すでにいないプレイヤーは `stale_handle`。 |
 | `permission_answers(on)` | `player_set_permissions` で何も指定していないノードについて、サーバーがプラグインに問い合わせるようにします。やめさせることもできます。以後、global または server スコープでの他のプラグインの `permission_check` は回答を待ちます。プラグインは、ターゲットが 0 の `provider` 種別の呼び出しで、パーミッションプロバイダーと同じ形で回答します。リージョンでのチェックは待ちません。回答は、プラグインがそのプレイヤーについて次に何かを指定するまで保持されます。複数のプラグインが呼び出した場合は、最後のものに問い合わせます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | |
 | `permission_nodes(seen)` | プラグインが登録したノードと、そのコマンドが必要とするノード。それぞれの `PermissionDefault` と、`version` が付きます。次にこれを `seen` として渡すと、変化がなければノードは省かれます。リージョン、グローバルインスタンス、net。 | |
 
 複数が当てはまる場合は、`player_set_permissions` がそのプレイヤーについて指定した内容、`permission_answers` を呼び出したプラグインの回答、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
+
+`homes.edit` の宣言を調べるには、`calcite.permissions` から `PermissionLookup` をインポートし、`var lookup = try PermissionLookup.new("homes.edit")` で検索を始めます。大文字を含む名前など、無効な名前では `bad_argument` になります。同じコールバック内で登録情報の各ページに対して `lookup.add(page)` を呼びます。最後のページまで処理すると、`lookup.found()` は該当する登録情報を返し、見つからなければ `none` を返します。名前空間は、接頭辞の直後にドットがある名前にだけ適用されます。宣言された既定値とプレイヤーの実際の権限は異なる場合があります。アクセスの判定には `permission_check` を使ってください。
 
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。

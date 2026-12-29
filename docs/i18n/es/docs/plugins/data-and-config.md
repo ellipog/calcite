@@ -95,6 +95,31 @@ Envuelven `load`, `save` y `forget` del SDK, que aceptan cualquier tipo que impl
 
 Cuando cambian los campos, sube `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Un registro guardado con una versión anterior se pasa a la función `@migrate` `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` antes de leerlo. Un campo renombrado puede seguir leyendo su nombre anterior con `@was("old")`. Un registro guardado con una versión más nueva que la del plugin no se lee: `of` escribe el motivo en el log y falla con `bad_layout`.
 
+## Datos persistentes por clave {#persistent-data-by-key}
+
+Usa `calcite.persistent_data` cuando las claves varíen en tiempo de ejecución. `PersistentData.new()` crea un contenedor vacío. `load(ctx, per)` y `save(ctx, per)` usan un registro guardado por plugin y propietario, independiente de `@save`. Pasa un `Per` de `calcite.kit`. Se requiere la capacidad `persistence` y el límite es de 1 MiB por registro. En la instancia global, `load_player` y `save_player` usan un UUID y también funcionan con jugadores desconectados.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Usa rutas como `craft/rank` con letras ASCII minúsculas, dígitos, `_`, `-`, `.` o `/`. En los objetos, `write_item` reemplaza las rutas válidas del espacio de nombres de tu plugin en `custom_data`. Las demás claves se conservan. Se eliminan las claves que tu plugin haya puesto en el objeto después de `from_item`, también con `put_data`. Construye el [objeto editado](inventories.md) antes de escribirlo en una ranura. Los clientes pueden ver estos datos. Conserva los valores de referencia en el servidor.
+
+`set` y `get<T>` usan `Nbt`, que admite listas y contenedores anidados. Usa `set_string` y `get_string` para cadenas, `set_tag` y `tag` para arreglos y otras etiquetas sin procesar. `keys()` devuelve una instantánea. `has` comprueba si existe la ruta y `has_type` comprueba el `DataKind` almacenado. Una ruta ausente devuelve `none` o el valor predeterminado que se pasó a `get_or`. Si el tipo es incorrecto, incluso si solo cambia el ancho de un entero, se obtiene `bad_layout`. Dentro de un registro `@nbt`, un entero más pequeño se amplía, como en el resto de la API.
+
+`copy_to(mut target, false)` conserva los valores existentes. Pasa `true` para sobrescribir los que coincidan. `bytes()` codifica un único compuesto NBT sin nombre con rutas relativas. `read_bytes(bytes)` sustituye el contenido y `read_bytes(bytes, false)` lo combina dando prioridad a los valores entrantes en caso de conflicto. El límite es de 64 contenedores anidados y 2 MiB tanto para los datos codificados como para la memoria contabilizada. Si la importación falla, el contenido queda intacto.
+
 ## Llamadas de datos {#data-calls}
 
 Funcionan en una región y en la instancia global, y requieren `persistence`.
@@ -119,6 +144,28 @@ El host lee el archivo cuando se carga el plugin, y de nuevo cuando una [recarga
 | --- | --- | --- |
 | `config_read()` | El texto de `config.toml` tal como está en este tick. En una región o en la instancia global. | |
 | `config_write_default(toml)` | Escribe `toml` como configuración si aún no hay archivo, o añade las claves de él que le faltan al archivo. El archivo se escribe cuando la carga tiene éxito. `@config` la llama. Instancia global, solo durante la carga. | `bad_argument` si `toml` no es TOML. `io_error` si el archivo existente no se puede leer. Un archivo que no se puede escribir se registra en el log. `wrong_phase` después de la carga. |
+
+## Secciones de configuración {#config-sections}
+
+Usa `calcite.configuration` para ajustes anidados o claves que solo se conocen en tiempo de ejecución. Las rutas siguen las reglas de comillas de TOML. `quote` convierte cualquier nombre en una sola parte de la ruta, aunque contenga un punto o una comilla. El valor 3 solo se usa si falta el ajuste. Una ruta no válida, un tipo incorrecto o un valor fuera de rango producen un error.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` enumera los nombres de una sección y `paths()`, la ruta de cada clave en todos los niveles. `set_defaults` y `add_default` aportan valores de reserva. `is_set` los ignora y `has` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Durante la carga, `write_defaults` añade a `config.toml` los valores de la sección que falten en el archivo, incluidos los de reserva.
 
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 
@@ -151,7 +198,7 @@ El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la
 | Llamada | Qué hace |
 | --- | --- |
 | `data_folder_read(path)` | Lee un archivo entero, de hasta 16 MiB. |
-| `data_folder_read_part(path, from, length)` | Desde la 1.90, lee hasta 16 MiB de un archivo a partir de un byte. Al final son menos o ninguno. Para archivos de más de 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Desde la 1.900, lee hasta 16 MiB de un archivo a partir de un byte. Al final son menos o ninguno. Para archivos de más de 16 MiB. |
 | `data_folder_write(path, data)` | Reemplaza o crea un archivo, de hasta 16 MiB. Se escribe junto al archivo y se renombra sobre él, así que un fallo del servidor deja el archivo antiguo o el nuevo. |
 | `data_folder_append(path, data)` | Añade datos al final de un archivo, o lo crea. |
 | `data_folder_stat(path)` | Un `DataFolderStat`: archivo o carpeta, tamaño y cuándo cambió por última vez. |
@@ -171,7 +218,7 @@ Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es rela
 | `io_error` | Cualquier otra cosa: un disco lleno, una carpeta donde se espera un archivo, una carpeta que no está vacía o un archivo de más de 16 MiB leído entero. |
 | `budget_exceeded` | El plugin ha hecho 4096 llamadas o movido 64 MiB en este tick, o este tick ha esperado 15 segundos por los archivos y [chunks](calling-the-host.md) de los plugins, todos juntos. Es menos si `crash-hang-seconds` o `max-tick-time` equivale a menos de 25 segundos. En `on_load` y `on_unload`, y en cada tick de un plugin con [`hold_tick`](capabilities-and-budgets.md), son 65 536 llamadas y 1 GiB. La carga y la descarga no tienen límite de tiempo mientras el servidor arranca y se detiene. |
 
-Desde la 1.90, `world_folder_stat(path)` y `world_folder_list(path)` dicen lo mismo de la carpeta del mundo del servidor, para un plugin que busca mundos ahí: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` antes de que se guarde algo en ellas. Dan nombres, tamaños y fechas, nunca el contenido de un archivo, y fuera de `dimensions` solo lo que hay directamente en la carpeta del mundo.
+Desde la 1.900, `world_folder_stat(path)` y `world_folder_list(path)` dicen lo mismo de la carpeta del mundo del servidor, para un plugin que busca mundos ahí: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` antes de que se guarde algo en ellas. Dan nombres, tamaños y fechas, nunca el contenido de un archivo, y fuera de `dimensions` solo lo que hay directamente en la carpeta del mundo.
 
 Con la capacidad `world_files`, un plugin, como uno que hace copias de seguridad, ve toda la carpeta del mundo y puede leerla: `world_file_open(path)` da un número, `world_file_read(file, from, length, wait)` partes del archivo y `world_file_close(file)` lo suelta. Lo que lee es una copia que hace el servidor, así que un archivo de región está entero por mucho que tarde el plugin y se guarde lo que se guarde mientras tanto ([D3000](../../../../decisions/D3000.md)). Hasta que la copia está lista, una lectura devuelve `pending`, o la espera con `wait`, que retiene el tick. Cada archivo está entero por sí mismo. Para una copia de seguridad cuyos archivos sean todos del mismo momento, usa `save-off` y `save-all flush` antes y `save-on` después. Un plugin tiene como mucho 16 archivos abiertos. Las copias ocupan juntas como mucho 1 GiB, salvo una que esté abierta sola, y siempre dejan 1 GiB libre en el disco. El secreto del mundo para `seed-protection`, `worldgen_secret.dat`, no se muestra: quien lo tiene puede calcular dónde están las menas. Guarda tú una copia junto a tus copias de seguridad. Una grabación guarda cuántos bytes se leyeron y su suma de verificación, no lo que contenían, así que una reproducción que llega a una lectura deja de ser igual desde ahí.
 
@@ -181,7 +228,7 @@ Lo que escribe una llamada se conserva aunque la llamada falle después. Mientra
 
 Si la carpeta se llama igual que el ID del plugin, sin distinguir mayúsculas, no se lee ningún paquete de datos de `plugins/<id>/data/`.
 
-Desde la 1.90, la misma capacidad da a un plugin bases de datos SQLite en su carpeta de datos, como el `homes.db` que tenía en Paper, con las [llamadas de base de datos](api/database.md). Son para código que trae su propio controlador de base de datos: a un plugin escrito para Calcite le conviene más [`async_sql`](async-io.md). Siguen las reglas de la carpeta para las rutas y sus límites de bytes y de tiempo, pero no cuentan entre sus llamadas. Una sentencia que sigue en marcha cuando se agota el tiempo del tick termina con el `interrupted` de SQLite, y una en `on_load` o `on_unload` mientras el servidor arranca o se detiene tiene 10 minutos. Una llamada con `later` retrasa el tick 5 ms como máximo, que comparten todos los plugins, y después sigue fuera de él. SQLite escribe el archivo por sí mismo, así que lo que una versión nueva cambia mientras se carga o está a prueba no se guarda en memoria: está en el archivo enseguida, también si esa versión no toma el relevo. Las bases de datos de la versión antigua se cierran cuando la nueva lo toma.
+Desde la 1.900, la misma capacidad da a un plugin bases de datos SQLite en su carpeta de datos, como el `homes.db` que tenía en Paper, con las [llamadas de base de datos](api/database.md). Son para código que trae su propio controlador de base de datos: a un plugin escrito para Calcite le conviene más [`async_sql`](async-io.md). Siguen las reglas de la carpeta para las rutas y sus límites de bytes y de tiempo, pero no cuentan entre sus llamadas. Una sentencia que sigue en marcha cuando se agota el tiempo del tick termina con el `interrupted` de SQLite, y una en `on_load` o `on_unload` mientras el servidor arranca o se detiene tiene 10 minutos. Una llamada con `later` retrasa el tick 5 ms como máximo, que comparten todos los plugins, y después sigue fuera de él. SQLite escribe el archivo por sí mismo, así que lo que una versión nueva cambia mientras se carga o está a prueba no se guarda en memoria: está en el archivo enseguida, también si esa versión no toma el relevo. Las bases de datos de la versión antigua se cierran cuando la nueva lo toma.
 
 | Llamada | Qué hace |
 | --- | --- |

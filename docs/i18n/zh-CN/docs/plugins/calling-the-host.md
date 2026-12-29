@@ -65,7 +65,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
 | `server_time_zone` | 服务器所在机器的时区在 tz 数据库中的名称，例如 `Europe/Oslo`。机器未提供时为 `UTC`。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
-| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件，或权限不是有效节点时返回 `bad_argument`。 |
+| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `server_data_version` | 游戏为其存档数据格式指定的编号，每个版本都会增大：26.4.1 为 5141。 | |
@@ -90,6 +90,21 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `text_plain` | 组件的纯文本，其中的翻译使用英文，与服务器日志中的写法相同。对于原版没有的键，返回组件的后备文本，没有后备文本则返回键本身。服务器启动加载插件时尚未读取原版的文本，因此翻译总是返回其后备文本或键。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
+
+## 向量和包围盒 {#vectors-and-boxes}
+
+使用 `calcite.geometry` 可以直接对 `Vec3`、`Location` 和 `Aabb` 进行计算，无需调用服务器。`rotate` 的角度单位是弧度。`direction` 以度为单位读取偏航角和俯仰角。两个位置位于不同世界时，`location_distance` 返回 `none`。
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` 包含各轴坐标最小的面，不包含坐标最大的面。`ray_trace` 返回射程内最先命中的面。如果射线从包围盒内部出发，则返回射线离开时穿过的面。射线未命中或方向为零向量时返回 `none`。此函数只检测指定的包围盒，沿途的方块不会阻挡射线。`player_location` 是玩家脚部的位置，瞄准前请将 `y` 提高到眼睛的高度，站立的玩家为 1.62 格。
 
 ## 整个世界 {#the-whole-world}
 
@@ -128,7 +143,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `server_worlds` | 每个已加载世界的 `WorldInfo`：句柄、最低 Y 和高度。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
-| `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 世界未加载时返回 `stale_handle`。 |
+| `chunk_loaded` | 任意世界中的某个区块是否已加载。在区域和全局作用域中也可用。未加载的区块可用 [`terrain_request`](worlds-and-blocks.md) 请求，几刻之后到达。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
 | `player_has_played` | 玩家以前是否来过此服务器。在 net 作用域中也可用。 | |

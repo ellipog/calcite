@@ -329,19 +329,26 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 箱の中のエンティティを `LIVE_ENTITIES_*` の種別で、または 1 体を、`LiveEntity` として返します。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
+| `live_player_hook`, `live_hook_pull` | プレイヤーの釣り針を探し、糸を巻き取らずに引きます。何も掛かっていない場合は false を返します。 |
+| `live_hook_retrieve` | 手 0 または 1 の釣竿で今回の針を回収します。釣果を処理し、耐久値の消費量を返します。必要なら自分で耐久値を減らしてください。新たに針を投げることはありません。音は鳴りません。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
+| `live_entity_get` | `LIVE_FIELD_*` の数値を 1 つ読み取ります。現在読み取れるのは、釣り針が持ち主から離れられる距離 `LIVE_FIELD_FISHING_MAX_DISTANCE` だけです。ほかの多くは `live_entity` と `live_entity_read` で得られます。 |
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
+| `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
+| `live_raider`、`live_raider_join`、`live_raider_leave` | 襲撃 ID を使う前に `raid_status` を確認してください。別の襲撃に参加するには先に離脱してください。近くの襲撃に再び参加させないようにするには、`live_raider_leave` に false を渡します。襲撃者の位置か襲撃の中心の保護ルールで変更が拒否されることがあります。 |
 | `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | クライアントに伝えること：同期される値、見え始めたときのデータ、MOD 独自のスポーンパケット、プラグインのものではないエンティティの同期値。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
 | `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
 
 プラグインのエンティティの種類は、読み込み時に[登録](registries.md#what-can-be-registered)します。状態の持ち方はブロックエンティティと同じで、メモリの構造体と、残したいもののための `live_entity_keep` です。`entity_unload` では、もう何も残せません。変わるたびに残すか、エンティティが保存や読み取りをされる直前に届く `entity_save` に、残す NBT で応答してください。
 
@@ -385,6 +392,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | --- | --- |
 | `live_container`、`live_container_read`、`live_container_set` | ある位置のチェスト、かまど、そのほかのコンテナ：スロットの数、中身、スロットの設定。 |
 | `live_container_side`、`live_container_may` | ある面から届くスロットと、スタックを出し入れできるかどうか。 |
+| `live_storage_read`、`live_storage_move` | ほかのプラグインのリソースストレージを、面を通して Fabric の Transfer API の `Storage<T>` と同じ形で扱う：アイテム、液体、エネルギーのビュー、指定した量までの出し入れ、または移動する量の確認だけ。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
 | `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
@@ -393,6 +401,27 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 ホッパー、ドロッパー、クラフターがプラグイン自身のブロックを使えるようにするには、定義に `container: 1b` を入れ、インスタンスで 3 つの呼び出しに対応します。`container_read` には 1 のバイトとその面から届くスロットで、`container_may` にはスタックを出し入れできるかどうかで応答し、`container_set` ではスロットの新しいスタックを受け取ります。`container_fits` にも、1 のバイトと、スタックを入れられて空きもあるすべてのスロットで応答してください。スロットごとの `container_may` の代わりに全スロットで 1 回の呼び出しになり、満杯のコンテナの上のホッパーはこれしか呼び出しません。別のプラグインのライブインスタンスも到達するには、定義に `container_shared: 1b` も必要です。このキーがなければその呼び出しは `not_found` になり、インスタンスにも問い合わせず、ホッパーはそのまま使えます。
 
 ほかのプラグインのライブインスタンスも、`live_container` の関数でこのブロックを使えます。呼び出しはホッパーのときと同じで、どの面も通さない場合は面が 6 になります。応答の途中で 3 つ目のプラグインのコンテナを調べることはできず、`not_found` になります。プラグイン自身のコンテナも同じです。オーナーは先に確認し、最後に書き込んでください。オーナーが書き込んでから失敗することがあるため、`live_container_set` の `not_found` を、スタックが入っていない証拠にはできません。別のプラグインのコンテナに到達できるのはプラグイン API 1.64 からです。古いサーバーではそこで `not_found` になるため、古いサーバーに対応する呼び出し側は、先に `ctx.abi_version()` が少なくとも `0x10040`（1.64）であることを確認してください。`not_found` は、このティックで他のプラグインのコンテナに許された時間を使い切ったという意味の場合もあります。後のティックでもう一度試してください。
+
+ほかのプラグインのライブインスタンスがこのプラグインのリソースストレージを使えるようにするには、ブロックの定義に `storage: 1b` を書き、インスタンスが `storage_read` と `storage_move` の 2 つの呼び出しに応答します。Fabric の Transfer API が `Storage<T>` を読み、出し入れするのと同じ形です。種類は `StorageKind` で、アイテム、液体、エネルギーのいずれかです。バリアントはリソースがないときは空で、エネルギーでは常に空です。それ以外はリソースのランタイム ID（リトルエンディアンの `u32`）で、コンポーネントがあれば名前のないバイナリ NBT の compound が続きます。ビューは、バリアントの長さ（リトルエンディアンの `u32`）、バリアント、量と容量（リトルエンディアンの `i64`）です。量はアイテムの個数、液体の droplet 数（バケツ 1 杯は 81000）、またはエネルギー単位です。`storage_read` は、その面にその種類のストレージがなければ何も返さず、あればバイト 1 に続けて、その面から届く各ビューを、前に長さ（リトルエンディアンの `u32`）を付けて返します。`storage_move` は種類、移動する量の上限、`take`、`simulate`、バリアントを受け取り、移動した量、または移動するはずの量をリトルエンディアンの `i64` で返します。`simulate` のときは何も変更しません。`storage` のないブロックは `not_found` になり、呼び出されません。キーの順序は決まっていないため、コンポーネントはバイト列ではなく NBT として比べてください。コンポーネントがなければ compound は付かず、空の compound は無効です。
+
+ほかのプラグインのライブインスタンスは、`live_storage_read` と `live_storage_move` でこのストレージを使います。面を指定しない場合は 6 とし、`StorageKind` を渡します。保護されたブロックで実際に移動しようとすると（`simulate` が false）、オーナーを呼び出す前に `conflict` を返します。読み取りとシミュレーションでは返しません。応答の途中で 3 つ目のプラグインのストレージを調べることはできず、`not_found` になります。プラグイン自身のストレージも同じです。`not_found` は、ほかのプラグインのストレージに使えるティック内の時間を使い切ったことを示す場合もあるので、後のティックで再試行してください。オーナーは先に確認し、最後に書き込んでください。オーナーが移動してから失敗することがあり、取り消すトランザクションもないため、`live_storage_move` の `not_found` を、何も移動していない証拠にはできません。別のプラグインのストレージに到達できるのはプラグイン API 1.69 からです。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045`（1.69）であることを確認してください。
+
+ほかのプラグインのストレージを使うプラグインは、バイト列の代わりに `calcite.transfer` を使えます。`ItemStorage`、`FluidStorage`、`EnergyStorage` はブロックと面を指定し、`views`、`insert`、`extract` は型のある値を扱います。コンポーネントの順序は決まっていないので、バリアントは `same` で比べてください。液体をあるタンクから別のタンクへ移すには、先に両方をシミュレートします。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+最後の `insert` で入った量が取り出した量より少ない場合や、失敗した場合は、残りを戻すか保持するのはプラグインの役目です。
 
 ## メニュー {#menus}
 
@@ -433,6 +462,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_light`、`live_biome` | ある位置の明るさとバイオーム。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 近くのプレイヤーへの音、パーティクル、レベルイベント、ひび。 |
 | `live_game_event`、`live_explode` | スカルクセンサーに知らせる、爆発を起こす。 |
+| `live_minecart_explode` | TNT 付きトロッコを爆発させます。ダメージは `igniter` に帰属し、`none` の場合はトロッコに点火した者に帰属します。`speed` は 1 ティックあたりのブロック数で、`-1.0` を渡すとトロッコ自身の水平速度を使います。`tnt_explodes` が無効なら false を返し、点火済みのトロッコだけを削除します。ダメージのハンドラーは実行できますが、入れ子の `explosion` イベントは発生しません。 |
 | `live_loot` | ルートテーブルを引きます。 |
 | `live_portal_exit` | ネザーポータルの行き先。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
@@ -471,6 +501,36 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 必要なものは `start` で読み取り、`reload` で読み直してください。毎ティック読み取らないでください。最初の 2 つは、独自の機械のレシピのように、バニラが使わないプラグイン自身のファイルも読み取れます。存在しない名前は `not_found` になります。それをログに残すだけで見ないままにしやすいので、コードが使うタグ、音、進捗をすべて調べるテストを用意してください。
 
+`calcite.pack_entries` の `pack_files(ctx, "recipe")` は、サブフォルダーも含め、選択されたファイルを ID 順に 1 回ずつ列挙します。`probe:recipe/turning/cog.json` のような完全な ID を `ctx.live_resource` に渡すと、優先順位が最も高いファイルを読み取れます。
+
+`pack_keys(ctx, "recipe")` はファイルの内容を読み込まず、有効な JSON エントリーのキーを同じ順序で列挙します。先ほどの例では `probe:turning/cog` です。`pack_keys(ctx, "recipe/turning")` なら `probe:cog` になるため、`pack_value(ctx, "recipe/turning", "probe:cog")` で読み取れます。拡張子は末尾の `.json` だけを取り除きます。空のフォルダーでは空のリストが返ります。
+
+### 動物のバリエーション {#animal-variants}
+
+`calcite.variants` はネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに対応します。カエルとゾンビオウムガイは外見のみ設定できます。オオカミには `Assets.Wolf` を使い、野生、手懐けた状態、敵対時のテクスチャを指定します。次の 2 つの JSON 値を順に `Animal.Pig.skin_path("farm:reed")` と `Animal.Pig.sound_path("farm:reed")` が返すパスに保存します。テクスチャはリソースパックに含めます。
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+自然スポーンの条件は `spawn_conditions` に `SpawnRule` として追加します。条件のないルールはすべての場所に適用されます。生成時に必須の子ども用セットを省略すると、大人用の値がコピーされます。子ども用のサウンドセットを明示的に空にすると空のままです。ウシは全年齢で同じサウンドセットを使います。JSON の読み取りには `SkinVariant.read` と `SoundVariant.read` を使います。それぞれの `live` メソッドは選択中のパックのうち、ファイルを含む最優先のパックから読み込みます。形式上 2 つのセットが必要な場合、読み込み時に両方が必要です。
+
 ## 通常の API {#the-ordinary-api}
 
 live 呼び出しの中では、リージョンとグローバルのスコープの関数のうち、リージョンに依存しないものも使えます。`log`、`id_resolve`、`player_send`、`data_read` と `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` などです。どこにいるプレイヤーにも使え、必要な権限はほかの場所と同じです。変更は呼び出しが終わってから行われ、呼び出しが失敗すると何も起きません。
@@ -482,6 +542,7 @@ live 呼び出しの中では、リージョンとグローバルのスコープ
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` が実行するコマンドも呼び出しの後に来るので、その効果を同じ呼び出しの中では読み取れません。
 

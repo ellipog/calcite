@@ -116,6 +116,12 @@ Kroker for klientpakker bruker pluginens klientbudsjett som alle andre nettverks
 
 Hvis en plugin fanger opp håndtrykk, kjører Calcite krokene for høyst 16 håndtrykk per spill-tick til sammen for alle tilkoblinger. Når grensen er nådd, venter resten av håndtrykkene og de påfølgende pakkene. I senere tick behandles ventende håndtrykk i rekkefølgen tilkoblingene ble godtatt. Uten kroker for håndtrykk gjelder ikke grensen.
 
+For virtuelle verter kan du bruke `calcite.handshake` når du fanger opp håndtrykket med `raw_packets` og har låst pluginen til riktig protokollversjon. `server_hostname(ctx)` leser navnet før spørringen eller den første markøren. `set_server_hostname(ctx, name)` endrer bare dette navnet og bevarer spørringen, markørene, protokollen, porten og formålet med tilkoblingen. Klientens adresse, identitet og økt forblir uendret. Observatører kan ikke endre navnet.
+
+`server_hostname` gir adressen klienten koblet til. Har domenet en SRV-oppføring, er det målet for oppføringen, og `typed_host` fra `connection_info` er navnet spilleren skrev inn. `typed_host` endres ikke når du endrer navnet. Store og små bokstaver og et punktum på slutten er slik klienten sendte dem, så se bort fra begge når du sammenligner. `set_server_hostname` går ut fra håndtrykket slik kallet mottok det, og erstatter en tidligere `handshake_replace` i samme kall.
+
+Navnet må ha minst ett tegn og kan bare inneholde Unicode-bokstaver og -tall, `.`, `-` eller `_`. Hele feltet, med det eksisterende suffikset, kan være på høyst 1024 UTF-16-kodeenheter. Et ugyldig nytt navn gir `bad_argument` og et feilformatert håndtrykk gir `bad_layout`.
+
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Abonnerer på en pakketype ved innlasting. Returnerer abonnementet. | `unsupported` under pålogging. `bad_argument` ved ugyldig tilstand eller retning, en ID utenfor pakkelisten for tilstanden og retningen eller en prioritet over `PRIORITY_OBSERVE`. `denied` for pakkene ovenfor og pakker fra serveren som [Calcite beholder kontrollen over](#what-an-interception-may-change). `wrong_phase` etter innlasting. |
@@ -183,6 +189,28 @@ Fra et nettverkskall sendes pakken til samme tilkobling i gjeldende tilstand nå
 | `stale_handle` | I et nettverkskall gjelder det en annen tilkobling. Fra en region eller den globale instansen gjelder det handlet for gjeldende tilkobling eller en spiller som har gått ut eller er på vei ut. |
 | `bad_handle` | `connection` er ikke et tilkoblingshandle. |
 | `budget_exceeded` | Endringene i kø for kallet overstiger 8 MiB. |
+
+### Tegn på et kart {#drawing-on-a-map}
+
+Bruk `calcite.maps` for å sende et rektangel med piksler til én tilkobling. Sending krever `raw_packets` og protokoll 779. Kartets markører og lagrede data bevares. Senere oppdateringer fra serveren kan dekke tegningen. `filled_map(id)` lager en gjenstand for en eksisterende ID. `map_id(ctx, item)` leser den. Hent målestokk og låsestatus med `live_map` i en aktiv instans.
+
+Bruk et eget `Canvas` for hver visning som er forskjellig. `Canvas.new()` starter gjennomsiktig. `Canvas.new(base)` tar 16 384 byte i radrekkefølge. `put` og `fill` viser bakgrunnen når du gir dem `none`. Byteverdiene 0–3 tegner gjennomsiktige piksler, og 248–255 er ugyldige. `draw` kontrollerer hele kilden før bildet beskjæres til koordinatene 0–127. `packed` kombinerer blokkens `map_color` med en nyanse fra 0 til 3. Gi `Palette.from_rgb` dine 244 farger i rekkefølgen til byteverdiene 4–247. `nearest` sjekker høyst 244 farger og returnerer 0 for alfa under 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` gir hele visningen. Send den først, også når lerretet har en bakgrunn. `changes()` gir ett rektangel som også inneholder pikslene mellom endringene. Lerretet kjenner ikke pikslene i det lagrede kartet, så uten en bakgrunn er de gjennomsiktige. Kall `acknowledge(patch)` når alle de planlagte sendingene av rektangelet står i kø. Piksler som endres etter `changes()`, venter fortsatt på å bli sendt.
+
+Et lerret blir bare liggende i minnet i en aktiv instans eller i en `Global` i en Wasm-plugin. Minnet til en vanlig native plugin tømmes etter hvert kall. Bygg lerretet på nytt der og send `snapshot()`.
 
 ## Kanaler for egendefinerte data {#custom-payload-channels}
 

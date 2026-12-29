@@ -409,13 +409,77 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 结果： `bool`. 是否通过。
 
+## entity_swing
+
+调用成功后安排生物挥臂，不重置攻击强度。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，不会有任何动作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、生物或盔甲架。 |
+| `hand` | `u32` | 主手为 0，副手为 1。 |
+| `kind` | `u32` | 0 表示无动作，1 表示挥击，2 表示刺击。 |
+| `duration` | `i32` | 基础时长，以游戏刻为单位，不能为负。挥臂无法提前结束。 |
+| `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
+
+成功时返回 0。
+
+## entity_hurt_animation
+
+调用成功后将受伤动画加入队列，不造成伤害或击退。只有正在追踪该实体的玩家能看到动画，也可指定玩家查看自己的动画。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的玩家、生物或盔甲架。 |
+| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。只影响受击玩家自己的视角。 |
+| `viewer` | [`handle:player`](README.md#handles) | 指定一名观看者，可以是玩家自己。省略时，除实体本身外，所有追踪该实体的玩家都能看到。 可以是空句柄。 |
+| `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
+
+成功时返回 0。
+
+## projectile_hit_entity
+
+让弹射物命中实体的请求进入队列。即使请求成功，仍可在 `projectile_hit` 中取消命中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 箭、投掷物、鱼钩、火球或其他飞行中的弹射物。 |
+| `target` | [`handle:entity`](README.md#handles) | 同一世界中的另一个实体。 |
+| `use_point` | `bool` | 落地游戏事件使用 `at`。否则使用处理命中时弹射物的位置。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 世界范围内的有限坐标。`use_point` 为假时忽略。 |
+
+成功时返回 0。
+
 ## entity_body
 
 以 NBT compound 返回实体当前的状态中没有写在存档数据里的部分，玩家也可以。`number` 是数据包里的 ID；`box` 是碰撞箱，六个小数；`eyes` 是眼睛的高度；`pose` 是姿势；`vehicle` 和 `passengers` 是 UUID；`flags` 列出 `water`、`lava`、`rain`、`snow`、`bubbles`、`gliding`、`swimming`、`sneaking`、`sprinting`、`glowing`、`invisible`、`climbing` 和 `blocking` 中成立的几项；`ticks` 是已经存活多久。如果有，还包括 `target`、`killer`、正在使用的物品的 `hand` 和 `using`，以及 `last_damage`。所有键见实体指南。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.90 | net, server | 无 | `core` | 不绑定协议版本 |
+| 550 | 1.900 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +497,7 @@ int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.90 | net, server | 无 | `core` | 不绑定协议版本 |
+| 551 | 1.900 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -452,7 +516,7 @@ int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.90 | net, server | 无 | `core` | 不绑定协议版本 |
+| 552 | 1.900 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -470,7 +534,7 @@ int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.90 | net, server | `world_write` | `core` | 不绑定协议版本 |
+| 553 | 1.900 | net, server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -490,7 +554,7 @@ int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.90 | server | `world_write` | `core` | 不绑定协议版本 |
+| 554 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

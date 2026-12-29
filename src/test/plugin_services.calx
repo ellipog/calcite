@@ -15,11 +15,11 @@ import nbt.tag.{Tag as NbtTag}
 import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
     FEATURES_ALL, FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
-    HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
+    HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_TASK, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
     PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3, PERMISSION_DEFAULT_OP_LEVEL_4,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
     STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL,
-    TASK_OWNER_PLAYER, dispatch,
+    TASK_OWNER_PLAYER, TaskInfo, dispatch,
 }
 import plugin.commands.{Call, CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, VanillaParsers, read_suggestions}
 import plugin.host.{Bindings, EFFECT_BYTES, HostBox, MobCall, MobView, collect_effects}
@@ -509,11 +509,12 @@ fn arg_spec_field(key: str, value: Tag) -> List<u8> {
     return nbt(Tag.Compound(m))
 }
 
-fn arg_props_spec(parser: str, props: LinkedMap<String, Tag>) -> List<u8> {
+fn arg_props_spec(parser: str, props: LinkedMap<String, Tag>, suggest: bool = false) -> List<u8> {
     var arg = LinkedMap<String, Tag>()
     arg.insert(String("name"), Tag.String(String("n")))
     arg.insert(String("parser"), Tag.String(String(parser)))
     arg.insert(String("props"), Tag.Compound(props.copy()))
+    if suggest { arg.insert(String("suggest"), Tag.String(String("ask_server"))) }
     var m = LinkedMap<String, Tag>()
     m.insert(String("path"), Tag.List([Tag.String(String("home"))]))
     m.insert(String("args"), Tag.List([Tag.Compound(arg)]))
@@ -835,6 +836,80 @@ fn hover_message(depth: usize) -> List<u8> {
     var out = List<u8>()
     parse_compound(hover.replace("DATA", data))!.write_any(mut out)!
     return out
+}
+
+fn pattern_spec(pattern: Tag, error: Tag?, suggest: bool = false) -> List<u8> {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("pattern"), pattern.copy())
+    if let failure_text = error { props.insert(String("error"), failure_text.copy()) }
+    return arg_props_spec("pattern", props, suggest)
+}
+
+fn pattern_arguments() {
+    var reg = CommandRegistry.new()
+    for bad in [
+        "", " ", ".", "a+", "a*", "a?", "[", "[]", "[a", "[-a]", "[z-a]", "[A-z]", "[^a]", "[a&&b]", "é", "a|b", "(a+)+", "\\1", "(?=a)", "\\d",
+        #"a{0}"#, #"a{1,}"#, #"a{,2}"#, #"a{3,2}"#, #"a{01}"#, #"a{128"#, #"a{129}"#, #"a{128}b"#, #"a{2}{2}"#, #"a{1,2}a"#, #"a{1,2}a{1,2}"#, #"[a-z]{1,2}[a-f]"#,
+    ] {
+        let (code, why) = reg.register("homes", 1, pattern_spec(Tag.String(String(bad)), none))
+        check(code == STATUS_BAD_LAYOUT and why != none, "pattern accepted: {bad}")
+    }
+    for bad in [
+        arg_props_spec("pattern", LinkedMap<String, Tag>()), pattern_spec(Tag.Int(1), none), pattern_spec(Tag.String("a"), some(Tag.Int(1))),
+        pattern_spec(Tag.String("x".repeat(129)), none), pattern_spec(Tag.String("x"), some(Tag.String("é".repeat(129)))),
+    ] { same(reg.register("homes", 1, bad).0, STATUS_BAD_LAYOUT, "invalid pattern properties") }
+    check(reg.len() == 0 and reg.version() == 0, "invalid patterns changed the tree")
+    for good in [String(#"[0-9]{1,9}"#), String(#"#[a-fA-F0-9]{6}"#), String(#"a{128}"#), "a".repeat(128)] {
+        let parsed_pattern = CommandSpec.read(pattern_spec(Tag.String(good.copy()), none))!
+        var expected = Writer.new()
+        expected.string(good, 32767)
+        expected.bool(false)
+        check(parsed_pattern.args[0].properties == expected.into_bytes(), "pattern without a failure message")
+    }
+    _ = CommandSpec.read(pattern_spec(Tag.String("x"), some(Tag.String("é".repeat(128)))))!
+
+    let pattern = String(#"[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}"#)
+    let error = String("<red>Use <b>namespace:path</b>.")
+    let cmd_pattern = pattern_spec(Tag.String(pattern.copy()), some(Tag.String(error.copy())), true)
+    same(reg.register("homes", 1, cmd_pattern).0, STATUS_OK, "pattern argument")
+    let merged = reg.merge(Tree.vanilla())
+    let player = Source.Player(pl(1), Set<String>())
+    let packet = merged.packet_for(0, Set<String>())
+    var writer = Writer.new()
+    packet.write(mut writer)
+    check(writer.problem() == none, "could not write the pattern command")
+    var reader = Reader.new(writer.into_bytes())
+    let back = ClientboundCommands.read(mut reader)!
+    check(reader.left() == 0 and back == packet, "pattern packet round trip")
+    var found = 0
+    for node in back.nodes {
+        let NodeKind.Argument { name, parser, properties, suggestions } = node.kind else continue
+        if name != "n" or parser != argument_type("pattern") { continue }
+        var prop = Reader.new(properties.copy())
+        check(prop.string(32767)! == pattern and prop.bool()!, "the client reads the pattern")
+        let remaining = prop.left()
+        check(prop.bytes(remaining)! == component_bytes(markup(error)), "the client gets the exact error component")
+        check(suggestions != none, "the client asks for completions")
+        found += 1
+    }
+    same(found, 2, "the bare and namespaced commands have the pattern")
+    let limit = "{"a".repeat(16)}:{"z".repeat(64)}"
+    _ = parsed(merged.tree, "homes:home {limit}", 0)
+    if let ok(_) = finish(parse(merged.tree, "home {limit}z", 0, entity_types())) { panic("overlong path ran") }
+    let input = String("home vault:main/blue-2.0")
+    let ctx = parsed(merged.tree, input, 0)
+    let made = merged.call(ctx, input, player, Names {}) ?? panic("the pattern didn't dispatch")
+    var at: usize = 0
+    let sent = decode_any(made.input, mut at)!.to_snbt()
+    check(sent.contains(#"args:{n:"vault:main/blue-2.0"}"#) and sent.contains(#"raw:{n:"vault:main/blue-2.0"}"#), "the matched argument: {sent}")
+    let asked = merged.suggest_call(ctx.command!, "va", player) ?? panic("no pattern suggestions")
+    var start: usize = 0
+    let request = decode_any(asked.input, mut start)!.to_snbt()
+    check(asked.handle == 1 and request.contains(#"suggest:{arg:"n",partial:"va"}"#), "completions before the match: {request}")
+    let err(problem) = finish(parse(merged.tree, "home !", 0, entity_types())) else panic("invalid ID ran")
+    check(problem.cursor == 5 and component_bytes(problem.message) == component_bytes(markup(error)), "failure at the argument with the same formatting")
+    let err(junk) = finish(parse(merged.tree, "home vault:main!", 0, entity_types())) else panic("trailing junk ran")
+    check(junk.cursor == 15 and component_bytes(junk.message) != component_bytes(markup(error)), "text after a match gets the game's own message")
 }
 
 fn resource_arguments() {
@@ -1656,6 +1731,10 @@ impl World for TestWorld {
     fn world_name(self, handle: u64) -> String? {
         return if index_of(handle) == 0 { some(String("minecraft:overworld")) } else { none }
     }
+
+    fn world_handle(self, name: String) -> u64 {
+        return if name == "minecraft:overworld" { AbiHandle.make(HANDLE_WORLD, 0, 1).raw } else { 0 }
+    }
 }
 
 fn scheduled(dir: String, regions: List<u32>) -> List<u64> {
@@ -1752,6 +1831,146 @@ fn saved_order(dir: String, a: u32, b: u32) {
     h.stop()
 }
 
+fn task_view(dir: String) {
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("tpa", "{dir}/plugins/tpa", CAPS_GRANTED)
+    var task = AbiHandle { raw: 0 }
+    var other = AbiHandle { raw: 0 }
+    var one = AbiHandle { raw: 0 }
+    var list = List<TaskInfo>()
+    var queued = false
+    var count = 0u32
+    let ctx = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.task_current(ctx, mut task) == STATUS_NOT_FOUND)
+    assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 0, 7, 8, [4, 5], mut task) == STATUS_OK)
+    assert(h.task_queued(ctx, task, mut queued) == STATUS_OK and queued)
+    assert(h.task_pending(ctx, mut list) == STATUS_OK and list.len() == 1)
+    assert(list[0].task == task.raw and list[0].delay == 1 and list[0].period == 7)
+    assert(list[0].callback == 8 and list[0].owner == TASK_OWNER_GLOBAL)
+    assert(h.task_queued(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut queued) == STATUS_BAD_HANDLE)
+    let invalid = AbiHandle.make(HANDLE_TASK, 1, 0)
+    assert(h.task_queued(ctx, invalid, mut queued) == STATUS_BAD_HANDLE)
+    assert(h.task_cancel(ctx, invalid) == STATUS_BAD_HANDLE)
+    _ = h.end(ctx)
+
+    let foreign = h.begin("tpa", SCOPE_GLOBAL, none, false, [])
+    list.clear()
+    assert(h.task_pending(foreign, mut list) == STATUS_OK and list.is_empty())
+    assert(h.task_queued(foreign, task, mut queued) == STATUS_OK and not queued)
+    assert(h.task_cancel_all(foreign, mut count) == STATUS_OK and count == 0)
+    assert(h.task_schedule(foreign, TASK_OWNER_GLOBAL, 0, 2, 0, 9, [], mut other) == STATUS_OK)
+    _ = h.end(foreign)
+
+    let failed = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.task_cancel_all(failed, mut count) == STATUS_OK and count == 1)
+    assert(h.task_queued(failed, task, mut queued) == STATUS_OK and not queued)
+    assert(h.task_cancel(failed, task) == STATUS_STALE_HANDLE)
+    h.abort(failed)
+
+    let local = h.begin("homes", SCOPE_REGION, some(2), false, [])
+    assert(h.task_queued(local, task, mut queued) == STATUS_OK and queued)
+    for i in 0u32..64 {
+        assert(h.task_schedule(local, TASK_OWNER_GLOBAL, 0, 1, 0, i, [], mut one) == STATUS_OK)
+    }
+    _ = h.end(local)
+    let next = h.begin("homes", SCOPE_REGION, some(2), false, [])
+    assert(h.task_queued(next, one, mut queued) == STATUS_OK and queued)
+    assert(h.task_schedule(next, TASK_OWNER_GLOBAL, 0, 4, 0, 77, [], mut one) == STATUS_OK)
+    assert(h.task_pending(next, mut list) == STATUS_OK and list.len() == 66)
+    assert(h.task_cancel_all(next, mut count) == STATUS_OK and count == 66)
+    assert(h.task_cancel_all(next, mut count) == STATUS_OK and count == 0)
+    assert(h.task_queued(next, one, mut queued) == STATUS_OK and not queued)
+    assert(h.task_schedule(next, TASK_OWNER_GLOBAL, 0, 3, 0, 88, [], mut one) == STATUS_OK)
+    _ = h.end(next)
+    let same_region = h.begin("homes", SCOPE_REGION, some(2), false, [])
+    list.clear()
+    assert(h.task_pending(same_region, mut list) == STATUS_OK and list.len() == 1 and list[0].task == one.raw)
+    _ = h.end(same_region)
+    let different = h.begin("homes", SCOPE_REGION, some(7), false, [])
+    assert(h.task_queued(different, task, mut queued) == STATUS_OK and queued)
+    assert(h.task_queued(different, one, mut queued) == STATUS_OK and not queued)
+    _ = h.end(different)
+    _ = h.barrier(Places {})
+    let final = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.task_queued(final, task, mut queued) == STATUS_OK and not queued)
+    assert(h.task_queued(final, one, mut queued) == STATUS_OK and queued)
+    _ = h.end(final)
+    let due = h.tick(3, 0)
+    assert(due.len() == 2 and due[0].callback == 9 and due[1].callback == 88)
+}
+
+// Each row says what its task follows, in the process that scheduled it and in the one a restart
+// carried it to, where it can be canceled.
+fn task_owners(dir: String) {
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    let ctx = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    var task = AbiHandle { raw: 0 }
+    let owners = [
+        (TASK_OWNER_GLOBAL, 0u64),
+        (TASK_OWNER_PLAYER, AbiHandle.make(HANDLE_PLAYER, 1, 1).raw),
+        (TASK_OWNER_ENTITY, AbiHandle.make(HANDLE_ENTITY, 5, 1).raw),
+        (TASK_OWNER_CHUNK, AbiHandle.make(HANDLE_CHUNK, 9, 1).raw),
+    ]
+    for (owner, key) in owners {
+        assert(h.task_schedule(ctx, owner, key, 2, 0, owner + 10, [], mut task) == STATUS_OK)
+    }
+    var before = List<TaskInfo>()
+    assert(h.task_pending(ctx, mut before) == STATUS_OK and before.len() == 4)
+    for (i, row) in before.enumerate() {
+        assert(row.owner == owners[i].0 and row.callback == row.owner + 10)
+        let who: Uuid? = if row.owner == TASK_OWNER_PLAYER { some(uid(STEVE)) } else if row.owner == TASK_OWNER_ENTITY { some(uid(ALEX)) } else { none }
+        let id = who ?? Uuid { most: 0, least: 0 }
+        assert(row.uuid_most == u64.wrap(id.most) and row.uuid_least == u64.wrap(id.least))
+        let chunk = row.owner == TASK_OWNER_CHUNK
+        assert(row.world == (if chunk { AbiHandle.make(HANDLE_WORLD, 0, 1).raw } else { 0 }))
+        assert((row.chunk_x, row.chunk_z) == (if chunk { (3, 4) } else { (0, 0) }))
+    }
+    _ = h.end(ctx)
+
+    var next = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = next.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    next.scheduler = Scheduler.restore(h.scheduler.snapshot()!)!
+    let load = next.begin("homes", SCOPE_GLOBAL, none, true, [])
+    var carried = List<TaskInfo>()
+    assert(next.task_pending(load, mut carried) == STATUS_OK and carried.len() == 4)
+    for (i, row) in carried.enumerate() { assert(row.encode() == before[i].encode()) }
+    assert(next.task_cancel(load, AbiHandle { raw: carried[1].task }) == STATUS_OK)
+    var count = 0u32
+    assert(next.task_cancel_all(load, mut count) == STATUS_OK and count == 3)
+    assert(next.task_schedule(load, TASK_OWNER_GLOBAL, 0, 2, 0, 20, [], mut task) == STATUS_OK)
+    _ = next.end(load)
+    _ = next.barrier(Places {})
+    let due = next.tick(2, 0)
+    assert(due.len() == 1 and due[0].callback == 20, "a canceled task ran: {due.len()}")
+}
+
+// A canceled task frees its slot once for its replacement, whether it was settled or not.
+fn task_slots(dir: String) {
+    let regions: List<u32?> = [none, some(2)]
+    for region in regions {
+        var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+        _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+        h.scheduler = Scheduler.new(3)
+        let scope = if region == none { SCOPE_GLOBAL } else { SCOPE_REGION }
+        var task = AbiHandle { raw: 0 }
+        var count = 0u32
+        let first = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+        for i in 0u32..2 { assert(h.task_schedule(first, TASK_OWNER_GLOBAL, 0, 9, 0, i, [], mut task) == STATUS_OK) }
+        _ = h.end(first)
+        let ctx = h.begin("homes", scope, region, false, [])
+        assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, 5, [], mut task) == STATUS_OK)
+        var refused = AbiHandle { raw: 0 }
+        assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, 6, [], mut refused) == STATUS_BAD_ARGUMENT)
+        assert(h.task_cancel(ctx, task) == STATUS_OK)
+        assert(h.task_cancel_all(ctx, mut count) == STATUS_OK and count == 2)
+        for i in 0u32..3 { assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, i, [], mut task) == STATUS_OK) }
+        assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, 6, [], mut refused) == STATUS_BAD_ARGUMENT)
+        _ = h.end(ctx)
+    }
+}
+
 fn staged_handoff(dir: String) {
     let steve = pl(1)
     let alex = pl(2)
@@ -1798,6 +2017,11 @@ fn staged_handoff(dir: String) {
     assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", mut out) == 0)
     assert(h.data_read(bad, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", mut out) == 0)
     assert(h.task_cancel(bad, other) == STATUS_STALE_HANDLE and h.task_cancel(bad, global) == STATUS_STALE_HANDLE)
+    var pending = List<TaskInfo>()
+    var queued = false
+    assert(h.task_queued(bad, trip, mut queued) == STATUS_OK and queued)
+    assert(h.task_queued(bad, other, mut queued) == STATUS_OK and not queued)
+    assert(h.task_pending(bad, mut pending) == STATUS_OK and pending.len() == 1 and pending[0].task == trip.raw)
     assert(h.task_cancel(bad, trip) == STATUS_OK)
     assert(h.data_remove(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip") == STATUS_OK)
     assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == 0)
@@ -1814,7 +2038,8 @@ fn staged_handoff(dir: String) {
 
     let next = h.begin("homes", SCOPE_REGION, some(2), false, [], some(steve))
     assert(h.data_read(next, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 1))
-    assert(h.task_cancel(next, trip) == STATUS_OK)
+    var canceled = 0u32
+    assert(h.task_cancel_all(next, mut canceled) == STATUS_OK and canceled == 1)
     assert(h.data_write(next, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 4)) == STATUS_OK)
     assert(h.data_write(next, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", record("n", 5)) == STATUS_OK)
     _ = h.end(next)
@@ -2672,6 +2897,9 @@ fn world_ids(dir: String) {
 
 pub fn main() {
     let dir = temp_dir()!
+    task_view(dir)
+    task_owners(dir)
+    task_slots(dir)
     world_ids(dir)
     aborted(dir)
     permissions()
@@ -2682,6 +2910,7 @@ pub fn main() {
     unrouted_fires(dir.copy())
     custom_commands(dir)
     mob_services()
+    pattern_arguments()
     resource_arguments()
     commands()
     replaced_commands()

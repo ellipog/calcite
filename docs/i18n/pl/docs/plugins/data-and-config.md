@@ -95,6 +95,31 @@ Te metody korzystają z funkcji SDK `load`, `save` i `forget`. Funkcje te obsłu
 
 Po zmianie pól zwiększ wartość `version`, np. `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Przed odczytem rekord zapisany w starszej wersji trafia do funkcji z atrybutem `@migrate`. W tym przykładzie jest to `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Po zmianie nazwy pola możesz nadal odczytywać je pod starą nazwą dzięki `@was("old")`. Jeśli wersja zapisanego rekordu jest nowsza niż obsługiwana przez wtyczkę, odczyt się nie powiedzie. Metoda `of` zapisze przyczynę w dzienniku i zwróci błąd `bad_layout`.
 
+## Trwałe dane według klucza {#persistent-data-by-key}
+
+Użyj `calcite.persistent_data`, gdy klucze zmieniają się w trakcie działania wtyczki. `PersistentData.new()` tworzy pusty kontener. `load(ctx, per)` i `save(ctx, per)` używają jednego trwałego rekordu na wtyczkę i właściciela, niezależnie od `@save`. Przekaż `Per` z `calcite.kit`. Wymagane jest uprawnienie `persistence`, a limit wynosi 1 MiB na rekord. W instancji globalnej `load_player` i `save_player` przyjmują UUID i działają również dla graczy offline.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Używaj ścieżek takich jak `craft/rank`, złożonych z małych liter ASCII, cyfr oraz znaków `_`, `-`, `.` lub `/`. W przedmiotach `write_item` zastępuje prawidłowe ścieżki w przestrzeni nazw twojej wtyczki w `custom_data`. Pozostałe klucze zostają zachowane. Klucze, które twoja wtyczka dodała do przedmiotu po `from_item`, także przez `put_data`, zostają usunięte. Zbuduj [zmodyfikowany przedmiot](inventories.md), zanim zapiszesz go w slocie. Klienci widzą te dane. Wiążące wartości przechowuj na serwerze.
+
+`set` i `get<T>` korzystają z `Nbt`, również w przypadku list i zagnieżdżonych kontenerów. Do napisów służą `set_string` i `get_string`, a do tablic i innych surowych znaczników `set_tag` i `tag`. `keys()` zwraca kopię bieżącej listy kluczy. `has` sprawdza istnienie ścieżki, a `has_type` sprawdza zapisany `DataKind`. Gdy ścieżki brakuje, otrzymasz `none` lub wartość domyślną przekazaną do `get_or`. Błędny typ daje `bad_layout`, nawet gdy różni się tylko szerokość liczby całkowitej. Wewnątrz rekordu `@nbt` mniejsza liczba całkowita jest rozszerzana, tak jak wszędzie indziej.
+
+`copy_to(mut target, false)` zachowuje istniejące wartości. Przekaż `true`, aby nadpisać wartości o tych samych kluczach. `bytes()` koduje pojedynczy bezimienny znacznik złożony NBT ze ścieżkami względnymi. `read_bytes(bytes)` zastępuje zawartość, a `read_bytes(bytes, false)` scala dane, zachowując w razie konfliktu wczytane wartości. Limit to 64 zagnieżdżone kontenery i po 2 MiB dla zakodowanych danych oraz rozliczanej pamięci. Nieudany import pozostawia zawartość bez zmian.
+
 ## Dostęp do danych {#data-calls}
 
 Poniższe funkcje działają w regionie i w instancji globalnej. Wymagają uprawnienia `persistence`.
@@ -119,6 +144,28 @@ Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wer
 | --- | --- | --- |
 | `config_read()` | Zwraca treść pliku `config.toml` obowiązującą w bieżącym ticku. Dostępne w regionie i w instancji globalnej. | |
 | `config_write_default(toml)` | Jeśli plik jeszcze nie istnieje, zapisuje `toml` jako konfigurację. W przeciwnym razie dopisuje tylko te klucze, których brakuje w pliku. Zapis następuje po pomyślnym wczytaniu wtyczki. Z tej funkcji korzysta `@config`. Dostępne tylko w instancji globalnej w fazie wczytywania. | `bad_argument`, jeśli `toml` nie jest poprawnym dokumentem TOML. `io_error`, jeśli nie można odczytać istniejącego pliku. Jeśli pliku nie można zapisać, host odnotowuje to w dzienniku. `wrong_phase` po zakończeniu wczytywania. |
+
+## Sekcje konfiguracji {#config-sections}
+
+Użyj `calcite.configuration` dla zagnieżdżonych ustawień lub kluczy poznawanych dopiero w czasie działania programu. W ścieżkach obowiązują zasady cytowania TOML. `quote` zamienia dowolną nazwę w jedną część ścieżki, nawet jeśli zawiera ona kropkę lub cudzysłów. Wartość 3 jest używana tylko wtedy, gdy brakuje ustawienia. Nieprawidłowa ścieżka, błędny typ lub wartość poza zakresem powodują błąd.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
 
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 
@@ -151,7 +198,7 @@ Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków.
 | Wywołanie | Działanie |
 | --- | --- |
 | `data_folder_read(path)` | Odczytuje cały plik o rozmiarze do 16 MiB. |
-| `data_folder_read_part(path, from, length)` | Od wersji 1.90 odczytuje do 16 MiB pliku, zaczynając od podanego bajtu. Na końcu pliku zwraca mniej bajtów lub żadnych. Do plików większych niż 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Od wersji 1.900 odczytuje do 16 MiB pliku, zaczynając od podanego bajtu. Na końcu pliku zwraca mniej bajtów lub żadnych. Do plików większych niż 16 MiB. |
 | `data_folder_write(path, data)` | Tworzy lub zastępuje plik o rozmiarze do 16 MiB. Najpierw zapisuje dane w pliku tymczasowym w tym samym katalogu, a następnie zmienia jego nazwę na docelową. Dzięki temu po awarii serwera pozostaje albo stary, albo nowy plik. |
 | `data_folder_append(path, data)` | Dopisuje dane na końcu pliku lub tworzy plik, jeśli jeszcze go nie ma. |
 | `data_folder_stat(path)` | Zwraca strukturę `DataFolderStat` z informacją, czy to plik, czy katalog, a także z rozmiarem i czasem ostatniej modyfikacji. |
@@ -171,7 +218,7 @@ Funkcje te działają w regionie, w instancji globalnej i w kontekście `NetCtx`
 | `io_error` | Inny błąd, np. brak miejsca na dysku, katalog zamiast pliku, niepusty katalog lub odczyt w całości pliku większego niż 16 MiB. |
 | `budget_exceeded` | W tym ticku wtyczka wykonała już 4096 wywołań lub przesłała 64 MiB danych albo serwer czekał łącznie 15 sekund na pliki i [chunki](calling-the-host.md) wszystkich wtyczek. Limit oczekiwania jest krótszy, jeśli ustawienie `crash-hang-seconds` lub `max-tick-time` odpowiada czasowi poniżej 25 sekund. W `on_load` i `on_unload`, a dla wtyczki z [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) w każdym ticku, limity wynoszą 65 536 wywołań i 1 GiB. Wczytywanie i wyładowywanie przy uruchamianiu i zatrzymywaniu serwera nie ma limitu czasu. |
 
-Od wersji 1.90 `world_folder_stat(path)` i `world_folder_list(path)` mówią to samo o folderze świata serwera, dla wtyczki, która szuka tam światów: `dimensions/minecraft/the_nether` to folder Netheru. Otwarty świat ma foldery `region`, `entities`, `poi` i `data`, zanim cokolwiek w nich zapisano. Wywołania podają nazwy, rozmiary i czasy, nigdy zawartość pliku, a poza `dimensions` tylko to, co leży bezpośrednio w folderze świata.
+Od wersji 1.900 `world_folder_stat(path)` i `world_folder_list(path)` mówią to samo o folderze świata serwera, dla wtyczki, która szuka tam światów: `dimensions/minecraft/the_nether` to folder Netheru. Otwarty świat ma foldery `region`, `entities`, `poi` i `data`, zanim cokolwiek w nich zapisano. Wywołania podają nazwy, rozmiary i czasy, nigdy zawartość pliku, a poza `dimensions` tylko to, co leży bezpośrednio w folderze świata.
 
 Z uprawnieniem `world_files` wtyczka, np. tworząca kopie zapasowe, widzi cały folder świata i może go odczytywać: `world_file_open(path)` zwraca numer, `world_file_read(file, from, length, wait)` części pliku, a `world_file_close(file)` go zwalnia. Odczytywana jest kopia utworzona przez serwer, więc plik regionu jest kompletny niezależnie od tego, ile czasu zajmie to wtyczce i co zostanie w tym czasie zapisane ([D3000](../../../../decisions/D3000.md)). Dopóki kopii nie ma, odczyt zwraca `pending` lub z `wait` na nią czeka, co wstrzymuje tick. Każdy plik jest kompletny sam w sobie. Aby wszystkie pliki kopii zapasowej pochodziły z jednej chwili, użyj najpierw `save-off` i `save-all flush`, a potem `save-on`. Wtyczka ma otwartych najwyżej 16 plików. Kopie serwera zajmują razem najwyżej 1 GiB, z wyjątkiem jedynego otwartego pliku, i zawsze pozostawiają 1 GiB wolnego miejsca na dysku. Sekret świata dla `seed-protection`, `worldgen_secret.dat`, nie jest pokazywany: kto go ma, może obliczyć, gdzie są rudy. Przechowuj jego kopię samodzielnie razem z kopiami zapasowymi. Nagranie zachowuje liczbę odczytanych bajtów i ich sumę kontrolną, a nie zawartość, więc odtwarzanie, które dojdzie do odczytu, przestaje być od tego miejsca zgodne.
 
@@ -181,7 +228,7 @@ Zapisane dane pozostają nawet wtedy, gdy wywołanie zakończy się później b�
 
 Jeśli nazwa katalogu jest taka sama jak identyfikator wtyczki, bez względu na wielkość liter, serwer nie wczytuje paczki danych z `plugins/<id>/data/`.
 
-Od wersji 1.90 to samo uprawnienie daje wtyczce bazy danych SQLite w jej folderze danych, np. `homes.db`, którą miała w Paper, przez [wywołania baz danych](api/database.md). Służą kodowi, który ma własny sterownik bazy danych: dla wtyczki napisanej dla Calcite lepsze jest [`async_sql`](async-io.md). Obowiązują je zasady ścieżek folderu oraz jego limity bajtów i czasu, ale nie wliczają się do jego wywołań. Instrukcja, która nadal trwa, gdy minie czas ticka, kończy się z `interrupted` z SQLite, a w `on_load` lub `on_unload` podczas uruchamiania lub zatrzymywania serwera ma 10 minut. Wywołanie z `later` wstrzymuje tick najwyżej na 5 ms, wspólnych dla wszystkich wtyczek, a potem trwa dalej poza nim. SQLite sam zapisuje plik, więc zmiany nowej wersji podczas wczytywania lub okresu próbnego nie pozostają w pamięci: są od razu w pliku, nawet jeśli ta wersja nie przejmie pracy. Bazy danych starej wersji zamykają się, gdy pracę przejmie nowa.
+Od wersji 1.900 to samo uprawnienie daje wtyczce bazy danych SQLite w jej folderze danych, np. `homes.db`, którą miała w Paper, przez [wywołania baz danych](api/database.md). Służą kodowi, który ma własny sterownik bazy danych: dla wtyczki napisanej dla Calcite lepsze jest [`async_sql`](async-io.md). Obowiązują je zasady ścieżek folderu oraz jego limity bajtów i czasu, ale nie wliczają się do jego wywołań. Instrukcja, która nadal trwa, gdy minie czas ticka, kończy się z `interrupted` z SQLite, a w `on_load` lub `on_unload` podczas uruchamiania lub zatrzymywania serwera ma 10 minut. Wywołanie z `later` wstrzymuje tick najwyżej na 5 ms, wspólnych dla wszystkich wtyczek, a potem trwa dalej poza nim. SQLite sam zapisuje plik, więc zmiany nowej wersji podczas wczytywania lub okresu próbnego nie pozostają w pamięci: są od razu w pliku, nawet jeśli ta wersja nie przejmie pracy. Bazy danych starej wersji zamykają się, gdy pracę przejmie nowa.
 
 | Wywołanie | Działanie |
 | --- | --- |

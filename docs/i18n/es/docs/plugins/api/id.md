@@ -101,13 +101,31 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 Resultado: `str`. El estado, por ejemplo `minecraft:chest[facing=north,type=single,waterlogged=false]`.
 
+## game_event_info
+
+Consulta el alcance y la frecuencia de vibración de un evento de juego integrado. Un evento de un plugin devuelve `unsupported`. Una entrada desconocida o de otro registro devuelve `bad_handle`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | Una entrada del registro de eventos de juego. |
+
+Resultado: [`layout:GameEventInfo`](types.md#gameeventinfo). Alcance y frecuencia del evento.
+
 ## registry_names
 
 Los ID de un registro, también los de un paquete de datos o un plugin, o los de sus etiquetas tal como las definen ahora los paquetes de datos. `not_found` si el servidor no tiene ese registro. Para las recetas está `recipe_names`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 524 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +144,7 @@ Las entradas de una etiqueta, tal como la definen ahora los paquetes de datos. `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 539 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +163,7 @@ Una entrada de un registro que definen los paquetes de datos, como un encantamie
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 549 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +182,7 @@ Todos los bloques con sus estados y las propiedades de estos, para leerlos una v
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 580 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +196,7 @@ Cómo es cada estado de bloque, esté donde esté, para leerlo una vez.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 581 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +210,7 @@ Lo que vale para todas las entidades de un tipo, de vanilla o de un plugin. `not
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 664 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 664 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);

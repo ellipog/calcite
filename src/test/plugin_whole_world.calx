@@ -28,12 +28,14 @@ import test.support.kept_players.{keep}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
 
 const REACH: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Entity, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_WORLD_SURFACE, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, VIRTUAL_MENU_PHASE_CLOSED, Vec3, World}
+import calcite.{AbiError, BLOCK_ROTATION_CLOCKWISE_90, BlockBox, BlockPos, Entity, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, VIRTUAL_MENU_PHASE_CLOSED, Vec3, World}
 import calcite.attrs.{command, every, on, plugin, task}
+import calcite.block_data.{BlockData}
+import calcite.chunk_view.{ChunkView}
 import calcite.kit.{Event, Source, TaskOn, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "reach", api: "1.90")
+@plugin(id: "reach", api: "1.900")
 pub struct Reach {
     locate: Locate
     go: Go
@@ -137,11 +139,20 @@ pub fn dig(ctx: ServerCtx, target: Player) -> Text ! Text {
     let gold = try ctx.block_state_resolve("minecraft:gold_block")
     try ctx.block_set(w, pos, gold, 3)
     let after = try state_at(ctx, w, pos)
+    // The SDK's block data does the same from here, and what it turned is what stands there.
+    let above = BlockPos { x: pos.x, y: 122, z: pos.z }
+    let stairs = try BlockData.parse(ctx, "oak_stairs[facing=east,half=top]")
+    let turned = try stairs.transform(ctx, rotation: BLOCK_ROTATION_CLOCKWISE_90)
+    try turned.place(ctx, w, above, 3)
+    let stands = try BlockData.at(ctx, w, above)
+    assert(stands.text() == "minecraft:oak_stairs[facing=south,half=top,shape=straight,waterlogged=false]")
     let box = BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x + 1, max_y: pos.y, max_z: pos.z }
     let row = try ctx.blocks_read(w, box)
     let first = u32(row[0]) | (u32(row[1]) << 8) | (u32(row[2]) << 16) | (u32(row[3]) << 24)
     let far = BlockPos { x: 400000, y: 0, z: 400000 }
     let err(missing) = ctx.block_get(w, far) else fail Text.plain("read an unloaded chunk")
+    let err(miss) = ChunkView.capture(ctx, w, far.x >> 4, far.z >> 4) else fail Text.plain("captured an unloaded chunk")
+    assert(miss.code == STATUS_NOT_FOUND)
     let there = try ctx.chunk_loaded(w, x >> 4, z >> 4)
     let absent = try ctx.chunk_loaded(w, far.x >> 4, far.z >> 4)
     return Text.plain("dug {before} then {after} row {row.len()} {first == gold} far {missing.code == STATUS_NOT_FOUND} loaded {there} {absent}.")
@@ -175,7 +186,29 @@ pub fn heights(ctx: ServerCtx) -> Text ! Text {
     if section.states[136] != air or section.states[648] != stone or section.states[904] != leaves or section.non_air != 2 {
         fail Text.plain("section missed a change")
     }
+    let mark = BlockPos { x: 15, y: 96, z: 1 }
+    try ctx.block_set(w, mark, stone, 3)
+    let view = try ChunkView.capture(ctx, w, 0, 0, some(HEIGHTMAP_WORLD_SURFACE))
+    try ctx.block_set(w, mark, air, 3)
     try ctx.block_set(w, above, air, 3)
+    assert(view.world_name() == "minecraft:overworld" and view.server_tick() == (try ctx.server_tick()))
+    assert(view.chunk_x() == 0 and view.chunk_z() == 0 and view.min_y() == -64 and view.height() == 384)
+    assert(view.section_non_air(5) == some(2u32) and view.section_non_air(19) == some(0u32))
+    assert(view.section_non_air(-5) == none and view.section_non_air(20) == none and view.section_non_air(2147483647) == none)
+    assert(view.state(0, -64, 0) != none and view.state(15, 319, 15) == some(air))
+    assert(view.state(0, -65, 0) == none and view.state(0, 320, 0) == none)
+    assert(view.state(-1, -64, 0) == none and view.biome(0, 0, 16) == none and view.position(16, 0, 0) == none)
+    assert(view.state(15, 95, 1) == some(air) and view.state(15, 96, 1) == some(stone))
+    assert(view.state(1, 96, 15) == some(air) and view.position(15, 96, 1) == some(mark))
+    assert(view.heightmap() == some(HEIGHTMAP_WORLD_SURFACE) and view.top_y(15, 1) == some(97))
+    assert(view.top_y(1, 15) == some(-60) and view.top_y(16, 1) == none and view.top_y(1, -1) == none)
+    assert(view.contains_state(leaves) and view.state(8, 83, 8) == some(leaves) and view.top_y(8, 8) == some(84))
+    assert((try ctx.block_get(w, above)) == air and (try height(ctx, w, HEIGHTMAP_WORLD_SURFACE)) == 83)
+    let west = try ChunkView.section(ctx, w, -1, -4, 0)
+    assert(west.position(15, -64, 1) == some(BlockPos { x: -1, y: -64, z: 1 }))
+    assert(west.section_non_air(-2147483647 - 1) == none and west.biome(0, -49, 0) != none)
+    let err(unsupported) = ChunkView.capture(ctx, w, 0, 0, some(HEIGHTMAP_WORLD_SURFACE_WG)) else fail Text.plain("used a generation heightmap")
+    assert(unsupported.code == STATUS_BAD_ARGUMENT)
     let floor = try height(ctx, w, HEIGHTMAP_OCEAN_FLOOR)
     _ = try Lift.after(ctx, TaskOn.Global, 4, 0, [])
     _ = try Lower.after(ctx, TaskOn.Global, 4, 0, [])
@@ -1035,7 +1068,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
             let wasm = runtime == "wasm"
-            assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"virtual\", \"whole_world\"", wasm, "1.90"), "building reach needs calx")
+            assert(build_plugin(dir.copy(), "reach", String(REACH), "\"commands\", \"events\", \"world_write\", \"virtual\", \"whole_world\"", wasm, "1.900"), "building reach needs calx")
             assert(build_plugin(dir.copy(), "plain", String(PLAIN), "\"commands\"", wasm), "building plain needs calx")
             assert(build_plugin(dir.copy(), "wide", String(WIDE), "\"commands\", \"events\", \"whole_world\", \"world_write\"", wasm, "1.20"), "building wide needs calx")
             assert(build_plugin(dir.copy(), "near", String(NEAR), "\"events\"", wasm), "building near needs calx")

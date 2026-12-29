@@ -1328,13 +1328,166 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 
 Devuelve 0 si la operación se completa correctamente.
 
+## player_post_effects
+
+Enumera en orden los efectos de posprocesado del jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+
+Resultado: `bytes`. Una lista NBT sin nombre de cadenas con los identificadores completos.
+
+## player_set_post_effects
+
+Reemplaza la lista si la llamada tiene éxito. Conserva la primera aparición de cada identificador. Una lista vacía quita todos los efectos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `effects` | `bytes` | Una lista NBT sin nombre de hasta 1024 cadenas. La entrada y la lista con los identificadores completos deben caber en 1 MiB cada una. |
+
+Resultado: `bool`. Si la lista cambió.
+
+## player_change_post_effect
+
+Añade al final un efecto que falta o quita la primera coincidencia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `effect` | `str` | Un identificador de efecto. Si se omite el espacio de nombres se usa `minecraft`. |
+| `add` | `bool` | True para añadir, false para quitar. |
+
+Resultado: `bool`. Si la lista cambió.
+
+## player_resend_post_effects
+
+Vuelve a enviar la lista actual si la llamada tiene éxito, aunque no haya cambiado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_chunk_sent
+
+Consulta el envío de un chunk del mundo del jugador sin cargarlo. Devuelve `stale_handle` para un jugador que se ha ido o que murió y no está en ningún mundo, `out_of_region` para uno en otra región, `wrong_phase` mientras su cliente se reconfigura o cambia de mundo, `not_found` mientras su vista se oculta al grabar o reproducir, y `unsupported` en una llamada que no puede acceder a su conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador en esta región. |
+| `chunk_x` | `i32` | X del chunk. |
+| `chunk_z` | `i32` | Z del chunk. |
+
+Resultado: `bool`. Verdadero desde que el servidor envía el chunk y mientras lo considere enviado. No confirma la recepción.
+
+## player_sent_chunks
+
+Copia los chunks que el servidor ha enviado al jugador y aún considera enviados. La llamada debe tener acceso al jugador. Devuelve `stale_handle` para un jugador que se ha ido o que murió y no está en ningún mundo, `out_of_region` para uno en otra región, `wrong_phase` mientras su cliente se reconfigura o cambia de mundo, `not_found` mientras su vista se oculta al grabar o reproducir, y `unsupported` en una llamada que no puede acceder a su conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador en esta región. |
+
+Resultado: `bytes`. Todos los valores van en little-endian: el tamaño de la cabecera como `u32` (ahora 32), la distancia de visión como `i32`, el identificador del mundo como `u64`, luego el centro X, el centro Z y el ancho como `i32` y 4 bytes a cero. Tras la cabecera hay un bit por chunk, primero el bit más bajo de cada byte, con relleno hasta 8 bytes: filas por X y dentro de cada fila por Z, desde el centro menos la mitad del ancho, redondeada hacia abajo. Un bit activo es un chunk enviado. Un ancho de 0 indica que aún no hay vista. Una versión posterior puede alargar la cabecera, así que salta tantos bytes como indique. `SentChunks.read` lo lee.
+
+## player_spin_attack
+
+Inicia el ataque giratorio del jugador cuando la llamada termina bien, o lo termina. El impulso, la elevación y el sonido del tridente son independientes. Devuelve `denied` si el jugador es espectador o va montado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Un jugador vivo en esta región. |
+| `ticks` | `i32` | Duración en ticks, de 1 a 1200, o 0 para terminar el giro actual. |
+| `damage` | `f32` | Daño base finito y no negativo, antes del tiempo de recarga y los demás modificadores. |
+| `item` | `bytes` | Una pila NBT como arma independiente o una secuencia vacía de bytes si el jugador gira desarmado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_teleport_request
+
+Solicita teletransportar al jugador cuando estén listos los chunks de destino. Requiere una suscripción a `player_teleport_result`. Espera a la barrera incluso dentro de una región. Devuelve `wrong_phase` fuera de la llamada propia o sin suscripción y `budget_exceeded` con 8 viajes en espera para este jugador o 256 en el servidor, contando todos los plugins.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino absoluto. |
+
+Resultado: `i64`. Un número de solicitud positivo. Todavía no confirma la llegada.
+
 ## players_known
 
 Todos los que tienen datos guardados en este servidor, conectados o no. Lee los nombres de los archivos, así que es para una lista que alguien ha pedido y no para cada tick. Un jugador que está aquí por primera vez no aparece hasta que se guarda.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.90 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 514 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1348,7 +1501,7 @@ Cuánto ha avanzado un jugador en un progreso, contando lo que esta llamada ha d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.90 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 520 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1367,7 +1520,7 @@ Da a un jugador un criterio de un progreso, o se lo quita. El último que necesi
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.90 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 521 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1388,7 +1541,7 @@ Hace que un jugador sostenga otra ranura de su barra rápida.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.90 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 534 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1407,7 +1560,7 @@ Cuánto debe esperar un jugador para volver a usar un grupo de objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.90 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 535 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1426,7 +1579,7 @@ Fija cuánto debe esperar un jugador para volver a usar un grupo de objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.90 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 536 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1446,7 +1599,7 @@ Las recetas del libro de recetas de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.90 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 546 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1464,7 +1617,7 @@ Pone recetas en el libro de recetas de un jugador, o las saca de él. Los ID que
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.90 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 547 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1484,7 +1637,7 @@ Crea un jugador sin cliente: en la lista de jugadores y en el mundo como cualqui
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.90 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 666 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

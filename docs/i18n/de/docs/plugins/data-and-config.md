@@ -95,6 +95,31 @@ Die Methoden rufen die SDK-Funktionen `load`, `save` und `forget` auf. Diese akz
 
 Wenn du Felder änderst, erhöhe `version`, etwa mit `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Vor dem Lesen eines älteren Datensatzes übergibt ihn der Host an die mit `@migrate` markierte Funktion `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Mit `@was("old")` kannst du ein umbenanntes Feld weiterhin unter seinem alten Namen einlesen. Ist die gespeicherte Version neuer als die vom Plugin unterstützte, lässt sich der Datensatz nicht lesen. `of` protokolliert den Grund und schlägt mit `bad_layout` fehl.
 
+## Persistente Daten nach Schlüssel {#persistent-data-by-key}
+
+Wenn die Schlüssel erst zur Laufzeit feststehen, nutze `calcite.persistent_data`. `PersistentData.new()` erzeugt einen leeren Container. `load(ctx, per)` und `save(ctx, per)` verwenden pro Plugin und Besitzer einen eigenen gespeicherten Datensatz, getrennt von `@save`. Übergib ein `Per` aus `calcite.kit`. Dafür brauchst du `persistence`. Ein Datensatz darf höchstens 1 MiB groß sein. In der globalen Instanz funktionieren `load_player` und `save_player` per UUID auch für Spieler, die offline sind.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Verwende Pfade wie `craft/rank` mit ASCII-Kleinbuchstaben, Ziffern, `_`, `-`, `.` oder `/`. Bei Gegenständen ersetzt `write_item` die gültigen Pfade im Namensraum deines Plugins in `custom_data`. Andere Schlüssel bleiben erhalten. Schlüssel, die dein Plugin nach `from_item` am Gegenstand gesetzt hat, auch mit `put_data`, werden entfernt. Erstelle zuerst den [bearbeiteten Gegenstand](inventories.md), bevor du ihn in einen Slot schreibst. Clients können diese Daten sehen. Bewahre maßgebliche Werte auf dem Server auf.
+
+`set` und `get<T>` verwenden `Nbt`, auch für Listen und verschachtelte Container. Nutze `set_string` und `get_string` für Zeichenketten, `set_tag` und `tag` für Arrays und andere rohe Tags. `keys()` liefert eine Momentaufnahme. `has` prüft, ob der Pfad existiert, und `has_type` prüft den gespeicherten `DataKind`. Fehlt der Pfad, erhältst du `none` oder den an `get_or` übergebenen Ersatzwert. Ein falscher Typ, selbst eine andere Ganzzahlbreite, ergibt `bad_layout`. In einem `@nbt`-Datensatz wird eine kleinere Ganzzahl wie überall sonst erweitert.
+
+`copy_to(mut target, false)` behält vorhandene Werte bei. Mit `true` werden übereinstimmende Schlüssel überschrieben. `bytes()` kodiert ein einzelnes unbenanntes NBT-Compound mit relativen Pfaden. `read_bytes(bytes)` ersetzt den Inhalt. `read_bytes(bytes, false)` führt die Daten zusammen und übernimmt bei Konflikten die eingelesenen Werte. Die Grenzen liegen bei 64 verschachtelten Containern und jeweils 2 MiB für die Kodierung und den angerechneten Speicher. Bei einem fehlgeschlagenen Import bleibt der Inhalt unverändert.
+
 ## Aufrufe für den Datenzugriff {#data-calls}
 
 Diese Aufrufe stehen dir in Regionen und in der globalen Instanz zur Verfügung. Du brauchst dafür `persistence`.
@@ -119,6 +144,28 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 | --- | --- | --- |
 | `config_read()` | Gibt den Text von `config.toml` für den aktuellen Tick zurück. In Regionen und in der globalen Instanz verfügbar. | |
 | `config_write_default(toml)` | Legt die Konfigurationsdatei mit dem Inhalt von `toml` an oder ergänzt darin fehlende Schlüssel. Der Host schreibt die Datei, sobald das Plugin erfolgreich geladen wurde. `@config` ruft diese Funktion auf. Nur in der globalen Instanz während der Ladephase verfügbar. | `bad_argument`, wenn `toml` kein gültiges TOML ist. `io_error`, wenn sich die vorhandene Datei nicht lesen lässt. Schreibfehler protokolliert der Host. `wrong_phase` nach der Ladephase. |
+
+## Konfigurationsabschnitte {#config-sections}
+
+Mit `calcite.configuration` liest du verschachtelte Einstellungen oder Schlüssel, die erst zur Laufzeit bekannt sind. Für Pfade gelten die TOML-Regeln für Anführungszeichen. `quote` macht jeden Namen zu einem einzelnen Teil des Pfads, auch wenn er einen Punkt oder ein Anführungszeichen enthält. Nur bei einer fehlenden Einstellung gilt der Ersatzwert 3. Ein ungültiger Pfad, ein falscher Typ oder ein Wert außerhalb des Bereichs führt zu einem Fehler.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
 
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
@@ -151,7 +198,7 @@ Der Name muss genau so geschrieben sein wie der Ordnername. Er darf 1 bis 64 Zei
 | Aufruf | Funktion |
 | --- | --- |
 | `data_folder_read(path)` | Liest eine Datei mit bis zu 16 MiB vollständig ein. |
-| `data_folder_read_part(path, from, length)` | Liest seit 1.90 ab einem Byte bis zu 16 MiB einer Datei. Am Ende sind es weniger oder keine. Für Dateien über 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Liest seit 1.900 ab einem Byte bis zu 16 MiB einer Datei. Am Ende sind es weniger oder keine. Für Dateien über 16 MiB. |
 | `data_folder_write(path, data)` | Erstellt oder ersetzt eine Datei mit bis zu 16 MiB. Der Host schreibt zunächst eine neue Datei im selben Ordner und benennt sie dann in den Zieldateinamen um. So bleibt bei einem Serverabsturz entweder die alte oder die neue Datei erhalten. |
 | `data_folder_append(path, data)` | Hängt Daten an eine Datei an oder legt sie an, falls sie fehlt. |
 | `data_folder_stat(path)` | Liefert ein `DataFolderStat` mit Typ (Datei oder Ordner), Größe und Zeitpunkt der letzten Änderung. |
@@ -171,7 +218,7 @@ Diese Aufrufe funktionieren in Regionen, in der globalen Instanz und in `NetCtx`
 | `io_error` | Sonstige Fehler, etwa ein voller Datenträger, ein Ordner anstelle einer Datei, ein nicht leerer Ordner oder eine vollständig gelesene Datei über 16 MiB. |
 | `budget_exceeded` | Das Plugin hat in diesem Tick bereits 4.096 Aufrufe ausgeführt oder 64 MiB übertragen. Der Status tritt auch auf, wenn der Server in diesem Tick für alle Plugins zusammen 15 Sekunden auf Dateien und [Chunks](calling-the-host.md) gewartet hat. Liegt `crash-hang-seconds` oder `max-tick-time` unter 25 Sekunden, verkürzt sich die zulässige Wartezeit. In `on_load` und `on_unload`, und für ein Plugin mit [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) in jedem Tick, gelten 65.536 Aufrufe und 1 GiB. Für das Laden und Entladen entfällt beim Starten und Herunterfahren des Servers das Zeitlimit. |
 
-Seit 1.90 sagen `world_folder_stat(path)` und `world_folder_list(path)` dasselbe über den Weltordner des Servers, für ein Plugin, das dort nach Welten sucht: `dimensions/minecraft/the_nether` ist der Ordner des Nethers. Eine offene Welt hat ihre Ordner `region`, `entities`, `poi` und `data`, bevor darin etwas gespeichert ist. Die Aufrufe nennen Namen, Größen und Zeiten, nie den Inhalt einer Datei, und außerhalb von `dimensions` nur, was direkt im Weltordner liegt.
+Seit 1.900 sagen `world_folder_stat(path)` und `world_folder_list(path)` dasselbe über den Weltordner des Servers, für ein Plugin, das dort nach Welten sucht: `dimensions/minecraft/the_nether` ist der Ordner des Nethers. Eine offene Welt hat ihre Ordner `region`, `entities`, `poi` und `data`, bevor darin etwas gespeichert ist. Die Aufrufe nennen Namen, Größen und Zeiten, nie den Inhalt einer Datei, und außerhalb von `dimensions` nur, was direkt im Weltordner liegt.
 
 Mit der Berechtigung `world_files` sieht ein Plugin, etwa eines für Sicherungen, den ganzen Weltordner und kann ihn lesen: `world_file_open(path)` liefert eine Nummer, `world_file_read(file, from, length, wait)` Teile der Datei, und `world_file_close(file)` gibt sie frei. Gelesen wird eine Kopie, die der Server anlegt. Eine Regionsdatei ist also vollständig, egal wie lange das Plugin braucht und was währenddessen gespeichert wird ([D3000](../../../../decisions/D3000.md)). Bis die Kopie da ist, liefert ein Lesevorgang `pending` oder wartet mit `wait` darauf, was den Tick aufhält. Jede Datei ist für sich vollständig. Sollen alle Dateien einer Sicherung vom selben Zeitpunkt stammen, verwende vorher `save-off` und `save-all flush` und danach `save-on`. Ein Plugin hat höchstens 16 Dateien offen. Die Kopien des Servers belegen zusammen höchstens 1 GiB, außer bei einer einzigen offenen Datei, und lassen immer 1 GiB des Datenträgers frei. Das Geheimnis der Welt für `seed-protection`, `worldgen_secret.dat`, wird nicht gezeigt: Wer es hat, kann berechnen, wo die Erze liegen. Bewahre selbst eine Kopie davon bei deinen Sicherungen auf. Eine Aufzeichnung behält, wie viele Bytes gelesen wurden, und ihre Prüfsumme, nicht ihren Inhalt. Eine Wiedergabe, die zu einem Lesevorgang kommt, stimmt also ab dort nicht mehr überein.
 
@@ -181,7 +228,7 @@ Was ein Aufruf geschrieben hat, bleibt erhalten, selbst wenn er später fehlschl
 
 Entspricht der Ordnername bis auf die Groß- und Kleinschreibung der Plugin-ID, liest der Server aus `plugins/<id>/data/` kein Datenpaket ein.
 
-Seit 1.90 gibt dieselbe Berechtigung einem Plugin SQLite-Datenbanken in seinem Datenordner, etwa die `homes.db`, die es unter Paper hatte, über die [Datenbankaufrufe](api/database.md). Sie sind für Code gedacht, der einen Datenbanktreiber mitbringt: Für ein Plugin, das für Calcite geschrieben ist, eignet sich [`async_sql`](async-io.md) besser. Für sie gelten die Pfadregeln des Ordners und seine Grenzen für Bytes und Zeit, sie zählen aber nicht zu seinen Aufrufen. Eine Anweisung, die noch läuft, wenn die Zeit des Ticks abgelaufen ist, endet mit `interrupted` von SQLite. In `on_load` oder `on_unload` hat sie beim Starten oder Stoppen des Servers 10 Minuten. Ein Aufruf mit `later` hält den Tick höchstens 5 ms auf, die sich alle Plugins teilen, und läuft dann außerhalb weiter. SQLite schreibt die Datei selbst. Was eine neue Version beim Laden oder im Test ändert, bleibt also nicht im Arbeitsspeicher, sondern steht sofort in der Datei, auch wenn diese Version nicht übernimmt. Die Datenbanken der alten Version schließen sich, wenn die neue übernimmt.
+Seit 1.900 gibt dieselbe Berechtigung einem Plugin SQLite-Datenbanken in seinem Datenordner, etwa die `homes.db`, die es unter Paper hatte, über die [Datenbankaufrufe](api/database.md). Sie sind für Code gedacht, der einen Datenbanktreiber mitbringt: Für ein Plugin, das für Calcite geschrieben ist, eignet sich [`async_sql`](async-io.md) besser. Für sie gelten die Pfadregeln des Ordners und seine Grenzen für Bytes und Zeit, sie zählen aber nicht zu seinen Aufrufen. Eine Anweisung, die noch läuft, wenn die Zeit des Ticks abgelaufen ist, endet mit `interrupted` von SQLite. In `on_load` oder `on_unload` hat sie beim Starten oder Stoppen des Servers 10 Minuten. Ein Aufruf mit `later` hält den Tick höchstens 5 ms auf, die sich alle Plugins teilen, und läuft dann außerhalb weiter. SQLite schreibt die Datei selbst. Was eine neue Version beim Laden oder im Test ändert, bleibt also nicht im Arbeitsspeicher, sondern steht sofort in der Datei, auch wenn diese Version nicht übernimmt. Die Datenbanken der alten Version schließen sich, wenn die neue übernimmt.
 
 | Aufruf | Funktion |
 | --- | --- |

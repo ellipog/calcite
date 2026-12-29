@@ -86,13 +86,33 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 Returns 1 for yes and 0 for no.
 
+## permission_list
+
+Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes come first, then namespaces, each in name order. A name registered as both appears twice. Read all pages in one callback. This never checks a player or asks a provider. While plugins load, the list has only what has been registered so far.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Start with false. For the next page, pass whether the last row was a namespace. |
+| `after` | `str` | Start with an empty string. For the next page, pass the last name returned. It is excluded. A nonempty name must be a valid permission node. |
+| `limit` | `u32` | How many rows to return at most, from 1 to 128. An invalid limit or name gives `bad_argument`. |
+
+Result: `bytes`. Two little-endian `u32` values give the total across both kinds and the number of rows here. Each row starts with a little-endian `u16`, the number of bytes in the rest of it. Then come a byte for the kind (0 for a node, 1 for a namespace), a byte for the declared `PermissionDefault`, then two little-endian `u16` byte lengths for the name and the registering plugin's ID, followed by those two UTF-8 strings in that order. Skip anything a row has after them and any row of another kind, as later versions may add both. An empty page ends the list.
+
 ## player_set_permissions
 
 Gives a player permission nodes or takes them from them, whatever their level, the nodes' defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all the plugin says of that player from now on: an empty compound takes back what it said before. Where several plugins say something of one node, the last one to call decides. It holds until the player leaves or the plugin is disabled or reloaded. It counts for Minecraft's commands too, by the names Paper has: `minecraft.command.op` lets someone who isn't an operator run `/op`, and so make themselves one. With `require-trusted-plugins=true`, giving Minecraft's commands also takes `session_op`, and taking them away doesn't.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.90 | region, global, server, live | `player_admin` | `core` | version-resilient |
+| 507 | 1.900 | region, global, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +131,7 @@ Has the server ask the plugin whether a player has a permission node that it sai
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.90 | region, global, server, live | `player_admin` | `core` | version-resilient |
+| 650 | 1.900 | region, global, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +149,7 @@ The permission nodes plugins registered and those their commands need, for a plu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.90 | region, global, net, server, live | none | `core` | version-resilient |
+| 652 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +167,7 @@ Registers a permission node once the plugin has loaded, or changes the default o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.90 | region, global, net, server, live | none | `core` | version-resilient |
+| 656 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

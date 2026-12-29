@@ -86,13 +86,33 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 是则返回 1，否则返回 0。
 
+## permission_list
+
+列出插件注册的权限，包括尚未查询过的权限。先列出显式注册的节点，再列出命名空间，两组分别按名称排序。同一名称如果既注册为节点又注册为命名空间，就会出现两次。请在同一次回调中读完所有页。此函数不会检查玩家权限，也不会查询权限提供程序。插件加载期间，列表只包含到目前为止已注册的内容。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | 首次传入 false。读取下一页时，传入上一页的最后一行是否为命名空间。 |
+| `after` | `str` | 首次传入空字符串。读取下一页时，传入上次返回的最后一个名称，从该名称之后开始读取。非空名称必须是有效的权限节点。 |
+| `limit` | `u32` | 最多返回的行数，取值范围为 1 到 128。上限或名称无效时返回 `bad_argument`。 |
+
+结果： `bytes`. 开头的两个小端 `u32` 值分别表示两类条目的总数和本页的行数。每行以一个小端 `u16` 开头，表示该行其余部分的字节数。之后先用一个字节表示类型（0 为节点，1 为命名空间），再用一个字节表示声明的 `PermissionDefault` 值。接下来的两个小端 `u16` 值分别表示名称和注册该名称的插件 ID 的字节长度，随后是按相同顺序排列的两个 UTF-8 字符串。请跳过一行中在此之后的内容以及其他类型的行，后续版本可能会增加这两者。空页表示列表结束。
+
 ## player_set_permissions
 
 像 Bukkit 的附件一样，给予或收回玩家的权限，不受其等级、默认值和权限提供者的影响。所给的权限就是插件从此对该玩家的全部设定：空的复合标签会撤回之前的设定。多个插件设定同一权限时，以最后调用的为准。在玩家离开、插件被禁用或重新加载之前有效。它对 Minecraft 自己的命令也有效，节点采用 Paper 的名称：得到 `minecraft.command.op` 的人即使不是管理员也能运行 `/op`，从而让自己成为管理员。设为 `require-trusted-plugins=true` 时，给予 Minecraft 的命令还需要 `session_op`，收回则不需要。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.90 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 507 | 1.900 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +131,7 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.90 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 650 | 1.900 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +149,7 @@ int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.90 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 652 | 1.900 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +167,7 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.90 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 656 | 1.900 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

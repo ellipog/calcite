@@ -2406,3 +2406,247 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` para pausarlo, `false` para reanudarlo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_storage_read
+
+Lee a través de un lado el almacenamiento de recursos de otros plugins en una posición, como la Transfer API de Fabric lee un `Storage<T>`. Solo se accede a un bloque cuya definición tenga `storage: 1b`, y su instancia responde `storage_read`. Da `not_found` si no hay almacenamiento de ese tipo, si la instancia del bloque no responde, si se llegaría al almacenamiento de un tercer plugin, si no se conocen los ID de los recursos o si se agotó el tiempo del tick para almacenamientos de otros plugins. El almacenamiento del propio plugin y los bloques vanilla también dan `not_found`. Existe desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | El lado: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este, o 6 para ninguno. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Lo que contiene el almacenamiento. |
+
+Resultado: `bytes`. Cada vista a la que llega el lado, en orden: su longitud como `u32` little-endian, la longitud de su variante como `u32` little-endian, la variante, y su cantidad y capacidad como `i64` little-endian.
+
+## live_storage_move
+
+Pone un recurso en el almacenamiento de otros plugins en una posición, o lo saca de él, como `Storage.insert` y `Storage.extract` de la Transfer API de Fabric. Solo se accede a un bloque cuya definición tenga `storage: 1b`, y su instancia responde `storage_move`. Solo se mueve el mismo recurso con los mismos componentes. Con `simulate` verdadero no cambia nada y solo se responde cuánto se movería. Da `bad_argument` si la cantidad es negativa, el lado es mayor que 6, el tipo o el recurso es desconocido, la variante está mal formada o está vacía para un objeto o un fluido; `conflict` si se pide un movimiento real y otro plugin protege el bloque; y `not_found` si no existe ese almacenamiento, si la instancia del bloque falla, si se llegaría al almacenamiento de un tercer plugin o si se agotó el tiempo del tick. Un propietario puede mover el recurso y fallar después; no hay transacción que lo deshaga. El almacenamiento del propio plugin y los bloques vanilla dan `not_found`. Existe desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | El lado: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este, o 6 para ninguno. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Lo que contiene el almacenamiento. |
+| `variant` | `bytes` | La variante del recurso: vacía para la energía; para un objeto o un fluido, su ID en tiempo de ejecución como `u32` little-endian y, si tiene componentes, un compuesto NBT binario sin nombre. |
+| `amount` | `i64` | La cantidad máxima que se mueve: unidades de objetos, droplets de fluido o unidades de energía. |
+| `take` | `bool` | Si se saca; si no, se pone. |
+| `simulate` | `bool` | Si solo se informa de cuánto se movería. |
+
+Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.
+
+## live_entity_swing_animation
+
+Mueve el brazo de un ser vivo al instante. Sigue las reglas de `live_entity_swing` con la animación y la duración base que elijas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura o un soporte para armaduras. |
+| `hand` | `u32` | 0 para la mano principal, 1 para la secundaria. |
+| `kind` | `u32` | 0 sin animación, 1 para un golpe, 2 para una estocada. |
+| `duration` | `i32` | Duración base en ticks, como mínimo cero. |
+| `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_entity_get
+
+Lee uno de los números de una entidad que cambia `live_entity_set`. Por ahora solo `fishing_max_distance`, y cualquier otro devuelve `unsupported`. Devuelve `bad_argument` para una entidad que no tiene ese número y para un número que no existe, y `stale_handle` para una entidad que ya no está.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Cuál. |
+
+Resultado: `f64`. El número, 0 o 1 para uno que es verdadero o falso.
+
+## live_entity_hurt_animation
+
+Muestra la animación de impacto de inmediato, con los mismos destinatarios y dirección que `entity_hurt_animation`. No causa daño ni empuja a la entidad.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El jugador, mob o soporte para armaduras que parecerá recibir el golpe. |
+| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. Solo la usa la cámara del jugador afectado. |
+| `viewer` | [`handle:player`](README.md#handles) | Un destinatario, que puede ser el propio jugador afectado. Si se omite, lo ven todos los jugadores que siguen a la entidad salvo el afectado. Puede ser un identificador nulo. |
+| `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_minecart_explode
+
+Hace explotar una vagoneta con TNT de inmediato. Devuelve true si explota. La vagoneta determina la potencia. Si la mecha está encendida, se conservan los raíles y los bloques que los sostienen. Con `tnt_explodes` desactivado, no hay explosión y solo se retira la vagoneta si la mecha está encendida. Da `conflict` si una regla de protección lo rechaza, si la vagoneta ya está explotando, si en este tick pertenece a otra región o si su propio movimiento o su potencia no son finitos. Da `not_found` en un chunk que no está cargado del todo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Una vagoneta con TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | A quién se atribuye el daño, o 0 para quien encendió la mecha. Puede ser un identificador nulo. |
+| `speed` | `f64` | La velocidad en bloques por tick. A más velocidad, más fuerte es la explosión, hasta 5. Pasa -1 para usar la velocidad horizontal de la propia vagoneta. Otro valor negativo, o uno que no sea finito, da `bad_argument`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_raider
+
+Consulta la incursión actual de un asaltante cargado. Un cambio pendiente puede dar `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una bruja, un maldeano o un devastador. |
+
+Resultado: [`layout:LiveRaider`](types.md#liveraider). El mundo y la participación del asaltante.
+
+## live_raider_join
+
+Une a un asaltante a la última oleada de una incursión, como hace el juego al reclutar. Nunca pasa a dirigir la oleada. Devuelve false si la incursión ya lo cuenta. Da `not_found` si no existe la incursión o si el chunk del asaltante o el del centro no está cargado del todo. Da `conflict` si una regla de protección lo rechaza, si otra incursión cuenta al asaltante, si la incursión ha terminado, no está activa o no es la más cercana en un radio de 96 bloques, si la regla `raids` está desactivada, si el asaltante está en otro mundo, no admite el reclutamiento o lleva más de 2400 ticks inactivo, o si una región lo está usando.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un asaltante vivo. |
+| `world` | [`handle:world`](README.md#handles) | El mundo al que pertenecen el asaltante y la incursión. |
+| `raid` | `i32` | El ID de la incursión. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_raider_leave
+
+Saca a un asaltante de su incursión sin atribuirle el mérito a nadie. Devuelve false si ninguna incursión lo contaba. Da `not_found` si su chunk no está cargado del todo, y `conflict` si una regla de protección en la posición del asaltante o en el centro de la incursión lo rechaza o si una región lo está usando.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un asaltante vivo. |
+| `may_rejoin` | `bool` | Si se le puede volver a reclutar. Con true, una incursión cercana puede recuperarlo en menos de un segundo. También se aplica a un asaltante que no está en una incursión. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_player_hook
+
+Busca el anzuelo actual del jugador en este mundo. Devuelve `not_found` si no ha lanzado la caña.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El pescador. |
+
+Resultado: [`handle:entity`](README.md#handles). El anzuelo de este lance.
+
+## live_hook_pull
+
+Acerca la captura al pescador sin recoger el sedal. Devuelve false si no hay nada enganchado. Un sedal que supera su longitud máxima da `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. Un anzuelo que ya no existe da `stale_handle` y otra entidad da `bad_argument`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_hook_retrieve
+
+Recoge el anzuelo y devuelve el coste en durabilidad sin desgastar la caña. Si falta la caña, da `conflict`. Un sedal que supera su longitud máxima termina sin captura y devuelve 0.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. Un anzuelo que ya no existe da `stale_handle` y otra entidad da `bad_argument`. |
+| `hand` | `u32` | La mano que lleva la caña, 0 para la principal o 1 para la secundaria. |
+
+Devuelve la cantidad. El coste en puntos de durabilidad.

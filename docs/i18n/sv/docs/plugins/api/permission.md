@@ -86,13 +86,33 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 Returnerar 1 för ja och 0 för nej.
 
+## permission_list
+
+Listar alla behörigheter som registrerats av pluginer, även innan någon har kontrollerat dem. Först kommer uttryckligen registrerade noder och sedan namnrymder, båda grupperna i namnordning. Ett namn som registrerats som både nod och namnrymd visas två gånger. Läs alla sidor i samma återanrop. Funktionen kontrollerar inga spelares behörigheter och frågar ingen behörighetsleverantör. Medan pluginerna laddas innehåller listan bara det som har registrerats hittills.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Börja med false. För nästa sida anger du om den sista raden var en namnrymd. |
+| `after` | `str` | Börja med en tom sträng. För nästa sida anger du det senast returnerade namnet. Läsningen fortsätter efter det namnet. Ett namn som inte är tomt måste vara en giltig behörighetsnod. |
+| `limit` | `u32` | Högsta antal rader att returnera, från 1 till 128. En ogiltig gräns eller ett ogiltigt namn ger `bad_argument`. |
+
+Resultat: `bytes`. Två `u32`-värden i little-endian-format anger det sammanlagda antalet poster av båda typerna och antalet rader på den här sidan. Varje rad börjar med en `u16` i little-endian-format, antalet byte i resten av raden. Sedan kommer en byte för typen (0 för en nod, 1 för en namnrymd), en byte för det deklarerade värdet på `PermissionDefault` och två `u16`-värden i little-endian-format som anger längderna i byte på namnet och id:t för pluginen som registrerade det. Därefter följer de två UTF-8-strängarna i samma ordning. Hoppa över det en rad har efter dem och rader av en annan typ, eftersom senare versioner kan lägga till båda delarna. En tom sida markerar slutet på listan.
+
 ## player_set_permissions
 
 Ger en spelare behörigheter eller tar dem från spelaren, vad nivån, standardvärdena och behörighetsleverantören än säger, som Bukkits tillägg gör. De angivna behörigheterna är allt pluginen säger om spelaren från och med nu: en tom samling tar tillbaka det den sa förut. När flera plugins säger något om samma behörighet bestämmer den som anropade sist. Det gäller tills spelaren lämnar eller pluginen inaktiveras eller laddas om. Det gäller även Minecrafts egna kommandon, med namnen de har i Paper: med `minecraft.command.op` kan någon som inte är operatör köra `/op` och göra sig själv till operatör. Med `require-trusted-plugins=true` krävs även `session_op` för att ge Minecrafts kommandon, men inte för att ta bort dem.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.90 | region, global, server, live | `player_admin` | `core` | versionstålig |
+| 507 | 1.900 | region, global, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +131,7 @@ Får servern att fråga pluginen om en spelare har en behörighetsnod som den in
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.90 | region, global, server, live | `player_admin` | `core` | versionstålig |
+| 650 | 1.900 | region, global, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +149,7 @@ Behörighetsnoderna som pluginer har registrerat och de som deras kommandon krä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.90 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 652 | 1.900 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +167,7 @@ Registrerar en behörighetsnod efter att pluginen har lästs in, eller ändrar s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.90 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 656 | 1.900 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

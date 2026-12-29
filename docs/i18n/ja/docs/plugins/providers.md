@@ -457,6 +457,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 サーバーは問い合わせる前に抽選するため、取得してもバニラの乱数の引き方は変わりません。元の入力で一度だけ委譲できます。`provider_call_next` は次の層かバニラへ進み、`provider_call_vanilla` は抽選済みのスタックを返します。
 
+`import calcite.loot_roll.{LootRoll}` を追加し、`@override` ハンドラーでは `try LootRoll.read(op, input)`、`invocation_input` のバッファ全体には `try LootRoll.from_input(input)` を使います。スナップショットには保存形式の道具 `tool` や各役割のエンティティが含まれないことがあります。たとえば `attacking_player` は省略可能で、存在してもプロフィール `player` がない場合があります。未知のフィールドは無視されます。操作 ID が違う場合、フィールドの形式が不正な場合、末尾に余分なバイトがある場合は `bad_layout` になります。委譲する際は元のバイト列をそのまま渡してください。
+
 入力はリトルエンディアンの `u32` 操作 ID と、それに続く名前なし NBT コンパウンドです。その抽選にないフィールドは省かれます。
 
 | フィールド | 型 | 内容 |

@@ -382,6 +382,8 @@ Det som servern anropar en liveinstans för, utöver anropen som alla pluginer f
 | `craft` | 45 | Det som ett tillverkningsrutnät ger med ett recept av någon av pluginens `recipe_serializer`-typer vars definition har `crafting`, `matches` och `assemble` i `CustomRecipe`: i en arbetsbänk, i en spelares eget rutnät eller i en crafter, före recepten efter det i recepthanterarens ordning. Indata: rutnätets bredd och höjd som little-endian `u32`, beskuret till innehållet som `CraftingInput` är, receptets id med längden före som en little-endian `u32`, sedan på samma sätt varje plats stack, rad för rad, med antalet 1. Svara med stacken det ger, eller ingenting när det inte passar. Svaret behålls för samma rutnät tills recepten läses om eller instansen startar om, så det får inte bero på något annat. |
 | `map_mark_check` | 46 | En karta som någon har i handen ritades om där ett av pluginens märken finns, `checkBanners`. Pluginen kan ändra märket med `live_map_mark` eller ta bort det med `live_map_unmark` när det som det stod för inte finns där längre. Det kommer med kolumnen av block som märket sattes på, strax efter att den har ritats, för en karta som inte är låst och i en dimension utan tak. Indata: världens handtag som en little-endian `u64`, kartans id som en little-endian `i32`, märkets nyckel med längden före som en little-endian `u32`, sedan dess data. Inget svar. |
 | `container_fits` | 60 | `container_may` för en stack som ska läggas in, frågat en gång för alla platser: vilka av dem som `container_read` ger får stacken läggas i, enligt `canPlaceItem` och `canPlaceItemThroughFace`. Indata är som för `container_read`, sedan stacken. Svara med byten 1 och sedan numren på de platserna som little-endian `u32` i valfri ordning, inga om den inte får läggas någonstans. Utelämna en plats som inte har rum för den nu, eftersom ingenting skulle hamna där ändå. En hopper frågar det här först och läser bara behållaren när det finns en plats. Där blocket inte är en behållare på den sidan svarar du bara med byten 1. En plugin som svarar med ingenting eller 0 får från och med då frågan `container_may` för varje plats i stället, tills instansen startar om. Svara därför för alla pluginens behållare eller för inga. |
+| `storage_read` | 61 | En annan plugins instans läser resurslagret i ett av pluginens block vars definition har `storage`, med `live_storage_read`. Indata: världens handtag som `u64`, X, Y och Z som `i32`, blocktillståndet som `u32`, sidan som `u32` (6 när ingen anges) och resurstypen som `u32` (`StorageKind`), alla little-endian. Svara ingenting när blocket inte har ett lager av den typen på den sidan, annars byten 1 och sedan varje vy med sin längd före som `u32`: variantens längd som `u32`, varianten, och mängden och kapaciteten som `i64`. En variant är tom när det inte finns någon resurs, och alltid för energi. Annars är den resursens körtids-ID som `u32`, följt av en namnlös binär NBT-compound om den har komponenter. |
+| `storage_move` | 62 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, ett av pluginens block vars definition har `storage`, med `live_storage_move`. Indata som för `storage_read`, sedan det mesta som ska flyttas som `i64`, 1 för att ta ut eller 0 för att lägga in som `u32`, 1 för att bara simulera eller 0 för att flytta som `u32`, och varianten, alla tal little-endian. Bara samma resurs med samma komponenter flyttas. Svara med mängden som flyttades, eller skulle flyttas, som `i64`. Ändra ingenting vid simulering. Kontrollera först och skriv sist: anroparen får `not_found` när anropet misslyckas, även om resursen redan har flyttats. Jämför komponenter som NBT och inte byte för byte, eftersom nycklarna kan komma i vilken ordning som helst. Utan komponenter finns ingen compound, och en tom compound är ogiltig. |
 
 ### LiveWatch
 
@@ -392,6 +394,16 @@ Det som `live_entity_watch` ber om, bitar att kombinera.
 | `come` | 1 | `entity_load` och `entity_unload` för dem, som för pluginens egna. |
 | `tick` | 2 | `entity_tick` före var och en av deras tickar. |
 | `items` | 4 | För `minecraft:item`, och ensam: `item_come` för varje med ett av pluginens föremål. |
+
+### StorageKind
+
+Vad ett lager innehåller, för `live_storage_read` och `live_storage_move`, och för ägarens anrop `storage_read` och `storage_move`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `item` | 1 | Föremål: en variant är föremålets körtids-ID med valfria komponenter, och mängder är antal. |
+| `fluid` | 2 | Vätskor: en variant är vätskans körtids-ID med valfria komponenter, och mängder är droplets, 81000 per hink. |
+| `energy` | 3 | Energi: varianter är tomma, och mängder och kapaciteter är energienheter. |
 
 ### LiveUpdate
 
@@ -997,6 +1009,7 @@ Ett tal hos en entitet som `live_entity_set` sätter. Ett som säger om något s
 | `heavy` | 79 | Om en spelare under vatten inte räknas som under det, `isUnderWater`, så att spelaren går där och inte börjar simma. Andningen och grävfarten går inte efter det. Sparas inte. |
 | `damage_cooldown` | 80 | Hur många tickar till en levande entitet bara tar den skada som överstiger det som senast skadade den, `damageCooldownTime`: det räknas så länge talet är över 10. |
 | `needs_sync` | 81 | Om dess plats och rörelse skickas vid nästa uppdatering, `needsSync`, även om det inte är dags för det än. |
+| `fishing_max_distance` | 82 | Hur långt från fiskaren den här fiskekroken får vara, i block, över 0 och upp till 512. Den börjar på 32. Den nya gränsen kontrolleras vid nästa tick eller när linan vevas in. |
 
 ### LiveSlot
 
@@ -1104,6 +1117,18 @@ Vad som avslutade en `async_wait`.
 | `limit` | 2 | Inget kom under tiden som servern har för det. |
 | `nothing` | 3 | Ingen av pluginens åtgärder pågår, så inget kan komma. |
 
+### LiveRaidStatus
+
+Hur det står till med en angripares räd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `none` | 0 | Inte med i någon räd. |
+| `ongoing` | 1 | Pågår fortfarande. |
+| `victory` | 2 | Spelarna vann. |
+| `loss` | 3 | Angriparna vann. |
+| `stopped` | 4 | Avbruten. |
+
 ### ProjectilePhase
 
 Vad spelaren ska göra med föremålet.
@@ -1112,6 +1137,16 @@ Vad spelaren ska göra med föremålet.
 | --- | --- | --- |
 | `load` | 0 | Ladda ett armborst. |
 | `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
+
+### FishingHookState
+
+Vad fiskekroken gör.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `flying` | 0 | Kroken är i luften. |
+| `hooked` | 1 | Kroken har fastnat i en entitet. |
+| `bobbing` | 2 | Kroken guppar i vattnet. |
 
 ## Layouter {#layouts}
 
@@ -1883,6 +1918,23 @@ Hur ett blocktillstånd är, likadant var det än placeras. 96 byte, justerat ti
 | `map_color` | `u32` | 84 | Grundfärgen kartor visar det i, 0 för ingen, 1 för gräs och 12 för vatten. En karta sparar det här talet gånger 4, plus nyansen från 0 till 3. |
 | `reserved` | `u32[2]` | 88 | Noll. |
 
+### TaskInfo
+
+En väntande uppgift för det anropande insticksprogrammet. 56 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Uppgiftens handtag. |
+| `delay` | `u32` | 8 | Tick till körning, 0 om tiden redan är inne. |
+| `period` | `u32` | 12 | Tick mellan körningar, 0 för en engångsuppgift. |
+| `callback` | `u32` | 16 | Numret på återanropet. |
+| `owner` | `u32` | 20 | Typen av ägare, en `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Den mest signifikanta halvan av spelarens eller entitetens UUID, eller 0 för en annan ägare. |
+| `uuid_least` | `u64` | 32 | Den minst signifikanta halvan av spelarens eller entitetens UUID, eller 0 för en annan ägare. |
+| `world` | `u64` | 40 | Handtaget för chunkens värld, eller 0 för en annan ägare och för en värld som inte är laddad. |
+| `chunk_x` | `i32` | 48 | Chunkens X, eller 0 för en annan ägare. |
+| `chunk_z` | `i32` | 52 | Chunkens Z, eller 0 för en annan ägare. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` hittade. 24 byte, justerat till 8.
@@ -1931,3 +1983,26 @@ Det `data_folder_space` hittade, allt i byte. 24 byte, justerat till 8.
 | `total` | `u64` | 0 | Hur stor disken är. |
 | `free` | `u64` | 8 | Hur mycket av den som är ledigt, inräknat det systemet håller undan för sig självt. |
 | `usable` | `u64` | 16 | Hur mycket av den servern kan fylla. |
+
+### GameEventInfo
+
+Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radien i block som används för att hitta sektioner med lyssnare. Varje lyssnare kontrollerar också sin egen räckvidd. |
+| `frequency` | `i32` | 4 | Vibrationsfrekvensen från 1 till 15, eller 0 för en händelse utan vibrationsfrekvens. |
+
+### LiveRaider
+
+En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handtaget till den värld där rädens id gäller. |
+| `raid` | `i32` | 8 | Rädens id. Kontrollera `raid_status` först eftersom noll kan vara ett id. |
+| `wave` | `i32` | 12 | Vågen som angriparen anslöt sig till, eller noll utanför en räd. |
+| `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Är `none` om ingen räd räknar med angriparen. |
+| `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
+| `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
+| `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |

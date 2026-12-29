@@ -139,6 +139,10 @@ Text fields take strings or text components. Updates can omit unchanged fields b
 
 `mode: team` also accepts `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), and the NBT byte booleans `friendly_fire` and `see_friendly_invisibles` (`0b` or `1b`). The defaults are `always`, `always`, and `0b` for both flags. These settings are sent to the viewer only and do not change server-side collisions or combat.
 
+Use `calcite.scoreboards` to build a scoreboard. Start with `Sidebar.plain` for simple lines or `SidebarRows.Entries` for individual scores and number formats. Use `ScoreView` with `ScoreSlot.PlayerList` or `ScoreSlot.BelowName` for scores next to player names.
+
+For a team, start with `var team = TeamView.named("Blue")` and set `team.members = some(["Alex"])`. Pass `VIRTUAL_KIND_SCOREBOARD` and `try team.spec()` to `virtual_create`. Show the team to a player with `virtual_show`. To hide the name tags, set `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` and pass the handle and `try patch.spec()` to `virtual_update`. Omitting `members` keeps Alex on the team. Setting `members: some(List<String>())` clears the overlay’s membership.
+
 `mode: hidden_players` takes `players`, a list of up to 64 distinct player UUID strings. Each UUID stays unlisted for this viewer while any shown object hides it, including when that player rejoins. Hiding a tab entry does not remove the profile or affect the entity or its skin. Hiding or destroying the last such object, or reloading its plugin, restores the entry. A hot restart keeps the hides of loaded plugins and restores entries hidden only by plugins that did not load.
 
 ## Fake blocks

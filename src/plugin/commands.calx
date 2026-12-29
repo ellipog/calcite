@@ -6,7 +6,8 @@
 /// A command's spec is an NBT compound: `path`, its literal words, the first of which may start with
 /// a `/` of its own, as `//set`'s does; `args`, each with its `name`, its `parser`, a
 /// `command_argument_type` such as `integer` or `word`, the parser's `props` (`min` and `max` for
-/// numbers, `single` and `players` for `entity`, `registry` for `resource`), and
+/// numbers, `single` and `players` for `entity`, `registry` for `resource`, `pattern` and an optional
+/// `error` in text markup for `pattern`), and
 /// `suggest: "ask_server"` for an argument the plugin completes; `optional_from`, the first argument
 /// that may be left out (-1 for none); `permission`, its node; `scope`, `region` for a command
 /// players run in their region, or `global` for one the console and RCON run too; `replace`, to
@@ -41,12 +42,14 @@ import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATU
 import plugin.escape.{clipped}
 import plugin.registries.{Def, PluginRegistries}
 import plugin.text.{read_component}
+import plugin.text.{markup}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
 import protocol.wire.{MAX_STRING, Writer}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import server.commands.{packet}
 import std.nbt.{Tag, decode_any, encode_any}
+import std.regex.{Regex}
 import std.text.mutf8
 import command.tree.{NODES, suggestion_names}
 
@@ -55,7 +58,7 @@ pub fn parsers() -> List<str> {
     return [
         "angle", "block_pos", "block_state", "bool", "column_pos", "component", "dimension", "double", "entity",
         "float", "game_profile", "gamemode", "greedy_string", "hex_color", "integer", "item_stack", "long", "message",
-        "nbt_compound_tag", "nbt_tag", "objective", "quoted_string", "resource", "resource_location", "rotation",
+        "nbt_compound_tag", "nbt_tag", "objective", "pattern", "quoted_string", "resource", "resource_location", "rotation",
         "swizzle", "team", "uuid", "vec2", "vec3", "word",
     ]
 }
@@ -236,6 +239,92 @@ fn put_real(out: mut List<u8>, key: str, v: f64, parser: String) ! String {
     }
 }
 
+// The same expression runs on the server and in the client's backtracking matcher. Admit
+// only a bounded sequence of literals and classes. A variable repeat and the atom after it
+// must consume disjoint characters, so there is only one way to split the input.
+fn pattern_range(c: rune) -> i32 {
+    if c >= 'a' and c <= 'z' { return 1 }
+    if c >= 'A' and c <= 'Z' { return 2 }
+    if c >= '0' and c <= '9' { return 3 }
+    return 0
+}
+
+fn pattern_literal(c: rune) -> bool {
+    return pattern_range(c) != 0 or c == '_' or c == '-' or c == ':' or c == '/' or c == '#'
+}
+
+fn pattern_atom(chars: List<rune>, at: mut usize) -> Set<u32> ! String {
+    let c = chars[at]
+    at += 1
+    var values = Set<u32>()
+    if c != '[' {
+        if not pattern_literal(c) { fail String("expected a literal or character class in the pattern") }
+        values.insert(u32(c))
+        return values
+    }
+    while at < chars.len() and chars[at] != ']' {
+        let lo = chars[at]
+        at += 1
+        if not pattern_literal(lo) and lo != '.' { fail String("invalid character in the pattern's class") }
+        if lo == '-' and (at >= chars.len() or chars[at] != ']') { fail String("a literal hyphen must end the class") }
+        if at + 1 < chars.len() and chars[at] == '-' and chars[at + 1] != ']' {
+            let hi = chars[at + 1]
+            if pattern_range(lo) == 0 or pattern_range(lo) != pattern_range(hi) or lo > hi { fail String("invalid range in the pattern's class") }
+            for value in u32(lo)..=u32(hi) { values.insert(value) }
+            at += 2
+        } else {
+            values.insert(u32(lo))
+        }
+    }
+    if at >= chars.len() or values.is_empty() { fail String("empty or unfinished character class in the pattern") }
+    at += 1
+    return values
+}
+
+fn pattern_count(chars: List<rune>, at: mut usize) -> u32 ! String {
+    if at == chars.len() or chars[at] < '1' or chars[at] > '9' { fail String("expected a positive repeat count in the pattern") }
+    var n = 0u32
+    while at < chars.len() and chars[at] >= '0' and chars[at] <= '9' {
+        n = n * 10 + u32(chars[at]) - u32('0')
+        if n > 128 { fail String("a pattern repeat count is over 128") }
+        at += 1
+    }
+    return n
+}
+
+fn check_pattern(pattern: String) ! String {
+    if pattern.is_empty() or pattern.len() > 128 { fail String("a pattern must be 1 to 128 ASCII characters") }
+    var chars = List<rune>()
+    for c in pattern.runes() { chars.push(c) }
+    var at: usize = 0
+    var length = 0u32
+    var previous = Set<u32>()
+    while at < chars.len() {
+        let atom = try pattern_atom(chars, mut at)
+        for value in previous {
+            if atom.contains(value) { fail String("the next character could also be part of the preceding repeat") }
+        }
+        previous.clear()
+        if at < chars.len() and chars[at] == '{' {
+            at += 1
+            let lo = try pattern_count(chars, mut at)
+            var hi = lo
+            if at < chars.len() and chars[at] == ',' {
+                at += 1
+                hi = try pattern_count(chars, mut at)
+            }
+            if hi < lo or at >= chars.len() or chars[at] != '}' { fail String("invalid repeat bounds in the pattern") }
+            at += 1
+            if hi != lo { previous = atom }
+            length += hi
+        } else {
+            length += 1
+        }
+        if length > 128 { fail String("a pattern could match more than 128 characters") }
+    }
+    if let err(problem) = Regex.new(pattern) { fail "invalid pattern: {problem}" }
+}
+
 // An argument's properties as the commands packet sends them, from its spec's `props`, or why they
 // don't fit its parser.
 fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! String {
@@ -325,6 +414,21 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         // Whole coordinates centred on their blocks, as vanilla's `vec3()` reads them, unless it says not.
         let center = if let tag = tag_at(props, "center") { try flag_of(tag, "center") } else { true }
         out.push(if center { 1 } else { 0 })
+    } else if parser == "pattern" {
+        let pattern = str_of(props, "pattern") else fail String("a `pattern` needs its `pattern` string")
+        try check_pattern(pattern)
+        var writer = Writer.new()
+        writer.string(pattern, MAX_STRING)
+        if let error = tag_at(props, "error") {
+            let Tag.String(text) = error else fail String("a pattern's `error` must be text markup")
+            if text.len() > 256 { fail String("a pattern's error message exceeds 256 bytes") }
+            writer.bool(true)
+            markup(text).write(mut writer)
+        } else {
+            writer.bool(false)
+        }
+        if let problem = writer.problem() { fail problem }
+        return writer.into_bytes()
     } else if parser == "resource" or parser == "resource_or_tag" or parser == "resource_selector" {
         let registry = str_of(props, "registry") else fail "a `{parser}` needs its `registry`"
         _ = try Identifier.parse(registry)

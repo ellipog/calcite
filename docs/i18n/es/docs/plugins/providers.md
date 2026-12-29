@@ -457,6 +457,8 @@ El proveedor 8, operación 0 (`roll`), se ejecuta después de que el servidor ti
 
 El servidor tira la tabla antes de preguntar, así que una reclamación nunca cambia los sorteos de vanilla. Delega una sola vez con la entrada original. `provider_call_next` pasa a la siguiente capa o a vanilla, y `provider_call_vanilla` devuelve las pilas que ya salieron.
 
+Con `import calcite.loot_roll.{LootRoll}`, usa `try LootRoll.read(op, input)` en un manejador `@override` o `try LootRoll.from_input(input)` para el búfer completo de `invocation_input`. La instantánea puede omitir la herramienta guardada en `tool` y las entidades que intervienen en la tirada. Por ejemplo, puede faltar `attacking_player` y también su perfil `player`. Se ignoran los campos desconocidos. Una operación incorrecta, campos mal formados o bytes sobrantes al final producen `bad_layout`. Al delegar, conserva los bytes originales sin cambios.
+
 La entrada es el ID `u32` en little-endian y luego un compuesto NBT sin nombre. Los campos que la tirada no tiene se omiten.
 
 | Campo | Tipo | Qué es |

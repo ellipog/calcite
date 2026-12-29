@@ -86,13 +86,33 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
+## permission_list
+
+Wyświetla uprawnienia zarejestrowane przez wtyczki, nawet jeśli nikt ich jeszcze nie sprawdzał. Najpierw zwraca jawnie zarejestrowane węzły, a potem przestrzenie nazw. Obie grupy są uporządkowane według nazw. Nazwa zarejestrowana w obu grupach występuje dwa razy. Odczytaj wszystkie strony w jednym wywołaniu funkcji zwrotnej. Funkcja nie sprawdza uprawnień graczy ani nie odpytuje dostawcy uprawnień. Podczas wczytywania wtyczek lista zawiera tylko to, co zarejestrowano do tej pory.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Na początku podaj false. Aby pobrać następną stronę, wskaż, czy ostatni wiersz zawierał przestrzeń nazw. |
+| `after` | `str` | Na początku podaj pusty ciąg znaków. Aby pobrać następną stronę, przekaż ostatnią zwróconą nazwę. Odczyt rozpocznie się tuż po niej. Niepusta nazwa musi być prawidłowym węzłem uprawnienia. |
+| `limit` | `u32` | Maksymalna liczba zwracanych wierszy, od 1 do 128. Nieprawidłowy limit lub nazwa powoduje zwrócenie `bad_argument`. |
+
+Wynik: `bytes`. Dwie wartości `u32` w formacie little-endian określają łączną liczbę wpisów obu rodzajów oraz liczbę wierszy na tej stronie. Każdy wiersz zaczyna się od wartości `u16` w formacie little-endian, czyli liczby bajtów w dalszej części wiersza. Po niej następują bajt rodzaju (0 dla węzła, 1 dla przestrzeni nazw), bajt zadeklarowanej wartości `PermissionDefault` oraz dwie wartości `u16` w formacie little-endian określające długości w bajtach nazwy i identyfikatora wtyczki, która ją zarejestrowała. Następnie podane są oba ciągi znaków UTF-8 w tej kolejności. Pomijaj to, co wiersz zawiera dalej, oraz wiersze innego rodzaju, bo późniejsze wersje mogą dodać jedno i drugie. Pusta strona oznacza koniec listy.
+
 ## player_set_permissions
 
 Nadaje graczowi węzły uprawnień lub je odbiera, niezależnie od jego poziomu, domyślnych wartości węzłów i dostawcy uprawnień, tak jak załączniki uprawnień w Bukkit. Podane węzły to od tej chwili wszystko, co wtyczka mówi o tym graczu: pusty złożony tag cofa wcześniejsze ustalenia. Jeśli kilka wtyczek mówi coś o jednym węźle, decyduje ta, która wywołała funkcję ostatnia. Obowiązuje, dopóki gracz nie wyjdzie lub wtyczka nie zostanie wyłączona albo przeładowana. Dotyczy to także poleceń Minecrafta, pod nazwami z Paper: `minecraft.command.op` pozwala komuś, kto nie jest operatorem, użyć `/op`, a więc uczynić operatorem samego siebie. Przy `require-trusted-plugins=true` nadawanie poleceń Minecrafta wymaga też `session_op`, a ich odbieranie nie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.90 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 507 | 1.900 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +131,7 @@ Sprawia, że serwer pyta wtyczkę, czy gracz ma węzeł uprawnień, o którym ni
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.90 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 650 | 1.900 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +149,7 @@ Węzły uprawnień zarejestrowane przez wtyczki i wymagane przez ich polecenia, 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.90 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 652 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +167,7 @@ Rejestruje węzeł uprawnień po wczytaniu wtyczki lub zmienia domyślną warto�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.90 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 656 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

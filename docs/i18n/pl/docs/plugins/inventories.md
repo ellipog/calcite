@@ -271,7 +271,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu. W zarezerwowanym menu, z którego można tylko wyjmować przedmioty, seria kliknięć z klawiszem Shift odebranych w tym samym ticku może dotyczyć różnych, jeszcze niezmienionych pól. Każde kliknięcie wymaga osobnej zgody.
+Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu. W zarezerwowanym menu, z którego można tylko wyjmować przedmioty, seria kliknięć z klawiszem Shift odebranych w tym samym ticku może dotyczyć różnych, jeszcze niezmienionych pól. Przy ustawieniu `reserved_loot_deposits = true` ten wyjątek obejmuje też wyjmowanie przedmiotów z zarezerwowanych menu, w których można je również umieszczać. Nigdy nie dotyczy wkładania przedmiotów. Każde kliknięcie wymaga osobnej zgody.
 
 Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_virtual_interactive` po `inventory_track_virtual`. Jeśli chcesz udostępnić dwa pierwsze rzędy skrzyni, ustaw zarówno `put`, jak i `take` na `(1u64 << 18) - 1`. Pozostałe sloty nadal będą działać jak przyciski. W udostępnionych slotach gracz przenosi przedmioty tak jak w skrzyni. Po każdym kliknięciu wtyczka otrzymuje zdarzenie `"virtual_menu"` z aktualną zawartością slotów. Za te przedmioty odpowiada wtyczka, więc zapisuj je po każdym kliknięciu. Po zamknięciu ekranu gracz odzyskuje tylko to, co trzymał pod kursorem. W fazie `closed` wtyczka ponownie otrzymuje zawartość slotów.
 
@@ -336,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowanie użycia lub dowolny inny zapis w ekwipunku tego gracza nadal może spowodować odrzucenie planu bez powiadomienia. Sama teleportacja go nie odrzuca. Po udanym użyciu czas odnowienia dotyczy pierwotnego przedmiotu.
 
 Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
+
+### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
+
+Przekaż do `StoragePlan.of` niezmienione wyniki `inventory_get` dla jednego gracza. Wybierz różne sloty od 0 do 35 w kolejności użycia. Pomiń zarezerwowane sloty. Przykład próbuje umieścić 80 jabłek w zaledwie trzech slotach.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` najpierw uzupełnia zgodne stosy, a następnie zajmuje puste sloty. Obowiązuje mniejsza z dwóch wartości, `max_stack_size` przedmiotu lub opcjonalny limit slotu (od 1 do 99, domyślnie 99). `remove` pobiera pasujące przedmioty we wskazanej kolejności. Obie operacje używają żądanej liczby, pomijają liczbę we wzorcu i zwracają liczbę przeniesionych przedmiotów. Dane prywatne, liczby w zagnieżdżonych stosach i nieaktywne zaklęcia muszą się zgadzać. `stack(slot)` odczytuje planowany wynik.
+
+Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`. W przeciwnym razie zbuduj żądanie i przekaż je do `player_item_transaction` dla tego samego gracza. Serwer porównuje ze stanem początkowym tylko zmienione sloty. Każda migawka może zajmować do 262144 bajtów. Całe żądanie wciąż podlega powyższemu limitowi.
 
 ## Menu dowolnej zawartości {#menus-over-anything}
 

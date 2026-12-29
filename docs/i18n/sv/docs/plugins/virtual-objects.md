@@ -139,6 +139,10 @@ Textfält tar strängar eller textkomponenter. Uppdateringar kan utelämna oför
 
 `mode: team` godtar också `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), och NBT-bytebooleanerna `friendly_fire` och `see_friendly_invisibles` (`0b` eller `1b`). Standardvärdena är `always`, `always` och `0b` för båda flaggorna. De här inställningarna skickas bara till åskådaren och ändrar inte kollisioner eller strid på serversidan.
 
+Bygg en resultattavla med `calcite.scoreboards`. Använd `Sidebar.plain` för enkla rader eller `SidebarRows.Entries` för att ange poäng och talformat för varje rad. Använd `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` för att visa poäng vid spelarnas namn.
+
+Börja med `var team = TeamView.named("Blue")` för att skapa ett lag och ange `team.members = some(["Alex"])`. Skicka `VIRTUAL_KIND_SCOREBOARD` och `try team.spec()` till `virtual_create`. Visa laget för en spelare med `virtual_show`. Dölj namnskyltarna genom att definiera `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` och skicka handtaget och `try patch.spec()` till `virtual_update`. Om du utelämnar `members` är Alex kvar i laget. Med `members: some(List<String>())` tar du bort alla medlemmar ur det virtuella laget.
+
 `mode: hidden_players` tar `players`, en lista med upp till 64 olika spelar-UUID som strängar. Varje UUID förblir olistat för den här åskådaren medan något visat objekt döljer det, även när den spelaren återansluter. Att dölja en post i tab-listan tar inte bort profilen och påverkar inte entiteten eller dess skin. Att dölja eller förstöra det sista sådana objektet, eller ladda om dess plugin, återställer posten. En hot restart behåller döljandena från inlästa pluginer och återställer poster som bara dolts av pluginer som inte laddades.
 
 ## Falska block {#fake-blocks}

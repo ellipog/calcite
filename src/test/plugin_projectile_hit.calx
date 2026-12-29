@@ -8,8 +8,10 @@
 module test.plugin_projectile_hit
 
 import java.uuid.{Uuid}
+import plugin.abi_v1.{EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID}
 import plugin.async_io.{IoTape}
 import plugin.bundle.{native_ext}
+import plugin.hooks.{ActiveHooks}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{LiveInputs}
@@ -35,20 +37,64 @@ const ID: str = "butts"
 // it takes it out, and in lane 29 or -29 it changes the block. In lane 24 it keeps a projectile from
 // a portal and sends it up.
 const BUTTS: str = #"
-import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, Vec3}
-import calcite.attrs.{Priority, on, plugin}
-import calcite.kit.{Event}
+import calcite.{AbiError, BlockPos, EVENT_FLAG_CANCELLABLE, Entity, FISHING_HOOK_STATE_BOBBING, FISHING_HOOK_STATE_FLYING, FISHING_HOOK_STATE_HOOKED, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED, Vec3}
+import calcite.attrs.{Priority, entity_filter, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
 
-@plugin(id: "butts", api: "1.10")
+@plugin(id: "butts", api: "1.87")
 pub struct Butts {
     hit: Hit
     seen: Seen
     trip: Trip
+    shots: Shots
+    entered: Entered
+    changed: Changed
 }
 
 fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
     let s = try ctx.entity_snapshot(Entity { raw: raw })
     return (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
+}
+
+@entity_filter(types: "snowball, arrow, trident, firework_rocket, fishing_bobber")
+pub struct Shots {}
+
+@on("projectile_enter_liquid", filter: "Shots")
+pub fn entered(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+    let Tag.String(fluid) = e.fields["fluid"] else fail AbiError { code: -1 }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert(e.get<u64>("world") == some(world.raw))
+    let kind = try kind_of(ctx, e.get<u64>("projectile")!)
+    let by = if let shooter = e.get<u64>("shooter") { try kind_of(ctx, shooter) } else { String("-") }
+    try ctx.log(LOG_LEVEL_INFO, "{kind} {fluid} {at.x} {by}")
+}
+
+@on("fishing_hook_state")
+pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
+    assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE == 0)
+    let err(denied) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    for key in ["hook", "world", "player", "before", "after"] {
+        let err(fixed) = ctx.event_set_field(key, to_bytes(e.fields[key])) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED)
+    }
+    assert((try kind_of(ctx, e.get<u64>("hook")!)) == "fishing_bobber")
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert(e.get<u64>("world") == some(world.raw))
+    let name = try ctx.player_name(e.player("player")!)
+    let before = e.get<u32>("before")!
+    let after = e.get<u32>("after")!
+    if after == FISHING_HOOK_STATE_FLYING {
+        assert(before == FISHING_HOOK_STATE_HOOKED)
+        try ctx.log(LOG_LEVEL_INFO, "hook {name} released")
+    } else {
+        assert(before == FISHING_HOOK_STATE_FLYING)
+        assert(after == FISHING_HOOK_STATE_BOBBING or after == FISHING_HOOK_STATE_HOOKED)
+        let state = if after == FISHING_HOOK_STATE_BOBBING { "bobbing" } else { "hooked" }
+        try ctx.log(LOG_LEVEL_INFO, "hook {name} {state}")
+    }
 }
 
 @on("projectile_hit")
@@ -309,6 +355,15 @@ fn thrown(rig: mut Rig, trace: mut List<String>, steve: usize) {
         check(cows.join(", ") == "fishing_bobber cow {z < 0}" and got[0] == cows[0], "the hook's hits in lane {z}: {got}")
         passes(mut rig, "as @e[type=fishing_bobber] at @s {if z < 0 { "unless" } else { "if" }} entity @e[type=cow,distance=..2]")
         trace.extend(got)
+        // A refused hit never attaches the hook. A successful hit is followed by one
+        // change of state, then another when the target dies, without reeling in.
+        let changes = got.filter(|l| l.starts_with("hook "))
+        check(changes.join(", ") == (if z > 0 { "hook Steve hooked" } else { "" }), "lane {z}: {got}")
+        rig.console("kill @e[type=cow]")
+        rig.tick_n(2)
+        let lost = heard(mut rig)
+        check(lost.filter(|l| l.starts_with("hook ")).join(", ") == (if z > 0 { "hook Steve released" } else { "" }), "lost target in lane {z}: {lost}")
+        trace.extend(lost)
         clear(mut rig, mut trace)
     }
     steve_to(mut rig, steve, "0.5 -60 0.5")
@@ -380,6 +435,107 @@ fn orders(rig: mut Rig, trace: mut List<String>) {
     clear(mut rig, mut trace)
 }
 
+fn liquid_shots(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    // A fast throw crosses two pools in one tick, then hits the wall.
+    // Adjacent cells in one pool make just one entry.
+    rig.console("fill 4 -50 30 5 -50 30 minecraft:water")
+    rig.console("setblock 8 -50 30 minecraft:lava")
+    fire(mut rig, "snowball", 30, String(""), "10.0", 2)
+    expect(mut rig, mut trace, "snowball minecraft:water 4 -, snowball minecraft:lava 8 -, snowball 12 -50 30 false")
+    rig.console("fill 4 -50 30 8 -50 30 minecraft:air")
+
+    // An arrow starts immersed and travels through contiguous water for
+    // several ticks. Only the new pool counts.
+    rig.console("fill 2 -50 30 5 -50 30 minecraft:water")
+    rig.console("setblock 7 -50 30 minecraft:water")
+    fire(mut rig, "arrow", 30, String(""), "3.0", 3)
+    expect(mut rig, mut trace, "arrow minecraft:water 7 -")
+    rig.console("fill 2 -50 30 7 -50 30 minecraft:air")
+    clear(mut rig, mut trace)
+
+    // A real player throw carries its shooter's handle.
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:snowball")
+    rig.tick()
+    rig.console("fill 3 -59 -1 5 -58 1 minecraft:water")
+    rig.send(steve, use_item(3, -90.0f32, 0.0f32))
+    rig.tick_n(3)
+    expect(mut rig, mut trace, "snowball minecraft:water 3 player")
+    rig.console("fill 3 -59 -1 5 -58 1 minecraft:air")
+    clear(mut rig, mut trace)
+}
+
+// Shots through water into a mob or the wall in one movement, and a hook that floats, with a plugin
+// that hears only of liquid entries and changes of hook state, or of nothing. Compare each packet.
+fn alone(dir: String, listens: bool) {
+    set_workers(1)
+    var tape = LiveInputs {}
+    let name = if listens { "liquid" } else { "deaf" }
+    let (vanilla, host) = load_vanilla_data_for(butts_host(dir, join(dir.copy(), "alone-{name}"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "alone-world-{name}"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    steve_to(mut rig, steve, "0.5 -60 0.5")
+    rig.tick_n(20)
+    walled(mut rig, 0)
+    {
+        let d = mut rig.server.driver.value else panic("no plugins")
+        var hooks = ActiveHooks()
+        if listens {
+            assert(hooks.add(EVENT_PROJECTILE_ENTER_LIQUID))
+            assert(hooks.add(EVENT_FISHING_HOOK_STATE))
+        }
+        d.host.hooks = hooks
+    }
+    rig.server.reseed_levels(0, 2763)
+    rig.tick()
+    rig.clients[steve].play_bytes = some([])
+    _ = heard(mut rig)
+    var seen = List<String>()
+    var trace = List<String>()
+    let rocket = #",LifeTime:60,ShotAtAngle:1b,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{explosions:[{shape:"small_ball"}]}}}"#
+    for (kind, mob, nbt) in [("snowball", "blaze", ""), ("arrow", "pig", ",damage:0.5d"), ("arrow", "pig", ",PierceLevel:2b,damage:0.5d"), ("trident", "pig", ""), ("firework_rocket", "pig", rocket), ("snowball", "", ""), ("arrow", "", "")] {
+        rig.console("setblock 4 -50 9 minecraft:water")
+        if mob != "" { stands(mut rig, mob, 6.5, 9) }
+        // A rocket bursts where its movement ends, which is to be within 5 of the pig.
+        fire(mut rig, kind, 9, String(nbt), if kind == "firework_rocket" { "6.0" } else { "9.9" }, 2)
+        let got = heard(mut rig)
+        check(got.join(", ") == (if listens { "{kind} minecraft:water 4 -" } else { String() }), "{name}: the {kind}{nbt} at {mob}: {got}")
+        seen.extend(got)
+        if mob != "" {
+            let left = answer(mut rig, "data get entity @e[type={mob},limit=1] Health")
+            check(not left.ends_with(": {if mob == "pig" { 10 } else { 20 }}.0f"), "{name}: the {kind} missed the {mob}: {left}")
+            trace.push(left)
+        }
+        trace.push(answer(mut rig, "execute if entity @e[type={kind}]"))
+        rig.console("fill 2 -61 7 8 -49 11 minecraft:air replace minecraft:water")
+        clear(mut rig, mut trace)
+    }
+    // One entry as it lands in the pool, however long it bobs there.
+    rig.console("fill 2 -62 -3 9 -61 3 minecraft:water")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod")
+    rig.tick()
+    rig.send(steve, use_item(1, -90.0f32, 15.0f32))
+    rig.tick_n(200)
+    passes(mut rig, "if entity @e[type=fishing_bobber]")
+    let bobbed = heard(mut rig)
+    check(bobbed.len() == (if listens { 2usize } else { 0 }), "{name}: a floating hook's entries: {bobbed}")
+    if listens {
+        check(bobbed.filter(|l| l == "hook Steve bobbing").len() == 1, "one change while bobbing: {bobbed}")
+        check(bobbed.filter(|l| l.starts_with("fishing_bobber minecraft:water ")).len() == 1, "one entry: {bobbed}")
+    }
+    if let sent = rig.clients[steve].play_bytes {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        for (id, body) in sent { trace.push("{names[usize.wrap(id)]} {sha256(body)}") }
+    }
+    let (a, b) = rig.server.peek_level_random_for_test(0)
+    trace.push("level random {a} {b}")
+    write_text(join(dir.copy(), "alone-{name}.txt"), trace.join("\n"))!
+    stopped(mut rig)
+}
+
 fn walled(rig: mut Rig, x: i32) {
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_drops false", "gamerule random_tick_speed 0"] {
         rig.console(String(c))
@@ -398,6 +554,7 @@ fn session(rig: mut Rig) -> List<String> {
     thrown(mut rig, mut trace, steve)
     fireballs(mut rig, mut trace)
     orders(mut rig, mut trace)
+    liquid_shots(mut rig, mut trace, steve)
 
     // A dragon is one entity, whichever of its parts the arrow's way goes through. A summoned
     // entity's `Motion` past 10 is taken as none.
@@ -553,6 +710,8 @@ fn split(dir: String) {
             rig.console("summon arrow {mid(x + 2)} -49.5 {mid(z)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
             rig.console("summon snowball {mid(x + 2)} -49.5 {mid(z * 2)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
         }
+        rig.console("setblock {x + 4} -50 11 minecraft:water")
+        rig.console("summon snowball {mid(x + 2)} -49.5 11.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
         // Whatever hits here in a moment is of the other owner, as it's moved between two ticks.
         for z in ACROSS {
             rig.console("summon arrow {mid(x + 8)} -40 {mid(z)} \{NoGravity:1b,PierceLevel:{if z == 22 or z == 28 { 1 } else { 0 }}b,damage:0.5d,Tags:[\"over{x}_{z}\"]\}")
@@ -569,6 +728,7 @@ fn split(dir: String) {
     }
     let met = trace.join("\n")
     for x in [0, APART] {
+        check(met.split("snowball minecraft:water {x + 4} -").len() == 2, "{threads} workers: the snowball into the water at {x + 4}: {met}")
         for (z, want) in [(3, "7.0"), (-3, "10.0")] {
             let got = answer(mut rig, "data get entity @e[tag=p{x}_{z},limit=1] Health")
             check(got.ends_with(": {want}f"), "{threads} workers: the pig at {x}, lane {z}, not {want}: {got}\n{met}")
@@ -613,6 +773,19 @@ fn split(dir: String) {
         trace.push("after {tick}: {heard(mut rig).join(", ")}")
     }
     kept_back(mut rig, mut trace, threads)
+
+    // Each region owns a separate hook. Compare notice order, packets and random state.
+    for x in [0, APART] { rig.console("fill {x + 2} -62 -3 {x + 9} -61 3 minecraft:water") }
+    for name in ["West", "East"] { rig.console("item replace entity {name} weapon.mainhand with minecraft:fishing_rod") }
+    rig.tick()
+    for at in [west, east] { rig.send(at, use_item(1, -90.0f32, 15.0f32)) }
+    rig.tick_n(30)
+    let hooks = heard(mut rig)
+    for name in ["West", "East"] {
+        check(hooks.filter(|l| l == "hook {name} bobbing").len() == 1, "{threads} workers, {name}: {hooks}")
+    }
+    trace.extend(hooks)
+    walks_agree(mut rig, "{threads} workers, fishing")
     let names = packet_names(State.Play, Bound.Clientbound)
     for at in [west, east] {
         if let sent = rig.clients[at].play_bytes {
@@ -636,6 +809,12 @@ pub fn main() {
             return
         }
     }
+    for (key, listens) in [("CALCITE_HITS_LIQUID", true), ("CALCITE_HITS_DEAF", false)] {
+        if let dir = variable(key) {
+            alone(dir, listens)
+            return
+        }
+    }
     if let dir = variable("CALCITE_HITS_SPLIT") {
         split(dir)
         return
@@ -647,7 +826,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.10"), String("building butts needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.87"), String("building butts needs calx"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         for threads in [1usize, 4] { run_child_on("plugin_projectile_hit", "CALCITE_HITS_RECORD", dir.copy(), threads, true) }
@@ -657,6 +836,11 @@ pub fn main() {
             for key in ["CALCITE_HITS_REPLAY_1", "CALCITE_HITS_REPLAY_4"] { run_child_on("plugin_projectile_hit", key, dir.copy(), threads, true) }
             run_child_on("plugin_projectile_hit", "CALCITE_HITS_SPLIT", dir.copy(), threads, true)
         }
+        for key in ["CALCITE_HITS_LIQUID", "CALCITE_HITS_DEAF"] { run_child_on("plugin_projectile_hit", key, dir.copy(), 1, true) }
+        let liquid = text_of(dir, "alone-liquid.txt").split("\n")
+        let deaf = text_of(dir, "alone-deaf.txt").split("\n")
+        for i in 0..liquid.len().min(deaf.len()) { check(liquid[i] == deaf[i], "{runtime}: with the liquid heard of and not, line {i + 1}: {liquid[i]} / {deaf[i]}") }
+        check(liquid.len() == deaf.len(), "{runtime}: {liquid.len()} lines with the liquid heard of and {deaf.len()} without")
         let one = text_of(dir, "split-1.txt").split("\n")
         let four = text_of(dir, "split-4.txt").split("\n")
         for i in 0..one.len().min(four.len()) { check(one[i] == four[i], "{runtime}: split, line {i + 1}: {one[i]} / {four[i]}") }

@@ -329,19 +329,26 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 以 `LiveEntity` 给出盒子中的实体（按 `LIVE_ENTITIES_*` 种类）或单个实体。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
+| `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
+| `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。此调用不会播放声音。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
+| `live_entity_get` | 按 `LIVE_FIELD_*` 读取它的一个数值。目前只有 `LIVE_FIELD_FISHING_MAX_DISTANCE`，即鱼钩最远可以离持有者多远。其余大多可由 `live_entity` 和 `live_entity_read` 得到。 |
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
+| `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
+| `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
 | `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` 接受与 `entity_swing` 相同的参数并立即生效。一次挥臂的前半段不能开始下一次挥臂。玩家手中的物品也可能禁止挥臂。`live_entity_swing` 仍使用持续 6 游戏刻的挥击。
 
 插件的实体类型在加载时[注册](registries.md#what-can-be-registered)。它的状态与方块实体的一样保存：内存中的结构体，以及用 `live_entity_keep` 保存需要长久保留的内容。到 `entity_unload` 时再保存就太晚了。要么在更改时保存，要么在 `entity_save` 中用要保存的 NBT 应答，该调用在实体即将保存或读取之前到来。
 
@@ -385,6 +392,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | --- | --- |
 | `live_container`、`live_container_read`、`live_container_set` | 某位置的箱子、熔炉或其他容器：有多少槽位、其中有什么、设置一个槽位。 |
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
+| `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
 | `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
 | `live_craft` | 合成格会产出什么。 |
@@ -393,6 +401,27 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。另一个插件的 live 实例要访问它，定义还必须有 `container_shared: 1b`；没有这个键时，它的调用得到 `not_found` 且不会询问该实例，漏斗则照常工作。
 
 其他插件的实例也能通过 `live_container` 系列函数访问该方块，它们的调用与漏斗的调用相同，不经过任何侧面时侧面为 6。应答这些调用时不能再查看第三个插件的容器：那样会得到 `not_found`，查看插件自己的容器也一样。所有者应先检查、最后写入：调用方不能把 `live_container_set` 返回的 `not_found` 当作物品堆没有存入的证明，因为所有者可能先写入再失败。访问其他插件的容器从插件 API 1.64 开始提供；较旧的服务器在这里会返回 `not_found`，因此需要兼容旧服务器的调用方应先检查 `ctx.abi_version()` 至少为 `0x10040`（即 1.64）。`not_found` 也可能表示本刻中用于其他插件容器的时间已用完，请在之后的刻重试。
+
+要让其他插件的实例访问本插件的资源存储，方块的定义需要带有 `storage: 1b`，并由实例应答 `storage_read` 和 `storage_move` 两个调用，与 Fabric 的 Transfer API 读取 `Storage<T>` 以及放入、取出的方式相同。类型为 `StorageKind`：物品、流体或能量。没有资源时变体为空，能量的变体始终为空；否则为资源的运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。视图由变体的长度（小端序 `u32`）、变体、数量和容量（小端序 `i64`）组成。数量为物品个数、流体 droplet 数（一桶为 81000）或能量单位。该面没有这种存储时，`storage_read` 不返回内容，否则返回字节 1，然后给出该面可访问的各个视图，每个视图前为其长度（小端序 `u32`）。`storage_move` 接收类型、最多移动的数量、`take`、`simulate` 和变体，返回已移动或将会移动的数量（小端序 `i64`）；带有 `simulate` 时不改变任何内容。没有 `storage` 的方块返回 `not_found`，并且不会被询问。请按 NBT 比较组件，不要按字节比较，因为键的顺序不固定。没有组件时后面不带复合标签，空的复合标签无效。
+
+其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问该存储，不指定面时面为 6，并给出 `StorageKind`。对受保护的方块进行实际移动（`simulate` 为假）时，会在询问所有者之前返回 `conflict`；读取和模拟则不会。应答时不能再查看第三个插件的存储：那样会得到 `not_found`，查看插件自己的存储也一样。`not_found` 也可能表示本刻中用于其他插件存储的时间已用完，请在之后的刻重试。所有者应先检查、最后写入：调用方不能把 `live_storage_move` 返回的 `not_found` 当作没有移动任何内容的证明，因为所有者可能先移动再失败，没有事务可以撤销。访问其他插件的存储从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`（即 1.69）。
+
+访问其他插件存储的插件可以用 `calcite.transfer` 代替字节数据。`ItemStorage`、`FluidStorage` 和 `EnergyStorage` 指定方块和面，`views`、`insert` 和 `extract` 使用带类型的值。组件的顺序不固定，因此请用 `same` 比较变体。要把流体从一个储罐移到另一个，请先对两端进行模拟：
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。
 
 ## 菜单 {#menus}
 
@@ -433,6 +462,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_light`、`live_biome` | 某位置的光照和生物群系。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
+| `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
@@ -471,6 +501,36 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 在 `start` 时读取需要的内容，在 `reload` 时再读一次，不要每刻都读。前两个函数可以读取插件自己的、原版用不到的文件，例如自己机器的配方。不存在的名称会返回 `not_found`，而人们很容易只把它记入日志却从不查看，因此请写一个测试，查找代码中提到的每个标签、声音和进度。
 
+在 `calcite.pack_entries` 中，`pack_files(ctx, "recipe")` 按文件 ID 顺序列出所选文件，包括子目录中的文件。每个 ID 只出现一次。将 `probe:recipe/turning/cog.json` 这样的完整 ID 传给 `ctx.live_resource`，即可读取优先级最高的数据包提供的文件。
+
+`pack_keys(ctx, "recipe")` 按相同顺序列出有效的 JSON 条目键，不读取文件内容。上例得到 `probe:turning/cog`。改用 `pack_keys(ctx, "recipe/turning")` 会得到 `probe:cog`，可用 `pack_value(ctx, "recipe/turning", "probe:cog")` 读取。只去掉末尾的 `.json`。空目录返回空列表。
+
+### 动物变种 {#animal-variants}
+
+`calcite.variants` 支持猫、鸡、牛、青蛙、猪、狼和僵尸鹦鹉螺。青蛙和僵尸鹦鹉螺只有外观变种。狼使用 `Assets.Wolf` 指定野生、驯服和愤怒状态的纹理。将下面返回的两个 JSON 值分别保存到 `Animal.Pig.skin_path("farm:reed")` 和 `Animal.Pig.sound_path("farm:reed")` 指定的路径。请将纹理放入资源包。
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+在 `spawn_conditions` 中添加 `SpawnRule` 来设置自然生成规则。没有条件的规则适用于所有地点。生成 JSON 时，如果省略了必需的幼年组，就会复制成年组的值。显式指定为空的幼年声音组会保持为空。牛的两个年龄段共用一个声音组。`SkinVariant.read` 和 `SoundVariant.read` 用于读取 JSON。它们的 `live` 方法从包含该文件的已选数据包中读取优先级最高的版本。如果格式要求提供两组数据，读取时必须同时包含这两组。
+
 ## 普通 API {#the-ordinary-api}
 
 在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。
@@ -482,6 +542,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` 执行的命令也在调用之后运行，因此不能在同一次调用中读取其效果。
 

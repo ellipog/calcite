@@ -457,6 +457,8 @@ O provedor 8, operação 0 (`roll`), roda depois que o servidor sorteia uma tabe
 
 O servidor sorteia a tabela antes de perguntar, então uma reivindicação nunca muda os sorteios da vanilla. Delegue uma vez com a entrada original. `provider_call_next` passa para a próxima camada ou para a vanilla, e `provider_call_vanilla` retorna as pilhas já sorteadas.
 
+Com `import calcite.loot_roll.{LootRoll}`, use `try LootRoll.read(op, input)` em um manipulador `@override` ou `try LootRoll.from_input(input)` para o buffer completo de `invocation_input`. O registro do sorteio pode omitir a ferramenta salva em `tool` e as entidades envolvidas. Por exemplo, `attacking_player` pode estar ausente e seu perfil `player` também é opcional. Campos desconhecidos são ignorados. Uma operação incorreta, campos malformados ou bytes extras no fim resultam em `bad_layout`. Ao delegar, encaminhe os bytes originais sem alterações.
+
 A entrada é o ID `u32` em little-endian e, em seguida, um composto NBT sem nome. Os campos que o sorteio não tem são omitidos.
 
 | Campo | Tipo | O que é |

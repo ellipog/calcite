@@ -48,7 +48,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `world_create(name, settings)` | Cria um mundo no namespace do plugin, ou abre o que já está salvo com esse nome. Retorna um handle que começa pendente. | `denied` para o namespace de outro plugin. `bad_argument` para um nome com mais de 255 bytes ou que não pode ser uma pasta, ou settings com uma chave faltando ou do tipo errado. `conflict` para um mundo que está carregado ou a caminho. `unsupported` para um `source` com outro `storage`. `wrong_phase` durante o carregamento, em uma chamada de serviço ou em um manipulador de eventos que roda durante uma [chamada live](live-instance.md). |
+| `world_create(name, settings)` | Cria um mundo no namespace do plugin, ou abre o que já está salvo com esse nome. Retorna um handle que começa pendente. | `denied` para o namespace de outro plugin. `bad_argument` para um nome com mais de 255 bytes ou que não pode ser uma pasta, settings que não são um composto, settings com uma chave faltando ou do tipo errado, ou um `like` junto com `dimension_type`, `generator` ou `seed`. `bad_layout` para settings que não são uma única tag NBT. `not_found` para um `like` que não nomeia nenhum mundo carregado. `conflict` para um mundo que está carregado ou a caminho. `unsupported` para um `source` com outro `storage`. `wrong_phase` durante o carregamento, em uma chamada de serviço ou em um manipulador de eventos que roda durante uma [chamada live](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` ou `WORLD_OPEN_STATE_FAILED`, conforme o último limite de tick. O motivo de uma falha fica no log do servidor. Um mundo que não está pronto não pode ser encontrado pelo nome. | `stale_handle` para um handle que não é um desses ou um mundo que não existe mais. |
 | `world_unload(world, save)` | Salva e descarrega um mundo que o plugin criou. `save` precisa ser true. Falha com `pending` até terminar: chame de novo em ticks posteriores. | `conflict` enquanto há um jogador no mundo ou ele ainda está carregando ou salvando chunks. Ninguém é movido, então teletransporte os jogadores para fora e chame de novo. `bad_argument` quando `save` é false. `denied` para o mundo de outro plugin. `io_error` quando não foi possível salvá-lo. |
 | `world_snapshot(world)` | Salva e descarrega o mundo, e depois guarda uma cópia dele, no lugar da anterior. | Como `world_unload`, e veja abaixo. |
@@ -203,6 +203,26 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
 | `world_set_weather(world, weather, ticks)` | 0 limpo, 1 chuva ou 2 tempestade, por esse tempo. Dispara `"weather_change"`. | `bad_argument` para outro número ou uma duração abaixo de 1. `unsupported` para um mundo sem clima. |
 
+### Relógios e linhas do tempo {#clocks-and-timelines}
+
+Use `calcite.clocks` para preparar os arquivos de um pacote de dados. Salve o primeiro valor JSON em `data/market/world_clock/bell.json` e o segundo em `data/market/timeline/day.json`. O arquivo do relógio contém um objeto vazio. O servidor controla o tempo decorrido. O último argumento de `add_marker` faz `market:open` aparecer nas sugestões de comandos.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` e `Timeline.live` leem os arquivos dos pacotes selecionados. Use `Timeline.read` se já tiver o JSON. As chaves dos marcadores devem ser únicas por relógio. Os marcadores devem vir antes do fim do período, mas o último quadro-chave de uma faixa pode coincidir com esse limite. Para marcadores sem repetição, defina `period_ticks` como `none`. Passe para `occurs_at` e `resolve_to` os ticks do relógio que controla a linha do tempo. Use `WorldState.time` somente para o relógio padrão do mundo. Quando o relógio está em um marcador periódico, `resolve_to` avança um período inteiro.
+
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}
 
 `block_get` só vê a região que chama. Estas veem qualquer mundo carregado, de uma região ou da instância global, então um plugin pode encontrar um lugar seguro antes de teletransportar alguém:
@@ -229,6 +249,27 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
+
+## Dados e faces dos blocos {#block-data-and-faces}
+
+`BlockFace.relative` conta passos na grade de blocos e retorna `none` se uma coordenada sair do intervalo permitido. Apenas as seis faces do bloco têm eixo (`axis()`) e identificador (`id()`). Este exemplo enche de água a escada de carvalho acima de um bloco sem mudar a forma nem a orientação dela.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+Com `BlockData.parse`, o servidor preenche os valores padrão. `matches` verifica apenas as propriedades indicadas no padrão. `merge` aplica só essas propriedades e exige um padrão lido de uma string para o mesmo tipo de bloco. `text(true)` omite os valores padrão que você não especificou. Um bloco lido do mundo, editado, mesclado ou transformado deixa de ser um padrão: ele corresponde apenas ao seu estado exato, e `merge` o recusa. `transform` usa `blocks_transform` em um único estado. Só `place` altera o mundo e, assim como `block_set`, exige `world_write`.
 
 ## Como é um bloco {#what-a-block-is-like}
 
@@ -261,6 +302,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo, flores, bambus, espeleotemas pontiagudos e alguns outros ficam um pouco fora do centro, e caixas de shulker, pistões em movimento, andaimes e neve fofa mudam de forma conforme o que contêm ou quem pergunta.
 
 A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
+
+### Altura do fluido {#fluid-height}
+
+`FluidState.of(info)` lê um `BlockInfo` sem chamar o servidor. Em um bloco seco, `entry` vale `none` e `amount` vale 0. Tanto uma fonte (`source`) quanto um fluido em queda têm quantidade 8. Use `is_falling()` para verificar se o fluido está caindo.
+
+`own_height()` expressa a quantidade em nonos de bloco. `height(above)` retorna 1 se o bloco logo acima contiver o mesmo fluido. Nos demais casos, retorna a altura do próprio fluido no bloco. A fonte e seus estados de fluxo compartilham uma entrada no registro. A água de um bloco alagado também conta como água.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
 
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
@@ -464,6 +524,10 @@ Cada mundo tem seu próprio registro de mudanças, com seus próprios números, 
 `Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
+
+Para cada linha de `rows_in`, use `edit.row(row)` para mantê-la ou pule a linha. Pule `ROW_ADD_ENTITY` para excluir uma entidade copiada. Em uma linha com pelo menos cinco blocos, `edit.row(try row.block_span(3, 2))` mantém o quarto e o quinto, contando para leste antes de girar. Use `edit.row(try row.block_span(3, 1, some(stone)))` para substituir o quarto. Um bloco isolado tem deslocamento 0. O resultado mantém `expect` e só descarta os dados da entidade de bloco se o estado mudar. Para girar um baú e manter os itens, coloque os dados de volta com `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` de `calcite.world_tools` lê em ordem um resultado anterior de `live_tree`, incluindo o ar. Passe a posição da muda como `origin` para obter coordenadas do mundo ou omita essa posição para obter deslocamentos. Chamar `live_tree` avança o gerador de números aleatórios do mundo. Ler as linhas mantém o estado do gerador. As linhas contêm apenas estados de bloco, então um ninho de abelhas sai vazio.
 
 Para devolver uma área a como foi gerada, abra um mundo temporário com `world_like`, que põe `like` nas configurações acima, e use `copy_area` nele com a mesma caixa. Cole as linhas no mundo real sem movê-las e remova o mundo temporário com `world_delete`. Isso precisa da capacidade `dynamic_worlds`.
 
@@ -852,16 +916,22 @@ Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para o NBT, os [registros](data-and-config.md#owners-and-lifetimes) e as tarefas dele. | `out_of_region`, `not_found`. `budget_exceeded` quando acabam os handles de chunk do servidor. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727 ou uma seção acima ou abaixo do mundo. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727, uma seção acima ou abaixo do mundo, ou um número de estado de bloco ou de bioma que não existe. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para o NBT, os [registros](data-and-config.md#owners-and-lifetimes) e as tarefas dele. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727. `out_of_region`, `not_found`. `budget_exceeded` quando acabam os handles de chunk do servidor. |
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para um handle de chunk que não vale mais. `budget_exceeded` com buffers temporários demais. |
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
 
+Em uma chamada de região ou de `whole_world`, `calcite.chunk_view.ChunkView` guarda uma cópia de um chunk carregado. Use `ChunkView.section(ctx, world, cx, sy, cz)` para uma seção com `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` lê todas as seções em ordem. Nenhuma das chamadas carrega terreno. Se uma leitura falhar, a captura é interrompida.
+
+`state(x, y, z)` e `biome(x, y, z)` usam X e Z locais de 0 a 15 e o Y do mundo. Retornam `none` fora da cópia. `section_non_air(sy)` conta os blocos da seção que não são ar. `contains_state` e `contains_biome` pesquisam na cópia. Essas consultas não voltam a ler o mundo.
+
+Para obter as alturas das colunas, passe `some(HEIGHTMAP_WORLD_SURFACE)` como último argumento de `capture`. Isso acrescenta 256 leituras. `top_y(x, z)` retorna o Y logo acima do bloco mais alto que satisfaz a condição, ou `none` se não houver mapa ou a coluna ficar fora do chunk.
+
 ## Mais sobre blocos, chunks e mundos {#more-about-blocks-chunks-and-worlds}
 
-Desde a API 1.90. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
+Desde a API 1.900. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
 
 | Chamada | Faz |
 | --- | --- |

@@ -457,6 +457,8 @@ Provider 8, Operation 0 (`roll`), läuft, nachdem der Server eine registrierte B
 
 Die ursprüngliche Vanilla-Auswahl steht bereits vor dem Aufruf fest und ändert sich durch die Registrierung nicht. Reiche den Aufruf einmal mit der ursprünglichen Eingabe weiter. Mit `provider_call_next` erreichst du die nächste Schicht oder Vanilla. Mit `provider_call_vanilla` erhältst du die bereits ausgewürfelten Gegenstandsstapel.
 
+Nach `import calcite.loot_roll.{LootRoll}` verwendest du `try LootRoll.read(op, input)` in einem `@override`-Handler oder `try LootRoll.from_input(input)` für den gesamten Puffer aus `invocation_input`. In der Momentaufnahme sind das gespeicherte Werkzeug `tool` und jede Entitätsrolle optional. So kann `attacking_player` fehlen, und auch das zugehörige Profil `player` ist optional. Unbekannte Felder werden ignoriert. Eine falsche Operation, fehlerhafte Felder oder zusätzliche Bytes am Ende führen zu `bad_layout`. Reiche die ursprünglichen Bytes unverändert weiter.
+
 Die Eingabe beginnt mit der Operations-ID als `u32` in Little-Endian-Reihenfolge. Darauf folgt ein unbenanntes NBT-Compound. Nicht vorhandene Felder entfallen.
 
 | Feld | Typ | Bedeutung |

@@ -101,7 +101,7 @@ A method that can stop counts down as it begins and at each pass of its loops (`
 
 ### A loop where nothing waits
 
-A method that never gets to anything that waits, whatever it calls, has no wait to stop at. A loop in it can go on for long all the same. So `pausing.calx` makes it able to stop too if it has a loop that may be long ([D3016](../../docs/decisions/D3016.md)): one with another loop in it, or one that calls something of the plugin's that gets to a loop. What calls such a method can stop then as well. It's only for what the library calls on a thread in a place where it can wait, as nothing else could step aside.
+A method that never gets to anything that waits, whatever it calls, has no wait to stop at. A loop in it can go on for long all the same. So `pausing.calx` makes it able to stop too if it has a loop that may be long ([D3116](../../docs/decisions/D3116.md)): one with another loop in it, or one that calls something of the plugin's that gets to a loop. What calls such a method can stop then as well. It's only for what the library calls on a thread in a place where it can wait, as nothing else could step aside.
 
 A long loop asks at each pass, as any loop does in a method that can stop. A plain loop inside it goes round much faster, so it counts its passes in a local and asks after every 64 (`tires_after`).
 

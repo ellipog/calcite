@@ -457,6 +457,8 @@ Provider 8, op 0 (`roll`), runs after the server rolls a loot table that a plugi
 
 The server rolls the table before it asks, so a claim never changes what vanilla draws. Delegate once with the original input. `provider_call_next` goes to the next layer or to vanilla, and `provider_call_vanilla` returns the stacks already rolled.
 
+With `import calcite.loot_roll.{LootRoll}`, use `try LootRoll.read(op, input)` in an `@override` handler or `try LootRoll.from_input(input)` for the full `invocation_input` buffer. The snapshot keeps the saved `tool` and each entity role optional. For example, `attacking_player` can be absent, and its `player` profile is optional too. Unknown fields are ignored. A wrong op, malformed fields or trailing bytes give `bad_layout`. Pass the original bytes on unchanged.
+
 The input is the little-endian `u32` op ID, then a nameless NBT compound. A field the roll doesn't have is left out.
 
 | Field | Type | What it is |

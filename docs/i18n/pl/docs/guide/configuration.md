@@ -349,13 +349,32 @@ Po ustawieniu `agent-tools=true` agenci AI, tacy jak Claude Code i Codex, mogą 
 2. Wpisz w konsoli `agents add <name> <level>`. Klucz zostanie zapisany w pliku `agents/<name>.key`.
 3. Podaj agentowi adres oraz klucz jako bearer token: `Authorization: Bearer <key>`.
 
-Poziom to `look`, `play` lub `full`. Na razie są tylko narzędzia poziomu `look`, dostępne na każdym poziomie: stan serwera i lista graczy online. Niczego nie zmieniają.
+Poziom to `look`, `play` lub `full`. Każdy ma też narzędzia poprzednich poziomów.
+
+- **`look`** pokazuje stan serwera i graczy online, czasy ticków, pamięć i obciążenie przez każdą wtyczkę, log i ustawienia oraz bloki, byty i mapę wybranego obszaru. Niczego nie zmienia.
+- **`play`** ma też własnego gracza o nazwie `AI-<name>`, który dołącza, rozgląda się, chodzi, pisze na czacie, niszczy i stawia bloki, używa przedmiotów, walczy, otwiera pojemniki i wytwarza przedmioty. Nie potrzebuje konta Minecraft i nie jest sprawdzany na białej liście, ale możesz go wyrzucić i zbanować. Nie zajmuje miejsca żadnemu graczowi i nie trzeba czekać, aż zaśnie. Naraz gra najwyżej 8. Wychodzi, gdy agent nie używa go przez 10 minut oraz gdy serwer uruchamia się ponownie lub wraca do momentu. Gracz nie widzi przez ściany, ale narzędzia poziomu `look` już tak.
+- **`full`** wykonuje polecenia tak jak konsola, zmienia ustawienia i uruchamia ticki. Daj go tylko agentowi, któremu powierzysz konsolę. Operatorzy widzą, co robią jego polecenia. Agent nie może używać `/agents`. Tak jak przez RCON, może aktualizować Calcite i zmieniać wtyczki tylko z `restart-into-from-rcon=true`. Może też [zapisać moment](#moments) serwera i do niego wrócić.
 
 - **Kto może się połączyć:** Tylko programy na tym komputerze. Aby dopuścić inne, ustaw `management-server-host` na adres, do którego mają dostęp, a `management-server-tls-keystore` na swój certyfikat. Bez TLS agenci nie połączą się pod tym adresem.
 - **Przy włączonym serwerze zarządzania:** Agenci używają jego adresu i portu. Ustaw `management-server-port`, bo 0 oznacza nowy port przy każdym uruchomieniu.
 - **Log:** Działania każdego agenta są zapisywane w `logs/agents/<name>.log`.
-- **Dane poufne:** Agenci nigdy nie widzą haseł ani kluczy. Tekst napisany przez graczy jest odpowiednio oznaczony, więc agent odróżni go od Twojego.
+- **Dane poufne:** Agenci nigdy nie widzą haseł ani kluczy. Tekst napisany przez graczy jest odpowiednio oznaczony, więc agent odróżni go od Twojego. Resztę logu i ustawień widzą, na przykład adresy IP graczy i ziarno świata.
 - **Usuwanie:** `agents remove <name>`. Klucz natychmiast przestaje działać.
+
+### Momenty {#moments}
+
+`/moment save <name>` zapisuje cały serwer w obecnym stanie: wszystkie wymiary, graczy i to, co przechowują wtyczki. `/moment back <name>` przywraca serwer do tego stanu, a gracze pozostają połączeni i widzą ekran ładowania. Służy to do wypróbowania czegoś i cofnięcia zmian. Wymaga uprawnień poziomu 4 lub konsoli.
+
+- **Po powrocie:** Gra jest zamrożona do `/tick unfreeze`. Aby ruszyła od razu, użyj `/moment back <name> run`.
+- **Co zostaje bez zmian:** Calcite, wtyczki i ich `config.toml`, ustawienia, operatorzy, biała lista, bany i agenci.
+- **Cofnięcie powrotu:** Serwer sprzed powrotu zostaje jako moment `before-going-back`. Następny powrót go zastępuje.
+- **Czego nie da się cofnąć:** Tego, co wtyczka zrobiła przez sieć, oraz plików, które natywna wtyczka przechowuje sama. `save_moment` i `list_moments` mówią agentowi, które wtyczki mogły to zrobić.
+- **Co zaczyna się od nowa:** Cel moba, otwarta skrzynia lub do połowy zniszczony blok, tak jak po ponownym uruchomieniu.
+- **Miejsce:** Momenty są w folderze `moments`, najwyżej 10, a do tego `before-going-back`. Niezmienione pliki są między nimi współdzielone, jeśli dysk to umożliwia. Musi zostać 1 GB wolnego miejsca.
+- **Kiedy serwer odmawia:** Świat serwera przechowuje wtyczka magazynu, dane wejściowe są nagrywane, na dysku jest za mało miejsca albo folder do przeniesienia zawiera dowiązanie lub jest osobnym dyskiem. Powrót jest też niemożliwy, gdy moment pochodzi z innego świata lub innej wersji Minecrafta albo brakuje wtyczki, która wygenerowała jego teren.
+- **W systemie Windows oraz z `hot-restart=false`:** Serwer zatrzymuje się i uruchamia ponownie, aby wrócić, więc gracze muszą dołączyć jeszcze raz. Z `crash-guard=false` nie jest to możliwe.
+
+Momenty nie są kopiami zapasowymi, bo znajdują się na tym samym dysku co świat.
 
 ### Katalog wtyczek {#the-plugin-directory}
 

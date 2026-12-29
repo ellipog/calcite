@@ -9,6 +9,10 @@ Wtyczka odwołuje się do gracza za pomocą uchwytu `Player`. Funkcja obsługi z
 
 Gracz na ekranie śmierci jest nadal online. Można odczytać jego ekwipunek, głód, doświadczenie i postępy, ale wywołania, które je zmieniają lub używają encji gracza, kończą się błędem `stale_handle`, dopóki gracz się nie odrodzi. Starsze wersje Calcite odrzucają także odczyty.
 
+Aby odczytać stan żywego gracza, zaimportuj `calcite.player_history.{PlayerHistory}` i wywołaj `try PlayerHistory.read(ctx, player)` w funkcji obsługi regionu, serwera lub live. Otrzymasz wynik z ekranu śmierci, czas snu, wyczerpanie, poprzedni tryb gry, jeśli jest znany, informację o obejrzeniu napisów końcowych oraz ostrzeżenia od sculkowych wrzeszczyków. Miejsce ostatniej śmierci i wybrany punkt odrodzenia mogą być nieznane. Identyfikator wymiaru i pozycja bloku nie gwarantują bezpiecznego odrodzenia.
+
+Wywołanie odczytuje raz cały złożony znacznik NBT bytu. Obowiązują te same ograniczenia regionu i limit 1 MiB co w `entity_nbt_read`. W ramach wywołania używaj ponownie wyniku. Jeśli masz już znacznik, użyj `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -81,17 +85,37 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 | `player_selected_slot(player)` | Indeks slotu wybranego na pasku szybkiego dostępu, od `0` do `8`. Numeracja odpowiada slotom paska w `player_inventory`. | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Struktura `Merchant` opisująca otwarte okno handlu. Zawiera uchwyt `entity` handlarza, doświadczenie handlowe `xp` i poziom `level` osadnika oraz pole `flags` (1 – osadnik, a nie wędrowny handlarz, 2 – ma stanowisko pracy). U wędrownego handlarza `xp` i `level` wynoszą 0. | `not_found`, jeśli gracz nie ma otwartego okna handlu. `out_of_region`, `stale_handle`. |
 
+Dla jednego chunka użyj `player_chunk_sent(player, chunk_x, chunk_z)`. Dla kilku wywołaj raz `player_sent_chunks(player)` i użyj `contains(x, z)`, `contains_key(key)` lub `next()`. Chunk oczekujący na pierwszą wysyłkę jest pomijany, nawet jeśli serwer już śledzi jego byty. Wywołania nie wczytują chunków ani nie czekają na klienta. Migawka pozostaje bez zmian. Chunk, który trzeba wysłać ponownie, nie liczy się jako wysłany, dopóki czeka. W `chunk_watch` instancji na żywo chunki, które zaraz zostaną wysłane, jeszcze się nie liczą.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
+
 ## Zmiana stanu gracza {#changing-a-player}
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Wysyła wiadomość systemową. Jeśli włączysz opcję `overlay`, wyświetla tekst nad paskiem szybkiego dostępu. Parametr `text` to komponent tekstowy NBT, który tworzy `Text.component`. Funkcja pomocnicza `tell` upraszcza wysyłanie wiadomości. | `bad_layout`, jeśli `text` nie jest w formacie NBT, `bad_argument`, jeśli nie jest komponentem tekstowym lub zajmuje ponad 1 MiB. `stale_handle`, jeśli gracz właśnie opuszcza serwer. |
 | `player_teleport(player, to)` | Przenosi gracza do miejsca określonego przez `Location`. W obrębie regionu teleportacja następuje natychmiast. W przeciwnym razie serwer przekazuje gracza do regionu docelowego po wczytaniu jego chunków. Wymaga `world_write`. | `bad_argument`, jeśli dowolna współrzędna, kąt obrotu lub kąt nachylenia nie jest liczbą skończoną albo współrzędne wykraczają poza dozwolony zakres. Dla X i Z zakres wynosi od -30 000 000 włącznie do 30 000 000 wyłącznie, a dla Y od -20 000 000 włącznie do 20 000 000 wyłącznie. `bad_handle`, jeśli `to.world` nie wskazuje świata. `stale_handle`, jeśli świat nie jest wczytany lub gracz nie żyje, odradza się albo opuszcza serwer. `denied` podczas obsługi `"player_teleport"`. W tej sytuacji zmień pole `to` samego zdarzenia. |
+| `player_teleport_request(player, to)` | Zleca teleportację gracza, gdy docelowe chunki będą gotowe. Wymaga subskrypcji `player_teleport_result`. Żądanie czeka na barierę także w tym samym regionie. Poza własnym wywołaniem lub bez subskrypcji zwraca `wrong_phase`, a przy 8 podróżach oczekujących dla tego gracza lub 256 na serwerze (łącznie dla wszystkich wtyczek) `budget_exceeded`. | Te same kontrole gracza i celu co w `player_teleport`. Wymaga `world_write`. |
 | `player_move_by(player, by)` | Przesuwa gracza o podany wektor w bieżącym świecie, tak jak `/tp @s ~100 ~ ~`. Klient dodaje przesunięcie do aktualnego położenia gracza, więc gracz może dalej iść i się rozglądać. Zwykłe wywołanie `player_teleport` przerywa te czynności. Użyj tej funkcji do przenoszenia gracza między podobnie wyglądającymi miejscami. Wymaga `world_write`. | Te same błędy co w `player_teleport`. Funkcja zwraca `bad_argument`, jeśli któraś ze składowych przesunięcia nie jest liczbą skończoną lub wynik wykracza poza podane granice. |
 | `player_teleport_cost(player, to, levels)` | Dodaje do kolejki żądanie teleportacji za `levels` poziomów doświadczenia. Wymaga `world_write`. Przy koszcie zerowym działa jak `player_teleport`. Przy płatnej teleportacji serwer ponownie sprawdza liczbę poziomów i pobiera opłatę dopiero po dotarciu gracza na miejsce. Można zmienić współrzędne w obrębie wskazanego świata. Serwer nie pobiera opłaty, jeśli teleportację anulowano, przekierowano gracza do innego świata, docelowy chunk nie jest wczytany lub w chwili teleportacji gracz ma za mało poziomów. | Te same błędy co w `player_teleport`, a także `bad_argument` przy ujemnym koszcie, `denied`, jeśli w chwili zgłoszenia gracz ma za mało poziomów, i `wrong_phase`, jeśli migawka doświadczenia jest niedostępna. |
 | `player_teleport_cost_points(player, to, points)` | Dodaje do kolejki żądanie teleportacji za `points` punktów doświadczenia. Każdy punkt ma tę samą wartość niezależnie od poziomu. Liczą się punkty potrzebne do osiągnięcia bieżącego poziomu oraz punkty na pasku. Pole `total` nie jest brane pod uwagę. Poza tym funkcja działa jak `player_teleport_cost`. Pobiera opłatę dopiero po dotarciu na miejsce i wymaga `world_write`. | Te same błędy co w `player_teleport_cost`. Funkcja zwraca `denied`, jeśli w chwili zgłoszenia gracz ma za mało punktów. |
 | `player_set_game_mode(player, mode)` | Zmienia tryb gry tak jak `/gamemode`. Wymaga `player_admin`. | `bad_argument` dla nieznanego trybu. |
 | `player_heal(player, amount)` | Po pomyślnym zakończeniu wywołania przywraca żywemu graczowi w tym regionie podaną liczbę punktów zdrowia, nie przekraczając aktualnego maksimum. Wymaga `world_write`. Klient otrzymuje informację o zmianie w standardowym pakiecie stanu zdrowia. Funkcję można wywołać podczas obsługi `item_consumed`. | `bad_argument`, jeśli podana wartość jest ujemna lub nie jest liczbą skończoną. Funkcja nie wskrzesza gracza. |
+| `player_spin_attack(player, ticks, damage, item)` | Po udanym wywołaniu żywy gracz rozpoczyna atak obrotowy na 1 do 1200 ticków. Nowy atak zastępuje poprzedni, także ten z trójzębu, a 0 ticków go kończy. Podaj skończone, nieujemne obrażenia podstawowe. Przekaż stos NBT lub pusty ciąg bajtów dla ataku bez broni. Kopia nie zużywa przedmiotów w rękach. Przekazany w ten sposób topór nie wyłącza tarczy, a w ataku bez broni miecz w głównej ręce nadal może wykonać zamaszysty cios. Wywołanie nie daje pędu, nie unosi i nie odtwarza dźwięku. Obrót kończy się po zderzeniu, po upływie czasu lub gdy gracz staje się obserwatorem. Wymaga `world_write`. | `denied` dla obserwatora lub gracza, który na czymś jedzie, z wyjątkiem 0 ticków. `bad_argument` dla błędnych wartości, `bad_layout` dla bajtów, które nie są NBT. `stale_handle` dla gracza martwego lub wychodzącego, `out_of_region` dla gracza, którego tu nie ma, `unsupported` dla gracza bez bytu. `wrong_phase`, jeśli serwer nie może jeszcze odczytać stosu. Nieudane wywołanie, odrodzenie lub zmiana świata odrzuca żądanie. |
 | `player_give_experience(player, points)` | Po pomyślnym zakończeniu wywołania przyznaje żywemu graczowi w tym regionie punkty doświadczenia, tak jak `/xp add <player> <points> points`. Serwer aktualizuje poziom, pasek i sumę punktów, po czym ponownie wysyła je do klienta. Ujemna wartość `points` odejmuje punkty. Ich liczba nie spadnie poniżej 0. Wymaga `world_write`. | `stale_handle` lub `out_of_region`, jeśli gracza nie ma w tym regionie lub nie ma on bytu. |
 | `player_give_levels(player, levels)` | Po pomyślnym zakończeniu wywołania przyznaje pełne poziomy, tak jak `/xp add <player> <levels> levels`. Stopień wypełnienia paska pozostaje bez zmian. Ujemna wartość `levels` odejmuje poziomy. Dolną granicą jest poziom 0 z pustym paskiem. Wymaga `world_write`. | `stale_handle` lub `out_of_region`, jeśli gracza nie ma w tym regionie lub nie ma on bytu. |
 | `player_set_experience(player, experience)` | Zastępuje poziom, stan paska i zapisaną sumę punktów. Aby dokładnie odtworzyć poprzedni stan, np. po minigrze, przekaż odczytaną wcześniej strukturę `ExperienceStatus`. Funkcja nie odtwarza dźwięku awansu. Wymaga `world_write`. | `bad_argument`, jeśli poziom wykracza poza zakres od 0 do 238609311, stopień wypełnienia paska jest mniejszy od 0 lub większy bądź równy 1 albo suma jest ujemna. |
@@ -239,7 +263,7 @@ Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, 
 
 ## Tablica wyników, listy i ustawienia {#the-scoreboard-the-lists-and-the-settings}
 
-Wymagają one manifestu z API 1.90. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
+Wymagają one manifestu z API 1.900. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
@@ -277,6 +301,10 @@ Te funkcje wymagają manifestu z wersją API 1.1 i działają na graczach w regi
 | `player_food(player)` | Zwraca strukturę `FoodStatus` z poziomem głodu `food` (od 0 do 20) i nasyceniem `saturation` (od 0 do `food`). Uwzględnia wcześniejsze zmiany z tego samego wywołania. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Ustawia obie wartości i wysyła je do klienta. Poziom wyczerpania pozostaje bez zmian. Wymaga `world_write`. | `bad_argument` dla wartości spoza podanych zakresów. |
 | `player_open_book(player, book)` | Otwiera zapisaną książkę na ekranie gracza bez dodawania jej do ekwipunku. Parametr `book` to stos przedmiotów w formacie NBT. Klient nie zgłasza przewrócenia strony ani zamknięcia książki, więc jeśli potrzebujesz potwierdzenia, użyj [okna dialogowego](virtual-objects.md). Wymaga `virtual`. | `bad_argument`, jeśli stos nie jest przedmiotem `minecraft:written_book` z komponentem `written_book_content` lub zajmuje ponad 1 MiB. |
+
+`player_post_effects` odczytuje uporządkowaną listę shaderów, które klient stosuje do świata. `player_set_post_effects` przyjmuje listę identyfikatorów, a `player_change_post_effect` jeden identyfikator i flagę. Obie funkcje zwracają informację o zmianie listy. Pusta lista usuwa wszystkie efekty. Zmiany zwykle docierają do klienta na końcu ticka. `player_resend_post_effects` żąda nowego pakietu po udanym wywołaniu. Zmiana lub ponowne wysłanie wymaga `world_write`.
+
+Użyj nienazwanej listy ciągów NBT z maksymalnie 1024 identyfikatorami i 1 MiB przed uzupełnieniem przestrzeni nazw i po nim. Pełny identyfikator może mieć do 32 767 bajtów ASCII. Błędny NBT daje `bad_layout`, nieprawidłowy identyfikator lub zbyt długa lista daje `bad_argument`. Gdy zapisana lista przekracza limity, odczyt, zmiana jednego wpisu lub ponowne wysłanie daje `budget_exceeded`. Nadal można zastąpić lub wyczyścić listę.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

@@ -1,0 +1,733 @@
+/// The hands of an AI agent's player, as its client has them (CAL-3750, D2800): what it carries, the menu
+/// it has open, and what it does with blocks, items and entities, as long as that takes a player.
+///
+/// It does one thing at a time. What came of it is read from what the server sent back.
+module server.agent_hands
+
+import chat.component.{Component}
+import chat.language.{Language}
+import nbt.tag.{Tag}
+import protocol.play.{ClientboundOpenScreen, ServerboundAttack, ServerboundContainerClick, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundPunch, ServerboundSetCarriedItem, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
+import registry.components.{ItemCodecs}
+import server.agent_body.{Body}
+import server.agent_mcp.{from_player}
+import server.agent_view.{Kit, NAMED_MAX, View}
+import std.json.{Json}
+import world.attributes.{attribute_id}
+import world.clip.{BlockHit, clip_outline}
+import world.digging.{ABORT_DESTROY_BLOCK, DROP_ALL_ITEMS, DROP_ITEM, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, destroy_progress}
+import world.effects.{CONDUIT_POWER, HASTE, MINING_FATIGUE}
+import world.menu.{OUTSIDE, PICKUP, PICKUP_ALL, QUICK_MOVE, SWAP, THROW}
+import world.pos.{BlockPos}
+import worldgen.facts.{step_x, step_y, step_z}
+
+// The slots of a player's own menu: a crafting grid, armor, 27 more, the hotbar and the off hand.
+const OWN_SLOTS: usize = 46
+const MAIN: usize = 9
+const HOTBAR: usize = 36
+const OFF_HAND: usize = 45
+// A menu's last slots are the player's own, from `MAIN` up to the off hand.
+const SHARED: usize = 36
+const MENU_MAX: usize = 1024
+// How many lines of an item's description are told.
+const LORE_MAX: usize = 10
+// How many ticks it waits for the server to say what came of something.
+const HEARD_BY: i32 = 40
+const SETTLES: i32 = 5
+/// `ServerboundPlayerInput`'s shift.
+pub const SHIFT: u8 = 32
+// Where in a block it aims, along each axis: first its middle, last its edges, for flat ones.
+const AIMS: [f64; 5] = [0.5, 0.25, 0.75, 0.03, 0.97]
+pub const FACES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+/// What it's doing.
+pub enum Deed {
+    Break
+    UseBlock
+    UseItem
+    Attack
+    Click
+    Drop
+}
+
+/// Something it does, for the agent's call `number`. A block it's still digging has none once that call
+/// was answered.
+pub struct Job {
+    pub number: u64?
+    pub deed: Deed
+    until: u64
+    ticks: i32 = 0
+    // The block, what it was, and how far it's dug.
+    at: (i32, i32, i32) = (0, 0, 0)
+    face: i32 = 0
+    was: u32 = 0
+    beside: u32 = 0
+    dug: f32 = 0.0
+    pub dug_through: bool = false
+    // What the server says once it has taken it in.
+    sequence: i32 = 0
+    entity: i32 = 0
+    times: i32 = 0
+    hits: i32 = 0
+    // How long it holds the item it uses, and whether it lets go of it then.
+    holds: i32 = 0
+    lets_go: bool = false
+    // What it eats or drinks, as it was before, and whether that's in its off hand.
+    eats: Tag? = none
+    off_hand: bool = false
+    released: bool = false
+    // What it carried before.
+    before: List<Tag?> = []
+}
+
+/// A menu that's open.
+pub struct Open {
+    pub id: i32
+    kind: String
+    title: String
+    slots: List<Tag?> = []
+    // A furnace's fire, a brewing stand's fuel and the like, by their numbers.
+    data: Map<i32, i32> = Map<i32, i32>()
+}
+
+impl Open {
+    // Where in it the player's own slots start, which are its last, but for a crafter's result after them.
+    fn mine_at(self) -> usize? {
+        let after = if self.kind == "crafter_3x3" { SHARED + 1 } else { SHARED }
+        return if self.slots.len() >= after { some(self.slots.len() - after) } else { none }
+    }
+}
+
+pub struct Hands {
+    items: ItemCodecs?
+    own_slots: List<Tag?>
+    cursor: Tag? = none
+    pub selected: i32 = 0
+    pub menu: Open? = none
+    state_id: i32 = 0
+    sequence: i32 = 0
+    acked: i32 = 0
+    // Whether what its cursor holds came since it last clicked, which is after all that the click did.
+    heard: bool = false
+    since_hit: i32 = 1000
+    pub job: Job? = none
+    /// Why it doesn't know all that it carries, where something in it couldn't be read.
+    pub unread: String? = none
+    // A block it dug through after its call was answered, and what's there since.
+    last_dug: ((i32, i32, i32), u32)? = none
+    /// The packets it has to send.
+    pub out: List<List<u8>> = []
+}
+
+fn bytes_of<T: Wire + Packet>(p: T) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn member(stack: Tag, name: str) -> Tag? {
+    let Tag.Compound(m) = stack else return none
+    let found = m.find(name) else return none
+    return some(found.copy())
+}
+
+fn item_of(stack: Tag) -> String {
+    let Tag.Str(id) = member(stack, "id") ?? Tag.End else return String("minecraft:air")
+    return id.copy()
+}
+
+fn count_of(stack: Tag) -> i32 {
+    let n = member(stack, "count") else return 1
+    return n.int_value() ?? 1
+}
+
+fn one_less(stack: Tag) -> Tag? {
+    let left = count_of(stack) - 1
+    let Tag.Compound(m) = stack else return none
+    if left <= 0 { return none }
+    var now = m.copy()
+    now.insert(String("count"), Tag.Int(left))
+    return some(Tag.Compound(now))
+}
+
+// A component its stack was given, and not one that all of its kind have.
+fn given(stack: Tag, name: str) -> Tag? {
+    let patch = member(stack, "components") else return none
+    return member(patch, name)
+}
+
+fn text_of(t: Tag, lang: Language) -> String {
+    return match Component.from_nbt(t) {
+        ok(c) => c.short_string(lang, NAMED_MAX),
+        err(_) => String(),
+    }
+}
+
+/// A stack as an agent is told of it. Names and descriptions may be a player's words.
+fn told(stack: Tag, lang: Language) -> String {
+    var more = String()
+    if let t = given(stack, "minecraft:custom_name") ?? given(stack, "minecraft:item_name") { more.push_str(#","name":#{from_player(text_of(t, lang))}"#) }
+    if let t = given(stack, "minecraft:lore") {
+        if let Tag.List(lines) = t {
+            let text = lines[..lines.len().min(LORE_MAX)].map(|l| text_of(l, lang)).join("\n")
+            if not text.is_empty() { more.push_str(#","description":#{from_player(text)}"#) }
+        }
+    }
+    if let t = given(stack, "minecraft:damage") { more.push_str(#","damage":#{t.int_value() ?? 0}"#) }
+    for name in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
+        if let t = given(stack, name) {
+            if let Tag.Compound(all) = t {
+                var each: List<String> = []
+                for (id, level) in all { each.push("{Json.Str(id.copy())}:{level.int_value() ?? 0}") }
+                more.push_str(#","enchantments":{#{each.join(",")}}"#)
+            }
+        }
+    }
+    return #""item":#{Json.Str(item_of(stack))},"count":#{count_of(stack)}#{more}"#
+}
+
+fn told_slots(all: List<Tag?>, lang: Language) -> String {
+    var rows: List<String> = []
+    for i in 0..all.len() {
+        if let s = all[i] { rows.push(#"{"slot":#{i},#{told(s, lang)}}"#) }
+    }
+    return rows.join(",")
+}
+
+fn told_or_none(stack: Tag?, lang: Language) -> String {
+    let s = stack else return String("null")
+    return "\{{told(s, lang)}\}"
+}
+
+fn same(a: Tag?, b: Tag?) -> bool {
+    let x = a else return b == none
+    let y = b else return false
+    return x.java_equals(y)
+}
+
+// Where in the player's own menu the slot `i` of its inventory is, as the inventory counts them.
+fn own_slot(i: i32) -> usize? {
+    if i >= 0 and i < 9 { return some(HOTBAR + usize.wrap(i)) }
+    if i >= 9 and i < 36 { return some(usize.wrap(i)) }
+    if i >= 36 and i < 40 { return some(usize.wrap(44 - i)) }
+    return if i == 40 { some(OFF_HAND) } else { none }
+}
+
+/// Where on the block at a place the eyes at `eyes` can point, within `reach`, and on its side `face`
+/// where that's given.
+pub fn aim(kit: Kit, view: View, eyes: (f64, f64, f64), at: (i32, i32, i32), reach: f64, face: i32?) -> BlockHit? {
+    for a in AIMS {
+        for b in AIMS {
+            for c in AIMS {
+                let to = (f64(at.0) + b, f64(at.1) + a, f64(at.2) + c)
+                // A little past it, so that it's met also where it has no depth.
+                let by = 1.001
+                let end = (eyes.0 + (to.0 - eyes.0) * by, eyes.1 + (to.1 - eyes.1) * by, eyes.2 + (to.2 - eyes.2) * by)
+                let hit = clip_outline(kit.facts, kit.moves, view, eyes, end, false)
+                if hit.missed or (hit.bx, hit.by, hit.bz) != at { continue }
+                if face != none and some(hit.face) != face { continue }
+                let (x, y, z) = (hit.x - eyes.0, hit.y - eyes.1, hit.z - eyes.2)
+                if x * x + y * y + z * z <= reach * reach { return some(hit) }
+            }
+        }
+    }
+    return none
+}
+
+/// Where on the entity `id` the eyes can point with nothing in the way, within `reach`.
+pub fn aim_at(kit: Kit, view: View, eyes: (f64, f64, f64), id: i32, reach: f64) -> (f64, f64, f64)? {
+    let e = view.entities.find(id) else return none
+    if not view.sees(kit, eyes, e) { return none }
+    let (x, y, z) = view.place(kit, id) else return none
+    let (wide, high) = (f64(kit.widths[e.kind]) * 0.45, f64(kit.heights[e.kind]))
+    for share in [0.8, 0.5, 0.1] {
+        let to = (eyes.0.max(x - wide).min(x + wide), y + high * share, eyes.2.max(z - wide).min(z + wide))
+        let (dx, dy, dz) = (to.0 - eyes.0, to.1 - eyes.1, to.2 - eyes.2)
+        if dx * dx + dy * dy + dz * dz > reach * reach { continue }
+        if clip_outline(kit.facts, kit.moves, view, eyes, to, false).missed { return some(to) }
+    }
+    return none
+}
+
+impl Hands {
+    pub fn new(items: own ItemCodecs?) -> Hands {
+        var slots: List<Tag?> = []
+        for _ in 0..OWN_SLOTS { slots.push(none) }
+        return Hands { items: items, own_slots: slots }
+    }
+
+    fn say<T: Wire + Packet>(mut self, p: T) { self.out.push(bytes_of(p)) }
+
+    fn stack(mut self, r: mut Reader, kit: Kit) -> Tag? ! DecodeError {
+        let known = kit.items else fail DecodeError { message: "it doesn't know the items" }
+        if let codecs = mut self.items { return try codecs.read_sent(mut r, known.streams) }
+        fail DecodeError { message: "it doesn't know the items" }
+    }
+
+    /// Takes the packet `name`, where it's about what it carries or has open.
+    pub fn take(mut self, name: String, r: mut Reader, kit: Kit, lang: Language) ! DecodeError {
+        match name {
+            "open_screen" => {
+                let o = try ClientboundOpenScreen.read(mut r)
+                let kind = if o.menu_type >= 0 and usize.wrap(o.menu_type) < kit.menus.len() { kit.menus[usize.wrap(o.menu_type)].copy() } else { String("unknown") }
+                self.menu = some(Open { id: o.container_id, kind: kind, title: o.title.short_string(lang, NAMED_MAX) })
+                self.heard = true
+            },
+            "mount_screen_open" => self.menu = some(Open { id: try r.varint(), kind: String("mount"), title: String() }),
+            "container_close" => {
+                _ = try r.varint()
+                self.menu = none
+                self.cursor = none
+                self.heard = true
+            },
+            "container_set_content" => {
+                let id = try r.varint()
+                let state = try r.varint()
+                let n = try r.count(MENU_MAX)
+                var slots: List<Tag?> = []
+                for _ in 0..n { slots.push(try self.stack(mut r, kit)) }
+                let carried = try self.stack(mut r, kit)
+                self.heard = true
+                self.unread = none
+                if id == 0 {
+                    if self.menu == none { self.state_id = state }
+                    for i in 0..n.min(OWN_SLOTS) { self.own_slots[i] = slots[i].copy() }
+                    if self.menu == none { self.cursor = carried }
+                    return
+                }
+                let up = if let m = self.menu { m.id == id } else { false }
+                if not up { return }
+                self.state_id = state
+                self.cursor = carried
+                var from: usize? = none
+                if let m = mut self.menu {
+                    m.slots = slots.copy()
+                    from = m.mine_at()
+                }
+                if let first = from {
+                    for i in 0..SHARED { self.own_slots[MAIN + i] = slots[first + i].copy() }
+                }
+            },
+            "container_set_slot" => {
+                let id = try r.varint()
+                let state = try r.varint()
+                let slot = i32(try r.i16())
+                let stack = try self.stack(mut r, kit)
+                if slot < 0 { return }
+                let i = usize.wrap(slot)
+                if id == 0 {
+                    if self.menu == none { self.state_id = state }
+                    if i < OWN_SLOTS { self.own_slots[i] = stack }
+                    return
+                }
+                var mine: usize? = none
+                if let m = mut self.menu {
+                    if m.id != id or i >= m.slots.len() { return }
+                    m.slots[i] = stack.copy()
+                    if let first = m.mine_at() { if i >= first and i < first + SHARED { mine = some(MAIN + i - first) } }
+                } else { return }
+                self.state_id = state
+                if let k = mine { self.own_slots[k] = stack }
+            },
+            "container_set_data" => {
+                let id = try r.varint()
+                let (which, value) = (i32(try r.i16()), i32(try r.i16()))
+                if let m = mut self.menu {
+                    if m.id == id and m.data.len() < 64 { m.data.insert(which, value) }
+                }
+            },
+            "set_cursor_item" => {
+                self.cursor = try self.stack(mut r, kit)
+                self.heard = true
+            },
+            "set_player_inventory" => {
+                let slot = try r.varint()
+                let stack = try self.stack(mut r, kit)
+                if let i = own_slot(slot) { self.put(i, stack) }
+            },
+            "set_held_slot" => {
+                let slot = try r.varint()
+                if slot >= 0 and slot < 9 { self.selected = slot }
+            },
+            "block_changed_ack" => self.acked = self.acked.max(try r.varint()),
+            _ => {},
+        }
+    }
+
+    // Sets a slot of its own, and the same one in the menu it has open.
+    fn put(mut self, i: usize, stack: own Tag?) {
+        self.own_slots[i] = stack.copy()
+        if i < MAIN or i >= MAIN + SHARED { return }
+        if let m = mut self.menu {
+            if let first = m.mine_at() { m.slots[first + i - MAIN] = stack }
+        }
+    }
+
+    /// It's in another world, or another life: nothing's open, what it did is over, and what it had to
+    /// say was about the world before.
+    pub fn anew(mut self) {
+        self.menu = none
+        self.cursor = none
+        self.last_dug = none
+        self.out.clear()
+    }
+
+    pub fn held(self) -> Tag? { return self.own_slots[HOTBAR + usize.wrap(self.selected)].copy() }
+
+    pub fn holding(self, lang: Language) -> String { return told_or_none(self.held(), lang) }
+
+    /// Closes the menu it has open, which can be its own: then what's on its cursor and in its crafting
+    /// grid goes back to its inventory.
+    pub fn closes(mut self) -> bool {
+        var id = 0
+        if let m = self.menu.take() { id = m.id } else if self.cursor == none and not self.own_slots[1..5].any(|s| s != none) { return false }
+        self.cursor = none
+        self.say(ServerboundContainerClose { container_id: id })
+        return true
+    }
+
+    /// `choose_slot`: takes the slot `slot` of the hotbar in its hand.
+    pub fn chooses(mut self, slot: i32) {
+        if slot == self.selected { return }
+        self.selected = slot
+        self.since_hit = 0
+        self.say(ServerboundSetCarriedItem { slot: i16.wrap(slot) })
+    }
+
+    /// `inventory`: what it carries, and what's in the menu it has open.
+    pub fn listing(self, lang: Language) -> String {
+        var menu = String("null")
+        if let m = self.menu {
+            let mine = m.mine_at() ?? m.slots.len()
+            var data: List<String> = []
+            for (which, value) in m.data { data.push(#""#{which}":#{value}"#) }
+            menu = #"{"type":"minecraft:#{m.kind}","title":#{from_player(m.title)},"own_slots":#{mine},"slots":[#{told_slots(m.slots, lang)}],"numbers":{#{data.join(",")}}}"#
+        }
+        let mine = if self.menu == none { told_slots(self.own_slots, lang) } else { String() }
+        let unread = if let why = self.unread { #","not_all_of_it":#{Json.Str(why.copy())}"# } else { String() }
+        return #""chosen_slot":#{self.selected},"cursor":#{told_or_none(self.cursor, lang)},"slots":[#{mine}],"menu":#{menu}#{unread}"#
+    }
+
+    fn slots_now(self) -> List<Tag?> {
+        return if let m = self.menu { m.slots.copy() } else { self.own_slots.copy() }
+    }
+
+    /// `click_slot`: a click in the menu that's open, or in its own.
+    pub fn clicks(mut self, number: u64, until: u64, slot: i32, how: String, hotbar: i32?) ! String {
+        let count = i32.wrap(self.slots_now().len())
+        if slot != OUTSIDE and (slot < 0 or slot >= count) { fail "slot has to be from 0 to {count - 1}, or -999 for outside" }
+        let (button, input) = match how {
+            "left" => (0, PICKUP),
+            "right" => (1, PICKUP),
+            "shift" => (0, QUICK_MOVE),
+            "double" => (0, PICKUP_ALL),
+            "drop" => (0, THROW),
+            "drop_all" => (1, THROW),
+            "swap" => (hotbar ?? 0, SWAP),
+            "swap_off_hand" => (40, SWAP),
+            _ => fail String("how has to be left, right, shift, double, drop, drop_all, swap or swap_off_hand"),
+        }
+        if how == "swap" and hotbar == none { fail String("hotbar is missing: which slot of it to swap with") }
+        if slot == OUTSIDE and input != PICKUP { fail String("Outside there's only a left or right click") }
+        self.heard = false
+        self.since_hit = 0
+        self.job = some(Job { number: some(number), deed: Deed.Click, until: until, before: self.slots_now() })
+        // A client says what it thinks came of its click. This one leaves that to the server: a cursor no
+        // one can have, 127 of the first item, has the server send what's really on it.
+        var w = Writer.new()
+        w.varint(0)
+        w.bool(true)
+        w.varint(1)
+        w.varint(127)
+        w.varint(0)
+        w.varint(0)
+        let id = if let m = self.menu { m.id } else { 0 }
+        let state = self.state_id
+        self.say(ServerboundContainerClick { container_id: id, state_id: state, slot: i16.wrap(slot), button: i8.wrap(button), input: input, rest: w.into_bytes() })
+    }
+
+    /// `drop_item`: drops what it holds, one or all of it.
+    pub fn drops(mut self, number: u64, until: u64, all: bool) ! String {
+        let stack = self.held() else fail String("Your player holds nothing")
+        self.job = some(Job { number: some(number), deed: Deed.Drop, until: until })
+        self.say(ServerboundPlayerAction { action: if all { DROP_ALL_ITEMS } else { DROP_ITEM }, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 })
+        self.since_hit = 0
+        // The server only says what's left where that isn't what a client expects.
+        let at = HOTBAR + usize.wrap(self.selected)
+        self.put(at, if all { none } else { one_less(stack) })
+    }
+
+    fn next(mut self) -> i32 {
+        self.sequence += 1
+        return self.sequence
+    }
+
+    // Turns to a place, and tells the server before what comes next.
+    fn faces(mut self, body: mut Body, x: f64, y: f64, z: f64) {
+        body.face(x, y, z)
+        if let p = body.report() { self.out.push(p) }
+    }
+
+    // How far a tick takes the block of `state`.
+    fn speed(self, kit: Kit, body: mut Body, state: u32) -> f32 {
+        let items = self.items else return 0.0f32
+        let (haste, conduit) = (body.amplifier(HASTE), body.amplifier(CONDUIT_POWER))
+        let boost = if haste >= 0 or conduit >= 0 { haste.max(0).max(conduit.max(0)) } else { -1 }
+        let block = kit.facts.block(state)
+        let (dug, needs) = kit.facts.dug_as(block)
+        let (wet, ground, fatigue) = (body.living.body.water_eyes, body.living.body.on_ground, body.amplifier(MINING_FATIGUE))
+        return destroy_progress(self.held(), dug, items, mut body.living.attributes, wet, ground, boost, fatigue, some(kit.facts.hardness(block)), needs)
+    }
+
+    fn dig(mut self, action: i32, j: Job) {
+        let n = if action == ABORT_DESTROY_BLOCK { 0 } else { self.next() }
+        self.say(ServerboundPlayerAction { action: action, pos: BlockPos { x: j.at.0, y: j.at.1, z: j.at.2 }, direction: u8.wrap(j.face), sequence: n })
+    }
+
+    /// `break_block`: starts on the block at `at`, or goes on with it. It's `some` where it's done already.
+    pub fn breaks(mut self, kit: Kit, view: View, body: mut Body, number: u64, until: u64, at: (i32, i32, i32), creative: bool) -> String? ! String {
+        if let j = mut self.job {
+            if j.deed == Deed.Break and j.at == at and j.number == none {
+                j.number = some(number)
+                j.until = until
+                return none
+            }
+        }
+        let dug = self.last_dug.take()
+        if let (place, left) = dug {
+            if place == at and view.state(at.0, at.1, at.2) == some(left) { return some(String(#""broken":true"#)) }
+        }
+        self.drops_it()
+        let state = view.state(at.0, at.1, at.2) else fail String("That part of the world hasn't come to your player")
+        if kit.facts.is_air(state) { fail String("There's no block there") }
+        let hit = aim(kit, view, body.eyes(), at, body.reach("block_interaction_range"), none) else fail String("Your player can't reach that block: it's too far away, or something's in the way")
+        if not creative and self.speed(kit, mut body, state) <= 0.0f32 { fail String("That block can't be broken") }
+        self.faces(mut body, hit.x, hit.y, hit.z)
+        var j = Job { number: some(number), deed: Deed.Break, until: until, at: at, face: hit.face, was: state }
+        self.dig(START_DESTROY_BLOCK, j)
+        self.punches()
+        // What's broken at a touch needs no more.
+        j.dug_through = creative or self.speed(kit, mut body, state) >= 1.0f32
+        j.sequence = self.sequence
+        self.job = some(j)
+        return none
+    }
+
+    /// `use_block`: a right click on the block at `at`, on its side `face` where that's given.
+    pub fn uses_block(mut self, kit: Kit, view: View, body: mut Body, number: u64, until: u64, at: (i32, i32, i32), face: i32?, hand: i32, sneaks: bool) ! String {
+        let state = view.state(at.0, at.1, at.2) else fail String("That part of the world hasn't come to your player")
+        if kit.facts.is_air(state) { fail String("There's no block there. To place one, use the block it goes against, and give the side") }
+        let hit = aim(kit, view, body.eyes(), at, body.reach("block_interaction_range"), face) else fail String("Your player can't reach that side of the block: it's too far away, or something's in the way")
+        self.faces(mut body, hit.x, hit.y, hit.z)
+        if sneaks { self.say(ServerboundPlayerInput { flags: SHIFT }) }
+        self.since_hit = 0
+        let n = self.next()
+        self.say(ServerboundUseItemOn { hand: hand, pos: BlockPos { x: at.0, y: at.1, z: at.2 }, direction: hit.face, cursor_x: f32.nearest(hit.x - f64(at.0)), cursor_y: f32.nearest(hit.y - f64(at.1)), cursor_z: f32.nearest(hit.z - f64(at.2)), inside: false, border: false, sequence: n })
+        if sneaks { self.say(ServerboundPlayerInput { flags: 0 }) }
+        let (bx, by, bz) = (at.0 + step_x(hit.face), at.1 + step_y(hit.face), at.2 + step_z(hit.face))
+        self.job = some(Job { number: some(number), deed: Deed.UseBlock, until: until, at: at, face: hit.face, was: state, beside: view.state(bx, by, bz) ?? 0, sequence: n })
+    }
+
+    /// `use_item`: a right click with what it holds, held for `holds` ticks, or till it's eaten or drunk.
+    pub fn uses_item(mut self, body: Body, number: u64, until: u64, hand: i32, holds: i32?) ! String {
+        let stack = (if hand == 1 { self.own_slots[OFF_HAND].copy() } else { self.held() }) else fail String("Your player holds nothing")
+        var takes = 0
+        var eats: Tag? = none
+        if let items = self.items {
+            if let c = items.component(stack, String("minecraft:consumable")) {
+                let secs = if let s = member(c, "consume_seconds") { s.number_float() ?? 1.6f32 } else { 1.6f32 }
+                takes = i32.saturate(f64(secs) * 20.0) + 4
+                if holds == none { eats = some(stack.copy()) }
+            }
+        }
+        let (y_rot, x_rot) = body.turned()
+        let n = self.next()
+        self.since_hit = 0
+        self.say(ServerboundUseItem { hand: hand, sequence: n, y_rot: y_rot, x_rot: x_rot })
+        // It lets go in the end whatever it is, or it would hold a shield up while it does something else.
+        self.job = some(Job { number: some(number), deed: Deed.UseItem, until: until, sequence: n, holds: holds ?? takes, lets_go: true, off_hand: hand == 1, eats: eats })
+    }
+
+    /// `use_item` on the entity `id`.
+    pub fn uses_on(mut self, kit: Kit, view: View, body: mut Body, number: u64, until: u64, id: i32, hand: i32) ! String {
+        let to = aim_at(kit, view, body.eyes(), id, body.reach("entity_interaction_range")) else fail String("Your player can't reach that entity: it's gone, too far away, or something's in the way")
+        self.faces(mut body, to.0, to.1, to.2)
+        self.since_hit = 0
+        // Where on it the click is, which matters only for armor stands, isn't told.
+        self.say(ServerboundInteract { entity_id: id, hand: hand, rest: [0, 0] })
+        self.job = some(Job { number: some(number), deed: Deed.UseItem, until: until })
+    }
+
+    /// `attack`: hits the entity `id` up to `times` times, each at full strength.
+    pub fn attacks(mut self, kit: Kit, view: View, body: Body, number: u64, until: u64, id: i32, times: i32) ! String {
+        let e = view.entities.find(id) else fail String("There's no such entity in sight")
+        if e.dying { fail String("It's dead") }
+        // The game throws out a player that hits one of these.
+        let kind = kit.kinds[e.kind].copy()
+        for not_these in ["item", "experience_orb", "arrow", "spectral_arrow", "trident"] {
+            if kind == not_these { fail "A {kind} can't be attacked" }
+        }
+        if aim_at(kit, view, body.eyes(), id, body.reach("entity_interaction_range")) == none { fail String("Your player can't reach that entity: it's too far away, or something's in the way") }
+        self.job = some(Job { number: some(number), deed: Deed.Attack, until: until, entity: id, times: times })
+    }
+
+    fn punches(mut self) {
+        self.since_hit = 0
+        self.say(ServerboundPunch {})
+    }
+
+    // Lets go of a block that's half dug, or of what it holds in use.
+    fn drops_it(mut self) {
+        let j = self.job.take() else return
+        if j.deed == Deed.Break and not j.dug_through { self.dig(ABORT_DESTROY_BLOCK, j) }
+        if j.deed == Deed.UseItem and j.lets_go and not j.released { self.lets_go() }
+    }
+
+    fn lets_go(mut self) { self.say(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }) }
+
+    /// Ends what it's doing, because of `why`: the call it was for, where that waits, and its answer.
+    pub fn stops(mut self, why: String, lang: Language) -> (u64, String)? {
+        let j = self.job.copy() else return none
+        self.drops_it()
+        let n = j.number else return none
+        return some((n, self.over(j, some(why.copy()), lang)))
+    }
+
+    // What the agent is told of the job `j` that ended.
+    fn over(self, j: Job, why: String?, lang: Language) -> String {
+        let reason = if let w = why { #","why":#{Json.Str(w.copy())}"# } else { String() }
+        let what = match j.deed {
+            Deed.Break => #""broken":#{why == none}"#,
+            Deed.Attack => #""hits":#{j.hits}"#,
+            _ => #""done":#{why == none}"#,
+        }
+        return #"#{what}#{reason},"holding":#{self.holding(lang)}"#
+    }
+
+    /// A tick of what it does: the call that's answered now, and the answer.
+    pub fn tick(mut self, kit: Kit, view: View, body: mut Body, now: u64, lang: Language) -> (u64, String)? {
+        self.since_hit += 1
+        var j = self.job.take() else return none
+        j.ticks += 1
+        let late = now >= j.until
+        var why: String? = none
+        var done = false
+        var more = String()
+        match j.deed {
+            Deed.Break => {
+                let seen = view.state(j.at.0, j.at.1, j.at.2)
+                let there = seen ?? j.was
+                // Redstone ore lights up as it's touched, and crops grow: that's not the end of it. Of eggs
+                // or the like one can be left, which it's sure of once the server has taken it in.
+                let other = kit.facts.block(there) != kit.facts.block(j.was)
+                if seen == none {
+                    why = some(String("That part of the world is gone from your player"))
+                } else if kit.facts.is_air(there) or (j.dug_through and (other or (there != j.was and self.acked >= j.sequence))) {
+                    done = true
+                    if not j.dug_through { self.dig(ABORT_DESTROY_BLOCK, j) }
+                } else if not j.dug_through {
+                    j.was = there
+                    self.punches()
+                    j.dug += self.speed(kit, mut body, j.was)
+                    if aim(kit, view, body.eyes(), j.at, body.reach("block_interaction_range") + 0.5, none) == none {
+                        why = some(String("Your player can't reach it any more"))
+                        self.dig(ABORT_DESTROY_BLOCK, j)
+                    } else if j.dug >= 1.0f32 {
+                        self.dig(STOP_DESTROY_BLOCK, j)
+                        j.dug_through = true
+                        j.sequence = self.sequence
+                        j.ticks = 0
+                    }
+                } else if j.ticks >= HEARD_BY {
+                    why = some(String("The block is still there. The server didn't let your player break it, and listen may say why"))
+                }
+                if done and j.number == none { self.last_dug = some((j.at, there)) }
+                if not done and why == none and late {
+                    // It digs on, and the next call goes on with it.
+                    if let n = j.number {
+                        j.number = none
+                        let answer = self.over(j, some(String("It's still digging after 30 seconds. Ask again to go on")), lang)
+                        self.job = some(j)
+                        return some((n, answer))
+                    }
+                }
+            },
+            Deed.UseBlock => {
+                if self.acked >= j.sequence or j.ticks >= HEARD_BY or late {
+                    done = true
+                    let (x, y, z) = (j.at.0 + step_x(j.face), j.at.1 + step_y(j.face), j.at.2 + step_z(j.face))
+                    let (here, near) = (view.state(j.at.0, j.at.1, j.at.2) ?? 0, view.state(x, y, z) ?? 0)
+                    more = #","side":"#{FACES[usize.wrap(j.face)]}","block":#{Json.Str(kit.facts.codec.command_text(here))},"changed":#{here != j.was or near != j.beside},"block_on_that_side":#{Json.Str(kit.facts.codec.command_text(near))},"menu_open":#{self.menu != none}"#
+                }
+            },
+            Deed.UseItem => {
+                // A server that's behind takes longer over a meal, and letting go would throw it away.
+                var eating = false
+                if let food = j.eats { eating = j.ticks <= j.holds.saturating_mul(3) and not j.released and same(if j.off_hand { self.own_slots[OFF_HAND].copy() } else { self.held() }, some(food.copy())) }
+                if j.ticks > j.holds and not eating and (self.acked >= j.sequence or j.ticks >= HEARD_BY) {
+                    if j.lets_go and not j.released {
+                        self.lets_go()
+                        j.released = true
+                        j.holds = j.ticks
+                    }
+                    done = j.ticks >= j.holds + SETTLES
+                }
+                if late and not done {
+                    if j.lets_go and not j.released { self.lets_go() }
+                    why = some(String("30 seconds went by"))
+                }
+                more = #","menu_open":#{self.menu != none}"#
+            },
+            Deed.Attack => {
+                if not view.lives(j.entity) {
+                    done = true
+                    more = String(#","gone":true"#)
+                } else if j.hits >= j.times {
+                    done = self.since_hit >= SETTLES
+                    more = String(#","gone":false"#)
+                } else if late {
+                    why = some(String("30 seconds went by"))
+                } else if f64(self.since_hit) >= 20.0 / body.living.attributes.value(attribute_id(String("attack_speed")) ?? 0).max(0.1) {
+                    if let to = aim_at(kit, view, body.eyes(), j.entity, body.reach("entity_interaction_range")) {
+                        self.faces(mut body, to.0, to.1, to.2)
+                        self.hits(j.entity)
+                        j.hits += 1
+                    } else { why = some(String("Your player can't reach it any more")) }
+                }
+            },
+            Deed.Click => {
+                if (self.heard and j.ticks >= 2) or j.ticks >= HEARD_BY or late {
+                    done = true
+                    let now_there = self.slots_now()
+                    var rows: List<String> = []
+                    for i in 0..now_there.len() {
+                        if i < j.before.len() and same(now_there[i], j.before[i]) { continue }
+                        rows.push(#"{"slot":#{i},"now":#{told_or_none(now_there[i], lang)}}"#)
+                    }
+                    more = #","cursor":#{told_or_none(self.cursor, lang)},"changed":[#{rows.join(",")}],"menu_open":#{self.menu != none}"#
+                }
+            },
+            Deed.Drop => done = j.ticks >= SETTLES,
+        }
+        if not done and why == none {
+            self.job = some(j)
+            return none
+        }
+        let n = j.number else return none
+        return some((n, "{self.over(j, why, lang)}{more}"))
+    }
+
+    // One blow, or a thrust with what's made for that.
+    fn hits(mut self, id: i32) {
+        var thrusts = false
+        if let stack = self.held() {
+            if let items = self.items { thrusts = items.component(stack, String("minecraft:piercing_weapon")) != none }
+        }
+        if thrusts {
+            self.say(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 })
+        } else { self.say(ServerboundAttack { entity_id: id }) }
+        self.punches()
+    }
+}

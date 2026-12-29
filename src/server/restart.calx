@@ -29,15 +29,18 @@ import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
 import plugin.carry.{Carried}
+import plugin.db_copy.{CopyAsk, CopyEnd, DATABASE, copy_files, Wanted}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries}
-import server.commands.{RestartAsk}
+import server.agent_control.{moment_answer}
+import server.commands.{MomentAsk, RestartAsk}
+import server.moments.{BEFORE, Copying, GoingBack, Moment, MomentWork, Part, Prepared, STORE, cant_move, databases_in, find_moment, in_store, parts_of, take_store, world_key}
 import server.config.{CalciteConfig}
 import server.configuration.{Configuration}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, cold_upgrade_line, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, listen_why, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_no_starter, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_stays_stopped, log_restart_stops_first, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
+import server.i18n.{Locale, cmd_moment_failed, cmd_moment_world, cmd_moment_going, log_moment_before_lost, log_moment_stuck, moment_not_back, moment_saved, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_made_executable, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_no_starter, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_prewarm_spawn_failed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_spawn_eacces, log_restart_spawn_enoent, log_restart_spawn_enoexec, log_restart_spawn_eperm, log_restart_spawn_error, log_restart_spawn_etxtbsy, log_restart_spawn_failed, log_restart_stays_stopped, log_restart_stops_first, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, restart_stores, restart_why_flush_failed, restart_why_flush_late, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.sleep.{Slept, asleep_line}
 import server.start_pulse.{StartPulse}
@@ -45,6 +48,7 @@ import server.log.{Entry, Level, Log, Look}
 import server.link.{Link}
 import server.network.{LoginSettings, Network, RestartDeadline, RestartHotbar, RestartSettle, StatusInfo}
 import server.plugin_log.{log_plugins}
+import server.network.{MomentBy}
 import server.play.{World}
 import server.properties.{load}
 import server.query.{Query, QueryInfo}
@@ -55,8 +59,9 @@ import server.updater.{StagedUpdate, UpdateEvent, Updater, decode_pending_update
 import server.wave_audit.{WORK_RANDOM, WORK_SPAWNING}
 import std.c.{CLibrary}
 import std.env.{os, started_as}
-import std.fs.{absolute, is_file, metadata, read, read_text, remove_file, set_mode}
-import std.net.{Conn, Event, Net, close_socket}
+import std.fs.{FileLock, absolute, is_file, metadata, read, read_text, remove_file, set_mode}
+import std.net.{Conn, Event, Net, Waker, close_socket}
+import std.path.{join}
 import std.process.{Child, Command, ProcessError, current_exe, exit, which}
 import std.signal.{Signal, raise, take}
 import std.signal.{hold as hold_signals}
@@ -353,6 +358,27 @@ pub struct Restarter {
     start_again: String? = none
     // The process that holds this server's place on Windows, by its ID (D2655).
     held: u64? = none
+    // The moment whose files a thread copies while the server ticks on (CAL-3709), and the one whose
+    // files are in the place of this server's, till the new process has them or they're put back.
+    moment: MomentRun? = none
+    going_back: GoingBack? = none
+    // The lock of the moments, held as long as this process copies or moves any of it.
+    moment_lock: FileLock? = none
+    /// Where the world's rescue journal is.
+    pub rescue: String = ""
+    // The going back this process came by, till the old process is gone and its files can be kept.
+    came_back: GoingBack? = none
+}
+
+// A moment being saved or gone back to (CAL-3709): what was asked and by whom, and what the thread
+// that copies says once it's done.
+struct MomentRun {
+    ask: MomentAsk
+    by: MomentBy
+    // The plugins' `data_folder`s, which the parts are found by.
+    folders: List<String> = []
+    done: Receiver<Prepared>
+    ready: Prepared? = none
 }
 
 fn count_dirty(dims: List<(usize, List<i64>)>) -> usize {
@@ -859,6 +885,8 @@ impl Restarter {
     /// old server waiting to see it run, as that would take the server back from under it, nor
     /// while a new process warms for a restart already begun.
     pub fn can_restart(self) -> bool {
+        // A moment's files are being copied.
+        if self.moment != none { return false }
         if self.prewarm != none {
             return false
         }
@@ -1546,6 +1574,275 @@ impl Restarter {
         network.set_restarting(false)
     }
 
+    /// This process runs on from the moment of `g`, which is finished once the old process is gone.
+    pub fn came_back_by(mut self, g: own GoingBack) { self.came_back = some(g) }
+
+    /// Begins the moment that was asked for (CAL-3709): its files are copied on a thread while the server
+    /// ticks on. Whether they are, so `moment_turn` can go on with it.
+    pub fn moment_due(mut self, net: Net, network: mut Network) -> bool {
+        if let run = mut self.moment {
+            if run.ready == none { run.ready = run.done.next() }
+            return run.ready != none
+        }
+        if self.parent_released() and self.came_back != none {
+            // The old process lets go of it as it ends.
+            match take_store(String(STORE)) {
+                ok(some(lock)) => self.moment_lock = some(lock),
+                ok(none) => return false,
+                // It's this process's world, so nobody else moves it.
+                err(_) => {},
+            }
+            if let g = self.came_back.take() { self.finish_moment(g, net) }
+            return false
+        }
+        if self.came_back != none or not self.can_restart() { return false }
+        let (ask, by) = network.take_moment() else return false
+        self.begin_moment(ask, by, net, mut network)
+        return false
+    }
+
+    /// Goes on with the moment whose files are copied, between ticks: the server freezes for the rest to be
+    /// copied, or for a new process to run on from the moment. It returns where this server runs on.
+    pub fn moment_turn(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
+        let run = self.moment.take() else return
+        self.take_turn(run, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
+        self.let_moments_go()
+    }
+
+    fn let_moments_go(mut self) {
+        if let lock = self.moment_lock.take() {
+            if let err(_) = lock.release() {}
+        }
+    }
+
+    fn take_turn(mut self, run: MomentRun, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
+        match run.ready {
+            none => {},
+            some(Prepared.Failed(why)) => network.moment_over(run.by, cmd_moment_failed(out.locale(), why.copy()), none),
+            some(Prepared.Kept(why)) => if let w = why {
+                let loc = out.locale()
+                say(mut out, Level.Warn, log_moment_before_lost(loc, w.copy()))
+            },
+            some(Prepared.Copied(copying)) => self.save_moment(run, copying.copy(), net, mut network, start, mut out),
+            some(Prepared.Staged(going)) => self.go_back(run, going.copy(), net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out),
+        }
+    }
+
+    // Has a thread keep the files from before a going back, which may take a copy to another disk.
+    fn finish_moment(mut self, g: own GoingBack, net: Net) {
+        let done = Receiver<Prepared>()
+        _ = unsafe { Thread.spawn(MomentWork { store: String(STORE), parts: [], over: some(g), to: done.sender(), waker: waker_of(net) }) }
+        self.moment = some(MomentRun { ask: MomentAsk.List, by: MomentBy { name: String() }, done: done })
+    }
+
+    fn begin_moment(mut self, ask: own MomentAsk, by: own MomentBy, net: Net, network: mut Network) {
+        match self.moment_begun(ask, by, net, mut network) {
+            ok(run) => self.moment = some(run),
+            err(why) => {
+                self.let_moments_go()
+                let said = cmd_moment_failed(network.language(), why)
+                network.moment_over(by, said, none)
+            },
+        }
+    }
+
+    fn moment_begun(mut self, ask: MomentAsk, by: MomentBy, net: Net, network: mut Network) -> MomentRun ! String {
+        let world = if let f = self.folder { f.path.copy() } else { fail String("the server has no world's folder") }
+        if in_store(world) { fail "the world is in {STORE}, where moments go" }
+        self.moment_lock = try take_store(String(STORE))
+        if self.moment_lock == none { fail "another server is at work in {STORE}" }
+        let store = String(STORE)
+        let done = Receiver<Prepared>()
+        var now = network.moment_now(match ask {
+            MomentAsk.Save(name) => name.copy(),
+            _ => String(BEFORE),
+        })
+        now.world = world_key(world)
+        let answer = done.sender()
+        var run = MomentRun { ask: ask.copy(), by: by.copy(), folders: now.folders.copy(), done: done }
+        var work = MomentWork { store: store.copy(), parts: [], rescue: self.rescue.copy(), to: answer, waker: waker_of(net) }
+        if let MomentAsk.Back(name, _) = ask {
+            let to = match find_moment(store.copy(), name) {
+                ok(m) => m,
+                err(p) => fail p.text(network.language()),
+            }
+            if to.world != now.world { fail cmd_moment_world(network.language(), to.world.copy()) }
+            let folder = join(store, name.copy())
+            if let why = network.moment_unfit(join(folder.copy(), "world")) { fail why }
+            for f in to.folders { if not run.folders.contains(f.copy()) { run.folders.push(f.copy()) } }
+            work.world = world.copy()
+            work.plugins = network.plugins_folder()
+            work.folders = run.folders.copy()
+            work.back = some((to, now))
+        } else {
+            work.parts = databases_in(parts_of(world, network.plugins_folder(), run.folders)).1
+        }
+        _ = unsafe { Thread.spawn(work) }
+        return run
+    }
+
+    // What a moment has of the server, looked at again: plugins may have made more since it began.
+    fn parts_now(self, run: MomentRun, network: Network) -> List<Part> {
+        let world = if let f = self.folder { f.path.copy() } else { return [] }
+        return parts_of(world, network.plugins_folder(), run.folders)
+    }
+
+    // The server frozen for a moment: its world saved and its files let go of, as for a restart, but with
+    // its lock kept. None where it couldn't be, and it runs on (CAL-3709).
+    fn freeze_for_moment(mut self, net: Net, network: mut Network, start: Instant, out: mut Log) -> String? {
+        self.tell(net, "busy {RESTART_BUSY_S}")
+        net.flush()
+        let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: u64.wrap(SAVE_MS) * 1000000 }
+        _ = net.pause_listening(self.port)
+        network.freeze_for_moment(unsafe { Instant.now() }.nanos_since(start))
+        flush_logs(mut network, mut out)
+        if let (why, _) = self.settle(net, mut network, deadline, 0, String("the world's save wasn't written in 30 seconds"), mut out) { return some(why) }
+        network.refresh_for_restart()
+        let held_on = network.seal_world()
+        if not held_on.is_empty() { return some(restart_why_flush_failed(Locale.En, restart_stores(Locale.En, held_on.copy()))) }
+        return network.restart_refused(false)
+    }
+
+    fn save_moment(mut self, run: MomentRun, first: own Copying, net: Net, network: mut Network, start: Instant, out: mut Log) {
+        let loc = out.locale()
+        let from = unsafe { Instant.now() }
+        var copying = first
+        let MomentAsk.Save(name) = run.ask else return
+        var why = self.freeze_for_moment(net, mut network, start, mut out)
+        // Ticks have run since it was asked for.
+        var m = network.moment_now(name)
+        if let f = self.folder { m.world = world_key(f.path) }
+        if why == none and not network.rest_plugin_disk(false, DISK_NS) { why = some(String("plugins were still at work on their files")) }
+        if why == none {
+            let parts = self.parts_now(run, network)
+            if let err(e) = save_rest(mut copying, parts, mut network, m) { why = some(e) }
+        }
+        network.unseal_world()
+        _ = net.resume_listening(self.port)
+        let ms = unsafe { Instant.now() }.nanos_since(from) / 1000000
+        if let e = why {
+            copying.give_up()
+            network.moment_over(run.by, cmd_moment_failed(loc, e), none)
+        } else {
+            m.bytes = copying.bytes
+            network.moment_over(run.by, moment_saved(loc, name, m.bytes / 1048576, ms), some(moment_answer(m)))
+        }
+        flush_logs(mut network, mut out)
+    }
+
+    // A hot restart into the moment's files (D2778). Where it fails, this server puts its own back and
+    // runs on, `put_back`.
+    fn go_back(mut self, run: MomentRun, staged: own GoingBack, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
+        let loc = out.locale()
+        var going = staged
+        going.run = match run.ask {
+            MomentAsk.Back(_, on) => on,
+            _ => false,
+        }
+        let config = self.config(mut out)
+        let program = self.target_program(config.restart_binary.copy())
+        let world = going.was.world.copy()
+        if not is_file(program.copy()) {
+            self.give_moment_up(going, run.by, "{program} isn't there to be started", mut network, loc)
+            return
+        }
+        if os() == "windows" and self.held == none {
+            self.give_moment_up(going, run.by, String("nothing here would start the server again, as crash-guard is off"), mut network, loc)
+            return
+        }
+        if let why = network.restart_refused(false) {
+            self.give_moment_up(going, run.by, why, mut network, loc)
+            return
+        }
+        network.tell_going_back(going.to.name.copy(), run.by)
+        flush_logs(mut network, mut out)
+        if os() == "windows" or not config.hot_restart {
+            // The next start goes back, before it opens the world.
+            var held: String? = none
+            if let err(e) = going.keep_carried(network.carried_services()) { held = some(e) } else if let err(e) = going.ask() { held = some(e) }
+            if let why = held {
+                self.give_moment_up(going, run.by, why, mut network, loc)
+                return
+            }
+            network.moment_over(run.by, cmd_moment_going(loc, going.to.name.copy()), some(moment_answer(going.to)))
+            self.stop_first(program, String("a moment is gone back to by a new start"), mut network, mut out)
+            return
+        }
+        network.set_restarting(true)
+        self.failed_text = if config.restart_messages { config.restart_message_failed.copy() } else { String() }
+        network.set_rejoin_message(config.restart_rejoin_message.copy())
+        let fz = self.freeze(program.copy(), config.copy(), 0, net, mut network, start, mut out) else {
+            network.set_restarting(false)
+            self.give_moment_up(going, run.by, String("the server couldn't be saved"), mut network, loc)
+            return
+        }
+        going.was = network.moment_now(String(BEFORE))
+        going.was.world = world
+        // Where a file's last write was lost, only the rescue journal has it, and it's of this world.
+        var why = network.restart_refused(false)
+        if why == none {
+            if let err(e) = going.keep_carried(network.carried_services()) { why = some(e) }
+        }
+        // They write by path, so what's late would land in the moment's.
+        if why == none and not network.rest_plugin_disk(true, DISK_NS) { why = some(String("plugins were still at work on their files")) }
+        if why == none {
+            if let err(e) = going.add_new() { why = some(e) }
+        }
+        if why == none {
+            if let err(e) = going.swap() { why = some(e) }
+        }
+        let name = going.to.name.copy()
+        let facts = moment_answer(going.to)
+        self.going_back = some(going)
+        if let e = why {
+            self.failed(net, mut network, none, config.restart_messages, e.copy(), mut out)
+            network.note_moment(moment_not_back(Locale.En, name, e.copy()))
+            network.moment_over(run.by, cmd_moment_failed(loc, e), none)
+            network.set_restarting(false)
+            return
+        }
+        // The agent's connection ends with this process, so it hears of it now.
+        network.moment_over(run.by, cmd_moment_going(loc, name.copy()), some(facts))
+        let once = self.take_test_file()
+        self.hand_over(program, false, config, false, once, fz, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
+        network.set_restarting(false)
+        // It's still here, so the new process failed.
+        network.note_moment(moment_not_back(Locale.En, name, String("the new process didn't take over, and the log says why")))
+    }
+
+    fn give_moment_up(self, going: own GoingBack, by: MomentBy, why: String, network: mut Network, loc: Locale) {
+        _ = self
+        var left = going
+        // Nothing was moved yet, so there's nothing but copies to remove.
+        var lines = List<Entry>()
+        if let err(_) = left.undo(loc, mut lines) {}
+        network.note_moment(moment_not_back(Locale.En, left.to.name.copy(), why.copy()))
+        network.moment_over(by, cmd_moment_failed(loc, why), none)
+    }
+
+    // Puts this server's own files back where a moment's took their place, before it runs on. The world's
+    // lock isn't held after it.
+    fn put_back(mut self, out: mut Log) {
+        let left = self.going_back.take() else return
+        var going = left
+        if let f = self.folder.take() {
+            var held = f
+            _ = held.unlock()
+            self.folder = some(held)
+        }
+        let loc = out.locale()
+        var lines = List<Entry>()
+        var stuck: String? = none
+        if let err(why) = going.undo(loc, mut lines) { stuck = some(why) }
+        for e in lines { out.entry("Server thread", e) }
+        if let why = stuck {
+            // Its files are in `.calcite-moment`, and running on without them would write a second world.
+            out.write("Server thread", Level.Error, log_moment_stuck(loc, why), Look.Plain)
+            out.flush()
+            exit(1)
+        }
+    }
+
     // Stops the server, as a new process can't take its players over for `why`, and has `program`
     // started once it has let go of its world (D2655).
     fn stop_first(mut self, program: String, why: String, network: mut Network, out: mut Log) {
@@ -1681,7 +1978,11 @@ impl Restarter {
             }
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
-        let handed = network.handed(net, listener, self.port, self.ip.copy(), frozen_ms, now)
+        var handed = network.handed(net, listener, self.port, self.ip.copy(), frozen_ms, now)
+        if let g = self.going_back {
+            handed.entity_ids = g.to.entity_ids
+            handed.plugins = g.carried()
+        }
         let players = handed.players.len()
         var queued: usize = 0
         for p in handed.players {
@@ -2150,6 +2451,7 @@ impl Restarter {
     fn let_go(mut self, net: Net, control: Control, mine: i64, network: mut Network, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, child_has_update: bool, forwarded: bool, out: mut Log) -> never {
         // No rollback from here. Cancel old operations before the control socket
         // closes and the child can start its own driver. The packs are the child's now.
+        self.let_moments_go()
         if let d = mut network.driver.value {
             d.host.hand_over_packs()
             d.host.shutdown()
@@ -2211,6 +2513,7 @@ impl Restarter {
             running.kill()
             _ = running.wait()
         }
+        self.put_back(mut out)
         _ = self.relock(mut out)
         // The world's files are this one's again (CAL-1054).
         network.unseal_world()
@@ -2241,6 +2544,10 @@ impl Restarter {
             let loc = out.locale()
             say(mut out, Level.Warn, log_restart_other_owns_world(loc, why))
             return false
+        }
+        if self.going_back != none {
+            self.put_back(mut out)
+            _ = self.relock(mut out)
         }
         // The world's files are this one's again, each header read again as it's next used, as
         // the new program may have written them since it took over (CAL-1054).
@@ -2345,6 +2652,51 @@ fn apply_control_line(line: String, told: mut List<ConsoleInput>, inherited: mut
     }
 }
 
+fn waker_of(net: Net) -> Waker? {
+    return match net.waker() {
+        ok(w) => some(w),
+        err(_) => none,
+    }
+}
+
+// The rest of a moment, with the server frozen: what was written since the first copy, plugins'
+// databases by whoever has them open, and what their services hold (CAL-3709).
+fn save_rest(copying: mut Copying, parts: List<Part>, network: mut Network, m: Moment) ! String {
+    let (databases, rest) = databases_in(parts)
+    if let why = cant_move(rest) { fail why }
+    try copying.pass(rest, true)
+    let plugins = network.plugins_folder()
+    for id in databases {
+        let to = try copying.place_of("plugins/{id}/{DATABASE}")
+        var back = Receiver<CopyEnd>()
+        let answer = back.sender()
+        network.copy_plugin_database(CopyAsk { plugins: plugins.copy(), what: Wanted.Copy("{id}/{DATABASE}", to.copy()), back: answer })
+        let began = unsafe { Instant.now() }
+        var ended: CopyEnd? = none
+        while unsafe { Instant.now() }.nanos_since(began) < DATABASE_NS {
+            if let e = back.next() {
+                ended = some(e)
+                break
+            }
+            unsafe { thread.sleep(1000000) }
+        }
+        match ended {
+            some(CopyEnd.Made) => {},
+            some(CopyEnd.NotOpen) => if let err(e) = copy_files(join(join(plugins.copy(), id.copy()), DATABASE), to) { fail "the database of {id}: {e}" },
+            some(CopyEnd.Failed(why)) => fail "the database of {id}: {why}",
+            _ => fail "the database of {id} wasn't copied in time",
+        }
+    }
+    try copying.keep_carried(network.carried_services())
+    try copying.publish(m)
+}
+
+// How long a plugin's database may take to copy while the server's frozen.
+const DATABASE_NS: u64 = 20000000000
+
+// How long the server's frozen for what plugins had asked of their files and databases.
+const DISK_NS: u64 = 20000000000
+
 // Logs a line on the server thread.
 fn say(out: mut Log, level: Level, message: own String) {
     out.write("Server thread", level, message, Look.Plain)
@@ -2385,6 +2737,8 @@ pub struct Adoption {
     pub received: Received
     pub holder: i64
     bound_ip: String? = none
+    /// Whether the server goes back to a moment with it (CAL-3709).
+    pub moment: bool = false
     pending: List<String> = List<String>()
 }
 
@@ -2561,6 +2915,8 @@ impl Adoption {
                 } else {
                     let contract = network.handoff_contract(s.contract.copy())
                     changes = contract_changes(s.contract.copy(), contract.copy())
+                    // Their clients know a world that's gone, so they start over (CAL-3709).
+                    if self.moment { changes.push(String("moment")) }
                     detail = contract_detail(s.contract.copy(), contract)
                     // The check's: registries that differ, as a build with other registries'.
                     if once.contains(String("registries-differ")) and not changes.contains(String("registries")) {

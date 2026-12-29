@@ -477,6 +477,7 @@ Some panics fail only the one thing they were in, and the server goes on. That's
 | Parsing a command | The sender gets "An unexpected error occurred while trying to execute that command" |
 | Lighting chunks | The dimension's light starts again and lights every loaded chunk anew; until then chunks keep the light they had. Chunks saved in between are saved unlit, and are lit again when they next load. |
 | Asking plugins about a hit or a heal during a plugin's [live call](plugins/live-instance.md) | The hit or the heal goes on as if no plugin had been asked |
+| Running an AI agent's player | The player leaves the game and its agent is told. After 20 times, agents' players can't join until the server restarts |
 
 Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash, or more than 3 in light. A panic anywhere else is a crash.
 

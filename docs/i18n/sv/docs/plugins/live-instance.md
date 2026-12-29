@@ -329,19 +329,26 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | --- | --- |
 | `live_entities`, `live_entity` | Entiteterna i en låda, efter `LIVE_ENTITIES_*`-slag, eller en, som en `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Hittar en efter UUID, eller efter nätverks-id:t som en klients paket anger. |
+| `live_player_hook`, `live_hook_pull` | Hitta spelarens krok och dra i linan utan att veva in. En tom krok ger false. |
+| `live_hook_retrieve` | Veva in kastet med spöet i hand 0 eller 1. Anropet hanterar fångsten och ger kostnaden i hållbarhet. Lägg till eventuellt slitage själv. Det kastar aldrig ut igen. Det spelar inget ljud. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Lägger till en, släpper en stack, tar bort en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Sätter den någonstans, flyttar den så långt som block låter den, sätter dess hastighet, tar den till en annan värld. |
 | `live_entity_set` | Sätter ett tal för den, efter en `LIVE_FIELD_*`: hälsa i halva hjärtan, eld i tickar, fallsträcka i block och så vidare. |
+| `live_entity_get` | Läser ett tal för den, efter en `LIVE_FIELD_*`. Hittills är det bara `LIVE_FIELD_FISHING_MAX_DISTANCE`, hur långt från ägaren en fiskekrok får vara. De flesta andra får du från `live_entity` och `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Dess sparade data, läst och sammanfogad som `/data` gör. Långsammare än de andra. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egen data på en entitet, vilken som helst, sparad med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skadar den, gör det som följer på en attack, ger eller tar bort en effekt, skickar dess händelse till klienter, svingar dess arm. |
+| `live_entity_hurt_animation` | Visar träffen direkt utan att orsaka skada. Tar samma argument som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Att rida, vem som rider, var en ryttare sitter. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Kontrollera `raid_status` innan du använder rädens id. Lämna den nuvarande räden innan du går med i en annan. Ange false till `live_raider_leave` för att en räd i närheten inte ska ta tillbaka angriparen. En skyddsregel vid angriparen eller rädens mitt kan hindra ändringen. |
 | `live_entity_stack`, `live_entity_stack_set` | Det som den håller, bär eller är, efter en `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det som klienter får veta om den: synkade värden, data när de börjar se den, ett eget spawnpaket från modden, synkade värden på entiteter som inte är pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dess låda, ett block som den går igenom, och vad blocken som den är i gör med den. |
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` och `entity_tick` för vanillas entiteter av en typ, eller om `item_come`. |
 | `live_watchers` | Spelarna som ser den. |
 | `live_collide`, `live_clip` | Hur långt en låda kan flytta sig, och vad en linje möter. |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar samma argument som `entity_swing` och verkar genast. Första halvan av en sving hindrar nästa sving. Föremålet i spelarens hand kan också hindra den. `live_entity_swing` använder fortfarande ett slag på sex tick.
 
 En entitetstyp från pluginen [registreras](registries.md#what-can-be-registered) vid laddningen. Dess tillstånd hålls som en blockentitets: en struct i minnet, och `live_entity_keep` för det som ska vara. Vid `entity_unload` är det för sent att behålla något. Behåll det antingen när det ändras, eller svara på `entity_save` med den NBT som ska behållas, vilket kommer precis innan entiteten sparas eller läses.
 
@@ -385,6 +392,7 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | --- | --- |
 | `live_container`, `live_container_read`, `live_container_set` | En kista, ugn eller annan behållare på en position: hur många platser den har, vad som är i dem, att sätta en. |
 | `live_container_side`, `live_container_may` | Platserna som en sida når, och om en stack får gå in eller ut. |
+| `live_storage_read`, `live_storage_move` | En annan plugins resurslager genom en sida, så som `Storage<T>` i Fabrics Transfer API läser det: vyer av föremål, vätskor eller energi, och att lägga in eller ta ut upp till en mängd, eller bara ta reda på hur mycket som skulle flyttas. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stack som paket skriver den, läst från ett paket, eller läst från ett recepts JSON. |
 | `live_item`, `live_burn_time` | Ett föremåls standardkomponenter, och hur länge det brinner. |
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
@@ -393,6 +401,27 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 För att trattar, utmatare och tillverkare ska nå pluginens eget block har dess definition `container: 1b` och instansen svarar på tre anrop: `container_read` med byten 1 och platserna som sidan når, `container_may` med om en stack får gå in eller ut, och `container_set` tar emot platsens nya stack. Svara också på `container_fits`, med byten 1 och varje plats som en stack får gå in i och som har rum för den: det är ett anrop för alla platser i stället för ett `container_may` för var och en, och det enda som en tratt över en full behållare gör. En annan plugins live-instans når den också bara om definitionen har `container_shared: 1b`; utan nyckeln ger dess anrop `not_found` och instansen tillfrågas inte, medan trattar fungerar som förut.
 
 Andra plugins instanser når också blocket med `live_container`-funktionerna. Deras anrop kommer som en tratts, med 6 som sida när de inte frågar genom någon. Medan instansen svarar kan den inte titta i en tredje plugins behållare: det ger `not_found`, och det gör även pluginens egna behållare. Ägare bör kontrollera först och skriva sist: en anropare kan inte ta `not_found` från `live_container_set` som bevis för att stacken inte lagrades, eftersom en ägare kan lagra den och sedan misslyckas. Att nå en annan plugins behållare finns från plugin-API 1.64; en äldre server ger `not_found` där, så en anropare som stöder äldre servrar bör först kontrollera att `ctx.abi_version()` är minst `0x10040` (1.64). Ett `not_found` kan också betyda att tiden som är tillåten under den här ticken för andra plugins behållare tog slut, så försök igen i en senare tick.
+
+För att en annan plugins instans ska nå pluginens resurslager har blockets definition `storage: 1b`, och instansen svarar på två anrop, `storage_read` och `storage_move`, så som Fabrics Transfer API läser en `Storage<T>` och lägger in eller tar ut. Typen är en `StorageKind`: föremål, vätska eller energi. En variant är tom när det inte finns någon resurs, och alltid för energi. Annars är den resursens körtids-ID som `u32`, följt av en namnlös binär NBT-compound om den har komponenter. En vy är variantens längd som `u32`, varianten, och mängden och kapaciteten som `i64`. Alla talen är little-endian. Mängder är antal föremål, droplets av en vätska (81000 per hink) eller energienheter. `storage_read` svarar ingenting när blocket inte har ett lager av den typen på den sidan, annars byten 1 och varje vy som sidan når, med dess längd före som `u32`. `storage_move` får typen, det mesta som ska flyttas, `take`, `simulate` och varianten, och svarar med mängden som flyttades, eller skulle flyttas, som `i64`. Med `simulate` ändras ingenting. Ett block utan `storage` ger `not_found` och tillfrågas inte. Jämför komponenter som NBT och inte byte för byte, eftersom nycklarna kan komma i vilken ordning som helst. Utan komponenter finns ingen compound, och en tom compound är ogiltig.
+
+Andra plugins instanser når lagret med `live_storage_read` och `live_storage_move`, med 6 som sida när de inte anger någon och en `StorageKind`. En verklig flytt (`simulate` falskt) på ett skyddat block ger `conflict` innan ägaren tillfrågas. Läsning och simulering gör inte det. Medan instansen svarar kan den inte titta i en tredje plugins lager: det ger `not_found`, och det gör även pluginens egna lager. `not_found` kan också betyda att tiden i ticken för andra plugins lager är slut, så försök igen i en senare tick. Ägare bör kontrollera först och skriva sist: en anropare kan inte ta `not_found` från `live_storage_move` som bevis på att inget flyttades, eftersom en ägare kan flytta och sedan misslyckas, och ingen transaktion ångrar det. Att nå en annan plugins lager går från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045` (1.69).
+
+Ett plugin som använder ett annat plugins lager kan använda `calcite.transfer` i stället för bytena. `ItemStorage`, `FluidStorage` och `EnergyStorage` anger ett block och en sida, och `views`, `insert` och `extract` använder typade värden. Jämför varianter med `same`, eftersom deras komponenter kommer i valfri ordning. För att flytta en vätska från en tank till en annan simulerar du båda ändarna först:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Om den sista `insert` tar emot mindre än vad som togs ut, eller misslyckas, får pluginen lägga tillbaka resten eller behålla den.
 
 ## Menyer {#menus}
 
@@ -433,6 +462,7 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_light`, `live_biome` | Ljus och biom på en position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Ljud, partiklar, nivåhändelser och sprickor, för spelarna i närheten. |
 | `live_game_event`, `live_explode` | Säger till sculk-sensorer, utlöser en explosion. |
+| `live_minecart_explode` | Spränger en TNT-gruvvagn. Skadan tillskrivs `igniter`, eller med `none` den som tände stubinen. `speed` anges i block per tick, och `-1.0` använder vagnens egen horisontella hastighet. När `tnt_explodes` är avstängd ger anropet false och tar bara bort vagnar med tänd stubin. Skadehanterare kan köras men ingen nästlad `explosion`-händelse utlöses. |
 | `live_loot` | Slår en loot table. |
 | `live_portal_exit` | Vart en netherportal leder. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
@@ -471,6 +501,36 @@ En plugins mapp `data/` är ett [datapaket](registries.md#in-a-data-pack) med de
 
 Läs det du behöver vid `start` och igen vid `reload`, inte varje tick. De två första kan läsa pluginens egna filer som vanilla inte använder, som recept för dess egna maskiner. Ett namn som inget har ger `not_found`, och det är lätt att logga det och aldrig titta, så ha ett test som slår upp varje tagg, ljud och framsteg som koden anger.
 
+I `calcite.pack_entries` listar `pack_files(ctx, "recipe")` varje vald fil en gång i filernas ID-ordning, även i undermappar. Skicka ett fullständigt ID som `probe:recipe/turning/cog.json` till `ctx.live_resource` för att läsa filen från det paket som har högst prioritet och innehåller den.
+
+`pack_keys(ctx, "recipe")` listar giltiga nycklar för JSON-poster i samma ordning utan att läsa innehållet. Exemplet ger `probe:turning/cog`. Med `pack_keys(ctx, "recipe/turning")` blir nyckeln `probe:cog`. Använd den i `pack_value(ctx, "recipe/turning", "probe:cog")`. Bara det avslutande `.json` tas bort. En tom mapp ger en tom lista.
+
+### Djurvarianter {#animal-variants}
+
+Använd `calcite.variants` för katter, höns, kor, grodor, grisar, vargar och zombienautilus. Grodor och zombienautilus har bara utseendevarianter. Vargar använder `Assets.Wolf` med texturer för vilda, tama och arga vargar. Spara det första JSON-värdet under `Animal.Pig.skin_path("farm:reed")` och det andra under `Animal.Pig.sound_path("farm:reed")`. Lägg texturen i resurspaketet.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Lägg till `SpawnRule` i `spawn_conditions` för att djuren ska dyka upp naturligt. En regel utan villkor gäller överallt. När du skapar JSON kopieras de vuxna djurens värden om en obligatorisk uppsättning för ungar saknas. En uttryckligen tom ljuduppsättning för ungar förblir tom. Kor delar en ljuduppsättning. `SkinVariant.read` och `SoundVariant.read` läser JSON. Deras `live`-metoder läser filen från det valda paket med högst prioritet som innehåller den. Vid inläsning krävs båda uppsättningarna om formatet kräver det.
+
 ## Det vanliga API:et {#the-ordinary-api}
 
 I ett liveanrop fungerar också funktioner i region- och det globala scopet som inte går efter en region: `log`, `id_resolve`, `player_send`, `data_read` och `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` och så vidare. De fungerar för vilken spelare som helst, var de än är, och kräver samma behörigheter som annars. Det som de ändrar händer när anropet är slut, och inte alls om det misslyckas.
@@ -482,6 +542,7 @@ De här fungerar inte, och har en livefunktion i stället:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Ett kommando som `command_run_console` kör kommer också efter anropet, så dess effekt kan inte läsas i samma anrop.
 

@@ -1,0 +1,228 @@
+module test.column_info
+
+import registry.builtin.{builtin_entries}
+import std.palette.{PalettedContainer}
+import world.biome_palette.{BiomeContainer}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, Section, WORLD_SURFACE}
+
+fn block_id(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn default_state(name: str) -> u32 {
+    let b = block_id(name)
+    return first_states()[b] + default_offsets()[b]
+}
+
+fn block_read_boundaries() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    let cave = default_state("cave_air")
+    for sections in [1, 24, 64, 65, 254] {
+        let bottom = -1024
+        let top = bottom + 16 * sections
+        var chunk = Chunk.new(table, bottom, sections, 0)
+        for y in [i32.MIN, bottom - 1, top, top + 16, i32.MAX] {
+            assert(chunk.block(1, y, 2) == AIR_STATE)
+        }
+        for i in 0..sections {
+            if i != 0 and i != 63 and i != 64 and i != sections - 1 { continue }
+            let y = bottom + 16 * i + 15
+            _ = chunk.set_block(table, 0, y, 0, stone)
+            _ = chunk.set_block(table, 1, y, 2, cave)
+            assert(chunk.block(1, y, 2) == cave)
+        }
+        chunk.share()
+        let saved = chunk.copy()
+        for i in 0..sections {
+            let y = bottom + 16 * i + 15
+            if i != 0 and i != 63 and i != 64 and i != sections - 1 {
+                assert(chunk.block(0, y, 0) == AIR_STATE)
+                continue
+            }
+            assert(chunk.block(0, y, 0) == stone)
+            _ = chunk.set_block(table, 0, y, 0, AIR_STATE)
+            assert(chunk.block(1, y, 2) == AIR_STATE and saved.block(1, y, 2) == cave)
+        }
+    }
+}
+
+fn uniform_biome_reads() {
+    let table = BlockStates.new([1, 2], [1, 2], 2)
+    var chunk = Chunk.new(table, -16, 2, 1)
+    chunk.share()
+    let before = chunk.without_packed()
+    assert(chunk.single_biome() == 1 and chunk.biome_at(15, i32.MIN, 15) == 1u32)
+    var quarts: List<u32> = [1u32; 64]
+    quarts[63] = 0u32
+    chunk.replace_section_biomes(1, quarts, 2)
+    assert(chunk.single_biome() == -1)
+    assert(chunk.biome_at(15, i32.MAX, 15) == 0u32 and chunk.biome_at(11, 15, 15) == 1u32)
+    assert(before.biome_at(15, i32.MAX, 15) == 1u32)
+
+    // A large first ID must not let the next section masquerade as uniform.
+    let high = Section.from(table, PalettedContainer.new(AIR_STATE, table.block_strategy()), BiomeContainer.new(0x80000000u32, 0x80000001u32))
+    let low = Section.new(table, 0)
+    var wide = Chunk.of(-16, [high.copy(), low])
+    assert(wide.single_biome() == -1 and wide.biome_at(0, -1, 0) == 0x80000000u32)
+    wide.share()
+    wide.replace_section_biomes(1, [0u32; 64], 2)
+    assert(wide.single_biome() == -1 and wide.biome_at(0, -16, 0) == 0x80000000u32)
+    var mixed = Chunk.of_with_empty(-16, [some(high), none], [0u32, 0u32], table)
+    assert(mixed.single_biome() == -1 and mixed.biome_at(0, i32.MIN, 0) == 0x80000000u32)
+    assert(mixed.biome_at(0, 0, 0) == 0u32)
+    _ = mixed.fill_biomes(0, 0, (0, 0, 0), (15, 15, 15), 1, [true, true])
+    assert(mixed.biome_at(0, -1, 0) == 0x80000000u32 and mixed.biome_at(0, 0, 0) == 1u32)
+}
+
+fn mixed_biome_reads() {
+    let table = BlockStates.new([1, 2], [1, 2], 512)
+    var rows = List<Section>()
+    for i in 0..17 {
+        rows.push(Section.new(table, if i == 1 or i == 16 { 511u32 } else { 255u32 }))
+    }
+    var chunk = Chunk.of(-64, rows)
+    assert(chunk.single_biome() == -1)
+    assert(chunk.biome_at(1, i32.MIN, 1) == 255u32 and chunk.biome_at(1, -48, 1) == 511u32)
+    assert(chunk.biome_at(1, 191, 1) == 255u32 and chunk.biome_at(1, i32.MAX, 1) == 511u32)
+    chunk.share()
+    let before = chunk.without_packed()
+    assert(chunk.fill_biomes(0, 0, (1, 191, 1), (1, 191, 1), 7, [true; 256]) == 1)
+    assert(chunk.biome_at(1, 191, 1) == 7u32 and chunk.biome_at(2, 191, 1) == 255u32)
+    assert(before.biome_at(1, 191, 1) == 255u32)
+
+    var part = Section.new(table, 1)
+    part.set_biome(0, 0, 0, 2)
+    var mixed = Chunk.of_with_empty(-16, [none, some(part), none], [1u32, 0u32, 1u32], table)
+    assert(mixed.biome_at(0, 0, 0) == 2u32 and mixed.biome_at(1, 0, 0) == 1u32)
+    let old = mixed.copy()
+    mixed.replace_section_biomes(0, [3u32; 64], 512)
+    assert(mixed.biome_at(0, -16, 0) == 3u32 and old.biome_at(0, -16, 0) == 1u32)
+    assert(mixed.biome_at(1, 16, 0) == 1u32)
+}
+
+// A chunk's height and bottom stay fixed when an edit makes the shared
+// biome and height summaries private, including in a maximum-height world.
+fn cached_chunk_bounds() {
+    let table = BlockStates.new([1, 2], [1, 2], 2)
+    let grass = default_state("grass_block")
+    for count in [1, 7, 8, 63, 64, 65, 254] {
+        let bottom = -2032
+        let top = bottom + count * 16 - 1
+        let size = usize.wrap(count)
+        let owned = Chunk.new(table, bottom, count, 1)
+        assert(owned.min_y() == bottom and owned.section_count() == size and owned.single_biome() == 1)
+        var empty = List<Section?>()
+        for _ in 0usize..size { empty.push(none) }
+        var c = Chunk.of_with_empty(bottom, empty, [1u32; size], table)
+        c.share()
+        let snapshot = c.without_packed()
+        assert(c.fill_biomes(0, 0, (1, top, 2), (1, top, 2), 0, [true, true]) == 1)
+        assert(c.set_block(table, 1, top, 2, grass) == some(AIR_STATE))
+        assert(c.min_y() == bottom and c.section_count() == size)
+        assert(c.biome_at(1, top, 2) == 0u32 and c.single_biome() == -1)
+        assert(c.height(WORLD_SURFACE, 1, 2) == top + 1)
+        assert(snapshot.min_y() == bottom and snapshot.section_count() == size)
+        assert(snapshot.single_biome() == 1 and snapshot.biome_at(1, top, 2) == 1u32)
+        assert(snapshot.height(WORLD_SURFACE, 1, 2) == bottom)
+        assert(snapshot.ticking_mask() == 0u64)
+    }
+}
+
+// Installing the zoomed biomes on a fresh flat chunk can change a single
+// cell in a section. Reads must agree with both the packet and saved palette.
+fn flat_biome_replacement() {
+    let table = BlockStates.new([1], [1], 2)
+    var chunk = Chunk.new(table, -64, 24, 1)
+    chunk.share()
+    let original = chunk.without_packed()
+    var sections = List<BiomeContainer>()
+    for i in 0..24 {
+        let ly = if i == 0 { 0 } else { 15 }
+        assert(chunk.biome_at(2, i * 16 - 64 + ly, 14) == 1u32)
+        var part = BiomeContainer.new(1, 2)
+        if i <= 16 or i == 23 { part.set(2, ly, 14, 0) }
+        sections.push(part)
+    }
+    chunk.set_flat_biomes(sections, 1)
+    assert(chunk.single_biome() == -1 and original.single_biome() == 1)
+    assert(chunk.biome_at(2, i32.MIN, 14) == 0u32 and chunk.biome_at(2, i32.MAX, 14) == 0u32)
+    chunk.share_own()
+    let snapshot = chunk.without_packed()
+    let wire = snapshot.biome_bytes()
+    var pos = 0usize
+    for i in 0..24 {
+        let ly = if i == 0 { 0 } else { 15 }
+        let y = i * 16 - 64 + ly
+        let want = if i <= 16 or i == 23 { 0u32 } else { 1u32 }
+        let ok(decoded) = BiomeContainer.read(2, wire, mut pos) else panic("invalid section {i} on the wire")
+        let packed = snapshot.section_biomes(usize.wrap(i)).pack()
+        let ok(saved) = BiomeContainer.unpack(2, packed) else panic("invalid saved section {i}")
+        assert(snapshot.biome_at(2, y, 14) == want and snapshot.biome_at(3, y, 14) == 1u32)
+        assert(decoded.get(2, ly, 14) == want and saved.get(2, ly, 14) == want)
+        assert(original.biome_at(2, y, 14) == 1u32)
+    }
+    assert(pos == wire.len())
+}
+
+// The four final maps can find their next block at different heights.
+// Replay the individual Heightmap.update calls from the prior packed maps.
+fn check_column_edit(c: mut Chunk, table: BlockStates, y: i32, state: u32) {
+    c.share()
+    let prior = c.without_packed()
+    let old = c.set_block(table, 15, y, 0, state)
+    assert(old != none)
+    var separate = c.without_packed()
+    for kind in [MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE] {
+        let before = prior.heightmap_longs(kind)
+        assert(separate.set_heightmap(kind, before.copy()) == none)
+        _ = separate.update_heightmap(table, kind, 15, y, 0, state)
+        assert(c.heightmap_longs(kind) == separate.heightmap_longs(kind))
+        assert(prior.heightmap_longs(kind) == before)
+        assert(c.height(kind, 15, 0) == separate.height(kind, 15, 0))
+    }
+}
+
+fn column_after_partial_edits() {
+    let rock = i32.wrap(block_id("stone"))
+    let leaf = i32.wrap(block_id("oak_leaves"))
+    let table = BlockStates.new([rock, leaf], [rock], 1)
+    let stone = default_state("stone")
+    let dirt = default_state("dirt")
+    let leaves = default_state("oak_leaves")
+    let water = default_state("water")
+    var c = Chunk.new(table, -64, 8, 0)
+    check_column_edit(mut c, table, -64, stone)
+    check_column_edit(mut c, table, -32, water)
+    check_column_edit(mut c, table, -17, leaves)
+    check_column_edit(mut c, table, 32, stone)
+    check_column_edit(mut c, table, 32, dirt)
+    assert(c.height(WORLD_SURFACE, 15, 0) == 33)
+    assert(c.height(MOTION_BLOCKING, 15, 0) == -16)
+    assert(c.height(MOTION_BLOCKING_NO_LEAVES, 15, 0) == -31)
+    assert(c.height(OCEAN_FLOOR, 15, 0) == -16)
+    check_column_edit(mut c, table, 32, water)
+    check_column_edit(mut c, table, -17, stone)
+    check_column_edit(mut c, table, 32, AIR_STATE)
+    check_column_edit(mut c, table, -17, AIR_STATE)
+    check_column_edit(mut c, table, -32, AIR_STATE)
+    check_column_edit(mut c, table, -64, dirt)
+    check_column_edit(mut c, table, -64, AIR_STATE)
+}
+
+pub fn main() {
+    column_after_partial_edits()
+    flat_biome_replacement()
+    block_read_boundaries()
+    uniform_biome_reads()
+    mixed_biome_reads()
+    cached_chunk_bounds()
+    println("ok")
+}

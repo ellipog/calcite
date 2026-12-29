@@ -2406,3 +2406,247 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | True to pause it, false to resume it. |
 
 Returns 0 on success.
+
+## live_storage_read
+
+Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of that kind there, the block's instance doesn't answer, a third plugin's storage would be reached, the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was used up. Gives each view the side reaches, in order, with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+
+Result: `bytes`. Each view the side reaches, in order: its length as a little-endian `u32`, then its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s.
+
+## live_storage_move
+
+Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is what the storage holds. `variant` is empty for energy; for an item or a fluid it's the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Only the same resource and components move. `amount` is the most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false puts in. With `simulate` true nothing changes and the answer is only how much would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards the block and a real move is asked, and `not_found` where there is no such storage, the block's instance fails, a third plugin's storage would be reached, or the time allowed in the tick was used up. An owner may move the resource and then fail; there is no transaction to undo it. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `variant` | `bytes` | The resource variant: empty for energy; for an item or a fluid its runtime ID as a little-endian `u32` and, where it has components, a nameless binary NBT compound. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+| `simulate` | `bool` | Whether to only report how much would move. |
+
+Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.
+
+## live_entity_swing_animation
+
+Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, with the animation and base duration you choose.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand. |
+| `hand` | `u32` | 0 for the main hand, 1 for the off hand. |
+| `kind` | `u32` | 0 for no animation, 1 for a whack, 2 for a stab. |
+| `duration` | `i32` | Base duration in ticks, zero or more. |
+| `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
+
+Returns 0 on success.
+
+## live_entity_get
+
+Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an entity that's gone.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Which. |
+
+Result: `f64`. The number, 0 or 1 for one that's true or false.
+
+## live_entity_hurt_animation
+
+Shows a hurt animation immediately, with the same audience and direction as `entity_hurt_animation`. The entity takes no damage or knockback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
+| `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
+
+Returns 0 on success.
+
+## live_minecart_explode
+
+Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already going off, another region owns it this tick, or its own motion or power isn't finite. Gives `not_found` in a chunk that isn't fully loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | A TNT minecart. |
+| `igniter` | [`handle:entity`](README.md#handles) | Who gets the credit for the damage, or 0 for whoever lit the cart. May be the null handle. |
+| `speed` | `f64` | The speed in blocks per tick. More speed gives a stronger blast, up to 5. Pass -1 for the cart's own horizontal speed. Another negative value, or one that isn't finite, gives `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_raider
+
+Reads the current raid of a loaded raider. A pending change can give `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A witch, an illager or a ravager. |
+
+Result: [`layout:LiveRaider`](types.md#liveraider). The raider's world and membership.
+
+## live_raider_join
+
+Puts a raider in the last wave of a raid, as the game does when it recruits one. It never becomes the wave's leader. Returns false if the raid already counts it. Gives `not_found` if there is no such raid, or if the chunk of the raider or of the raid's center isn't fully loaded. Gives `conflict` if a guard refuses, another raid counts the raider, the raid is over, inactive or not the nearest within 96 blocks, the `raids` rule is off, the raider is in another world, may not be recruited or has been idle for over 2,400 ticks, or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `world` | [`handle:world`](README.md#handles) | The world of both the raider and the raid. |
+| `raid` | `i32` | The raid ID. |
+
+Returns 1 for yes and 0 for no.
+
+## live_raider_leave
+
+Takes a raider out of its raid, with credit to nobody. Returns false if no raid counted it. Gives `not_found` if its chunk isn't fully loaded, and `conflict` if a guard at the raider or the raid's center refuses or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `may_rejoin` | `bool` | Whether it may be recruited again. With true, a raid close by can take it back within a second. Applies to a raider outside a raid too. |
+
+Returns 1 for yes and 0 for no.
+
+## live_player_hook
+
+Finds the player's current fishing hook in this world. Gives `not_found` if the player has no line out.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The angler. |
+
+Result: [`handle:entity`](README.md#handles). The hook of this cast.
+
+## live_hook_pull
+
+Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked. A line past its longest length gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A live fishing hook still attached to its angler. A guard or an unavailable catch gives `conflict`. A hook that is gone gives `stale_handle`, and another entity `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_hook_retrieve
+
+Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A live fishing hook still attached to its angler. A guard or an unavailable catch gives `conflict`. A hook that is gone gives `stale_handle`, and another entity `bad_argument`. |
+| `hand` | `u32` | The hand holding a fishing rod, 0 for main or 1 for off hand. |
+
+Returns the count. The durability cost in points.

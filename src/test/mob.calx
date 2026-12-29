@@ -52,7 +52,7 @@ import world.effects.{ActiveEffect, OOZING, WEAKNESS, WEAVING, WIND_CHARGED}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.entities.{EntityTicking, Entities, MobClaims, StackSizes, dismounts_underwater}
-import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
+import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, HOOKED_ENTITY, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
 import world.entity_facts.{CREATURE, MONSTER, types as entity_types}
 import world.experience_orb.{Follower}
 import world.raids.{RaidView}
@@ -71,7 +71,7 @@ import world.boat.{Boat}
 import world.minecart.{Minecart}
 import world.knot.{LeashKnot}
 import world.display.{MARKER, Prop}
-import world.thrown.{RocketBurst, Stuck, ThrownItem, rocket_item}
+import world.thrown.{HOOK_BOBBING, HOOK_FLYING, HOOK_HOOKED, RocketBurst, Stuck, ThrownItem, rocket_item}
 import world.arrow.{ALLOWED, Arrow}
 import world.brain.{ACTIVITY_PANIC, ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_ADMIRING_ITEM, MEMORY_ANGRY_AT, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, MEMORY_WALK_TARGET, Keep, Memo, Near, PLAYER, SENSOR_NEAREST_BED, Sensor}
 import java.text.{string_hash}
@@ -4137,6 +4137,51 @@ fn cod_school(s: Setup) {
     check(store.mob(7).school_size == 2 and store.mob(8).leader == some(7), "the following turn repeated or lost the school change")
 }
 
+// A listener sees the old state after the hook has updated its tracking data. A lost
+// target may still be present, as a spectator, or no longer be in the level at all.
+fn hook_state_turns(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    let water = f_state(s.f, "minecraft:water")
+    let fisher = Follower { id: 50, x: 4.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, object: 9u64, uuid: some((1i64, 2i64)), fishing_rod: true }
+    for listens in [false, true] {
+        for (before, after, present) in [(HOOK_FLYING, HOOK_BOBBING, false), (HOOK_FLYING, HOOK_HOOKED, true), (HOOK_HOOKED, HOOK_FLYING, true), (HOOK_HOOKED, HOOK_FLYING, false), (HOOK_HOOKED, HOOK_HOOKED, true)] {
+            let w = World { stone: stone, water: if after == HOOK_BOBBING { some(water) } else { none } }
+            var store = Entities.new()
+            store.watches_hook_states = listens
+            store.away = [fisher.copy()]
+            var players = List<Follower>()
+            if present {
+                players.push(Follower { id: 51, x: 0.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: after == HOOK_FLYING, dead: false, object: 10u64 })
+            }
+            var hook = ThrownItem.hook_cast(7, 155, 0.5, 2.5, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0)
+            hook.hook_state = before
+            if before == HOOK_HOOKED or after == HOOK_HOOKED { hook.set_hooked(some(51)) }
+            let ticks = hook.body.tick_count
+            store.add_thrown(hook)
+            store.begin_tick()
+            var sounds = List<EntitySound>()
+            var count = 0
+            let tracked = if after == HOOK_HOOKED { 52 } else { 0 }
+            while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, players, mut sounds) {
+                for shown in store.take_shown() {
+                    if let Shown.HookState(was, next) = shown {
+                        count += 1
+                        check(store.hit_waits() and was == before and next == after, "only the pending hook transition is shown")
+                        let held = store.lend_thrown(7) else panic("missing pending hook")
+                        check(held.hook_state == before and held.data.number(HOOKED_ENTITY) == tracked, "hook changed before its notice")
+                        store.give_back_thrown(held)
+                    }
+                }
+            }
+            store.end_tick()
+            check(count == (if listens and before != after { 1 } else { 0 }) and not store.hit_waits(), "one notice per observed state change")
+            let done = store.lend_thrown(7) else panic("missing resumed hook")
+            check(done.hook_state == after and done.body.tick_count == ticks + 1 and done.data.number(HOOKED_ENTITY) == tracked, "hook did not finish exactly one tick")
+            store.give_back_thrown(done)
+        }
+    }
+}
+
 // A tick of `store`'s entities in `w` with `players`.
 fn tick_once(s: Setup, store: mut Entities, w: World, players: List<Follower>) {
     store.begin_tick()
@@ -5314,6 +5359,7 @@ pub fn main() {
     pearl_owners(s)
     job_site_elsewhere(s)
     hook_owner_away(s)
+    hook_state_turns(s)
     wolf_credit(s)
     named_death(s)
     hurt_awake(s)
@@ -5933,15 +5979,22 @@ fn age_locks(s: Setup) {
 
 // A fishing hook whose owner is a player in another level, among its entities' `away` (CAL-680):
 // found there, as `getOwner` finds it in any level, `getEntityInAnyDimension`, it stays while
-// they can fish with it, `shouldStopFishing`, a rod in hand within 32 of it where they are; it
-// goes once they're past 32 of it or hold none.
+// they can fish with it, `shouldStopFishing`, a rod in hand within its limit (by default 32
+// blocks) where they are. It goes once they're past it or hold none.
 fn hook_owner_away(s: Setup) {
     let w = World { stone: f_state(s.f, "minecraft:stone") }
     let nobody = List<Follower>()
     let fisher = Follower { id: 50, x: 4.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, object: 9u64, uuid: some((1i64, 2i64)), fishing_rod: true }
-    for (x, rod, kept) in [(4.5, true, true), (40.5, true, false), (4.5, false, false)] {
+    for (x, rod, limit, kept) in [(4.5, true, 32.0f32, true), (40.5, true, 32.0f32, false), (4.5, false, 32.0f32, false), (40.5, true, 48.0f32, true), (4.5, true, 2.0f32, false)] {
         var store = Entities.new()
-        store.add_thrown(ThrownItem.hook_cast(7, 155, 0.5, 3.0, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0))
+        var hook = ThrownItem.hook_cast(7, 155, 0.5, 3.0, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0)
+        assert(hook.fishing_max_distance == 32.0f32)
+        hook.fishing_max_distance = limit
+        let edge = hook.body.y + f64(limit)
+        assert(hook.in_fishing_range(hook.body.x, edge, hook.body.z))
+        assert(not hook.in_fishing_range(hook.body.x, edge + 0.001, hook.body.z))
+        store.add_thrown(hook)
+        assert(store.fishing_max_distance(7) == some(limit))
         var there = fisher.copy()
         there.x = x
         there.fishing_rod = rod

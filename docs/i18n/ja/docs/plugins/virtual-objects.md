@@ -139,6 +139,10 @@ form.checkbox("gift", "Wrap it")
 
 `mode: team` には `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`）、NBT byte の真偽値 `friendly_fire` と `see_friendly_invisibles`（`0b` または `1b`）も指定できます。既定値は両ルールが `always`、両フラグが `0b` です。設定はその閲覧者だけに送られ、サーバー上の衝突や戦闘には影響しません。
 
+`calcite.scoreboards` でスコアボードを作成できます。単純な行には `Sidebar.plain`、行ごとにスコアと数値の書式を指定する場合は `SidebarRows.Entries` を使います。プレイヤー名のそばにスコアを表示するには `ScoreView` で `ScoreSlot.PlayerList` または `ScoreSlot.BelowName` を指定します。
+
+チームを作成するには、`var team = TeamView.named("Blue")` でチームを定義し、`team.members = some(["Alex"])` でメンバーを設定します。`VIRTUAL_KIND_SCOREBOARD` と `try team.spec()` を `virtual_create` に渡します。`virtual_show` でプレイヤーにチームを表示します。ネームタグを非表示にするには、`let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` を定義し、ハンドルと `try patch.spec()` を `virtual_update` に渡します。`members` を省略すると Alex はチームに残ります。`members: some(List<String>())` を指定すると仮想チームのメンバーが全員外れます。
+
 `mode: hidden_players` の `players` は、重複しないプレイヤー UUID 文字列を最大64個含むリストです。表示中のいずれかのオブジェクトが UUID を非表示にしている間は、対象プレイヤーが再接続しても、その閲覧者の一覧には表示されません。プロフィール、エンティティ、スキンには影響しません。最後の該当オブジェクトを非表示または破棄するか、プラグインを再読み込みすると一覧に戻ります。ホットリスタート後も読み込まれたプラグインによる非表示は維持され、読み込まれなかったプラグインだけが隠していた項目は一覧に戻ります。
 
 ## 偽のブロック {#fake-blocks}

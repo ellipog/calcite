@@ -87,7 +87,7 @@ import plugin.escape.{escaped_path}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, network_unreachable, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import render.command.{Outcome, read_job, run as run_render}
 import render.generate.{read_check, read_drawing, run_check, run_drawing}
 import server.i18n.{log_local_identity_inactive, log_parallel_regions, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
@@ -101,6 +101,9 @@ import server.build_record.{note_build}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{log_sleep_pages, log_sleep_ports, log_sleep_unsupported}
 import server.sleep.{EmptyClock}
+import plugin.carry.{Carried}
+import server.moments.{GoingBack, STORE, Step, settle_at_start}
+import server.i18n.{log_moment_before_lost, log_moment_stuck, moment_not_back}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import plugin.notices.{entries}
@@ -180,6 +183,7 @@ import storage.convert.{ConvertOut, convert}
 import storage.pin.{Pin, journal_refusal, pin_first, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
+
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, has_shared_recovery, prepare_rescue_folder, preview_pinned_recovery, recover_in, recover_shared, recover_through, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
@@ -464,7 +468,7 @@ fn agent_side(here: AgentsHere?, written: Properties, system_password: String?, 
     let agents = found.agents else return none
     let keystore_password = tls_keystore_password(system_password, written.get(String("management-server-tls-keystore-password")) ?? String())
     let secrets = Secrets.of([written.copy()], [config.velocity_secret.copy(), keystore_password])
-    return some(AgentSide { agents: agents.list.copy(), secrets: secrets, logs: AGENT_LOGS, web: web })
+    return some(AgentSide { agents: agents.list.copy(), secrets: secrets, logs: AGENT_LOGS, dir: String("."), web: web })
 }
 
 // Whether only this computer can reach what listens on `host`.
@@ -2735,6 +2739,46 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             return
         },
     }
+    // Before anything reads the world, a going back to a moment (CAL-3709): what one that a stop or a crash
+    // cut off left is put right, or it's done where the server stopped for it. A hot restart's new process
+    // has the moment in place.
+    var going_back: GoingBack? = none
+    var not_back: (String, String)? = none
+    var moment_carried: List<u8> = []
+    if replaying == none and not prewarming {
+        if handoff_flag != none {
+            match GoingBack.read(String(STORE)) {
+                ok(some(g)) => if g.step == Step.Moving { going_back = some(g) },
+                ok(none) => {},
+                err(why) => {
+                    // It can't tell whose world this is, and the old process puts its own back.
+                    out.log("ServerMain", Level.Error, "The going back to a moment can't be read: {why}")
+                    out.flush()
+                    exit(1)
+                },
+            }
+        } else {
+            let starts_on = match level_path(universe, level_id) {
+                ok(p) => p,
+                err(_) => String(),
+            }
+            match settle_at_start(String(STORE), starts_on, server_locale) {
+                ok(s) => {
+                    going_back = s.back.copy()
+                    not_back = s.not_back.copy()
+                    moment_carried = s.carried.copy()
+                    for e in s.lines { main_log(mut out, e) }
+                    if let why = s.not_kept { out.write("ServerMain", Level.Warn, log_moment_before_lost(Locale.En, why), Look.Words(log_moment_before_lost(server_locale, why))) }
+                },
+                err(why) => {
+                    out.write("ServerMain", Level.Error, log_moment_stuck(Locale.En, why), Look.Words(log_moment_stuck(server_locale, why)))
+                    return
+                },
+            }
+        }
+    }
+    // The levels' randoms start from the moment's seed, so runs from one moment draw the same.
+    let randoms_from = if let g = going_back { some(g.to.seed) } else { parse_seed(config.level_random_seed) }
     // Then the world's folder is opened, as `validateAndCreateAccess` opens it: made if it's
     // missing, and locked. A replay reads the chunks its recording read from its log instead.
     var folder: WorldFolder? = none
@@ -3156,6 +3200,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                     }
                 },
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
+            }
+        }
+        // Where the server stopped to go back, what the services held comes from the moment alone (CAL-3709).
+        if not moment_carried.is_empty() {
+            match Carried.decode(moment_carried) {
+                ok(c) => plugin_config.carried = some(c),
+                err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, "{e}"), Look.Words(log_restart_plugin_state(server_locale, "{e}"))),
             }
         }
         // A hot restart's program keeps what it logs till it has the server, so it says nothing of this.
@@ -3658,7 +3709,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, mut paper, world, rules, props, parse_seed(config.level_random_seed), mut first_level, mut link, mut out)
+    let world_state = world_state_of(folder, mut paper, world, rules, props, randoms_from, mut first_level, mut link, mut out)
     say_paper_settings(folder, paper, world, server_locale, mut out)
     pulse.beat()
 
@@ -3809,6 +3860,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
     } else if replaying != none {
         network.replay_counts()
+    } else if let g = going_back {
+        network.count_from_moment(g.to)
+    }
+    if let g = going_back {
+        if not g.run { network.load_in_order() }
     }
     var players: PlayerFiles? = none
     if let f = folder {
@@ -3859,8 +3915,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
     }
     if let base = parse_seed(config.level_random_seed) {
-        network.seed_entities(base)
+        network.seed_entities(randoms_from ?? base)
         network.save_by_ticks()
+    } else if let base = randoms_from {
+        network.seed_entities(base)
     } else {
         network.seed_entities_at_random()
     }
@@ -4120,7 +4178,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     }
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). With plugins it's done once they've
-    // set themselves up in `server_started`, since nobody can join before (D3012). A replay hands
+    // set themselves up in `server_started`, since nobody can join before (D3112). A replay hands
     // over what the recording had meanwhile.
     plugin_notices(mut network, mut out)
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
@@ -4137,6 +4195,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     plugin_notices(mut network, mut out)
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
+    }
+    if let (name, why) = not_back {
+        out.write("Server thread", Level.Warn, moment_not_back(Locale.En, name, why), Look.Words(moment_not_back(server_locale, name, why)))
+        network.note_moment(moment_not_back(Locale.En, name, why))
+    }
+    if adoption == none {
+        if let g = going_back { network.begin_moment(g.to, g.run) }
     }
     // A hot restart's program: the players readied and taken over, then the management server,
     // whose port the old one freed as it said go (CAL-909).
@@ -4163,6 +4228,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 restarter.ip = some(carried_ip)
             }
         }
+        taking.moment = going_back != none
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
             let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.listen_ip(), restarter.test_once(), world_folder, clearing, mut out)
@@ -4219,6 +4285,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         // The control channel, which the server's loop says `running` on once it has run a while,
         // which lets the old server go.
+        // The world is this process's now, so a start after a crash keeps it. The old process takes the
+        // server back where that can't be noted.
+        if let g = mut going_back {
+            if let err(why) = g.done() {
+                out.log("Server thread", Level.Error, "The going back to the moment {g.to.name} couldn't be noted: {why}")
+                out.flush()
+                exit(1)
+            }
+            restarter.came_back_by(g.copy())
+            network.begin_moment(g.to, g.run)
+        }
         let pending = taking.take_pending()
         restarter.took_over_with(taking.into_control(), unsafe { Instant.now() }, pending)
         // The old server's management and RCON listeners close as it says go, a moment before
@@ -4410,6 +4487,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The world's lock is the restarter's while the server runs, as a hot restart hands it on
     // (CAL-909), and its holder, where there is one, hears its signals.
     restarter.folder = folder.take()
+    restarter.rescue = rescue_folder(universe.copy(), rescue_level.copy())
     restarter.watch_holder(net!)
     let update_exe = restarter.target_program(config.restart_binary.copy())
     restarter.set_update_exe(update_exe.copy())
@@ -4537,7 +4615,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if next != none { return }
         let started: String? = if flag(arguments, "--member") != none {
             // One it started itself would be no part of its network.
-            some(String("its network, which starts it, can't be reached"))
+            some(network_unreachable(loc))
         } else if let holder = restarter.holder_id() {
             match name_next(holder, program) {
                 ok(_) => none,
@@ -4588,7 +4666,7 @@ fn serve_query(query: mut Query?, u: Udp, network: mut Network, now: u64) -> boo
             q.set_plugins(network.query_plugins())
         }
         let ms = now / 1000000
-        let names = network.player_names()
+        let names = network.people_names()
         while let d = q.next() {
             // Plugins that hear `query` can change what it's told (CAL-2839).
             var told: QueryState? = none
@@ -5021,12 +5099,10 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 network.halt()
             }
             // The management server's requests, each run as it comes, as vanilla's server runs
-            // the tasks `MinecraftApi.submit` gives it between ticks (CAL-509).
+            // the tasks `MinecraftApi.submit` gives it between ticks (CAL-509), and some of the agents'.
             if let taken = rpc_jobs.take() {
                 var queue = taken
-                while let job = queue.next() {
-                    network.rpc_job(job)
-                }
+                network.run_rpc_jobs(mut queue)
                 rpc_jobs = some(queue)
             }
             // One plugin's turn, if one waits and there's time for it before the tick (D2960).
@@ -5193,6 +5269,25 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 restarter.cancel_prewarm()
                 network.preflush_clear()
                 network.set_restarting(false)
+            }
+            // A moment asked for, saved or gone back to between ticks as a restart is (CAL-3709).
+            var moment_due = not network.stopping() and not network.stop_queued() and restarter.moment_due(net, mut network)
+            if moment_due {
+                if let up = mut updater { moment_due = up.begin_restart() }
+            }
+            if moment_due {
+                if let w = watch.take() {
+                    var s = w
+                    s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    watch = some(s)
+                }
+                restarter.moment_turn(net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when.copy(), mut out)
+                let moment_now = unsafe { Instant.now() }.nanos_since(start)
+                next = moment_now + network.tick_nanos()
+                overload.reset(next, next)
+                if not network.stopping() {
+                    if let up = mut updater { up.end_restart() }
+                }
             }
             // A `stop` typed and waiting for the next tick runs before a restart freezes the
             // server, as it'd be left behind otherwise (CAL-1756).

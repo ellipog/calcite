@@ -694,6 +694,7 @@ enum Command {
     Discard(List<String>)
     PauseWorkerForTest(Receiver<bool>)
     FenceWorkerForTest(Sender<bool>)
+    Rest(bool, Sender<bool>)
     CloseDb(String)
     CopyDb(String, String, Sender<CopyEnd>)
     Socket(u64, u32, String, Known)
@@ -777,6 +778,16 @@ enum Job {
     StopCopies
     PauseForTest(Receiver<bool>)
     FenceForTest(Sender<bool>)
+    // Answered once the jobs before it are done, with every database closed first where it says so.
+    Rest(bool, Sender<bool>)
+}
+
+fn close_all(dbs: mut Map<String, Database>) {
+    var paths = List<String>()
+    for (file, _) in dbs { paths.push(file.copy()) }
+    for file in paths {
+        if let db = dbs.remove(file) { db.close() }
+    }
 }
 
 // Why a connection doesn't go on under TLS when its server spoke before the handshake.
@@ -820,6 +831,14 @@ impl Task for Worker {
                     _ = unsafe { gate.wait_for(90000000000) }
                 },
                 Job.FenceForTest(done) => {
+                    var ack = done
+                    ack.send(true)
+                },
+                Job.Rest(close, done) => {
+                    if close {
+                        copies.stop()
+                        close_all(mut dbs)
+                    }
                     var ack = done
                     ack.send(true)
                 },
@@ -869,15 +888,7 @@ impl Task for Worker {
                 },
             }
         }
-        var paths = List<String>()
-        for (file, _) in dbs {
-            paths.push(file.copy())
-        }
-        for file in paths {
-            if let db = dbs.remove(file.copy()) {
-                db.close()
-            }
-        }
+        close_all(mut dbs)
     }
 }
 
@@ -1192,6 +1203,15 @@ impl DriverState {
             Command.Discard(files) => self.pack_job(Job.Discard(files), false),
             Command.PauseWorkerForTest(resume) => self.job(Job.PauseForTest(resume), reports: false),
             Command.FenceWorkerForTest(done) => self.job(Job.FenceForTest(done), reports: false),
+            Command.Rest(close, done) => {
+                // Without a worker there's nothing it could be at.
+                if let to = mut self.jobs {
+                    to.send(Job.Rest(close, done))
+                } else {
+                    var ack = done
+                    ack.send(true)
+                }
+            },
             Command.CloseDb(file) => {
                 // Ordered with statements, but no completion or worker startup.
                 if let to = mut self.jobs {
@@ -2301,6 +2321,16 @@ impl AsyncIo {
         var ready = Receiver<bool>()
         self.tell(Command.FenceWorkerForTest(ready.sender()))
         return unsafe { ready.wait_for(5000000000) } == some(true)
+    }
+
+    /// Waits up to `limit_ns` for the worker to be done with the files and statements it was given, and
+    /// with `close` to close the databases, which the next statement on one opens again (CAL-3709).
+    /// Whether it was.
+    pub fn rest(mut self, close: bool, limit_ns: u64) -> bool {
+        if self.to == none or self.replays { return true }
+        var done = Receiver<bool>()
+        self.drive(Command.Rest(close, done.sender()))
+        return unsafe { done.wait_for(limit_ns) } == some(true)
     }
 
     /// Tests only: HTTPS requests trust the PEM certificates in `roots` in place of the system's,
