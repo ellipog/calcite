@@ -162,6 +162,7 @@ Vem som har en nod som standard är en `PermissionDefault`:
 | `default: Access.Everyone` (standard) | `everyone` | Varje spelare. |
 | `default: Access.Op, level: n` | `op_level_1` till `op_level_4` | Operatörer på nivå `n` och uppåt. `level` är 1 om inget annat anges. |
 | `default: Access.Nobody` | `nobody` | Ingen, tills en behörighetsleverantör beviljar den. |
+| Endast `permission_register` | `not_op` | Alla spelare som inte är operatörer. |
 
 En plugin som gör anspråk på behörighetsleverantören kan bevilja eller neka vilken nod som helst för vilken spelare som helst. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. Där den inte har någon åsikt gäller standardvärdet. Se [Leverantörer](providers.md). En nod som ingen plugin registrerat innehas bara av operatörer på nivå 4. En leverantör som tillåter Minecrafts kommandon bör be om `session_op` i sin `plugin.toml`.
 

@@ -162,6 +162,7 @@ En `PermissionDefault` avgjør hvem som har noden som standard.
 | `default: Access.Everyone` (standard) | `everyone` | Alle spillere. |
 | `default: Access.Op, level: n` | `op_level_1` til `op_level_4` | Operatører fra og med nivå `n`. Utelater du `level`, brukes 1. |
 | `default: Access.Nobody` | `nobody` | Ingen før en tillatelsesleverandør gir tilgang. |
+| Bare `permission_register` | `not_op` | Alle spillere som ikke er operatører. |
 
 En plugin som tar rollen som tillatelsesleverandør, kan gi eller nekte enhver spiller tilgang til enhver node. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder. Tar den ikke stilling, gjelder standarden. Se [Leverandører](providers.md). Bare operatører på nivå 4 har noder som ingen plugin har registrert. En leverandør som tillater Minecrafts kommandoer, bør be om `session_op` i `plugin.toml`.
 

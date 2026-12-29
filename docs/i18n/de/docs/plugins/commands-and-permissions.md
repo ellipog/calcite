@@ -162,6 +162,7 @@ Wer die Berechtigung standardmäßig erhält, legst du mit `PermissionDefault` f
 | `default: Access.Everyone` (Standard) | `everyone` | Alle Spieler |
 | `default: Access.Op, level: n` | `op_level_1` bis `op_level_4` | Operatoren ab Stufe `n`. Ohne Angabe gilt für `level` der Wert 1. |
 | `default: Access.Nobody` | `nobody` | Niemand, bis ein Berechtigungsanbieter die Berechtigung erteilt. |
+| Nur `permission_register` | `not_op` | Alle Spieler, die keine Operatoren sind. |
 
 Ein Plugin, das als Berechtigungsanbieter dient, kann jedem Spieler jede Berechtigung erteilen oder verweigern. Bei `require-trusted-plugins=true` darf es einen Minecraft-Befehl nur erlauben, wenn es selbst `session_op` hat. Ein Verbot gilt immer. Trifft der Anbieter keine Entscheidung, greift die Standardeinstellung. Mehr dazu findest du unter [Anbieter](providers.md). Berechtigungen für Knoten, die kein Plugin registriert hat, haben nur Operatoren der Stufe 4. Soll dein Anbieter Minecraft-Befehle erlauben, fordere `session_op` in `plugin.toml` an.
 
