@@ -291,6 +291,7 @@ import server.play.{environment_with, with_card, World, WorldState, block_states
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityIoDiag, EntityJobs, decode_entity_chunk}
 import server.agent_control.{Control, command_answer, controls, read_control, setting_answer, moments_answer, ticks_answer}
 import server.agent_mcp.{AgentAnswer, AgentCall}
+import server.agent_player.{AgentPlayers, PLAYING_MAX, player_name as agent_player_name, player_uuid, plays as plays_tool}
 import server.agent_tools.{AgentMemory, AgentTicks, AgentView, run_agent_call}
 import render.colors.{WATER}
 import server.agent_world.{AgentEntities, AgentEntity, AgentTop, AgentWorld, Box3, LOOK_DOWN}
@@ -1106,6 +1107,8 @@ struct Connection {
     login: LoginState
     login_ticks: i32
     deferred_auth: DeferredAuth? = none
+    // The AI agent whose player it is (CAL-3710).
+    agent: String? = none
     // Whether another server sent the player here.
     transferred: bool
     // What a restart by transfer keeps of it (CAL-910).
@@ -13067,6 +13070,8 @@ pub struct Network {
     // The agents' calls that ran commands and aren't answered yet, and the names agents ran some under.
     agent_runs: List<AgentRun> = List<AgentRun>()
     agent_names: List<String> = List<String>()
+    // The thread with the clients of the agents' players, once one has joined (CAL-3710).
+    agent_players: AgentPlayers? = none
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -13803,7 +13808,7 @@ impl Network {
     // How many places are taken where the player `id` would have one: the players', and those kept for
     // others.
     fn taken_for(self, id: Uuid) -> usize {
-        return self.players_online() + self.seats_kept(some(id))
+        return self.people_online() + self.seats_kept(some(id))
     }
 
     // How many places are kept for players who are to come, but for `id`.
@@ -18229,7 +18234,7 @@ impl Network {
     // or as `Anonymous Player` of the nil UUID where their client doesn't allow listing,
     // `allowsListing`; then shuffled, `Util.shuffle`.
     fn player_status(mut self) {
-        let players = self.by_joining()
+        let players = self.by_joining().filter(|slot| not self.is_agents(slot))
         self.status.status.online = i32.wrap(players.len())
         self.status.status.max_players = self.world.settings.max_players
         var sample = List<PlayerSample>()
@@ -18396,6 +18401,7 @@ impl Network {
             Input.Command(line) => self.command(line),
             Input.Rcon(line) => self.rcon(line),
             Input.Agent(number, name, line) => self.agent_command(number, name, line),
+            Input.AgentPlayer(c, name, now) => self.agent_connected(c, name, now),
             Input.Halt => self.halt(),
             Input.Restart(reason, hot) => {
                 if hot {
@@ -19408,6 +19414,30 @@ impl Network {
             }
         }
         return n
+    }
+
+    // The players in the world who aren't AI agents': those who take a place, and whom a server list
+    // is told of (D2789).
+    fn people_online(self) -> usize {
+        return self.players_online() - self.agents_playing()
+    }
+
+    // How many AI agents' players are in the world.
+    fn agents_playing(self) -> usize {
+        // None can be without the agents' tools, but in a replay.
+        if self.agents == none and not self.link.replaying() { return 0 }
+        var n: usize = 0
+        for slot in 0..self.connections.len() {
+            if self.playing(slot) and self.is_agents(slot) { n += 1 }
+        }
+        return n
+    }
+
+    fn is_agents(self, slot: usize) -> bool {
+        if slot >= self.connections.len() { return false }
+        let held = self.connections[slot] else return false
+        let c = held.value else return false
+        return c.agent != none
     }
 
     /// The teleport ID the player named `name` is awaiting acknowledgement for, or `none` when
@@ -38201,7 +38231,7 @@ impl Network {
                     }
                     // The players now and the most there may be, `getPlayerCount` and
                     // `getMaxPlayers`, not the status's (CAL-506).
-                    let answer = response(kind, game_version(), self.status.motd, i32.wrap(self.players_online()), self.world.settings.max_players)
+                    let answer = response(kind, game_version(), self.status.motd, i32.wrap(self.people_online()), self.world.settings.max_players)
                     self.link.sent(con.conn, answer)
                     con.out.raw(answer)
                     self.list(mut con)
@@ -39377,6 +39407,14 @@ impl Network {
             if original.name != p.name { return false }
         }
         con.name = some(p.name.copy())
+        if let agent = con.agent.copy() {
+            // Its key let it in, and the server connected to it, so there's nothing to authenticate. It
+            // takes no player's place, and the whitelist isn't asked (D2789).
+            con.profile = some(GameProfile { id: player_uuid(agent), name: agent_player_name(agent), properties: [] })
+            con.waived = CHECK_WHITELIST | CHECK_FULL
+            con.login = LoginState.Verifying
+            return true
+        }
         if con.legacy_protocol == 0 and self.settings.online_mode and self.settings.velocity_secret == none and not self.settings.local_identity_provider.is_empty() and p.name.starts_with(".") {
             if let peer = con.peer {
                 if origin_key(peer.ip) == 0x7F000001 and peer.port != 0 {
@@ -39935,11 +39973,12 @@ impl Network {
     // closes it, so the next tick's connections find it gone and the login goes on, whether or
     // not its client's still there to close it (CAL-1151).
     fn verify(mut self, con: mut Connection) {
-        let online = if let p = con.profile { self.taken_for(p.id) } else { self.players_online() }
+        let online = if let p = con.profile { self.taken_for(p.id) } else { self.people_online() }
         var refused: Refusal? = none
         var check: u8 = 0
         if let profile = con.profile {
-            if let (r, by) = self.access.refusal_of(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock, 0) {
+            // An agent's player is let past some checks from the start, `hello`.
+            if let (r, by) = self.access.refusal_of(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock, con.waived) {
                 refused = some(r)
                 check = by
             }
@@ -39962,9 +40001,9 @@ impl Network {
                     LoginTurn.Go => {
                         refused = none
                         if check != 0 {
-                            con.waived = check
+                            con.waived |= check
                             if let profile = con.profile {
-                                if let (r, _) = self.access.refusal_of(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock, check) {
+                                if let (r, _) = self.access.refusal_of(profile.id, con.ban_ip, online, self.world.settings.max_players, self.clock, con.waived) {
                                     refused = some(r)
                                 }
                             }
@@ -113255,7 +113294,7 @@ impl Network {
                 let c = cx_cb_82383.value else panic("empty conn")
                 if not c.player.removed {
                     any = true
-                    if c.player.mode != GameType.Spectator {
+                    if c.player.mode != GameType.Spectator and c.agent == none {
                         active += 1
                         if c.player.sleeping != none {
                             asleep += 1
@@ -113264,7 +113303,7 @@ impl Network {
                 }
             }
         }
-        if mine and con.player.mode != GameType.Spectator {
+        if mine and con.player.mode != GameType.Spectator and con.agent == none {
             active += 1
             if con.player.sleeping != none {
                 asleep += 1
@@ -113336,7 +113375,7 @@ impl Network {
                     continue
                 }
                 any = true
-                if c.player.mode != GameType.Spectator {
+                if c.player.mode != GameType.Spectator and c.agent == none {
                     active += 1
                     if c.player.sleeping != none {
                         asleep += 1
@@ -113382,7 +113421,7 @@ impl Network {
         for slot in self.level_slots(d) {
             if let cx_cb_82509 = self.connections[slot] {
                 let c = cx_cb_82509.value else panic("empty conn")
-                if not c.player.removed and c.player.sleeping != none and c.player.sleep_counter >= 100 {
+                if not c.player.removed and c.player.sleeping != none and c.agent == none and c.player.sleep_counter >= 100 {
                     deep += 1
                 }
             }
@@ -178045,7 +178084,8 @@ fn resume_with_players(level: mut Level, connections: List<Box<Connection?>?>, d
 // this process, and the new one's plugin would start in the middle of its stream, unless it said it
 // can, `TranslateFlag.resume` (D2605); and so with the IDs a plugin gave it stand-ins for (D2530).
 fn left_behind(c: Connection) -> bool {
-    return (c.hooks.translator != none and c.hooks.resumes == none) or c.hooks.remap.has_any_fallback()
+    // An AI agent's client is a thread of this process (CAL-3710).
+    return c.agent != none or (c.hooks.translator != none and c.hooks.resumes == none) or c.hooks.remap.has_any_fallback()
 }
 
 // Whether the client `c` speaks for can be sent to another address: vanilla's has a transfer from
@@ -183778,6 +183818,8 @@ impl Network {
         self.management_waker = none
         self.agents_to = none
         self.agents_waker = none
+        if let players = mut self.agent_players { players.stop() }
+        self.agent_players = none
     }
 
     // --- AI agents (CAL-3518) ---
@@ -183819,6 +183861,96 @@ impl Network {
             if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
         self.answer_agents()
+        while let (number, a) = self.agent_played() { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+    }
+
+    fn agent_played(mut self) -> (u64, AgentAnswer)? {
+        if let players = mut self.agent_players { return players.next() }
+        return none
+    }
+
+    // One of the tools of an agent's player (CAL-3710), or none where its client answers it.
+    fn agent_plays(mut self, call: AgentCall) -> AgentAnswer? {
+        if call.tool != "join_game" {
+            if let players = mut self.agent_players {
+                players.ask(call)
+                return none
+            }
+            return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
+        }
+        let id = player_uuid(call.agent)
+        let name = agent_player_name(call.agent)
+        var playing: usize = 0
+        for held in self.connections {
+            let kept = held else continue
+            let c = kept.value else continue
+            if c.gone or c.closing { continue }
+            if c.agent != none { playing += 1 }
+            if c.agent == some(call.agent.copy()) { return some(AgentAnswer.Failed(String("Your player is in the game already"))) }
+            let p = c.profile else continue
+            if p.name == name and p.id != id { return some(AgentAnswer.Failed(String("A player with your player's name is in the game"))) }
+        }
+        if playing >= PLAYING_MAX { return some(AgentAnswer.Failed("{PLAYING_MAX} agents play already, and there's room for no more")) }
+        let sockets = self.link.sockets() else return some(AgentAnswer.Failed(String("The server takes no connections")))
+        if self.agent_players == none {
+            let waker = match sockets.waker() {
+                ok(w) => w,
+                err(e) => return some(AgentAnswer.Failed("Your player's client can't start: {e}")),
+            }
+            match AgentPlayers.start(waker, self.lang) {
+                ok(p) => self.agent_players = some(p),
+                err(why) => return some(AgentAnswer.Failed("Your player's client can't start: {why}")),
+            }
+        }
+        var token: List<u8> = []
+        var pipe = String()
+        if let players = self.agent_players { pipe = players.pipe.copy() }
+        let c = match self.link.connect_local(pipe) {
+            ok(c) => c,
+            err(e) => return some(AgentAnswer.Failed("Your player's client can't be reached: {e}")),
+        }
+        if let players = mut self.agent_players { token = players.join(call) }
+        self.link.write(c, token)
+        let now = self.handed_at
+        self.link.agent_player(c, call.agent, now)
+        self.agent_connected(c, call.agent, now)
+        self.link.flush()
+        return none
+    }
+
+    // The connection `c` is to the client of the agent `name`'s player, and is taken in as any player's.
+    fn agent_connected(mut self, c: Conn, name: String, now: u64) {
+        self.clock_handed(now)
+        self.take_connection(c, none, Outbox.new(), now)
+        let slot = c.slot()
+        var con = self.take_conn(slot) else return
+        con.agent = some(name.copy())
+        self.put_conn(slot, con)
+    }
+
+    // Whether the player of the connection `slot` is an agent's, who mustn't use `/agents` whatever
+    // their level. Their connection may be held out while their command runs.
+    fn agent_types(self, slot: usize) -> bool {
+        if slot >= self.connections.len() { return false }
+        let held = self.connections[slot] else return true
+        let c = held.value else return true
+        return c.agent != none
+    }
+
+    // The agent `name` is gone: its player leaves, and is no operator any more, as an agent made later
+    // with this name has the same player.
+    fn agent_removed(mut self, name: String) {
+        let id = player_uuid(name)
+        if self.access.deop(id) { self.permissions_changed(id) }
+        for slot in 0..self.connections.len() {
+            if not self.is_agents(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            if con.agent == some(name.copy()) and not con.closing and not con.gone {
+                self.disconnect(mut con, Component.translatable("multiplayer.disconnect.generic", []))
+                self.close(mut con)
+            }
+            self.put_conn(slot, con)
+        }
     }
 
     // Runs `line` for the agent `name` as its call `number`, recorded, between ticks as RCON's commands
@@ -184014,7 +184146,8 @@ impl Network {
         // command block, as an agent can make those run it. Some functions have the console's level.
         // Nor a plugin, as one may run in the console what an agent gives its command.
         let typed = not source.silent and not self.plugin_types and match source.output {
-            Output.Console | Output.Rcon | Output.Player(_) => true,
+            Output.Console | Output.Rcon => true,
+            Output.Player(slot) => not self.agent_types(slot),
             _ => false,
         }
         if not typed { fail Failure.alone(Component.literal(cmd_agents_typed(loc))) }
@@ -184041,7 +184174,10 @@ impl Network {
             AgentsAsk.Remove(name) => {
                 named = name.copy()
                 match agents.remove(name) {
-                    ok => self.success(source, Component.literal(cmd_agents_removed(loc, name)), true),
+                    ok => {
+                        self.agent_removed(name)
+                        self.success(source, Component.literal(cmd_agents_removed(loc, name)), true)
+                    },
                     err(p) => problem = some(p),
                 }
             },
@@ -184245,7 +184381,7 @@ impl Network {
             // `/agents remove` may have run since the call was let in.
             let kept = if let a = self.agents { a.named(call.agent) } else { none }
             let may = if let a = kept { a.level == call.level and a.digest == call.digest } else { false }
-            let answer: AgentAnswer? = if not may { some(AgentAnswer.Failed(String("This agent's key was removed"))) } else if controls(call.tool) { self.agent_controls(call) } else { some(run_agent_call(mut self, call)) }
+            let answer: AgentAnswer? = if not may { some(AgentAnswer.Failed(String("This agent's key was removed"))) } else if plays_tool(call.tool) { self.agent_plays(call) } else if controls(call.tool) { self.agent_controls(call) } else { some(run_agent_call(mut self, call)) }
             if let a = answer { self.tell_agents(ToManagement.Answered(call.number, a.copy())) }
             return
         }

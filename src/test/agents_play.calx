@@ -1,0 +1,188 @@
+/// AI agents' players (CAL-3710, D2789): how one joins, chats and leaves, whom the server counts, what
+/// it isn't let do, and that a recording of it replays the same.
+module test.agents_play
+
+import server.agent_mcp.{AgentAnswer, AgentCall}
+
+import server.agents.{Agent, AgentLevel, Agents}
+import server.link.{Link}
+import server.management.{Job, ToManagement}
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.json.{Json, parse}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped}
+
+struct Hand {
+    told: Receiver<ToManagement>
+    jobs: Receiver<Job>
+    calls: u64 = 0
+}
+
+fn agent(name: str, level: AgentLevel) -> Agent { return Agent { name: String(name), digest: "key of {name}", level: level, made: 0 } }
+
+fn hand(rig: mut Rig, dir: String) -> Hand {
+    let made = Hand { told: Receiver<ToManagement>(), jobs: Receiver<Job>() }
+    var list: List<Agent> = [agent("bob", AgentLevel.Play), agent("eve", AgentLevel.Full)]
+    for i in 0..9 { list.push(Agent { name: "crowd{i}", digest: "key of crowd{i}", level: AgentLevel.Play, made: 0 }) }
+    rig.server.set_agents(some(Agents { dir: dir.copy(), list: list }), none)
+    rig.server.reach_agents(made.told.sender(), rig.net.waker()!)
+    return made
+}
+
+fn ask(rig: mut Rig, h: mut Hand, who: String, tool: str, arguments: String) -> AgentAnswer {
+    h.calls += 1
+    let number = h.calls
+    var to = h.jobs.sender()
+    let level = if who == "eve" { AgentLevel.Full } else { AgentLevel.Play }
+    to.send(Job { conn: 1, client: 1, runs: [], agent: some(AgentCall { agent: who.copy(), digest: "key of {who}", level: level, tool: String(tool), arguments: parse(arguments)!, number: number }) })
+    let since = unsafe { Instant.now() }
+    loop {
+        rig.server.run_rpc_jobs(mut h.jobs)
+        while let m = h.told.next() {
+            if let ToManagement.Answered(n, a) = m {
+                assert(n == number, "call {n} was answered, not {number}")
+                return a.copy()
+            }
+        }
+        assert(unsafe { Instant.now() }.secs_since(since) < 60.0, "{who}'s {tool} was never answered")
+        rig.tick()
+        rig.wait_step()
+    }
+}
+
+fn data(rig: mut Rig, h: mut Hand, who: str, tool: str, arguments: str = "\{\}") -> Json {
+    return match ask(mut rig, mut h, String(who), tool, String(arguments)) {
+        AgentAnswer.Data(d) => d,
+        AgentAnswer.Failed(why) => panic("{who}'s {tool} {arguments}: {why}"),
+        AgentAnswer.Picture(_, _) => panic("{tool} gave a picture"),
+    }
+}
+
+fn refused(rig: mut Rig, h: mut Hand, who: str, tool: str, arguments: str, want: str) {
+    let AgentAnswer.Failed(why) = ask(mut rig, mut h, String(who), tool, String(arguments)) else panic("{who}'s {tool} {arguments} went well")
+    assert(why.contains(want), "{who}'s {tool} {arguments}: {why}")
+}
+
+// What the player heard, once `want` is in it.
+fn hears(rig: mut Rig, h: mut Hand, who: str, want: str) -> String {
+    var all = String()
+    for _ in 0..200 {
+        all.push_str("{data(mut rig, mut h, who, "listen")}")
+        if all.contains(want) { return all }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("{who} never heard {want}: {all}")
+}
+
+fn plays(rig: mut Rig, h: mut Hand, person: usize) {
+    refused(mut rig, mut h, "bob", "say", #"{"text":"hi"}"#, "Join it with join_game")
+    let at = data(mut rig, mut h, "bob", "join_game")
+    assert(at.get("player") == some(Json.Str(String("AI-bob"))) and at.get("health") != none, "{at}")
+    refused(mut rig, mut h, "bob", "join_game", "\{\}", "in the game already")
+    let listed = answer(mut rig, String("list"))
+    assert(listed.contains("AI-bob"), "{listed}")
+    assert("{answer(mut rig, String("data get entity AI-bob UUID"))}".contains("following entity data"))
+
+    // Chat goes both ways, as from players, and what's typed after a slash runs as the player.
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"hello all"}"#)
+    let echoed = hears(mut rig, mut h, "bob", "hello all")
+    assert(echoed.contains(#""by":{"from_player":"AI-bob"}"#), "{echoed}")
+    _ = answer(mut rig, String("tellraw AI-bob \"psst\""))
+    _ = hears(mut rig, mut h, "bob", #""text":{"from_player":"psst"}"#)
+    refused(mut rig, mut h, "bob", "say", #"{"text":"a\nb"}"#, "no line breaks")
+    refused(mut rig, mut h, "bob", "say", #"{"text":"  "}"#, "nothing to say")
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/gamemode creative"}"#)
+    _ = hears(mut rig, mut h, "bob", "Unknown or incomplete command")
+
+    assert(not rig.clients[person].closed, "the person was sent away")
+}
+
+// `/agents` is for people, whatever an agent's player may otherwise do, and a removed agent's player goes.
+fn guarded(rig: mut Rig, h: mut Hand) {
+    _ = data(mut rig, mut h, "bob", "join_game")
+    _ = answer(mut rig, String("op AI-bob"))
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/agents list"}"#)
+    let told = hears(mut rig, mut h, "bob", "Only a person can use")
+    assert(not told.contains("eve"), "an agent's player listed the agents: {told}")
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/execute as @a run agents add mallory full"}"#)
+    for _ in 0..20 { rig.tick(); rig.wait_step() }
+    let agents = answer(mut rig, String("agents list"))
+    assert(agents.contains("eve") and not agents.contains("mallory"), "{agents}")
+    // Its key's removal ends it, and what it was allowed.
+    _ = answer(mut rig, String("agents remove bob"))
+    for _ in 0..5 { rig.tick(); rig.wait_step() }
+    assert(not answer(mut rig, String("list")).contains("AI-bob"))
+    let left = answer(mut rig, String("deop AI-bob"))
+    assert(left.contains("Nothing changed"), "a removed agent's player was still an operator: {left}")
+}
+
+fn leaves(rig: mut Rig, h: mut Hand) {
+    _ = data(mut rig, mut h, "bob", "leave_game")
+    refused(mut rig, mut h, "bob", "listen", "\{\}", "Join it with join_game")
+    for _ in 0..5 { rig.tick(); rig.wait_step() }
+    assert(not answer(mut rig, String("list")).contains("AI-bob"))
+    // It comes back, a kick is told as its reason, and a ban holds.
+    _ = data(mut rig, mut h, "bob", "join_game")
+    _ = answer(mut rig, String("kick AI-bob enough now"))
+    for _ in 0..5 { rig.tick(); rig.wait_step() }
+    let gone = "{data(mut rig, mut h, "bob", "listen")}"
+    assert(gone.contains(#""why":{"from_player":"enough now"}"#), "{gone}")
+    _ = answer(mut rig, String("ban AI-bob"))
+    refused(mut rig, mut h, "bob", "join_game", "\{\}", "banned")
+    _ = answer(mut rig, String("pardon AI-bob"))
+    // The whitelist isn't asked.
+    _ = answer(mut rig, String("whitelist on"))
+    _ = data(mut rig, mut h, "bob", "join_game")
+    _ = answer(mut rig, String("whitelist off"))
+    _ = data(mut rig, mut h, "bob", "leave_game")
+}
+
+fn crowd(rig: mut Rig, h: mut Hand) {
+    // More than the server has places for, none of which they take.
+    for i in 0..8 {
+        let AgentAnswer.Data(_) = ask(mut rig, mut h, "crowd{i}", "join_game", String("\{\}")) else panic("agent {i} wasn't let in")
+    }
+    refused(mut rig, mut h, "crowd8", "join_game", "\{\}", "agents play already")
+    for i in 0..8 { _ = ask(mut rig, mut h, "crowd{i}", "leave_game", String("\{\}")) }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+
+    let folder = join(temp_dir()!, "calcite-agents-play")
+    if let err(_) = remove_dir_all(folder.copy()) {}
+    make_dir_all(folder.copy())!
+    let keys = join(folder.copy(), "agents")
+    make_dir_all(keys.copy())!
+
+    let plain = Net.new()!
+    let first = open_server_on(v, Link.live(plain), join(folder.copy(), "plain"), true)
+    var open_rig = Rig { net: plain, server: first, port: 0, clients: [], now: 0, loud: false }
+    var open_hand = hand(mut open_rig, keys.copy())
+    guarded(mut open_rig, mut open_hand)
+    open_rig.server.close_management()
+    stopped(mut open_rig)
+    println("ok guarded")
+
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), join(folder.copy(), "world"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let person = rig.join(String("person"))
+    var h = hand(mut rig, keys.copy())
+    plays(mut rig, mut h, person)
+    leaves(mut rig, mut h)
+    crowd(mut rig, mut h)
+    rig.server.close_management()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    var replay = open_server_on(v, Link.replay(rig.server.take_log())!, String(), false, false)
+    let report = replay.replay_all()
+    assert(report.same(), "the replay differs: {report.to_string()}")
+    remove_dir_all(folder)!
+    println("ok")
+}

@@ -1,0 +1,526 @@
+/// The players AI agents have in the world (CAL-3710, D2789): a client for each, on one thread, which
+/// speaks the game's protocol with this server over a local connection. So to the server it's a player
+/// like any other, and an agent knows through it only what a client is sent.
+///
+/// `server.network` connects to the thread's local socket for each agent that joins, so it knows whose
+/// a connection is. The first bytes it writes there are a token that's good once, which tells the
+/// thread that it's the server that connected, and for which agent.
+module server.agent_player
+
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack}
+import json.tree.{parse as parse_text}
+import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive, ServerboundPong}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, game_version, packet_names}
+import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundPlayerPosition, ClientboundSetHealth, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundPlayerLoaded}
+import protocol.state.{Bound, State}
+import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
+import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.json.{Json, parse}
+import std.net.{Conn, Event, Net, Waker}
+import std.thread.{Task, set_name}
+import std.time.{Instant, Timestamp}
+
+/// The most agents that play at once.
+pub const PLAYING_MAX: usize = 8
+// What a player's name starts with where it's an agent's. No Minecraft account's name can have a `-`.
+const NAME_START: str = "AI-"
+// The most characters of a player's name.
+const NAME_MAX: usize = 16
+const TOKEN: usize = 16
+// The chunks each way that an agent's client asks for.
+const VIEW: i32 = 8
+const TICK_NS: u64 = 50000000
+// How long a call waits for what it asked for, and how long an agent may leave its player alone.
+const CALL_NS: u64 = 30000000000
+const ALONE_NS: u64 = 600000000000
+// The most lines kept that an agent hasn't heard yet, and the bytes of one.
+const HEARD_MAX: usize = 200
+const LINE_MAX: usize = 1024
+const SAY_MAX: usize = 256
+
+/// Whether `tool` is one of an agent's player.
+pub fn plays(tool: String) -> bool {
+    return tool == "join_game" or tool == "leave_game" or tool == "say" or tool == "listen"
+}
+
+/// The name of the player of the agent `agent`.
+pub fn player_name(agent: String) -> String {
+    let room = NAME_MAX - NAME_START.len()
+    return "{NAME_START}{if agent.len() > room { agent[..room] } else { agent.copy() }}"
+}
+
+/// The UUID of that player, which no account's or offline player's is.
+pub fn player_uuid(agent: String) -> Uuid {
+    return Uuid.name_based("CalciteAgent:{agent}".to_bytes())
+}
+
+enum ToPlayers {
+    /// The server is about to connect with this token, for the agent's call.
+    Join(List<u8>, AgentCall)
+    Ask(AgentCall)
+    Stop
+}
+
+/// The thread, as the server has it.
+pub struct AgentPlayers {
+    /// The local socket it listens on.
+    pub pipe: String
+    to: Sender<ToPlayers>
+    answers: Receiver<(u64, AgentAnswer)>
+    waker: Waker
+}
+
+impl AgentPlayers {
+    /// Starts it. `server` wakes the server for an answer.
+    pub fn start(server: Waker, lang: Language) -> AgentPlayers ! String {
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail "{e}",
+        }
+        let pipe = "calcite-players-{hex(random_bytes(16))}"
+        if let err(e) = net.listen_local(pipe.copy()) {
+            net.free()
+            fail "{e}"
+        }
+        let waker = match net.waker() {
+            ok(w) => w,
+            err(e) => fail "{e}",
+        }
+        let inbox = Receiver<ToPlayers>()
+        let to = inbox.sender()
+        let answers = Receiver<(u64, AgentAnswer)>()
+        _ = unsafe { Thread.spawn(Playing { net: net, inbox: inbox, answers: answers.sender(), server: server, lang: lang.copy() }) }
+        return AgentPlayers { pipe: pipe, to: to, answers: answers, waker: waker }
+    }
+
+    /// Has it expect the server's connection for the call `call`, and returns what to write there first.
+    pub fn join(mut self, call: AgentCall) -> List<u8> {
+        let token = random_bytes(TOKEN)
+        self.to.send(ToPlayers.Join(token.copy(), call.copy()))
+        self.waker.wake()
+        return token
+    }
+
+    pub fn ask(mut self, call: AgentCall) {
+        self.to.send(ToPlayers.Ask(call.copy()))
+        self.waker.wake()
+    }
+
+    /// What a call came to, by its number.
+    pub fn next(mut self) -> (u64, AgentAnswer)? { return self.answers.next() }
+
+    pub fn stop(mut self) {
+        self.to.send(ToPlayers.Stop)
+        self.waker.wake()
+    }
+}
+
+// Something an agent's player heard.
+struct Heard {
+    // `chat`, or `message` for what the server said.
+    kind: str
+    by: String? = none
+    text: String
+}
+
+// A call that isn't answered yet: until when it waits.
+struct Waiting {
+    number: u64
+    until: u64
+}
+
+struct Client {
+    agent: String
+    conn: Conn
+    codec: Codec
+    state: State = State.Login
+    threshold: i32 = -1
+    // Whether the server has put it in the world, and whether it has said it's ready there.
+    placed: bool = false
+    loaded: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    y_rot: f32 = 0.0
+    x_rot: f32 = 0.0
+    health: f32 = 20.0
+    food: i32 = 20
+    heard: List<Heard> = []
+    missed: usize = 0
+    joining: Waiting? = none
+    // When its agent last called a tool of its player.
+    called: u64
+    // Why it's gone, where it is.
+    ended: String? = none
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+// The first `LINE_MAX` bytes of `text`, whole characters.
+fn cut(text: String) -> String {
+    if text.len() <= LINE_MAX { return text.copy() }
+    let bytes = text.to_bytes()
+    var end = LINE_MAX
+    while end > 0 and bytes[end] & 0xC0 == 0x80 { end -= 1 }
+    return "{text[..end]}..."
+}
+
+impl Client {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        if self.ended != none { return }
+        match self.codec.encode(p) {
+            ok(bytes) => net.write(self.conn, bytes),
+            err(why) => self.ended = some(why),
+        }
+    }
+
+    fn begin(mut self, net: Net) {
+        self.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 0, intention: ClientIntent.Login }, State.Handshake))
+        let hello = packet(ServerboundHello { name: player_name(self.agent), profile_id: player_uuid(self.agent) }, State.Login)
+        self.send(net, hello)
+    }
+
+    fn hears(mut self, kind: str, by: String?, text: String) {
+        if self.heard.len() >= HEARD_MAX {
+            _ = self.heard.remove(0)
+            self.missed += 1
+        }
+        self.heard.push(Heard { kind: kind, by: by.copy(), text: cut(text) })
+    }
+
+    // Takes what came, and answers what a client has to.
+    fn take(mut self, net: Net, lang: Language) {
+        while self.ended == none {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(e) => {
+                    self.ended = some("The game sent what this client can't read: {e.message}")
+                    return
+                },
+            }
+            if let err(e) = self.read(net, body, lang) { self.ended = some("The game sent what this client can't read: {e.message}") }
+        }
+    }
+
+    fn read(mut self, net: Net, body: own List<u8>, lang: Language) ! DecodeError {
+        var r = Reader.new(body)
+        let id = try r.varint()
+        let names = packet_names(self.state, Bound.Clientbound)
+        if id < 0 or usize.wrap(id) >= names.len() { fail DecodeError { message: "there's no packet {id}" } }
+        let name = names[usize.wrap(id)].copy()
+        let state = self.state
+        if name == "keep_alive" {
+            self.send(net, packet(ServerboundKeepAlive { challenge: try r.i64() }, state))
+            return
+        }
+        if name == "ping" {
+            self.send(net, packet(ServerboundPong { token: try r.i32() }, state))
+            return
+        }
+        if name == "disconnect" {
+            self.ended = some((try ClientboundDisconnect.read(mut r)).reason.get_string(lang))
+            return
+        }
+        match state {
+            State.Login => match name {
+                "setup_compression" => self.threshold = try r.varint(),
+                "login_disconnect" => {
+                    let why = try r.string(262144)
+                    self.ended = some(why.copy())
+                    if let j = parse_text(why) {
+                        if let ok(c) = Component.from_json(j) { self.ended = some(c.get_string(lang)) }
+                    }
+                },
+                "login_finished" => {
+                    let done = try ClientboundLoginFinished.read(mut r)
+                    self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+                    if (done.options & FLAG_COMPRESSION) != 0 and self.threshold >= 0 { self.codec.start_compression(self.threshold) }
+                    self.state = State.Configuration
+                    let about = ClientInformation { language: "en_us", view_distance: i8.wrap(VIEW), chat_visibility: ChatVisibility.Full, chat_colors: false, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.Minimal }
+                    self.send(net, packet(ServerboundClientInformation { information: about }, State.Configuration))
+                    self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: game_version() }] }, State.Configuration))
+                },
+                _ => {},
+            },
+            State.Configuration => {
+                if name == "finish_configuration" {
+                    self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+                    self.state = State.Play
+                }
+            },
+            State.Play => try self.play(net, name, mut r, lang),
+            _ => {},
+        }
+    }
+
+    fn play(mut self, net: Net, name: String, r: mut Reader, lang: Language) ! DecodeError {
+        match name {
+            "player_position" => {
+                let p = try ClientboundPlayerPosition.read(mut r)
+                self.x = if p.relatives & 1 != 0 { self.x + p.x } else { p.x }
+                self.y = if p.relatives & 2 != 0 { self.y + p.y } else { p.y }
+                self.z = if p.relatives & 4 != 0 { self.z + p.z } else { p.z }
+                self.y_rot = if p.relatives & 8 != 0 { self.y_rot + p.y_rot } else { p.y_rot }
+                self.x_rot = if p.relatives & 16 != 0 { self.x_rot + p.x_rot } else { p.x_rot }
+                let accepted = packet(ServerboundAcceptTeleportation { teleport_id: p.teleport_id, x: self.x, y: self.y, z: self.z, y_rot: self.y_rot, x_rot: self.x_rot }, State.Play)
+                self.send(net, accepted)
+                self.placed = true
+            },
+            "chunk_batch_finished" => {
+                self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 9.0 }, State.Play))
+                if self.placed and not self.loaded {
+                    self.loaded = true
+                    self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
+                }
+            },
+            "set_health" => {
+                let h = try ClientboundSetHealth.read(mut r)
+                self.health = h.health
+                self.food = h.food
+            },
+            "respawn" => self.loaded = false,
+            "system_chat" => {
+                let said = try ClientboundSystemChat.read(mut r)
+                self.hears("message", none, said.content.get_string(lang))
+            },
+            "disguised_chat" => {
+                let said = try ClientboundDisguisedChat.read(mut r)
+                self.hears("chat", some(said.chat_type.name.get_string(lang)), said.message.get_string(lang))
+            },
+            "player_chat" => {
+                let said = try ClientboundPlayerChat.read(mut r)
+                let text = match said.unsigned_content {
+                    some(c) => c.get_string(lang),
+                    none => said.body.content.copy(),
+                }
+                self.hears("chat", some(said.chat_type.name.get_string(lang)), text)
+            },
+            _ => {},
+        }
+    }
+
+    fn place(self) -> String {
+        let at = [self.x, self.y, self.z].map(|v| "{f64.nearest(i64.saturate((v * 100.0 + 0.5).floor())) / 100.0}").join(",")
+        return #""player":"#{player_name(self.agent)}","position":[#{at}],"health":#{self.health},"food":#{self.food}"#
+    }
+
+    fn joined(self) -> AgentAnswer { return AgentAnswer.Data(parse("\{{self.place()}\}")!) }
+
+    fn say(mut self, net: Net, call: AgentCall) -> AgentAnswer {
+        let given = (call.arguments.get(String("text")) ?? Json.Null).as_str() else return AgentAnswer.Failed(String("text has to be text"))
+        let text = given.trim()
+        if text.is_empty() { return AgentAnswer.Failed(String("There's nothing to say")) }
+        if text.to_bytes().any(|b| b < 32 or b == 127) { return AgentAnswer.Failed(String("Chat has no line breaks or other control characters")) }
+        if text.starts_with("/") {
+            if text.len() > 32500 { return AgentAnswer.Failed(String("The command is too long")) }
+            self.send(net, packet(ServerboundChatCommand { command: text[1..] }, State.Play))
+        } else {
+            if text.utf16_len() > SAY_MAX { return AgentAnswer.Failed("One message has at most {SAY_MAX} characters") }
+            self.send(net, packet(ServerboundChat { message: text.copy(), time_stamp: unsafe { Timestamp.now() }.unix_ms, salt: 0, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+        }
+        return AgentAnswer.Data(parse(#"{"sent":true}"#)!)
+    }
+
+    // What it heard since its agent last asked.
+    fn listen(mut self) -> AgentAnswer {
+        var rows: List<Json> = []
+        for h in self.heard {
+            let by = if let who = h.by { #","by":#{from_player(who)}"# } else { String() }
+            rows.push(parse(#"{"kind":"#{h.kind}"#{by},"text":#{from_player(h.text)}}"#)!)
+        }
+        let missed = self.missed
+        self.heard.clear()
+        self.missed = 0
+        return AgentAnswer.Data(parse(#"{"heard":#{Json.Array(rows)},"missed":#{missed}}"#)!)
+    }
+}
+
+struct Playing {
+    net: Net
+    inbox: Receiver<ToPlayers>
+    answers: Sender<(u64, AgentAnswer)>
+    server: Waker
+    lang: Language
+    clients: List<Client> = []
+    // Those that are to come, by their tokens, and the connections that haven't given theirs yet.
+    expected: List<(List<u8>, AgentCall, u64)> = []
+    strangers: List<(Conn, List<u8>)> = []
+    // Why an agent's player went, till its agent has heard it.
+    gone: Map<String, String> = Map<String, String>()
+    stopping: bool = false
+}
+
+impl Task for Playing {
+    fn run(own self) {
+        set_name("AI players")
+        var me = self
+        me.serve()
+    }
+}
+
+impl Playing {
+    fn serve(mut self) {
+        let start = unsafe { Instant.now() }
+        var events: List<Event> = []
+        var due: u64 = 0
+        while not self.stopping {
+            let before = unsafe { Instant.now() }.nanos_since(start)
+            // With nobody playing there's nothing to do till something comes.
+            let wait: i64 = if self.clients.is_empty() and self.expected.is_empty() { -1 } else { i64.wrap((due.saturating_sub(before) + 999999) / 1000000) }
+            self.net.poll(wait, mut events)
+            let now = unsafe { Instant.now() }.nanos_since(start)
+            while let m = self.inbox.next() { self.told(m, now) }
+            for e in events { self.came(e, now) }
+            if now >= due {
+                self.tick(now)
+                due = now + TICK_NS
+            }
+            self.clear()
+            self.net.flush()
+        }
+        // The `Net` itself stays till the process ends, as the server could still wake it.
+        for c in self.clients { self.net.close(c.conn) }
+        self.net.flush()
+    }
+
+    fn answer(mut self, number: u64, a: own AgentAnswer) {
+        self.answers.send((number, a))
+        self.server.wake()
+    }
+
+    fn told(mut self, m: ToPlayers, now: u64) {
+        match m {
+            ToPlayers.Join(token, call) => {
+                _ = self.gone.remove(call.agent)
+                self.expected.push((token.copy(), call.copy(), now + CALL_NS))
+            },
+            ToPlayers.Ask(call) => {
+                if let a = self.asked(call, now) { self.answer(call.number, a.copy()) }
+            },
+            ToPlayers.Stop => self.stopping = true,
+        }
+    }
+
+    fn asked(mut self, call: AgentCall, now: u64) -> AgentAnswer? {
+        let at = self.clients.position(|c| c.agent == call.agent) else {
+            let why = self.gone.remove(call.agent) else return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
+            // What a player gave as the reason can be in it, as a kick's.
+            return some(AgentAnswer.Data(parse(#"{"left":true,"why":#{from_player(why)}}"#)!))
+        }
+        self.clients[at].called = now
+        if call.tool == "leave_game" {
+            self.net.close(self.clients[at].conn)
+            _ = self.clients.remove(at)
+            return some(AgentAnswer.Data(parse(#"{"left":true}"#)!))
+        }
+        if not self.clients[at].loaded { return some(AgentAnswer.Failed(String("Your player is still joining"))) }
+        return some(if call.tool == "say" { self.clients[at].say(self.net, call) } else { self.clients[at].listen() })
+    }
+
+    fn came(mut self, e: Event, now: u64) {
+        match e {
+            Event.Accepted(c) => self.strangers.push((c, [])),
+            Event.Received(c) => {
+                if let at = self.clients.position(|p| p.conn == c) {
+                    _ = self.clients[at].codec.read_from(self.net, c)
+                    self.clients[at].take(self.net, self.lang)
+                } else if let at = self.strangers.position(|s| s.0 == c) { self.known(at, now) }
+            },
+            Event.Closed(c) => {
+                if let at = self.clients.position(|p| p.conn == c) {
+                    if self.clients[at].ended == none { self.clients[at].ended = some(String("The server closed the connection")) }
+                }
+                self.strangers.retain(|s| s.0 != c)
+            },
+            _ => {},
+        }
+    }
+
+    // The connection at `at` sent something: it's the server's once it's given a token.
+    fn known(mut self, at: usize, now: u64) {
+        let c = self.strangers[at].0
+        _ = self.net.read(c, mut self.strangers[at].1)
+        if self.strangers[at].1.len() < TOKEN { return }
+        let (_, sent) = self.strangers.remove(at)
+        let which = self.expected.position(|e| e.0 == sent[..TOKEN]) else {
+            self.net.abort(c)
+            return
+        }
+        let (_, call, until) = self.expected.remove(which)
+        var client = Client { agent: call.agent.copy(), conn: c, codec: Codec.new(), joining: some(Waiting { number: call.number, until: until }), called: now }
+        client.codec.push(sent[TOKEN..])
+        client.begin(self.net)
+        self.clients.push(client)
+    }
+
+    fn tick(mut self, now: u64) {
+        var done: List<(u64, AgentAnswer)> = []
+        for c in mut self.clients {
+            if c.loaded { c.send(self.net, packet(ServerboundClientTickEnd {}, State.Play)) }
+            if let w = c.joining {
+                if c.loaded {
+                    done.push((w.number, c.joined()))
+                    c.joining = none
+                } else if now >= w.until {
+                    done.push((w.number, AgentAnswer.Failed(String("The server is slow, and your player is still joining. Try another tool in a moment"))))
+                    c.joining = none
+                }
+            }
+            if now >= c.called + ALONE_NS and c.ended == none { c.ended = some(String("You hadn't used your player for 10 minutes")) }
+        }
+        for i in 0..self.expected.len() {
+            let at = self.expected.len() - 1 - i
+            if now < self.expected[at].2 { continue }
+            let (_, call, _) = self.expected.remove(at)
+            done.push((call.number, AgentAnswer.Failed(String("The server never let your player in"))))
+        }
+        for (number, a) in done { self.answer(number, a.copy()) }
+    }
+
+    // Takes out those that are gone, and tells the agents why, at once or at their next call.
+    fn clear(mut self) {
+        for i in 0..self.clients.len() {
+            let at = self.clients.len() - 1 - i
+            let why = self.clients[at].ended.copy() else continue
+            let c = self.clients.remove(at)
+            self.net.close(c.conn)
+            if let w = c.joining {
+                self.answer(w.number, AgentAnswer.Failed("Your player wasn't let in: {why}"))
+            } else {
+                self.gone.insert(c.agent.copy(), why)
+            }
+        }
+    }
+}
+
+@test
+fn names_fit_and_say_what_they_are() {
+    assert(player_name(String("bob")) == "AI-bob")
+    assert(player_name(String("a-very-long-agent")) == "AI-a-very-long-a")
+    assert(player_name(String("a-very-long-agent")).len() == NAME_MAX)
+    assert(player_uuid(String("bob")) != player_uuid(String("bob2")))
+    assert(player_uuid(String("bob")) != Uuid.name_based("OfflinePlayer:AI-bob".to_bytes()))
+}
+
+@test
+fn a_long_line_is_cut_between_characters() {
+    let long = "\u{E9}".repeat(LINE_MAX)
+    let short = cut(long)
+    assert(short.len() <= LINE_MAX + 3 and short.ends_with("\u{E9}..."))
+    assert(cut(String("hi")) == "hi")
+}
