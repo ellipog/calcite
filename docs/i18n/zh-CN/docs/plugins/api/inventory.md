@@ -337,13 +337,31 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 
 成功时返回 0。
 
+## item_crafting_remainder
+
+返回一份原料通常会在合成栏中留下的物品。留下的数量是一个，带有默认组件。 没有剩余物品或该物品不可用时返回 `not_found`。条目无效、物品已停用或条目属于其他注册表时返回 `bad_handle`。加载期间或物品注册表尚未就绪时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | 原料的物品注册表条目。 |
+
+结果： [`handle:registry_entry`](README.md#handles). 剩余物品的注册表条目。
+
 ## item_potion
 
 读取物品堆叠的药水内容、生效前的基础效果和显示颜色。不会施加效果。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.88 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
@@ -353,4 +371,4 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | --- | --- | --- |
 | `stack` | `bytes` | NBT 格式的物品堆叠。 |
 
-结果： `bytes`. NBT 复合标签，包含已保存的 `contents`、列表 `base_effects` 和 32 位整数 `color`。组件缺失或物品堆叠为空时返回空字节串。
+结果： `bytes`. NBT 复合标签，包含已保存的 `contents`、列表 `base_effects` 和 32 位整数 `color`。每个效果都有 `id`。`duration`（单位为刻，-1 表示永久）或 `amplifier` 缺失时为 0，`ambient` 缺失时为 false，`show_particles` 缺失时为 true，`show_icon` 缺失时与 `show_particles` 相同。`amplifier` 是一个字节，应按无符号数读取，范围为 0 到 255。组件缺失或物品堆叠为空时返回空字节串。
