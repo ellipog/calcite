@@ -230,6 +230,7 @@ pub struct Pois {
     /// Centers in each bucket of 16 sections a way, stored in an arena for zero-copy updates.
     bucket_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     bucket_lists: List<List<i64>> = List<List<i64>>()
+    free_buckets: List<usize> = List<usize>()
     /// Centers not spread into `ever_near` yet, added by `recheck` so `run_villages` need not
     /// look at every center.
     fresh: Set<i64> = Set<i64>()
@@ -446,6 +447,19 @@ impl Pois {
         ensure_default_types(mut self.all_types)
         self.scratch.clear()
         self.stored_sections[idx].push_records_of(self.all_types, mut self.scratch)
+        if self.stored_sections[idx].len() > self.scratch.len() {
+            var max_kind: u32 = 0u32
+            for r in self.stored_sections[idx].records() {
+                if r.kind > max_kind {
+                    max_kind = r.kind
+                }
+            }
+            if usize(max_kind) >= self.all_types.len() {
+                self.ensure_all_types_len(usize(max_kind) + 1)
+                self.scratch.clear()
+                self.stored_sections[idx].push_records_of(self.all_types, mut self.scratch)
+            }
+        }
         var types: u32 = 0u32
         var free_types: u32 = 0u32
         var occ_types: u32 = 0u32
@@ -635,7 +649,7 @@ impl Pois {
             return false
         }
         if self.sections <= 32 {
-            if self.sections == 0 {
+            if self.sections <= 0 {
                 return false
             }
             let full = if self.sections == 32 { u32.MAX } else { (1u32 << u32.wrap(self.sections)) - 1u32 }
@@ -665,7 +679,7 @@ impl Pois {
     /// with no data, or data that isn't valid, or -1 where all are valid (CAL-960).
     pub fn first_invalid(self, pos: ChunkPos) -> i32 {
         if self.sections <= 32 {
-            if self.sections == 0 {
+            if self.sections <= 0 {
                 return -1
             }
             let full = if self.sections == 32 { u32.MAX } else { (1u32 << u32.wrap(self.sections)) - 1u32 }
@@ -790,8 +804,7 @@ impl Pois {
                 }
                 self.forget_order(key)
                 self.stored_sections[slot].refresh(if s.may { s.points.copy() } else { List<PoiRecord>() })
-                self.recompute_section_meta(slot, false)
-                self.mark_chunk_section_meta(pos.x, s.y, pos.z, pk, slot)
+                self.recompute_section_meta(slot, true)
                 self.rebuild_chunk_meta(pos.x, pos.z, pk)
                 self.set_dirty_k(pk)
                 self.recheck_slot(key, slot)
@@ -802,24 +815,31 @@ impl Pois {
                     if self.has_loader() and not self.loaded.contains(pk) {
                         self.load_unknown_unique([pos])
                     }
-                    if self.loaded.contains(pk) {
-                        var any_added = false
-                        for r in s.points {
-                            let kind = i32.wrap(r.kind)
-                            if usize.wrap(kind) >= self.all_types.len() {
-                                self.ensure_all_types_len(usize.wrap(kind) + 1)
-                            }
-                            let added = self.stored_sections[slot].add(PoiRecord { pos: r.pos, kind: r.kind, free_tickets: max_tickets(kind) }, mut lines)
-                            if added {
-                                any_added = true
+                    let local_slot = self.stored_idx.get(key)
+                    var any_local = false
+                    for r in s.points {
+                        let kind = i32.wrap(r.kind)
+                        if self.loaded.contains(pk) and (r.pos.x >> 4) == pos.x and (r.pos.y >> 4) == s.y and (r.pos.z >> 4) == pos.z {
+                            if let ls = local_slot {
+                                if kind >= 0 and usize.wrap(kind) >= self.all_types.len() {
+                                    self.ensure_all_types_len(usize.wrap(kind) + 1)
+                                }
+                                let added = self.stored_sections[ls].add(PoiRecord { pos: r.pos, kind: r.kind, free_tickets: max_tickets(kind) }, mut lines)
+                                if added {
+                                    any_local = true
+                                }
+                                continue
                             }
                         }
-                        if any_added {
-                            self.recompute_section_meta(slot, true)
-                            self.mark_chunk_section_meta(pos.x, s.y, pos.z, pk, slot)
+                        _ = self.add(r.pos, kind, mut lines)
+                    }
+                    if any_local {
+                        if let ls = local_slot {
+                            self.recompute_section_meta(ls, true)
+                            self.mark_chunk_section_meta(pos.x, s.y, pos.z, pk, ls)
                             self.forget_order(key)
                             self.set_dirty_k(pk)
-                            self.recheck_slot(key, slot)
+                            self.recheck_slot(key, ls)
                         }
                     }
                 }
@@ -932,7 +952,7 @@ impl Pois {
             }
         }
         let uk = u32.wrap(kind)
-        if usize(uk) >= self.all_types.len() {
+        if kind >= 0 and usize(uk) >= self.all_types.len() {
             self.ensure_all_types_len(usize(uk) + 1)
         }
         let key = section_key(cx, sy, cz)
@@ -1162,7 +1182,7 @@ impl Pois {
             return out
         }
         let (x0, x1, z0, z1) = self.query_chunk_bounds(center, radius)
-        let span = (x1 - x0 + 1) * (z1 - z0 + 1)
+        let span = i64(x1 - x0 + 1) * i64(z1 - z0 + 1)
         if span >= 64 {
             let rx0 = x0 >> 3
             let rx1 = x1 >> 3
@@ -1389,12 +1409,11 @@ impl Pois {
         let rec = picked else return none
         let taken = self.stored_sections[slot].acquire(rec)
         if taken {
-            let cx = rec.pos.x >> 4
-            let cz = rec.pos.z >> 4
-            let pk = pack_chunk(cx, cz)
+            let scx = self.stored_meta[slot].cx
+            let scz = self.stored_meta[slot].cz
             self.recompute_section_meta(slot, false)
-            self.rebuild_chunk_meta(cx, cz, pk)
-            self.set_dirty_k(pk)
+            self.rebuild_chunk_meta(scx, scz, pack_chunk(scx, scz))
+            self.set_dirty_k(pack_chunk(rec.pos.x >> 4, rec.pos.z >> 4))
             self.recheck_slot(key, slot)
         }
         return some(rec.pos)
@@ -1472,7 +1491,7 @@ impl Pois {
             }
         }
         let (x0, x1, z0, z1) = self.query_chunk_bounds(center, radius)
-        let span = (x1 - x0 + 1) * (z1 - z0 + 1)
+        let span = i64(x1 - x0 + 1) * i64(z1 - z0 + 1)
         if span >= 64 {
             let rx0 = x0 >> 3
             let rx1 = x1 >> 3
@@ -1546,19 +1565,8 @@ impl Pois {
     // at `key` is a village's center now, holding a record of a `#village` type with a ticket
     // taken, `IS_OCCUPIED`, of those its types' sets hold.
     fn recheck_slot(mut self, key: i64, slot: usize) {
-        var center = false
-        if (self.village & 0x80000000u32) == 0u32 {
-            center = (self.stored_meta[slot].occ_types & self.village) != 0u32
-        } else {
-            self.scratch.clear()
-            self.stored_sections[slot].push_records_of(self.village_types(), mut self.scratch)
-            for r in self.scratch {
-                if r.free_tickets != max_tickets(i32.wrap(r.kind)) {
-                    center = true
-                    break
-                }
-            }
-        }
+        let village_mask = self.village & ((1u32 << u32.wrap(POI_TYPES)) - 1u32)
+        let center = (self.stored_meta[slot].occ_types & village_mask) != 0u32
         if center {
             if not self.centers.contains(key) {
                 self.centers.insert(key)
@@ -1566,6 +1574,9 @@ impl Pois {
                 let bucket = section_key(cx >> 4, cy >> 4, cz >> 4)
                 if let bi = self.bucket_idx.get(bucket) {
                     self.bucket_lists[bi].push(key)
+                } else if let bi = self.free_buckets.pop() {
+                    self.bucket_lists[bi].push(key)
+                    self.bucket_idx.insert(bucket, bi)
                 } else {
                     let bi = self.bucket_lists.len()
                     self.bucket_idx.insert(bucket, bi)
@@ -1591,6 +1602,7 @@ impl Pois {
                 }
                 if self.bucket_lists[bi].is_empty() {
                     _ = self.bucket_idx.remove(bucket)
+                    self.free_buckets.push(bi)
                 }
             }
         }
