@@ -200,6 +200,8 @@ En spiller brukte et item på en blokk eller klikket på den med tom hånd.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Itemet i den hånden. Utelates hvis hånden er tom. Valgfritt. |
+| `use_block` | `bool` | ja | Lar blokken spilleren klikket på, reagere, for eksempel ved å åpne en meny. Standardverdien er `true`. |
+| `use_item` | `bool` | ja | Lar blokken bruke gjenstanden i hånden og gjenstanden virke eller bli plassert. Standardverdien er `true`. |
 
 ## player_interact_entity
 
@@ -1135,6 +1137,10 @@ Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denn
 | `slot` | `str` | nei | Utstyrsplassen til det reparerte itemet. Valgfritt. |
 | `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
 | `block` | `block_pos` | nei | Målblokken, hvis handlingen har en. Valgfritt. |
+| `mend_slot` | `i32` | nei | Gjenstandens plass i inventaret da den ble reparert, eller -1 utenfor inventaret. Bare for `mending`. Valgfritt. |
+| `xp_spent` | `i32` | nei | Erfaring brukt i dette trinnet av `mending`. En gratis reparasjon gir null her. Valgfritt. |
+| `xp_left` | `i32` | nei | Erfaringen som var igjen rett etter dette trinnet av `mending`, før en ny reparasjon eller hendelsen for mottak av erfaring. Valgfritt. |
+| `xp_source` | `str` | nei | Kilden til erfaringen brukt til `mending`, enten `orb` eller `mining`. Valgfritt. |
 
 ## block_placed
 

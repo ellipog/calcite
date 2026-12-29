@@ -254,7 +254,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_chat"` | sí | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | sí | `player`?, `command`* |
 | `"player_sign_command"` | sí | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | sí | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | sí | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | sí | `player`, `entity`, `hand` |
 | `"player_attack_block"` | sí | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | sí | `player`, `entity` |
@@ -415,6 +415,10 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 
 `send_to` cambia el destino. Hasta que fijes una cantidad, `Mend.amount()` sigue indicando la reparación del objeto original. Por defecto el servidor aplica todo el valor de `worth` al nuevo objeto, hasta el límite de su daño. Si fijas `amount` puedes reparar más de lo que cubre la experiencia. El coste se redondea hacia abajo, así que una reparación que cuesta menos de un punto es gratuita.
 
+Durante `item_mend`, `Mend.proposal(ctx)` llama a `event_mend_plan` y lee el destino `target`, la cantidad limitada por el daño `amount`, el gasto `spent`, el resto `left` y el estado de cancelación `cancelled` tras los cambios realizados hasta el momento. Si `points` vale 7 y `worth` vale 21, reparar 11 cuesta 3 y deja 4. En un destino válido tiene prioridad el resto fijado explícitamente. Si se cancela o el destino no sirve, quedan todos los puntos. Otro controlador puede cambiar la propuesta.
+
+Para una acción `mending` ya realizada, `MendSettlement.read(e)` lee `mend_slot`, `xp_spent`, `xp_left` y `xp_source` de `player_action`. La ranura indica el índice en el inventario al reparar el objeto, o -1 fuera del inventario. El origen es `orb` o `mining`. El resto se registra antes de la próxima reparación o de `player_experience_gain`. Solo se avisa si se restaura durabilidad. Con servidores antiguos u otras acciones se obtiene `none`.
+
 Este plugin devuelve la mitad del coste, redondeada hacia abajo, cuando `tinker:discount` tiene el valor entero 1 en la pila.
 
 ```calx
@@ -424,7 +428,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.99")
 pub struct Tinker {
     save: Save
 }
@@ -434,9 +438,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -691,7 +694,7 @@ Activa `inventory_events_actor_only = true` en `plugin.toml` solo si `container_
 | `"entity_effect_tick"` | sí | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | sí | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | no | `player`, `effect`, `active_again` |
-| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | no | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | no | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

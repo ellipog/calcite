@@ -254,7 +254,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
 | `"command_preprocess"` | 是 | `player`?、`command`* |
 | `"player_sign_command"` | 是 | `player`、`world`、`pos`、`front`、`command`* |
-| `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
+| `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`?、`use_block`*、`use_item`* |
 | `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
 | `"player_attack_block"` | 是 | `player`、`world`、`pos`、`face`、`state`、`item`? |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
@@ -415,6 +415,10 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 
 `send_to` 更改修补目标后，`Mend.amount()` 仍返回原物品的修补量，直到你主动设置修补量。服务器默认对新物品使用全部 `worth`，上限为该物品缺失的耐久度。显式设置 `amount` 可使修补量超过经验能支付的数值。经验消耗向下取整，因此不足一点时免费修补。
 
+在 `item_mend` 中，`Mend.proposal(ctx)` 调用 `event_mend_plan`，读取截至目前所有修改生效后的目标 `target`、受损伤值限制的修补量 `amount`、消耗的经验 `spent`、剩余经验 `left` 和取消状态 `cancelled`。如果 `points` 为 7 且 `worth` 为 21，修补 11 点耐久度会消耗 3 点经验，剩余 4 点。目标有效时，指定的剩余经验优先。取消修补或目标无效会保留全部经验。后续处理器仍可修改方案。
+
+对于已完成的 `mending` 操作，`MendSettlement.read(e)` 从 `player_action` 读取 `mend_slot`、`xp_spent`、`xp_left` 和 `xp_source`。槽位为修补时的物品栏索引，物品栏外为 -1。经验来源是 `orb` 或 `mining`。剩余经验在下次修补或 `player_experience_gain` 之前记录。仅在实际恢复耐久度时发出通知。旧版主机或其他操作返回 `none`。
+
 当堆叠中 `tinker:discount` 的值为整数 1 时，此插件会返还一半的消耗量，向下取整。
 
 ```calx
@@ -424,7 +428,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.99")
 pub struct Tinker {
     save: Save
 }
@@ -434,9 +438,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -691,7 +694,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"entity_effect_tick"` | 是 | `entity`、`effect`、`duration`、`amplifier`、`flags`、`player`? |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
 | `"player_effect_removed"` | 否 | `player`, `effect`, `active_again` |
-| `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | 否 | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | 否 | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | 否 | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

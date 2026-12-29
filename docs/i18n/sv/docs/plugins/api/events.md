@@ -200,6 +200,8 @@ En spelare använde ett föremål på ett block, eller klickade på det med tom 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Föremålet i den handen, utelämnat om den är tom. Valfritt. |
+| `use_block` | `bool` | ja | Låter det klickade blocket reagera, till exempel öppna en meny. Förvalt värde är `true`. |
+| `use_item` | `bool` | ja | Låter blocket använda föremålet i handen och föremålet verka eller placeras. Förvalt värde är `true`. |
 
 ## player_interact_entity
 
@@ -1135,6 +1137,10 @@ En slutförd spelarhandling som inte kan avbrytas. Valfria fält gäller bara de
 | `slot` | `str` | nej | Utrustningsplatsen för det reparerade föremålet. Valfritt. |
 | `amount` | `i32` | nej | Hållbarhetspoäng som reparationen gav tillbaka. Valfritt. |
 | `block` | `block_pos` | nej | Målblocket, om åtgärden har ett. Valfritt. |
+| `mend_slot` | `i32` | nej | Föremålets plats i inventariet när det reparerades, eller -1 utanför inventariet. Endast för `mending`. Valfritt. |
+| `xp_spent` | `i32` | nej | Erfarenhet som förbrukades i detta steg av `mending`. En gratis reparation ger värdet noll. Valfritt. |
+| `xp_left` | `i32` | nej | Erfarenhet som fanns kvar direkt efter detta steg av `mending`, före nästa reparation eller händelsen för mottagen erfarenhet. Valfritt. |
+| `xp_source` | `str` | nej | Källan till erfarenheten för `mending`, antingen `orb` eller `mining`. Valfritt. |
 
 ## block_placed
 

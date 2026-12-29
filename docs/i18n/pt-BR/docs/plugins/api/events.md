@@ -200,6 +200,8 @@ Um jogador usou um item em um bloco ou clicou nele com a mão vazia.
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | O item nessa mão. É omitido se a mão estiver vazia. Opcional. |
+| `use_block` | `bool` | sim | Permite que o bloco clicado responda, inclusive abrindo um menu. O padrão é `true`. |
+| `use_item` | `bool` | sim | Permite que o bloco use o item na mão e que o item aja ou seja colocado. O padrão é `true`. |
 
 ## player_interact_entity
 
@@ -1135,6 +1137,10 @@ Ação já realizada pelo jogador. Não pode ser cancelada. Os dados opcionais d
 | `slot` | `str` | não | Espaço do item reparado. Opcional. |
 | `amount` | `i32` | não | Pontos de durabilidade restaurados. Opcional. |
 | `block` | `block_pos` | não | O bloco alvo, quando a ação tem um. Opcional. |
+| `mend_slot` | `i32` | não | Índice do item no inventário no momento do reparo, ou -1 fora do inventário. Apenas para `mending`. Opcional. |
+| `xp_spent` | `i32` | não | Experiência gasta nesta etapa de `mending`. Um reparo gratuito indica zero. Opcional. |
+| `xp_left` | `i32` | não | Experiência restante logo após esta etapa de `mending`, antes de outro reparo ou do evento de ganho de experiência. Opcional. |
+| `xp_source` | `str` | não | Origem da experiência de `mending`, que pode ser `orb` ou `mining`. Opcional. |
 
 ## block_placed
 

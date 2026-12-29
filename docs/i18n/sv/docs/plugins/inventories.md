@@ -137,6 +137,10 @@ Anropet misslyckas med `denied` för en nyckel i en annan namnrymd, och med `bad
 
 `calcite.item_abilities` gör ett klick med ett föremål till en enda åtgärd. Prenumerera med `@on` på händelserna som förmågan startar från: `"player_use_item"` (ett högerklick), `"player_interact_block"`, `"player_interact_entity"` eller `"player_swing"`. `ability_input(ctx, e)` läser händelsen, och ger `none` för en tom hand eller ett klick som en annan hanterare redan har tagit. `claim(ctx, rule)` kontrollerar föremålet, handen och om spelaren smyger, tittar på platsen igen och markerar klicket som hanterat, så anropa den innan du gör något annat.
 
+Läs klicket vid `player_interact_block` med `BlockClick.read(e)` från `calcite.item_abilities`. Anropa `set_block(ctx, false)` för att hoppa över blockets åtgärd och låta föremålet försöka, till exempel för att placera ett block mot en tunna. Med `set_item(ctx, false)` kan huvudhanden fortfarande utföra sin vanliga åtgärd, som att öppna tunnan, utan att blocket tar föremålet eller föremålet placeras.
+
+Båda valen börjar som `true` för varje hand. En senare hanterare kan ändra dem. De vanliga kontrollerna av smygande, behörighet och nedkylning gäller fortfarande. Ett avbrott stoppar båda åtgärderna. En separat begäran om `player_use_item` får ett eget beslut.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

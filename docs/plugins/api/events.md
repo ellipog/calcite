@@ -200,6 +200,8 @@ A player used an item on a block, or clicked it with an empty hand.
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The item in that hand, left out if empty. Optional. |
+| `use_block` | `bool` | yes | Let the clicked block respond, including opening a menu. Defaults to `true`. |
+| `use_item` | `bool` | yes | Allow the block to use the held item and the item to act or be placed. Defaults to `true`. |
 
 ## player_interact_entity
 
@@ -1135,6 +1137,10 @@ A committed gameplay action. This observation cannot cancel the action. Optional
 | `slot` | `str` | no | Equipment slot of the repaired item. Optional. |
 | `amount` | `i32` | no | Durability restored by this repair, in points. Optional. |
 | `block` | `block_pos` | no | The target block, when the action has one. Optional. |
+| `mend_slot` | `i32` | no | Inventory index of the repaired item at the time of the repair, or -1 outside the inventory. Only for `mending`. Optional. |
+| `xp_spent` | `i32` | no | Experience spent on this `mending` step. A free repair reports zero. Optional. |
+| `xp_left` | `i32` | no | Experience left immediately after this `mending` step, before another repair or the gain event. Optional. |
+| `xp_source` | `str` | no | The source of the experience for `mending`, either `orb` or `mining`. Optional. |
 
 ## block_placed
 

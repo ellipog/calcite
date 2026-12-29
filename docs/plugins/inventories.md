@@ -137,6 +137,10 @@ It fails with `denied` for a key in another namespace, and `bad_argument` past 3
 
 `calcite.item_abilities` turns a click with an item into one action. Subscribe to the events the ability starts from with `@on`: `"player_use_item"` (a right click), `"player_interact_block"`, `"player_interact_entity"` or `"player_swing"`. `ability_input(ctx, e)` reads the event, and gives `none` for an empty hand or a click another handler already took. `claim(ctx, rule)` checks the item, the hand and sneaking, looks at the slot again, and marks the click as handled, so call it before doing anything.
 
+On `player_interact_block`, read `BlockClick.read(e)` from `calcite.item_abilities`. Call `set_block(ctx, false)` to skip the block and let the item try, for example to place a block against a barrel. Call `set_item(ctx, false)` to keep the normal main-hand action, such as opening the barrel, without letting the block take the item or the item place itself.
+
+Both choices start at `true` for each hand. A later handler can change either one. The usual checks for sneaking, permission and cooldown still apply. Cancelling stops both parts. A separate `player_use_item` request has its own decision.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

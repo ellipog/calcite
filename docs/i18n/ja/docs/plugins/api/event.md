@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | ハンドラーなしでは破壊を拒否するかどうか。 |
 
 成功時は 0 を返します。
+
+## event_mend_plan
+
+`item_mend` 中に、対象、修繕量、残す経験値へのそれまでの変更を反映した今回の修繕案を確認します。キャンセルされた場合や対象が無効な場合は経験値を消費しません。このイベント以外では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.99 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. Int 型の `target`、`amount`、`spent`、`left` と Byte 型の `cancelled` を含む無名の NBT コンパウンド。修繕量の上限は対象の損傷量です。後続のハンドラーがこの案を変更できます。

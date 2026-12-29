@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Si las roturas se deniegan sin el manejador. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## event_mend_plan
+
+Durante `item_mend`, consulta la propuesta actual con los cambios de destino, cantidad y experiencia restante. Si se cancela o el destino no sirve, no se gasta experiencia. Fuera de este evento devuelve `wrong_phase`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.99 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con los campos Int `target`, `amount`, `spent` y `left`, y el Byte `cancelled`. La cantidad se limita al daño del objeto de destino. Los controladores posteriores pueden cambiar esta propuesta.

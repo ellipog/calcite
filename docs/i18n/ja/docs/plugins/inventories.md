@@ -137,6 +137,10 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `calcite.item_abilities` は、アイテムを使ったクリックを 1 つのアクションに変えます。アビリティのきっかけになるイベントを `@on` で購読します：`"player_use_item"`（右クリック）、`"player_interact_block"`、`"player_interact_entity"`、`"player_swing"` です。`ability_input(ctx, e)` はイベントを読み取り、手が空の場合や、ほかのハンドラーがすでに処理したクリックの場合は `none` を返します。`claim(ctx, rule)` はアイテム、手、スニークを確かめ、スロットをもう一度調べてから、クリックを処理済みにします。そのため、何かをする前に呼び出してください。
 
+`player_interact_block` では `calcite.item_abilities` の `BlockClick.read(e)` でクリックを読み取ります。`set_block(ctx, false)` を呼ぶとブロックの操作を飛ばし、樽に接する位置にブロックを置くなど、アイテムの使用を試みます。`set_item(ctx, false)` を呼ぶと、樽を開くなどのメインハンドの通常操作は残しつつ、ブロックへのアイテムの受け渡しと設置を防ぎます。
+
+両方の初期値は手ごとに `true` で、後続のハンドラーが個別に変更できます。スニーク、権限、クールダウンは通常どおり判定します。キャンセルすると両方の操作が止まります。別の `player_use_item` リクエストは個別に判定します。
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

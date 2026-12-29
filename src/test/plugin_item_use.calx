@@ -5,7 +5,7 @@ module test.plugin_item_use
 import plugin.abi_v1.{EVENT_PLAYER_USE_ITEM}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
-import protocol.play.{ClientboundAddEntity, ClientboundCooldown, ClientboundOpenScreen, ClientboundSetEntityData, ClientboundSetPlayerInventory, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundAddEntity, ClientboundBlockUpdate, ClientboundCooldown, ClientboundOpenScreen, ClientboundSetEntityData, ClientboundSetPlayerInventory, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItem, ServerboundUseItemOn}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.link.{Link}
@@ -21,9 +21,9 @@ import world.pos.{BlockPos}
 
 const ACTION: str = #"
 import calcite.item_triggers.{Filter, Trigger, first_trigger}
-import calcite.{AbiError, BlockPos, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{AbiError, BlockPos, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_NORTH, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Owner, Priority, on, plugin, session}
-import calcite.item_abilities.{Ability, AbilityGate, ability_input}
+import calcite.item_abilities.{Ability, AbilityGate, BlockClick, ability_input}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag, parse_snbt}
@@ -34,6 +34,8 @@ pub struct Action {
     offer: Offer
     request: Request
     hit_block: HitBlock
+    allow_barrel: AllowBarrel
+    see_click: SeeClick
     hit_entity: HitEntity
     punch: Punch
     observed: Observed
@@ -104,9 +106,43 @@ fn targeted(ctx: RegionCtx, e: Event, trigger: u32, label: String) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, label)
 }
 
+@on("player_interact_block", priority: Priority.Late)
+pub fn allow_barrel(ctx: RegionCtx, e: Event) ! AbiError {
+    var click = try BlockClick.read(e)
+    if click.pos.x != 10 or click.pos.y != -60 or click.pos.z != -2 { return }
+    assert(not click.use_block and not click.use_item and not (try ctx.event_cancelled()))
+    try click.set_block(ctx, true)
+}
+
+@on("player_interact_block", priority: Priority.Observe)
+pub fn see_click(ctx: RegionCtx, e: Event) ! AbiError {
+    var click = try BlockClick.read(e)
+    if click.pos.z != -2 or click.pos.x < 9 or click.pos.x > 13 or click.pos.y != -60 { return }
+    let x = click.pos.x
+    assert(click.use_block == (x != 9 and x != 13))
+    assert(click.use_item == (x == 9))
+    assert(not (try ctx.event_cancelled()))
+    let err(denied) = click.set_block(ctx, true) else fail AbiError { code: -40 }
+    assert(denied.code == STATUS_DENIED and click.use_block == (x != 9 and x != 13))
+    try ctx.log(LOG_LEVEL_INFO, "click {x} {click.hand}")
+}
+
 @on("player_interact_block")
 pub fn hit_block(ctx: RegionCtx, e: Event) ! AbiError {
-    if (try ctx.player_name(e.player("player")!)) == "Alex" { return }
+    var click = try BlockClick.read(e)
+    assert(click.use_block and click.use_item)
+    if (try ctx.player_name(click.player)) == "Alex" {
+        let x = click.pos.x
+        if click.pos.z != -2 or x < 9 or x > 13 or click.pos.y != -60 { return }
+        assert(click.face == FACE_UP or (x == 13 and click.face == FACE_NORTH))
+        let err(flag) = ctx.event_set_field("use_block", to_bytes(Tag.Byte(2))) else fail AbiError { code: -41 }
+        let err(kind) = ctx.event_set_field("use_item", to_bytes(Tag.Int(0))) else fail AbiError { code: -42 }
+        let err(empty) = ctx.event_set_field("use_item", []) else fail AbiError { code: -43 }
+        assert(flag.code == STATUS_BAD_ARGUMENT and kind.code == STATUS_BAD_ARGUMENT and empty.code == STATUS_BAD_ARGUMENT)
+        if x == 9 or x == 10 or x == 13 { try click.set_block(ctx, false) }
+        if x != 9 { try click.set_item(ctx, false) }
+        return
+    }
     let stone = try ctx.block_state_resolve("minecraft:stone")
     let low = BlockPos { x: -2, y: -60, z: -5 }
     let high = BlockPos { x: 1, y: -50, z: 0 }
@@ -570,6 +606,108 @@ fn cooldowns_after(rig: mut Rig, slot: usize, ticks: i32) -> List<(String, i32)>
     return sent
 }
 
+fn tap(rig: mut Rig, slot: usize, x: i32, seq: i32, menu: bool, hand: i32 = 0, door: bool = false, expect_upper: bool = false) {
+    rig.clients[slot].play_bytes = some([])
+    let pos = BlockPos { x: x, y: -60, z: -2 }
+    rig.send(slot, packet(ServerboundUseItemOn { hand, pos, direction: if door { 2 } else { 1 }, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: if door { 0.0f32 } else { 0.5f32 }, inside: false, border: false, sequence: seq }, State.Play))
+    rig.tick_n(3)
+    assert(rig.clients[slot].acks.contains(seq), "unacknowledged block click {seq}")
+    var opened = 0
+    var upper = false
+    for (pid, bytes) in rig.clients[slot].play_bytes.copy()! {
+        if door and pid == ClientboundBlockUpdate.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            let u = ClientboundBlockUpdate.read(mut r)!
+            if u.pos.x == x and u.pos.y == -59 and u.pos.z == -2 { upper = true }
+        }
+        if pid == ClientboundOpenScreen.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            opened = ClientboundOpenScreen.read(mut r)!.container_id
+        }
+    }
+    if expect_upper { assert(upper, "missing correction for the upper door") }
+    assert((opened != 0) == menu, "menu {opened} after click {seq}")
+    if opened != 0 {
+        rig.send(slot, packet(ServerboundContainerClose { container_id: opened }, State.Play))
+        rig.tick_n(2)
+    }
+}
+
+fn parts(rig: mut Rig, alex: usize, active: bool) {
+    rig.console("gamemode survival Alex")
+    rig.console("fill 8 -61 -3 14 -61 3 minecraft:stone")
+    rig.console("fill 8 -60 -3 14 -57 3 minecraft:air")
+    rig.console("tp Alex 11.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.console("setblock 9 -60 -2 minecraft:barrel")
+    rig.console("setblock 10 -60 -2 minecraft:barrel")
+    rig.console("setblock 11 -60 -2 minecraft:flower_pot")
+    rig.console("setblock 12 -60 -2 minecraft:stone")
+    rig.console("setblock 13 -60 -2 minecraft:barrel")
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:bricks")
+    rig.tick_n(3)
+    // Skip the menu and try the block item. With no plugin the barrel opens.
+    tap(mut rig, alex, 9, 261, not active)
+    if active {
+        check(mut rig, "if block 9 -59 -2 minecraft:bricks")
+        check(mut rig, "unless items entity Alex weapon.mainhand *")
+    } else {
+        check(mut rig, "if block 9 -59 -2 minecraft:air")
+        check(mut rig, "if items entity Alex weapon.mainhand minecraft:bricks")
+    }
+    // A block's default use remains possible with the item denied.
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:dandelion")
+    rig.tick_n(2)
+    tap(mut rig, alex, 10, 262, true)
+    tap(mut rig, alex, 11, 263, false)
+    if active {
+        check(mut rig, "if block 11 -60 -2 minecraft:flower_pot")
+        check(mut rig, "if items entity Alex weapon.mainhand minecraft:dandelion")
+    } else {
+        check(mut rig, "if block 11 -60 -2 minecraft:potted_dandelion")
+        check(mut rig, "unless items entity Alex weapon.mainhand *")
+    }
+    rig.console("item replace entity Alex weapon.offhand with minecraft:bricks")
+    rig.tick_n(2)
+    tap(mut rig, alex, 12, 264, false, 1)
+    if active {
+        check(mut rig, "if block 12 -59 -2 minecraft:air")
+        check(mut rig, "if items entity Alex weapon.offhand minecraft:bricks")
+    } else {
+        check(mut rig, "if block 12 -59 -2 minecraft:bricks")
+    }
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:air")
+    rig.tick_n(2)
+    tap(mut rig, alex, 13, 265, not active)
+    rig.console("setblock 13 -60 -2 minecraft:oak_door[half=lower,open=false]")
+    rig.console("setblock 13 -59 -2 minecraft:oak_door[half=upper,open=false]")
+    rig.tick_n(3)
+    tap(mut rig, alex, 13, 266, false, 0, true, active)
+    for y in -60..-58 {
+        if active {
+            check(mut rig, "if block 13 {y} -2 minecraft:oak_door[open=false]")
+        } else {
+            check(mut rig, "if block 13 {y} -2 minecraft:oak_door[open=true]")
+        }
+    }
+    // Allowing the menu never forces it open while sneaking with a stack.
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:bricks")
+    rig.send(alex, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(3)
+    tap(mut rig, alex, 10, 267, false)
+    if active {
+        check(mut rig, "if items entity Alex weapon.mainhand minecraft:bricks")
+        check(mut rig, "if block 10 -59 -2 minecraft:air")
+    } else {
+        check(mut rig, "if block 10 -59 -2 minecraft:bricks")
+    }
+    rig.send(alex, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(3)
+    rig.console("gamemode spectator Alex")
+    rig.tick_n(3)
+    tap(mut rig, alex, 9, 268, not active)
+}
+
 fn scene(rig: mut Rig, active: bool) -> List<String> {
     // A slime spawned while the second player joins can kill the target
     // before the interaction checks.
@@ -846,6 +984,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     rig.console("gamemode spectator Steve")
     rig.tick_n(3)
     request(mut rig, steve, 1, 24, [])
+    parts(mut rig, alex, active)
     let driver = mut rig.server.driver.value else panic("missing item-use driver")
     let got = notices(mut driver.host)
     let expected: List<String> = [
@@ -877,6 +1016,8 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("action sprint_start -1 -"), String("action sprint_stop -1 -"), String("action sneak_start -1 -"),
         String("block"), String("gated"), String("entity"), String("swing"), String("shift offhand"), String("action sneak_stop -1 -"), String("action plate_press -1 -"), String("action jump -1 -"),
         "action mount {cart} -", String("action sneak_start -1 -"), "action dismount {cart} -", String("action sneak_stop -1 -"),
+        String("click 9 0"), String("click 10 0"), String("click 11 0"), String("click 12 1"), String("click 13 0"), String("click 13 0"),
+        String("action sneak_start -1 -"), String("click 10 0"), String("action sneak_stop -1 -"), String("click 9 0"),
     ]
     if active {
         assert(got == expected, "uses {got}, expected {expected}")
@@ -904,14 +1045,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 74 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 84 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 74usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 84usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!

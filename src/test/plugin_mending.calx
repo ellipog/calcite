@@ -18,19 +18,20 @@ import std.time.{Instant}
 import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_event_guide.{guide}
 import test.support.plugin_fixture.{answer_either, build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
-import world.digging.{START_DESTROY_BLOCK}
+import world.digging.{START_DESTROY_BLOCK, mend_plan}
 import world.pos.{BlockPos}
 
 const MENDER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT}
-import calcite.attrs.{on, plugin}
-import calcite.durability.{Mend}
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_WRONG_PHASE}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.durability.{Mend, MendSettlement}
 import calcite.kit.{Event, compound, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "mender", api: "1.60")
+@plugin(id: "mender", api: "1.99")
 pub struct Mender {
     mending: Mending
+    quoted: Quoted
     after: After
     harvest: Harvest
     collect: Collect
@@ -73,6 +74,11 @@ fn odd(ctx: RegionCtx) -> String {
     ].join(" ")
 }
 
+fn check_plan(ctx: RegionCtx, target: i32, amount: i32, spent: i32, left: i32, cancelled: bool = false) ! AbiError {
+    let plan = try Mend.proposal(ctx)
+    assert(plan.target == target and plan.amount == amount and plan.spent == spent and plan.left == left and plan.cancelled == cancelled)
+}
+
 @on("item_mend")
 pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
@@ -82,8 +88,54 @@ pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "{mend.slot} {mend.inventory_slot()} {item.item_id().replace("minecraft:", "")} {mend.amount()} of {mend.worth} for {mend.experience}, {mend.left()} left")
     let mode = if let Tag.String(m) = (try item.data_tag(ctx, "mode")) ?? Tag.End { m.copy() } else { String() }
     let (amount, all) = (mend.amount(), mend.experience)
+    let initial = try Mend.proposal(ctx)
+    assert(initial.target == mend.original_slot and initial.amount == amount and initial.left == mend.left() and initial.spent + initial.left == all)
+    if mend.orb == none or mode == "quote" {
+        for key in ["orb", "item", "equipment", "world", "slot", "worth", "points"] {
+            assert(tried(ctx, key, to_bytes(Tag.Int(0))) == "denied")
+        }
+    }
     match mode {
-        "no" => try Mend.refuse(ctx),
+        "no" => {
+            try mend.set_left(ctx, 0)
+            try Mend.refuse(ctx)
+            try check_plan(ctx, mend.original_slot, 0, 0, all, true)
+            try Event.cancel(ctx, false)
+            try check_plan(ctx, mend.original_slot, amount, all, 0)
+            try Mend.refuse(ctx)
+        },
+        "quote" => {
+            // The initial three points are a cap on the sword. The shield can
+            // take all forty until the handler explicitly asks for three.
+            try check_plan(ctx, 0, 3, 1, 19)
+            try mend.send_to(ctx, 40)
+            try check_plan(ctx, 40, 40, 20, 0)
+            assert(tried(ctx, "amount", to_bytes(Tag.Int(-1))) == "bad_argument")
+            try check_plan(ctx, 40, 40, 20, 0)
+            try mend.set_amount(ctx, amount)
+            try check_plan(ctx, 40, 3, 1, 19)
+            try mend.set_left(ctx, 15)
+            try check_plan(ctx, 40, 3, 5, 15)
+            try ctx.event_set_field("left", [])
+            try check_plan(ctx, 40, 3, 1, 19)
+            try mend.set_left(ctx, 0)
+        },
+        "cap" => {
+            try mend.send_to(ctx, 40)
+            try mend.set_amount(ctx, 2147483647)
+            if all == 20 { try check_plan(ctx, 40, 9, 4, 16) }
+            else { try check_plan(ctx, 40, 0, 0, 16) }
+        },
+        "absent" => {
+            try mend.send_to(ctx, 40)
+            try mend.set_left(ctx, 0)
+            try check_plan(ctx, 40, 0, 0, all)
+        },
+        "hold" => {
+            try mend.set_amount(ctx, 0)
+            try mend.set_left(ctx, 6)
+            try check_plan(ctx, 0, 0, all - 6, 6)
+        },
         "none" => try mend.set_amount(ctx, 0),
         "half" => try mend.set_amount(ctx, amount / 2),
         "twice" => {
@@ -102,6 +154,7 @@ pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
             try mend.send_to(ctx, 0)
             assert(mend.amount() == amount and mend.inventory_slot() == 0)
             try mend.set_amount(ctx, 1)
+            try check_plan(ctx, 0, 1, 0, all)
         },
         "little" => {
             try mend.send_to(ctx, 40)
@@ -120,12 +173,30 @@ pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
+@on("item_mend", priority: Priority.Observe)
+pub fn quoted(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<i32>("target") != some(40) or e.get<i32>("amount") != some(3) { return }
+    // The prior handler's explicit amount survives crossing a priority boundary.
+    try check_plan(ctx, 40, 3, 20, 0)
+    assert(tried(ctx, "amount", to_bytes(Tag.Int(1))) == "denied")
+    try ctx.log(LOG_LEVEL_INFO, "observed 3")
+}
+
 @on("player_action")
 pub fn after(ctx: RegionCtx, e: Event) ! AbiError {
-    let Tag.String(action) = e.fields.find("action") else return
-    if action != "mending" { return }
+    let paid = (try MendSettlement.read(e)) else return
+    let err(ended) = Mend.proposal(ctx) else fail AbiError { code: -1 }
+    assert(ended.code == STATUS_WRONG_PHASE)
+    if paid.target == 20 {
+        var old = e.copy()
+        _ = old.fields.remove("xp_spent")
+        let err(bad) = MendSettlement.read(old) else fail AbiError { code: -1 }
+        assert(bad.code == STATUS_BAD_LAYOUT)
+        for key in ["xp_left", "mend_slot", "xp_source"] { _ = old.fields.remove(String(key)) }
+        assert((try MendSettlement.read(old)) == none)
+    }
     let at = if let Tag.String(slot) = e.fields.find("slot") { slot.copy() } else { String("carried") }
-    try ctx.log(LOG_LEVEL_INFO, "mended {at} by {e.get<i32>("amount") ?? -1}")
+    try ctx.log(LOG_LEVEL_INFO, "mended {at} {paid.target} by {paid.amount}, {paid.spent} {paid.source}, {paid.left} left")
 }
 "#
 
@@ -203,28 +274,30 @@ fn first(more: List<str>) -> List<String> {
 
 fn changed(rig: mut Rig, trace: mut List<String>) {
     // As the game has it: all of it used, some left, and nothing that's damaged.
-    runs(mut rig, mut trace, Case { items: alone(""), told: first(["mended mainhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 0 })
-    runs(mut rig, mut trace, Case { items: alone(""), experience: 60, told: ["mainhand 0 diamond_sword 100 of 120 for 60, 10 left", "mended mainhand by 100"], after: [("weapon.mainhand", "diamond_sword", 0)], gained: 10 })
+    runs(mut rig, mut trace, Case { items: alone(""), told: first(["mended mainhand 0 by 40, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: alone(""), experience: 60, told: ["mainhand 0 diamond_sword 100 of 120 for 60, 10 left", "mended mainhand 0 by 100, 50 orb, 10 left"], after: [("weapon.mainhand", "diamond_sword", 0)], gained: 10 })
     runs(mut rig, mut trace, Case { items: [("weapon.mainhand", moded("diamond_sword", "", 0))], told: [], after: [], gained: 20 })
-    runs(mut rig, mut trace, Case { items: [("armor.head", moded("iron_helmet", "", 9))], told: ["head 39 iron_helmet 9 of 40 for 20, 16 left", "mended head by 9"], after: [("armor.head", "iron_helmet", 0)], gained: 16 })
+    runs(mut rig, mut trace, Case { items: [("armor.head", moded("iron_helmet", "", 9))], told: ["head 39 iron_helmet 9 of 40 for 20, 16 left", "mended head 39 by 9, 4 orb, 16 left"], after: [("armor.head", "iron_helmet", 0)], gained: 16 })
     // Left alone, by both ways.
     runs(mut rig, mut trace, Case { items: alone("no"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
     runs(mut rig, mut trace, Case { items: alone("none"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
+    // No durability restored means no repair notice, even with an explicit remainder.
+    runs(mut rig, mut trace, Case { items: alone("hold"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 6 })
     // Less, with what's left asked about again until there's a point that repairs less than it costs.
     runs(mut rig, mut trace, Case {
         items: alone("half"),
         told: first([
             "mainhand 0 diamond_sword 20 of 20 for 10, 0 left", "mainhand 0 diamond_sword 10 of 10 for 5, 0 left", "mainhand 0 diamond_sword 6 of 6 for 3, 0 left",
             "mainhand 0 diamond_sword 4 of 4 for 2, 0 left", "mainhand 0 diamond_sword 2 of 2 for 1, 0 left",
-            "mended mainhand by 20", "mended mainhand by 10", "mended mainhand by 5", "mended mainhand by 3", "mended mainhand by 2", "mended mainhand by 1",
+            "mended mainhand 0 by 20, 10 orb, 10 left", "mended mainhand 0 by 10, 5 orb, 5 left", "mended mainhand 0 by 5, 2 orb, 3 left", "mended mainhand 0 by 3, 1 orb, 2 left", "mended mainhand 0 by 2, 1 orb, 1 left", "mended mainhand 0 by 1, 0 orb, 1 left",
         ]),
         after: [("weapon.mainhand", "diamond_sword", 59)], gained: 1,
     })
     // More, for nothing, and no more than it lacks for whatever's asked.
-    runs(mut rig, mut trace, Case { items: alone("twice"), told: first(["mended mainhand by 80"]), after: [("weapon.mainhand", "diamond_sword", 20)], gained: 0 })
-    runs(mut rig, mut trace, Case { items: alone("free"), told: first(["mended mainhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 20 })
+    runs(mut rig, mut trace, Case { items: alone("twice"), told: first(["mended mainhand 0 by 80, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 20)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: alone("free"), told: first(["mended mainhand 0 by 40, 0 orb, 20 left"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 20 })
     let refused = "bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument denied denied not_found ok ok ok"
-    runs(mut rig, mut trace, Case { items: alone("odd"), told: first([refused, "mended mainhand by 100"]), after: [("weapon.mainhand", "diamond_sword", 0)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: alone("odd"), told: first([refused, "mended mainhand 0 by 100, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 0)], gained: 0 })
     // Valid NBT, but 17 strings of 61,800 bytes each exceed the event limit.
     // No partial callback, no loss of XP and no free repair.
     let piece = "\u{6c34}".repeat(20600)
@@ -237,20 +310,31 @@ fn changed(rig: mut Rig, trace: mut List<String>) {
 fn sent(rig: mut Rig, trace: mut List<String>) {
     // To what they hold in the other hand, which has no Mending, worked out for it.
     let shield = ("weapon.offhand", moded("shield", "", 300, PLAIN))
+    runs(mut rig, mut trace, Case {
+        items: [("weapon.mainhand", moded("diamond_sword", "quote", 3)), shield.copy()],
+        told: ["mainhand 0 diamond_sword 3 of 40 for 20, 19 left", "observed 3", "mended offhand 40 by 3, 20 orb, 0 left"],
+        after: [("weapon.mainhand", "diamond_sword", 3), ("weapon.offhand", "shield", 297)], gained: 0,
+    })
+    runs(mut rig, mut trace, Case {
+        items: [("weapon.mainhand", moded("diamond_sword", "cap", 100)), ("weapon.offhand", moded("shield", "", 9, PLAIN))],
+        told: first(["mainhand 0 diamond_sword 32 of 32 for 16, 0 left", "mended offhand 40 by 9, 4 orb, 16 left"]),
+        after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 0)], gained: 16,
+    })
+    runs(mut rig, mut trace, Case { items: alone("absent"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
     var both = alone("send")
     both.push(shield.copy())
-    runs(mut rig, mut trace, Case { items: both, told: first(["mended offhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 260)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: both, told: first(["mended offhand 40 by 40, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 260)], gained: 0 })
     var low = alone("send")
     low.push(("weapon.offhand", moded("shield", "", 10, PLAIN)))
     // What's left goes on, and the shield isn't damaged any more, so the rest is theirs.
-    runs(mut rig, mut trace, Case { items: low, told: first(["mainhand 0 diamond_sword 30 of 30 for 15, 0 left", "mended offhand by 10"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 0)], gained: 15 })
+    runs(mut rig, mut trace, Case { items: low, told: first(["mainhand 0 diamond_sword 30 of 30 for 15, 0 left", "mended offhand 40 by 10, 5 orb, 15 left"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 0)], gained: 15 })
     var little = alone("little")
     little.push(shield)
-    runs(mut rig, mut trace, Case { items: little, told: first(["mended offhand by 3"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 297)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: little, told: first(["observed 3", "mended offhand 40 by 3, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 100), ("weapon.offhand", "shield", 297)], gained: 0 })
     // To something they only carry.
     var carried = alone("carried")
     carried.push(("container.20", moded("bow", "", 200, PLAIN)))
-    runs(mut rig, mut trace, Case { items: carried, told: first(["mended carried by 40"]), after: [("weapon.mainhand", "diamond_sword", 100), ("container.20", "bow", 160)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: carried, told: first(["mended carried 20 by 40, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 100), ("container.20", "bow", 160)], gained: 0 })
     // To nothing, and to what isn't damaged or can't be.
     runs(mut rig, mut trace, Case { items: alone("send"), told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
     for item in ["minecraft:shield", "minecraft:stone[minecraft:custom_data=\{a:1\}]"] {
@@ -259,7 +343,7 @@ fn sent(rig: mut Rig, trace: mut List<String>) {
         runs(mut rig, mut trace, Case { items: whole, told: first([]), after: [("weapon.mainhand", "diamond_sword", 100)], gained: 20 })
     }
     // A deferred write could restore the original damage or duplicate the item.
-    runs(mut rig, mut trace, Case { items: alone("move"), told: first(["mended mainhand by 40"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 0 })
+    runs(mut rig, mut trace, Case { items: alone("move"), told: first(["mended mainhand 0 by 40, 20 orb, 0 left"]), after: [("weapon.mainhand", "diamond_sword", 60)], gained: 0 })
     assert(not holds(mut rig, String("items entity Steve container.20 *")), "the sword was duplicated")
 }
 
@@ -307,7 +391,7 @@ fn many(rig: mut Rig, trace: mut List<String>) {
     var both = heard(mut rig)
     trace.extend(both.copy())
     both.sort_by(|a, b| a.cmp(b))
-    assert(both.join("; ") == "head 39 iron_helmet 1 of 6 for 3, 3 left; mainhand 0 diamond_sword 1 of 6 for 3, 3 left; mended head by 1; mended mainhand by 1", "{both}")
+    assert(both.join("; ") == "head 39 iron_helmet 1 of 6 for 3, 3 left; mainhand 0 diamond_sword 1 of 6 for 3, 3 left; mended head 39 by 1, 0 orb, 3 left; mended mainhand 0 by 1, 0 orb, 3 left", "{both}")
     worn_by(mut rig, "weapon.mainhand", "diamond_sword", 0)
     worn_by(mut rig, "armor.head", "iron_helmet", 0)
     assert(total(mut rig, "Steve") - after == 3, "some of it is gone")
@@ -327,7 +411,7 @@ fn mining(rig: mut Rig, trace: mut List<String>) {
     rig.tick_n(3)
     assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the ore is still there")
     let got = heard(mut rig)
-    assert(got.join("; ") == "mainhand 0 diamond_pickaxe 6 of 14 for 7, 4 left; mended mainhand by 6", "{got}")
+    assert(got.join("; ") == "mainhand 0 diamond_pickaxe 6 of 14 for 7, 4 left; mended mainhand 0 by 6, 3 mining, 4 left", "{got}")
     trace.extend(got)
     worn_by(mut rig, "weapon.mainhand", "diamond_pickaxe", 0)
     assert(total(mut rig, "Steve") - before == 4, "wrong mining XP")
@@ -357,11 +441,12 @@ fn switched(rig: mut Rig, trace: mut List<String>) {
     rig.tick_n(3)
     assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the second ore did not break")
     let got = heard(mut rig)
-    assert(got.contains(String("mended carried by 1")) and got.contains(String("slot 36 has 244 left")) and got.contains(String("slot 37 has 1555 left")), "{got}")
+    assert(got.contains(String("slot 36 has 244 left")) and got.contains(String("slot 37 has 1555 left")), "{got}")
     trace.extend(got)
     worn_by(mut rig, "hotbar.0", "iron_axe", 6)
     worn_by(mut rig, "hotbar.1", "diamond_pickaxe", 6)
     let gained = total(mut rig, "Steve") - before
+    assert(got.contains("mended carried 0 by 1, 0 mining, {gained} left"), "{got}")
     assert(gained >= 3 and gained <= 7 and got.contains("mainhand 1 diamond_pickaxe 6 of {gained * 2} for {gained}, {gained - 3} left"), "one point of repair should round down to zero XP: {gained}, {got}")
     rig.console("attribute Steve minecraft:block_break_speed base set 1")
     rig.console("gamerule block_drops false")
@@ -469,7 +554,7 @@ fn split(dir: String) {
     rig.tick_n(6)
     var got = heard(mut rig)
     got.sort_by(|a, b| a.cmp(b))
-    assert(got.join("; ") == "head 39 iron_helmet 9 of 40 for 20, 16 left; mainhand 0 diamond_sword 40 of 40 for 20, 0 left; mended carried by 40", "{got}")
+    assert(got.join("; ") == "head 39 iron_helmet 9 of 40 for 20, 16 left; mainhand 0 diamond_sword 40 of 40 for 20, 0 left; mended carried 20 by 40, 20 orb, 0 left", "{got}")
     worn_by(mut rig, "container.20", "bow", 160)
     assert(total(mut rig, "Alex") == before + 20, "Alex didn't have the experience")
     stopped(mut rig)
@@ -487,6 +572,16 @@ pub fn main() {
         println("ok")
         return
     }
+    // A custom enchantment can give three durability per point. Half the
+    // repair would overcharge. Large explicit repairs use a wide product.
+    assert(mend_plan(7, 21, 11) == (11, 4))
+    assert(mend_plan(7, 21, 1) == (1, 7))
+    assert(mend_plan(7, 21, 30, some(11)) == (21, 0))
+    assert(mend_plan(7, 21, 30, some(11), true) == (11, 4))
+    assert(mend_plan(7, 21, 30, some(11), true, some(2)) == (11, 2))
+    assert(mend_plan(7, 21, 0, some(11), true, some(2)) == (0, 7))
+    assert(mend_plan(65536, 200000, 150000, some(100000), true) == (100000, 32768))
+    assert(mend_plan(65536, 200000, 150000, some(i32.MAX), true) == (150000, 16384))
     let prebuilt = variable("CALCITE_MENDING_FIXTURES")
     let publish = "CALCITE_BUILD_MENDING_FIXTURES"
     for runtime in fixture_runtimes(prebuilt.copy(), publish, ["mender", "tinker"]) {
@@ -496,7 +591,7 @@ pub fn main() {
         } else {
             for (id, code) in [("mender", String(MENDER)), ("tinker", guide("tinker"))] {
                 let caps = if id == "mender" { "\"events\", \"registries\", \"world_write\", \"mine_as_player\"" } else { "\"events\", \"registries\"" }
-                assert(build_plugin(dir.copy(), id, code.copy(), caps, runtime == "wasm", "1.60"), "building {id} needs calx")
+                assert(build_plugin(dir.copy(), id, code.copy(), caps, runtime == "wasm", "1.99"), "building {id} needs calx")
             }
         }
         write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.mender]\ngrant = [\"mine_as_player\"]\n")!

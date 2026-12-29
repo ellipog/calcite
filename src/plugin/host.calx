@@ -60,7 +60,7 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_INVENTORY_CLICK, EVENT_PLAYER_EXPERIENCE_GAIN, LOOT_ACTION_ROLL, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_INVENTORY_CLICK, EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_INTERACT_BLOCK, LOOT_ACTION_ROLL, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -119,6 +119,7 @@ import std.thread.{sleep}
 import world.advancements.{Advancements}
 import world.attributes.{broken}
 import world.crafting.{crafting_remainder_item}
+import world.digging.{mend_damage, mend_plan}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
@@ -912,6 +913,8 @@ pub struct EventCall {
     pub item_claimed: bool = false
     // It staged an item transaction too, which an edit in the hand can't join.
     pub item_planned: bool = false
+    // An amount set explicitly follows the repair across a target change.
+    pub mend_edited: bool = false
     // The full frame when this handler got a view without inactive levels.
     pub full_input: Shared<List<u8>>? = none
     pub cancelled: bool
@@ -2055,7 +2058,8 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 let Tag.Int(action) = tag else fail STATUS_BAD_ARGUMENT
                 if u32.wrap(action) > LOOT_ACTION_ROLL { fail STATUS_BAD_ARGUMENT }
             }
-            if call.event == EVENT_INVENTORY_CLICK and name == "loot_approve" {
+            if (call.event == EVENT_INVENTORY_CLICK and name == "loot_approve") or
+                (call.event == EVENT_PLAYER_INTERACT_BLOCK and (name == "use_block" or name == "use_item")) {
                 let Tag.Byte(flag) = tag else fail STATUS_BAD_ARGUMENT
                 if flag != 0 and flag != 1 { fail STATUS_BAD_ARGUMENT }
             }
@@ -10035,6 +10039,57 @@ impl HostV1 for CoreHost {
         return leave(s, e, if cancelled { 1 } else { 0 })
     }
 
+    // Read the same frame the next handler gets, including successful edits
+    // made in this call. The server checks the live target again at commit.
+    fn event_mend_plan(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let call = s.value.event()
+        unsafe { _ = s.into_ptr() }
+        let current = call else return STATUS_WRONG_PHASE
+        if current.event != EVENT_ITEM_MEND { return STATUS_WRONG_PHASE }
+        let cancelled = self.event_cancelled(ctx)
+        if cancelled < 0 { return cancelled }
+        var input = List<u8>()
+        let status = self.invocation_input(ctx, mut input)
+        if status != STATUS_OK { return status }
+        let ok(Tag.Compound(fields)) = component_tag(input, event_quota(EVENT_ITEM_MEND)) else return STATUS_BAD_LAYOUT
+        let Tag.Long(player) = fields.find("player") else return STATUS_BAD_LAYOUT
+        let Tag.Int(target) = fields.find("target") else return STATUS_BAD_LAYOUT
+        let Tag.Int(points) = fields.find("points") else return STATUS_BAD_LAYOUT
+        let Tag.Int(worth) = fields.find("worth") else return STATUS_BAD_LAYOUT
+        let Tag.Int(offered) = fields.find("amount") else return STATUS_BAD_LAYOUT
+        let kept = if let Tag.Int(n) = fields.find("left") { some(n) } else { none }
+        var damage = 0
+        if cancelled == 0 {
+            let items = self.item_codecs() else return STATUS_WRONG_PHASE
+            if target == -1 {
+                // Body and saddle have no inventory index. A handler cannot
+                // select either one, but can adjust the original repair.
+                let stack = fields.find("item") else return STATUS_BAD_LAYOUT
+                damage = mend_damage(stack, items.value)
+            } else {
+                if target < 0 or target >= i32.wrap(PLAYER_SLOTS) { return STATUS_BAD_LAYOUT }
+                var state = unsafe { state_at(self.state) }
+                let (found, item) = state.value.stack_in(u64.wrap(player), u32.wrap(target))
+                unsafe { _ = state.into_ptr() }
+                if found != STATUS_OK { return found }
+                if let stack = item {
+                    if count_of(some(stack.copy())) > 0 { damage = mend_damage(stack, items.value) }
+                }
+            }
+        }
+        let (repair, left) = mend_plan(points, worth, damage, some(offered), current.mend_edited, kept)
+        var result = JavaHashMap<String, Tag>()
+        result.insert(String("target"), Tag.Int(target))
+        result.insert(String("amount"), Tag.Int(repair))
+        result.insert(String("spent"), Tag.Int(points - left))
+        result.insert(String("left"), Tag.Int(left))
+        result.insert(String("cancelled"), Tag.Byte(if cancelled == 0 { 0i8 } else { 1i8 }))
+        out.clear()
+        if let err(_) = Tag.Compound(result).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     // What `event_cancel` and `event_set_field` would allow the handler now, by the same rules, so
     // it can ask before it does anything else (CAL-1725).
     fn event_flags(mut self, ctx: CtxToken, out: mut u32) -> i32 {
@@ -10089,6 +10144,7 @@ impl HostV1 for CoreHost {
         let older = if call.full_input != none { older_event(call.event, framed, frame) } else { none }
         if let b = mut s.value.bindings {
             if let event = mut b.event {
+                if event.event == EVENT_ITEM_MEND and field == "amount" { event.mend_edited = true }
                 event.break_frame = frame.copy()
                 event.full_input = if older != none { some(Shared(framed.copy())) } else { none }
             }

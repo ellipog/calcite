@@ -137,6 +137,10 @@ Bei einem Schlüssel aus einem anderen Namensraum erhältst du `denied`. Der Auf
 
 Mit `calcite.item_abilities` löst ein Klick mit einem Gegenstand genau eine Aktion aus. Abonniere mit `@on` die Ereignisse, die die Fähigkeit auslösen sollen: `"player_use_item"` (Rechtsklick), `"player_interact_block"`, `"player_interact_entity"` oder `"player_swing"`. `ability_input(ctx, e)` liest das Ereignis aus und liefert `none`, wenn die Hand leer ist oder ein anderer Handler den Klick bereits verarbeitet hat. `claim(ctx, rule)` prüft Gegenstand, Hand und Schleichstatus, kontrolliert den Slot erneut und markiert den Klick als verarbeitet. Rufe die Funktion daher vor jeder weiteren Aktion auf.
 
+Lies bei `player_interact_block` den Klick mit `BlockClick.read(e)` aus `calcite.item_abilities`. Mit `set_block(ctx, false)` überspringst du die Blockaktion und lässt den Gegenstand zum Zug kommen, etwa um einen Block an einem Fass zu platzieren. Mit `set_item(ctx, false)` bleibt die normale Aktion der Haupthand möglich, etwa das Öffnen des Fasses. Der Block nimmt dabei keinen Gegenstand an und der Gegenstand wird nicht platziert.
+
+Beide Optionen beginnen für jede Hand mit `true`. Spätere Handler können sie ändern. Die üblichen Prüfungen für Schleichen, Berechtigungen und Abklingzeit bleiben bestehen. Ein Abbruch stoppt beide Aktionen. Über eine eigene Anfrage `player_use_item` wird gesondert entschieden.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

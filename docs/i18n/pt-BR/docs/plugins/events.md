@@ -254,7 +254,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | sim | `player`?, `command`* |
 | `"player_sign_command"` | sim | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
 | `"player_attack_block"` | sim | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | sim | `player`, `entity` |
@@ -415,6 +415,10 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 
 `send_to` muda o destino, mas `Mend.amount()` continua indicando o reparo do item original até você definir uma quantidade. Por padrão, o servidor aplica todo o valor de `worth` ao novo item, até o limite do dano. Definir `amount` permite reparar mais do que a experiência cobre. O custo é arredondado para baixo, e um reparo que custa menos de um ponto sai de graça.
 
+Durante `item_mend`, `Mend.proposal(ctx)` chama `event_mend_plan` e lê o alvo `target`, a quantidade limitada pelo dano `amount`, o gasto `spent`, o restante `left` e o estado de cancelamento `cancelled` após as edições feitas até o momento. Se `points` vale 7 e `worth` vale 21, reparar 11 custa 3 e sobram 4. Com um alvo válido, o restante definido explicitamente tem prioridade. Se houver cancelamento ou o alvo for inválido, todos os pontos são mantidos. Outro manipulador ainda pode alterar a proposta.
+
+Para uma ação `mending` concluída, `MendSettlement.read(e)` lê `mend_slot`, `xp_spent`, `xp_left` e `xp_source` de `player_action`. O espaço indica o índice no inventário no momento do reparo ou -1 fora do inventário. A origem é `orb` ou `mining`. O restante é registrado antes do próximo reparo ou de `player_experience_gain`. Só há aviso quando a durabilidade aumenta. Em hosts antigos ou em outras ações, o retorno é `none`.
+
 Este plugin devolve metade do custo, arredondada para baixo, quando `tinker:discount` tem o valor inteiro 1 na pilha.
 
 ```calx
@@ -424,7 +428,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.99")
 pub struct Tinker {
     save: Save
 }
@@ -434,9 +438,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -691,7 +694,7 @@ Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `containe
 | `"entity_effect_tick"` | sim | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | não | `player`, `effect`, `active_again` |
-| `"player_action"` | não | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | não | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | não | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | não | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | não | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

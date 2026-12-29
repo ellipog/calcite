@@ -137,6 +137,10 @@ Falla con `denied` para una clave de otro espacio de nombres, y con `bad_argumen
 
 `calcite.item_abilities` convierte un clic con un objeto en una sola acción. Suscríbete con `@on` a los eventos desde los que empieza la habilidad: `"player_use_item"` (un clic derecho), `"player_interact_block"`, `"player_interact_entity"` o `"player_swing"`. `ability_input(ctx, e)` lee el evento, y da `none` para una mano vacía o un clic que ya tomó otro manejador. `claim(ctx, rule)` comprueba el objeto, la mano y si el jugador está agachado, vuelve a mirar la ranura y marca el clic como manejado, así que llámalo antes de hacer nada.
 
+En `player_interact_block`, usa `BlockClick.read(e)` de `calcite.item_abilities`. Llama a `set_block(ctx, false)` para omitir la acción del bloque y dejar que actúe el objeto, por ejemplo para colocar un bloque contra un barril. Con `set_item(ctx, false)` se conserva la acción normal de la mano principal, como abrir el barril, sin que el bloque tome el objeto ni este se coloque.
+
+Ambas opciones empiezan en `true` para cada mano. Otro manejador puede cambiarlas después. Se siguen comprobando la postura agachada, los permisos y el tiempo de reutilización. Cancelar detiene ambas acciones. Una petición aparte de `player_use_item` tiene su propia decisión.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

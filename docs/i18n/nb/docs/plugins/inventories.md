@@ -137,6 +137,10 @@ Kallet gir `denied` for en nøkkel i et annet navnerom, og `bad_argument` ved me
 
 `calcite.item_abilities` gjør et klikk med et item om til én handling. Bruk `@on` til å abonnere på hendelsene som skal utløse evnen: `"player_use_item"` (høyreklikk), `"player_interact_block"`, `"player_interact_entity"` eller `"player_swing"`. `ability_input(ctx, e)` leser hendelsen og gir `none` når hånden er tom, eller når en annen håndterer allerede har tatt klikket. `claim(ctx, rule)` sjekker itemet, hånden og om spilleren sniker, ser på plassen en gang til og merker klikket som håndtert. Kall den derfor før du gjør noe annet.
 
+Les klikket ved `player_interact_block` med `BlockClick.read(e)` fra `calcite.item_abilities`. Kall `set_block(ctx, false)` for å hoppe over handlingen til blokken og la gjenstanden prøve, for eksempel for å plassere en blokk inntil en tønne. Med `set_item(ctx, false)` kan hovedhånden fortsatt utføre den vanlige handlingen, som å åpne tønnen, uten at blokken tar gjenstanden eller gjenstanden blir plassert.
+
+Begge valgene starter som `true` for hver hånd. En senere behandler kan endre dem. De vanlige kontrollene for sniking, tillatelser og nedkjøling gjelder fortsatt. Avbryting stopper begge handlingene. En egen forespørsel om `player_use_item` får en egen avgjørelse.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

@@ -137,6 +137,10 @@ A chamada falha com `denied` para uma chave em outro namespace, e com `bad_argum
 
 `calcite.item_abilities` transforma um clique com um item em uma única ação. Inscreva-se com `@on` nos eventos que iniciam a habilidade: `"player_use_item"` (um clique com o botão direito), `"player_interact_block"`, `"player_interact_entity"` ou `"player_swing"`. `ability_input(ctx, e)` lê o evento, e retorna `none` para uma mão vazia ou um clique que outro handler já tratou. `claim(ctx, rule)` verifica o item, a mão e se o jogador está agachado, confere o slot de novo e marca o clique como tratado, então chame-o antes de fazer qualquer coisa.
 
+Em `player_interact_block`, use `BlockClick.read(e)` de `calcite.item_abilities`. Chame `set_block(ctx, false)` para pular a ação do bloco e deixar o item agir, por exemplo para colocar um bloco encostado num barril. Com `set_item(ctx, false)`, a ação normal da mão principal, como abrir o barril, continua disponível sem que o bloco receba o item ou que ele seja colocado.
+
+As duas opções começam em `true` para cada mão. Um manipulador posterior pode mudar qualquer uma delas. As verificações de agachamento, permissão e tempo de recarga continuam valendo. Cancelar interrompe ambas as ações. Um pedido separado de `player_use_item` tem sua própria decisão.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

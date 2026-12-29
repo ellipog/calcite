@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Ob der Abbau ohne den Handler verweigert wird. |
 
 Gibt bei Erfolg 0 zurück.
+
+## event_mend_plan
+
+Fragt während `item_mend` den Vorschlag für diesen Schritt mit allen bisherigen Änderungen an Ziel, Menge und verbleibender Erfahrung ab. Bei einem Abbruch oder einem ungeeigneten Ziel wird keine Erfahrung verbraucht. Außerhalb dieses Ereignisses kommt `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.99 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit den Int-Feldern `target`, `amount`, `spent` und `left` sowie dem Byte `cancelled`. Der Schaden am Ziel begrenzt die Reparaturmenge. Spätere Handler können den Vorschlag ändern.

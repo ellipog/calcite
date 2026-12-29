@@ -254,7 +254,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | Tak | `player`?, `command`* |
 | `"player_sign_command"` | Tak | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | Tak | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | Tak | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | Tak | `player`, `entity`, `hand` |
 | `"player_attack_block"` | Tak | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | Tak | `player`, `entity` |
@@ -415,6 +415,10 @@ Zdarzenie `"item_mend"` występuje przy każdej naprawie opłacanej doświadczen
 
 `send_to` zmienia cel, ale do czasu ustawienia wartości `Mend.amount()` nadal podaje wielkość naprawy pierwotnego przedmiotu. Domyślnie serwer wykorzystuje całe `worth` do naprawy nowego przedmiotu, do wysokości jego uszkodzenia. Ustawienie `amount` pozwala naprawić więcej, niż pokrywa doświadczenie. Koszt jest zaokrąglany w dół, więc naprawa za mniej niż jeden punkt jest darmowa.
 
+Podczas `item_mend` wywołanie `Mend.proposal(ctx)` korzysta z `event_mend_plan` i odczytuje po wszystkich dotychczasowych zmianach cel `target`, ilość ograniczoną do uszkodzenia `amount`, koszt `spent`, resztę `left` i stan anulowania `cancelled`. Gdy `points` wynosi 7, a `worth` 21, naprawa 11 punktów kosztuje 3 i pozostawia 4. Przy prawidłowym celu pierwszeństwo ma jawnie ustawiona reszta. Anulowanie lub nieprawidłowy cel pozostawia wszystkie punkty. Kolejna procedura obsługi może zmienić propozycję.
+
+Po wykonaniu akcji `mending` wywołanie `MendSettlement.read(e)` odczytuje pola `mend_slot`, `xp_spent`, `xp_left` i `xp_source` z `player_action`. Miejsce oznacza indeks w ekwipunku w chwili naprawy lub -1 poza ekwipunkiem. Źródłem jest `orb` lub `mining`. Reszta jest zapisywana przed następną naprawą lub zdarzeniem `player_experience_gain`. Powiadomienie pojawia się tylko po zwiększeniu trwałości. Dla starszych hostów i innych akcji wynikiem jest `none`.
+
 Ta wtyczka zwraca połowę kosztu w zaokrągleniu w dół, gdy `tinker:discount` w stosie ma wartość całkowitą 1.
 
 ```calx
@@ -424,7 +428,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.99")
 pub struct Tinker {
     save: Save
 }
@@ -434,9 +438,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -691,7 +694,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"entity_effect_tick"` | Tak | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | Tak | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | Nie | `player`, `effect`, `active_again` |
-| `"player_action"` | Nie | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | Nie | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | Nie | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | Nie | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | Nie | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

@@ -200,6 +200,8 @@ Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit l
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
+| `use_block` | `bool` | ja | Erlaubt dem angeklickten Block zu reagieren, etwa ein Menü zu öffnen. Vorgabe ist `true`. |
+| `use_item` | `bool` | ja | Erlaubt dem Block, den gehaltenen Gegenstand zu verwenden, und dem Gegenstand, zu wirken oder platziert zu werden. Vorgabe ist `true`. |
 
 ## player_interact_entity
 
@@ -1135,6 +1137,10 @@ Eine bereits ausgeführte Spielaktion. Über dieses Ereignis kannst du sie nur b
 | `slot` | `str` | nein | Der Ausrüstungsslot des reparierten Gegenstands. Optional. |
 | `amount` | `i32` | nein | Durch diese Reparatur wiederhergestellte Haltbarkeit in Punkten. Optional. |
 | `block` | `block_pos` | nein | Der Zielblock der Aktion, sofern vorhanden. Optional. |
+| `mend_slot` | `i32` | nein | Inventarindex des Gegenstands zum Zeitpunkt der Reparatur, außerhalb des Inventars -1. Nur für `mending`. Optional. |
+| `xp_spent` | `i32` | nein | In diesem Schritt von `mending` verbrauchte Erfahrung. Bei einer kostenlosen Reparatur steht hier null. Optional. |
+| `xp_left` | `i32` | nein | Verbleibende Erfahrung direkt nach diesem Schritt von `mending`, vor der nächsten Reparatur oder dem Ereignis für den Erfahrungsgewinn. Optional. |
+| `xp_source` | `str` | nein | Quelle der Erfahrung für `mending`, entweder `orb` oder `mining`. Optional. |
 
 ## block_placed
 
