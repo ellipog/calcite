@@ -479,6 +479,10 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 必要なものは `start` で読み取り、`reload` で読み直してください。毎ティック読み取らないでください。最初の 2 つは、独自の機械のレシピのように、バニラが使わないプラグイン自身のファイルも読み取れます。存在しない名前は `not_found` になります。それをログに残すだけで見ないままにしやすいので、コードが使うタグ、音、進捗をすべて調べるテストを用意してください。
 
+`calcite.pack_entries` の `pack_files(ctx, "recipe")` は、サブフォルダーも含め、選択されたファイルを ID 順に 1 回ずつ列挙します。`probe:recipe/turning/cog.json` のような完全な ID を `ctx.live_resource` に渡すと、優先順位が最も高いファイルを読み取れます。
+
+`pack_keys(ctx, "recipe")` はファイルの内容を読み込まず、有効な JSON エントリーのキーを同じ順序で列挙します。先ほどの例では `probe:turning/cog` です。`pack_keys(ctx, "recipe/turning")` なら `probe:cog` になるため、`pack_value(ctx, "recipe/turning", "probe:cog")` で読み取れます。拡張子は末尾の `.json` だけを取り除きます。空のフォルダーでは空のリストが返ります。
+
 ### 動物のバリエーション {#animal-variants}
 
 `calcite.variants` はネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに対応します。カエルとゾンビオウムガイは外見のみ設定できます。オオカミには `Assets.Wolf` を使い、野生、手懐けた状態、敵対時のテクスチャを指定します。次の 2 つの JSON 値を順に `Animal.Pig.skin_path("farm:reed")` と `Animal.Pig.sound_path("farm:reed")` が返すパスに保存します。テクスチャはリソースパックに含めます。

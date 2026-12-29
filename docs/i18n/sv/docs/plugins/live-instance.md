@@ -479,6 +479,10 @@ En plugins mapp `data/` är ett [datapaket](registries.md#in-a-data-pack) med de
 
 Läs det du behöver vid `start` och igen vid `reload`, inte varje tick. De två första kan läsa pluginens egna filer som vanilla inte använder, som recept för dess egna maskiner. Ett namn som inget har ger `not_found`, och det är lätt att logga det och aldrig titta, så ha ett test som slår upp varje tagg, ljud och framsteg som koden anger.
 
+I `calcite.pack_entries` listar `pack_files(ctx, "recipe")` varje vald fil en gång i filernas ID-ordning, även i undermappar. Skicka ett fullständigt ID som `probe:recipe/turning/cog.json` till `ctx.live_resource` för att läsa filen från det paket som har högst prioritet och innehåller den.
+
+`pack_keys(ctx, "recipe")` listar giltiga nycklar för JSON-poster i samma ordning utan att läsa innehållet. Exemplet ger `probe:turning/cog`. Med `pack_keys(ctx, "recipe/turning")` blir nyckeln `probe:cog`. Använd den i `pack_value(ctx, "recipe/turning", "probe:cog")`. Bara det avslutande `.json` tas bort. En tom mapp ger en tom lista.
+
 ### Djurvarianter {#animal-variants}
 
 Använd `calcite.variants` för katter, höns, kor, grodor, grisar, vargar och zombienautilus. Grodor och zombienautilus har bara utseendevarianter. Vargar använder `Assets.Wolf` med texturer för vilda, tama och arga vargar. Spara det första JSON-värdet under `Animal.Pig.skin_path("farm:reed")` och det andra under `Animal.Pig.sound_path("farm:reed")`. Lägg texturen i resurspaketet.

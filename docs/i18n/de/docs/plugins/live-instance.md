@@ -479,6 +479,10 @@ Der Ordner `data/` deines Plugins ist ein [Datenpaket](registries.md#in-a-data-p
 
 Lies die benötigten Daten bei `start` und erneut bei `reload` ein. So sparst du dir das Einlesen in jedem Tick. Bei beiden Aufrufen kannst du auch eigene Dateien des Plugins lesen, die Vanilla nicht verwendet, etwa Rezepte für deine Maschinen. Ein unbekannter Name liefert `not_found`. Solche Fehler übersieht man im Protokoll leicht. Lass deshalb einen Test alle Tags, Geräusche und Fortschritte nachschlagen, die im Code vorkommen.
 
+In `calcite.pack_entries` listet `pack_files(ctx, "recipe")` jede ausgewählte Datei einschließlich der Unterordner einmal auf, sortiert nach Datei-ID. Übergib eine vollständige ID wie `probe:recipe/turning/cog.json` an `ctx.live_resource`, um die Datei aus dem höchstpriorisierten Paket zu lesen, das sie enthält.
+
+`pack_keys(ctx, "recipe")` listet gültige Schlüssel der JSON-Einträge in derselben Reihenfolge auf, ohne den Inhalt zu lesen. Im Beispiel ergibt das `probe:turning/cog`. Mit `pack_keys(ctx, "recipe/turning")` lautet der Schlüssel `probe:cog`. Verwende ihn in `pack_value(ctx, "recipe/turning", "probe:cog")`. Nur das letzte `.json` entfällt. Ein leerer Ordner ergibt eine leere Liste.
+
 ### Tiervarianten {#animal-variants}
 
 Mit `calcite.variants` erstellst du Varianten für Katzen, Hühner, Kühe, Frösche, Schweine, Wölfe und Zombie-Nautilusse. Frösche und Zombie-Nautilusse haben nur Texturvarianten. Wölfe verwenden `Assets.Wolf` mit Texturen für wilde, gezähmte und wütende Tiere. Speichere den ersten JSON-Wert unter `Animal.Pig.skin_path("farm:reed")` und den zweiten unter `Animal.Pig.sound_path("farm:reed")`. Lege die Textur ins Ressourcenpaket.

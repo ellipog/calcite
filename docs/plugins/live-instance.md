@@ -479,6 +479,10 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 
 Read what you need at `start` and again at `reload`, not in every tick. Both can read files of the plugin's own that vanilla has no use for, such as recipes of its own machines. A name nothing has gives `not_found`, and it's easy to log that and never look, so have a test look up every tag, sound and advancement the code names.
 
+In `calcite.pack_entries`, `pack_files(ctx, "recipe")` lists each selected file once in file ID order, including subfolders. Give a full ID such as `probe:recipe/turning/cog.json` to `ctx.live_resource` to read the winning file.
+
+`pack_keys(ctx, "recipe")` lists valid JSON entry keys in that same order without reading their contents. The example gives `probe:turning/cog`. With `pack_keys(ctx, "recipe/turning")` it gives `probe:cog`. Pass that key to `pack_value(ctx, "recipe/turning", "probe:cog")`. Only the final `.json` is removed. An empty folder gives an empty list.
+
 ### Animal variants
 
 Use `calcite.variants` for cats, chickens, cows, frogs, pigs, wolves and zombie nautiluses. Frogs and zombie nautiluses have skins only. Wolves use `Assets.Wolf` with wild, tame and angry textures. Save the two JSON values below at `Animal.Pig.skin_path("farm:reed")` and `Animal.Pig.sound_path("farm:reed")` respectively. Supply the texture in the resource pack.
