@@ -1,24 +1,34 @@
 /// Repairs and compacts the region files of a world (`calcite --repair-world <folder>`).
 ///
+/// The folder must hold `level.dat` or `level.dat_old` and must not be kept by a storage plugin.
+/// The command takes the world's `session.lock` for the whole run and refuses a world another
+/// server holds. It looks at region, entity and POI files outside `storage/`, links, `datapacks/`
+/// and its own `repair-backups/` folder, and reports links and files it can't read or list.
+///
 /// A region file is read through as `storage.check` reads it. Every header place that can't be
-/// right is dropped, every chunk that doesn't inflate, read as NBT of its own position, or whose
-/// compression isn't known is dropped, and every chunk that does read is written again into
-/// contiguous sectors from the third one. Shared sectors and orphaned space go away, a file that
+/// right, every chunk that doesn't inflate, read as NBT or whose compression isn't known is
+/// dropped. Readable chunks whose position is wrong or missing are kept with a warning, and a
+/// wrong-position chunk is dropped only when the chunk it claims to be is also in the file. A
+/// chunk over 32 MiB is kept with a warning. Every kept chunk is written again into contiguous
+/// sectors from the third one, which compacts shared sectors and orphaned space. A file that
 /// stops before the end of a sector is padded again, and a file that stops inside its header is
 /// rewritten as an empty region. An external chunk's `.mcc` file is kept and its stub rewritten;
-/// an `.mcc` file of this region that no kept chunk uses is removed. Changed files are replaced
-/// atomically with `replace_file`. Nothing here takes the world lock; run it with the server
-/// stopped, like `calcite --check-world`.
+/// an `.mcc` file of this region that no kept chunk uses is removed. Before a rewrite that drops
+/// a chunk or removes an external file, the original region file and removed `.mcc` files are
+/// copied to a dated folder under `repair-backups/`. Changed files are replaced in one step with
+/// `replace_file`, keeping their permission mode.
 module storage.region_repair
 
 import nbt.tag.{Tag}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, list, read, remove_file, walk}
+import std.fs.{FsError, Kind, copy, exists, is_file, list, make_dir_all, metadata, open, read, remove_file, set_mode, walk}
 import std.path
-import storage.check.{RegionKind}
+import std.time.{Timestamp}
+import storage.check.{REPAIR_BACKUPS, RegionKind}
+import storage.pin.{pin_path, pin_read}
 import storage.region.{External, SECTOR, Stored, show}
 import storage.regions.{unpack_root}
-import storage.world.{replace_file}
+import storage.world.{absolute, file_date, replace_file, take_lock}
 import world.pos.{ChunkPos}
 
 // A region file's header: where each chunk is, then when it was saved, 1,024 ints each.
@@ -31,12 +41,15 @@ const EXTERNAL_FLAG: u8 = 128
 pub struct RepairReport {
     pub files: usize
     pub repaired: usize
+    pub compacted: usize
     pub chunks_kept: usize
     pub chunks_dropped: usize
     pub sidecars_removed: usize
     pub bytes_before: usize
     pub bytes_after: usize
     pub failures: usize
+    /// The folder original files were copied to, or empty when nothing was copied.
+    pub backup: String
     notes: List<String>
 }
 
@@ -46,21 +59,21 @@ impl RepairReport {
         return self.failures == 0
     }
 
-    /// One line for each chunk dropped, stale external file removed, repaired file or failure.
+    /// One line for each chunk dropped or kept with a warning, stale external file removed,
+    /// skipped link, backup folder, repaired or compacted file, or failure.
     pub fn lines(self) -> List<String> {
         return self.notes.copy()
     }
 
     /// One line for the whole repair.
     pub fn summary(self) -> String {
-        if self.failures > 0 and self.repaired == 0 {
+        if self.failures > 0 and self.repaired == 0 and self.compacted == 0 {
             return "Checked {self.files} region files: {self.failures} failed"
         }
-        var text = if self.repaired == 0 {
-            "Checked {self.files} region files: no repairs needed"
-        } else {
-            "Repaired {self.repaired} of {self.files} region files: {self.chunks_kept} chunks kept, {self.chunks_dropped} dropped, {self.sidecars_removed} stale external files removed, {self.bytes_before} bytes before and {self.bytes_after} bytes after"
+        if self.repaired == 0 and self.compacted == 0 {
+            return "Checked {self.files} region files: no repairs needed"
         }
+        var text = "Checked {self.files} region files: {self.repaired} repaired, {self.compacted} compacted, {self.chunks_kept} chunks kept, {self.chunks_dropped} dropped, {self.sidecars_removed} stale external files removed, {self.bytes_before} bytes before and {self.bytes_after} bytes after"
         if self.failures > 0 {
             text.push_str(", {self.failures} failed")
         }
@@ -79,29 +92,86 @@ struct Kept {
 
 // What checking one header place found.
 struct EntryCheck {
-    ok: bool
+    present: bool
+    readable: bool
+    failed: bool
     external: bool
+    wrong: bool
     why: String
+    warn: String
+    said: ChunkPos?
     raw: List<u8>
+}
+
+// What reading one chunk's NBT found.
+struct Verdict {
+    drop: bool
+    wrong: bool
+    why: String
+    warn: String
+    said: ChunkPos?
 }
 
 /// Repairs every region, entity and POI file of the world in `folder`.
 pub fn repair_world(folder: String) -> RepairReport {
-    var out = RepairReport { files: 0, repaired: 0, chunks_kept: 0, chunks_dropped: 0, sidecars_removed: 0, bytes_before: 0, bytes_after: 0, failures: 0, notes: [] }
+    var out = RepairReport { files: 0, repaired: 0, compacted: 0, chunks_kept: 0, chunks_dropped: 0, sidecars_removed: 0, bytes_before: 0, bytes_after: 0, failures: 0, backup: String(), notes: [] }
+    let level = path.join(folder.copy(), "level.dat")
+    let old_level = path.join(folder.copy(), "level.dat_old")
+    if not is_file(level.copy()) and not is_file(old_level.copy()) {
+        out.failures += 1
+        out.notes.push("{folder}: no level.dat or level.dat_old; not a world folder")
+        return out
+    }
+    match pin_read(folder.copy()) {
+        ok(some(pin)) => {
+            out.failures += 1
+            out.notes.push("{folder}: kept by storage plugin {pin.provider}; nothing repaired")
+            return out
+        },
+        ok(none) => {},
+        err(_) => {
+            out.failures += 1
+            out.notes.push("{folder}: can't read its storage plugin record {pin_path(folder.copy())}")
+            return out
+        },
+    }
+    let lock_path = path.join(folder.copy(), "session.lock")
+    let lock = match take_lock(lock_path.copy()) {
+        ok(some(l)) => l,
+        ok(none) => {
+            out.failures += 1
+            out.notes.push("net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path.copy())}: already locked (possibly by other Minecraft instance?)")
+            return out
+        },
+        err(e) => {
+            out.failures += 1
+            out.notes.push("{lock_path}: can't be locked: {e}")
+            return out
+        },
+    }
     let entries = match walk(folder.copy()) {
         ok(e) => e,
         err(e) => {
             out.failures += 1
             out.notes.push("can't list {folder}: {e}")
+            match lock.release() {
+                ok => {},
+                err(_) => {},
+            }
             return out
         },
     }
+    let backups = "{REPAIR_BACKUPS}/"
     for e in entries {
-        if e.kind != Kind.File {
+        let rel = relative(folder.copy(), e.path)
+        if rel.starts_with("datapacks/") or rel.starts_with(backups.copy()) or rel == "storage" or rel.starts_with("storage/") {
             continue
         }
-        let rel = relative(folder, e.path)
-        if rel.starts_with("datapacks/") {
+        if e.kind == Kind.Link {
+            out.notes.push("{rel}: skipped: it is a link")
+            continue
+        }
+        if e.kind != Kind.File {
             continue
         }
         let name = path.file_name(rel.copy()) ?? rel.copy()
@@ -118,12 +188,19 @@ pub fn repair_world(folder: String) -> RepairReport {
         } else {
             continue
         }
-        repair_file(e.path.copy(), rel, kind, mut out)
+        repair_file(folder.copy(), e.path.copy(), rel, kind, mut out)
+    }
+    match lock.release() {
+        ok => {},
+        err(e) => {
+            out.failures += 1
+            out.notes.push("{lock_path}: can't be unlocked: {e}")
+        },
     }
     return out
 }
 
-fn repair_file(file: String, rel: String, kind: RegionKind, out: mut RepairReport) {
+fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: mut RepairReport) {
     out.files += 1
     let bytes = match read(file.copy()) {
         ok(b) => b,
@@ -144,18 +221,34 @@ fn repair_file(file: String, rel: String, kind: RegionKind, out: mut RepairRepor
         return
     }
     let folder = path.parent_dir(file.copy()) ?? String(".")
+    let mode = match metadata(file.copy()) {
+        ok(m) => m.mode,
+        err(e) => {
+            out.failures += 1
+            out.notes.push("{rel}: can't read its file mode: {e}")
+            return
+        },
+    }
     if bytes.len() < HEADER {
         var dropped = 0usize
+        var pending = List<String>()
         var i = 0usize
         while i < 1024usize and i * 4 + 4 <= bytes.len() {
             if read_int(bytes, i * 4) != 0 {
                 dropped += 1
                 let pos = ChunkPos { x: rx * 32 + i32.wrap(i % 32), z: rz * 32 + i32.wrap(i / 32) }
-                out.notes.push("{rel}: chunk {show(pos)}: dropped: header is cut off at {bytes.len()} bytes")
+                pending.push("{rel}: chunk {show(pos)}: dropped: header is cut off at {bytes.len()} bytes")
             }
             i += 1
         }
+        if dropped > 0 {
+            if not backup_file(world.copy(), file.copy(), rel.copy(), List<String>(), mut out) {
+                out.bytes_after += bytes.len()
+                return
+            }
+        }
         out.chunks_dropped += dropped
+        for line in pending { out.notes.push(line.copy()) }
         var fresh = List<u8>()
         for _ in 0..HEADER {
             fresh.push(0u8)
@@ -169,6 +262,13 @@ fn repair_file(file: String, rel: String, kind: RegionKind, out: mut RepairRepor
                 return
             },
         }
+        match set_mode(file.copy(), mode) {
+            ok => {},
+            err(e) => {
+                out.failures += 1
+                out.notes.push("{rel}: can't keep its file mode: {e}")
+            },
+        }
         out.repaired += 1
         out.bytes_after += HEADER
         if dropped == 0 {
@@ -178,74 +278,78 @@ fn repair_file(file: String, rel: String, kind: RegionKind, out: mut RepairRepor
         }
         return
     }
-    var kept = List<Kept>()
+
+    // Listing the folder before any change lets an unreadable folder stop the repair before the
+    // region file or its external files are touched.
+    let names = match list(folder.copy()) {
+        ok(n) => n,
+        err(e) => {
+            out.failures += 1
+            out.notes.push("{rel}: can't list its folder for external files: {e}")
+            return
+        },
+    }
+    var checks = List<EntryCheck>()
+    for _ in 0..1024usize {
+        checks.push(empty_entry())
+    }
     for i in 0..1024usize {
-        let offset = read_int(bytes, i * 4)
-        if offset == 0 {
+        if read_int(bytes, i * 4) == 0 {
             continue
         }
         let pos = ChunkPos { x: rx * 32 + i32.wrap(i % 32), z: rz * 32 + i32.wrap(i / 32) }
         let checked = check_entry(bytes, i, pos, kind, folder.copy())
-        if checked.ok {
-            kept.push(Kept { index: i, pos: pos, timestamp: read_int(bytes, 4096 + i * 4), external: checked.external, raw: checked.raw })
-        } else {
-            out.chunks_dropped += 1
-            out.notes.push("{rel}: chunk {show(pos)}: dropped: {checked.why}")
+        if checked.failed {
+            out.failures += 1
+            out.notes.push("{rel}: chunk {show(pos)}: {checked.why}")
+            return
         }
+        checks[i] = checked
+    }
+
+    var kept = List<Kept>()
+    var kept_external = Set<String>()
+    var pending = List<String>()
+    var dropped = 0usize
+    for i in 0..1024usize {
+        let checked = checks[i].copy()
+        if not checked.present {
+            continue
+        }
+        let pos = ChunkPos { x: rx * 32 + i32.wrap(i % 32), z: rz * 32 + i32.wrap(i / 32) }
+        if not checked.readable {
+            dropped += 1
+            pending.push("{rel}: chunk {show(pos)}: dropped: {checked.why}")
+            continue
+        }
+        if checked.wrong {
+            var duplicate = false
+            if let claimed = checked.said {
+                if (claimed.x >> 5) == rx and (claimed.z >> 5) == rz {
+                    let index = usize.wrap((claimed.x - rx * 32) + (claimed.z - rz * 32) * 32)
+                    let other = checks[index].copy()
+                    if other.present and other.readable and not other.wrong {
+                        duplicate = true
+                    }
+                }
+            }
+            if duplicate {
+                dropped += 1
+                pending.push("{rel}: chunk {show(pos)}: dropped: {checked.warn} and that chunk is in this file")
+                continue
+            }
+        }
+        if not checked.warn.is_empty() {
+            pending.push("{rel}: chunk {show(pos)}: kept with warning: {checked.warn}")
+        }
+        if checked.external {
+            kept_external.insert("c.{pos.x}.{pos.z}.mcc")
+        }
+        kept.push(Kept { index: i, pos: pos, timestamp: read_int(bytes, 4096 + i * 4), external: checked.external, raw: checked.raw })
     }
     let kept_count = kept.len()
-    out.chunks_kept += kept_count
-    var fresh = List<u8>()
-    for _ in 0..HEADER {
-        fresh.push(0u8)
-    }
-    var kept_external = Set<String>()
-    var sector: usize = 2
-    for chunk in kept {
-        if chunk.external {
-            kept_external.insert("c.{chunk.pos.x}.{chunk.pos.z}.mcc")
-        }
-        let count = if chunk.external { 1usize } else { (chunk.raw.len() + BLOCK - 1) / BLOCK }
-        let start = sector * BLOCK
-        let end = start + count * BLOCK
-        while fresh.len() < end {
-            fresh.push(0u8)
-        }
-        for j in 0..chunk.raw.len() {
-            fresh[start + j] = chunk.raw[j]
-        }
-        let place = i32.wrap(sector * 256usize + count)
-        set_int(mut fresh, chunk.index * 4, place)
-        set_int(mut fresh, 4096 + chunk.index * 4, chunk.timestamp)
-        sector += count
-    }
-    let changed = fresh != bytes
-    let new_len = fresh.len()
-    var counted = false
-    if changed {
-        match replace_file(file.copy(), fresh) {
-            ok => {},
-            err(e) => {
-                out.failures += 1
-                out.notes.push("{rel}: can't be rewritten: {e}")
-                out.bytes_after += bytes.len()
-                return
-            },
-        }
-        out.repaired += 1
-        counted = true
-        out.bytes_after += new_len
-        out.notes.push("{rel}: repaired ({bytes.len()} -> {new_len} bytes, {kept_count} chunks kept)")
-    } else {
-        out.bytes_after += bytes.len()
-    }
-    // Remove `.mcc` files of this region that no kept chunk uses, only after the region file
-    // itself is in place, so a failure before that leaves the old file and its chunk files as
-    // they were.
-    let names = match list(folder.copy()) {
-        ok(n) => n,
-        err(_) => return,
-    }
+
+    var stale_names = List<String>()
     for name in names {
         if not name.starts_with("c.") or not name.ends_with(".mcc") {
             continue
@@ -262,8 +366,94 @@ fn repair_file(file: String, rel: String, kind: RegionKind, out: mut RepairRepor
         if kept_external.contains(name.copy()) {
             continue
         }
-        let stale = path.join(folder.copy(), name.copy())
-        match remove_file(stale.copy()) {
+        stale_names.push(name.copy())
+    }
+    var stale = List<String>()
+    for name in stale_names {
+        let stale_path = path.join(folder.copy(), name.copy())
+        match open(stale_path.copy()) {
+            ok(f) => {
+                match f.close() {
+                    ok => {},
+                    err(_) => {},
+                }
+                stale.push(name.copy())
+            },
+            err(FsError.NotFound) => {},
+            err(e) => {
+                out.failures += 1
+                out.notes.push("{rel}: can't read stale external file {name}: {e}")
+                return
+            },
+        }
+    }
+
+    var fresh = List<u8>()
+    for _ in 0..HEADER {
+        fresh.push(0u8)
+    }
+    var sector: usize = 2
+    for chunk in kept {
+        let count = if chunk.external { 1usize } else { (chunk.raw.len() + BLOCK - 1) / BLOCK }
+        let start = sector * BLOCK
+        let end = start + count * BLOCK
+        while fresh.len() < end {
+            fresh.push(0u8)
+        }
+        for j in 0..chunk.raw.len() {
+            fresh[start + j] = chunk.raw[j]
+        }
+        let place = i32.wrap(sector * 256usize + count)
+        set_int(mut fresh, chunk.index * 4, place)
+        set_int(mut fresh, 4096 + chunk.index * 4, chunk.timestamp)
+        sector += count
+    }
+    let changed = fresh != bytes
+    let new_len = fresh.len()
+    let loses = dropped > 0 or not stale.is_empty()
+    if (changed or not stale.is_empty()) and loses {
+        if not backup_file(world.copy(), file.copy(), rel.copy(), stale.copy(), mut out) {
+            out.bytes_after += bytes.len()
+            return
+        }
+    }
+    out.chunks_kept += kept_count
+    out.chunks_dropped += dropped
+    for line in pending { out.notes.push(line.copy()) }
+
+    var counted = false
+    if changed {
+        match replace_file(file.copy(), fresh) {
+            ok => {},
+            err(e) => {
+                out.failures += 1
+                out.notes.push("{rel}: can't be rewritten: {e}")
+                out.bytes_after += bytes.len()
+                return
+            },
+        }
+        match set_mode(file.copy(), mode) {
+            ok => {},
+            err(e) => {
+                out.failures += 1
+                out.notes.push("{rel}: can't keep its file mode: {e}")
+            },
+        }
+        if loses {
+            out.repaired += 1
+            out.notes.push("{rel}: repaired ({bytes.len()} -> {new_len} bytes, {kept_count} chunks kept)")
+        } else {
+            out.compacted += 1
+            out.notes.push("{rel}: compacted ({bytes.len()} -> {new_len} bytes, {kept_count} chunks kept)")
+        }
+        counted = true
+        out.bytes_after += new_len
+    } else {
+        out.bytes_after += bytes.len()
+    }
+    for name in stale {
+        let stale_path = path.join(folder.copy(), name.copy())
+        match remove_file(stale_path.copy()) {
             ok => {
                 out.sidecars_removed += 1
                 if not counted {
@@ -281,9 +471,76 @@ fn repair_file(file: String, rel: String, kind: RegionKind, out: mut RepairRepor
     }
 }
 
+// Copies `file` and each of `stale` into the run's dated backup folder, making it first if
+// needed. Returns false and records a failure when a copy can't be made.
+fn backup_file(world: String, file: String, rel: String, stale: List<String>, out: mut RepairReport) -> bool {
+    if out.backup.is_empty() {
+        let now = unsafe { Timestamp.now() }
+        let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
+        let root = path.join(world.copy(), REPAIR_BACKUPS)
+        var candidate = path.join(root.copy(), stamp.copy())
+        var n = 2usize
+        while exists(candidate.copy()) {
+            candidate = path.join(root.copy(), "{stamp}-{n}")
+            n += 1
+        }
+        if let err(e) = make_dir_all(candidate.copy()) {
+            out.failures += 1
+            out.notes.push("{rel}: can't make a backup folder: {e}")
+            return false
+        }
+        out.backup = candidate.copy()
+        out.notes.push("backup folder: {candidate}")
+    }
+    if let why = backup_copy(file.copy(), path.join(out.backup.copy(), rel.copy())) {
+        out.failures += 1
+        out.notes.push("{rel}: can't copy the original region file to {out.backup}: {why}")
+        return false
+    }
+    let folder_rel = path.parent_dir(rel.copy()) ?? String(".")
+    let folder = path.parent_dir(file.copy()) ?? String(".")
+    for name in stale {
+        let from = path.join(folder.copy(), name.copy())
+        let to = path.join(path.join(out.backup.copy(), folder_rel.copy()), name.copy())
+        if let why = backup_copy(from.copy(), to.copy()) {
+            out.failures += 1
+            out.notes.push("{rel}: can't copy external file {name} to {out.backup}: {why}")
+            return false
+        }
+    }
+    return true
+}
+
+fn backup_copy(from: String, to: String) -> String? {
+    let parent = path.parent_dir(to.copy()) ?? String(".")
+    if let err(e) = make_dir_all(parent.copy()) {
+        return some("{e}")
+    }
+    if let err(e) = copy(from.copy(), to.copy()) {
+        return some("{e}")
+    }
+    return none
+}
+
+fn empty_entry() -> EntryCheck {
+    return EntryCheck { present: false, readable: false, failed: false, external: false, wrong: false, why: String(), warn: String(), said: none, raw: List<u8>() }
+}
+
+fn bad_entry(why: String) -> EntryCheck {
+    return EntryCheck { present: true, readable: false, failed: false, external: false, wrong: false, why: why.copy(), warn: String(), said: none, raw: List<u8>() }
+}
+
+fn failed_entry(why: String) -> EntryCheck {
+    return EntryCheck { present: true, readable: false, failed: true, external: false, wrong: false, why: why.copy(), warn: String(), said: none, raw: List<u8>() }
+}
+
+fn good_entry(external: bool, raw: List<u8>, verdict: Verdict) -> EntryCheck {
+    return EntryCheck { present: true, readable: true, failed: false, external: external, wrong: verdict.wrong, why: String(), warn: verdict.warn.copy(), said: verdict.said, raw: raw.copy() }
+}
+
 // Checks the chunk at `index` of `bytes`: its header place, its stream, its NBT and the position
-// that NBT gives, as `storage.check` checks them. Returns the canonical bytes to write again,
-// which for an external chunk is its one-sector stub.
+// that NBT gives, as `storage.check` checks them. Returns the bytes to write again, which for an
+// external chunk is its one-sector stub.
 fn check_entry(bytes: List<u8>, index: usize, pos: ChunkPos, kind: RegionKind, folder: String) -> EntryCheck {
     let offset = read_int(bytes, index * 4)
     let sector = (offset >> 8) & 0xFFFFFF
@@ -315,15 +572,16 @@ fn check_entry(bytes: List<u8>, index: usize, pos: ChunkPos, kind: RegionKind, f
         let data = match read(sidecar.copy()) {
             ok(b) => b,
             err(FsError.NotFound) => return bad_entry("its own file {sidecar} is missing"),
-            err(e) => return bad_entry("its own file {sidecar} can't be read: {e}"),
+            err(e) => return failed_entry("its own file {sidecar} can't be read: {e}"),
         }
         let stub_id = (id & 127u8) | EXTERNAL_FLAG
         let stub: List<u8> = [0, 0, 0, 1, stub_id]
         let stored = Stored { sectors: stub.copy(), length: SECTOR, external: External.Bytes(data) }
-        match chunk_problem(pos, stored, kind) {
-            some(why) => return bad_entry(why),
-            none => return EntryCheck { ok: true, external: true, why: String(), raw: stub },
+        let verdict = chunk_problem(pos, stored, kind)
+        if verdict.drop {
+            return bad_entry(verdict.why)
         }
+        return good_entry(true, stub, verdict)
     }
     if declared == 0 {
         return bad_entry("allocated, but stream is missing")
@@ -343,63 +601,108 @@ fn check_entry(bytes: List<u8>, index: usize, pos: ChunkPos, kind: RegionKind, f
         canonical.push(raw[j])
     }
     let stored = Stored { sectors: raw, length: i64(count) * SECTOR, external: External.None }
-    match chunk_problem(pos, stored, kind) {
-        some(why) => return bad_entry(why),
-        none => return EntryCheck { ok: true, external: false, why: String(), raw: canonical },
+    let verdict = chunk_problem(pos, stored, kind)
+    if verdict.drop {
+        return bad_entry(verdict.why)
     }
+    return good_entry(false, canonical, verdict)
 }
 
-fn bad_entry(why: String) -> EntryCheck {
-    return EntryCheck { ok: false, external: false, why: why.copy(), raw: List<u8>() }
+fn ready() -> Verdict {
+    return Verdict { drop: false, wrong: false, why: String(), warn: String(), said: none }
 }
 
-// Why the stored chunk at `pos` isn't a readable chunk of `kind`, or none when it is.
-fn chunk_problem(pos: ChunkPos, stored: Stored, kind: RegionKind) -> String? {
+fn drop_verdict(why: String) -> Verdict {
+    return Verdict { drop: true, wrong: false, why: why.copy(), warn: String(), said: none }
+}
+
+fn warned(warn: String) -> Verdict {
+    return Verdict { drop: false, wrong: false, why: String(), warn: warn.copy(), said: none }
+}
+
+fn wrong_at(where: ChunkPos) -> Verdict {
+    return Verdict { drop: false, wrong: true, why: String(), warn: "it says it's [{where.x}, {where.z}]", said: some(where) }
+}
+
+// Why the stored chunk at `pos` isn't a readable chunk of `kind`, or a warning to keep it with.
+fn chunk_problem(pos: ChunkPos, stored: Stored, kind: RegionKind) -> Verdict {
     var logs = List<Entry>()
     let root = match unpack_root(pos, stored, mut logs) {
         ok(r) => r,
-        err(e) => return some("{e.exception}: {e.message}"),
+        err(e) => {
+            if e.too_large() {
+                return warned("too large to read: {e.message}")
+            }
+            return drop_verdict("{e.exception}: {e.message}")
+        },
     }
     if not logs.is_empty() {
-        return some(logs[0].message.copy())
+        return drop_verdict(logs[0].message.copy())
     }
-    let tag = root else return some(String("isn't a readable chunk"))
+    let tag = root else return drop_verdict(String("isn't a readable chunk"))
     let m = match tag {
         Tag.Compound(m) => m,
-        _ => return some(String("isn't a compound")),
+        _ => return drop_verdict(String("isn't a compound")),
     }
     return match kind {
         RegionKind.Blocks => {
-            let x = int_in(m, "xPos")
-            let z = int_in(m, "zPos")
-            if x == none or z == none {
-                some(String("has no xPos and zPos"))
-            } else if x != some(pos.x) or z != some(pos.z) {
-                some("it says it's [{x ?? 0}, {z ?? 0}]")
-            } else {
-                none
+            match chunk_position(m.copy()) {
+                none => warned(String("has no xPos and zPos")),
+                some(where) => {
+                    if where.x != pos.x or where.z != pos.z {
+                        wrong_at(where)
+                    } else {
+                        ready()
+                    }
+                },
             }
         },
         RegionKind.Entities => {
-            var said: List<i32>? = none
-            if m.contains("Position") {
-                said = m["Position"].int_stream()
+            if not m.contains("Position") {
+                return warned(String("has no Position"))
             }
+            let said = m["Position"].int_stream()
             match said {
                 some(a) => {
                     if a.len() != 2 {
-                        some("its Position has {a.len()} ints")
+                        warned("its Position has {a.len()} ints")
                     } else if a[0] != pos.x or a[1] != pos.z {
-                        some("it says it's [{a[0]}, {a[1]}]")
+                        wrong_at(ChunkPos { x: a[0], z: a[1] })
                     } else {
-                        none
+                        ready()
                     }
                 },
-                none => some(String("has no Position")),
+                none => warned(String("its Position isn't readable")),
             }
         },
-        RegionKind.Poi => none,
+        RegionKind.Poi => ready(),
     }
+}
+
+// The position a block chunk says it has, at the root or inside `Level` for chunks from before
+// 1.18.
+fn chunk_position(m: JavaHashMap<String, Tag>) -> ChunkPos? {
+    var x = int_in(m.copy(), "xPos")
+    var z = int_in(m.copy(), "zPos")
+    if (x == none or z == none) and m.contains("Level") {
+        let level = m["Level"].copy()
+        let maybe_inner = match level {
+            Tag.Compound(inner) => some(inner),
+            _ => none,
+        }
+        if let inside = maybe_inner {
+            if x == none {
+                x = int_in(inside.copy(), "xPos")
+            }
+            if z == none {
+                z = int_in(inside.copy(), "zPos")
+            }
+        }
+    }
+    if x == none or z == none {
+        return none
+    }
+    return some(ChunkPos { x: x ?? 0, z: z ?? 0 })
 }
 
 fn int_in(m: JavaHashMap<String, Tag>, key: str) -> i32? {
