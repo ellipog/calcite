@@ -1597,13 +1597,76 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `front` | `bool` | 否 | 正面为真，背面为假。 |
 | `command` | `str` | 是 | 命令文本。若以 `/` 开头，则移除第一个 `/`。 |
 
+## player_natural_spawning
+
+在自然生成之前，为每名非旁观者玩家每个游戏刻最多调用一次，且仅在有某类生物未达到数量上限时调用。正在断开连接的玩家不会触发调用，并按默认半径计算。取消事件会在当前刻排除该玩家提供的范围。其他玩家仍可允许同一区块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，包括创造模式的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家所在的世界。 |
+| `radius` | `i32` | 是 | 以区块为单位的半径，初始值为 8。接受 0 到 8 的整数。值为 0 时不提供任何区块。生物群只能从符合条件且中心与玩家的水平距离严格小于半径乘以 16 个方块的区块开始生成。 |
+
+## fishing_hook_state
+
+鱼钩即将改变状态。此变化无法取消。抛出或移除鱼钩时不会触发此通知。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 当前状态。 |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 下一个状态。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
+## entity_land
+
+玩家或生物落在方块上。取消可跳过方块的摔落反应和伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 着地的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 实体脚下的方块。 |
+| `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+| `distance` | `f64` | 是 | 以方块为单位的摔落距离，必须是非负有限值。 |
+
+## player_teleport_result
+
+只有发出 `player_teleport_request` 请求的插件实例能收到结果。需要 `world_write`。仅在传送成功时包含目标位置。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 调用返回的编号。 |
+| `reason` | `str` | 否 | `moved` 表示传送成功，`unavailable` 表示玩家已离开、死亡或正在重生，或世界已不可用，`unloaded` 表示区块未就绪，`denied` 表示传送被拒绝。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 传送后的世界。 可选。 |
+| `position` | `vec3` | 否 | 重定向后玩家双脚的位置。 可选。 |
+| `yaw` | `f32` | 否 | 最终偏航角，单位为度。 可选。 |
+| `pitch` | `f32` | 否 | 最终俯仰角，单位为度。 可选。 |
+
 ## phantom_spawn
 
 服务器已为玩家失眠引来的幻翼群找到位置。在生成整群幻翼前，服务器会逐只询问。取消可跳过其中一只。每只实际生成的幻翼仍会触发 entity_spawn。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 101 | 1.81 | region | 是 | `core` |
+| 105 | 1.91 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |

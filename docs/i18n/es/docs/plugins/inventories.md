@@ -196,6 +196,9 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | Crea un stack de `count` de `item`, la entrada de registro de un objeto, con `components`: un compuesto de parches de componentes de datos, como los guarda el `components` de un stack, donde `!` antes de un ID quita ese componente, o bytes vacíos para ninguno. Devuelve el stack como NBT, tal como lo acepta `inventory_set`. El stack se comprueba como vanilla comprueba uno creado a partir del argumento de objeto de un comando: cada componente con su codec, y la cantidad de 1 al tamaño máximo de stack del objeto. | `bad_handle` para una entrada que no es un objeto. `bad_argument` para el aire, una cantidad fuera de 1 al tamaño de stack, un tipo de componente que no existe, un valor que su codec no acepta, un componente de plugin que se envía pero nunca se guarda, un `custom_data` que pone `"calcite:item"`, un stack de más de 2 MiB de NBT o un `components` que no es un compuesto. `bad_layout` si `components` no es NBT. `wrong_phase` antes de que el mundo tenga sus registros, como en `on_load`. |
 | `item_component(stack, component)` | Un componente de datos de un stack como NBT, dada la entrada de registro del tipo de componente: el valor del propio stack, o si no, el predeterminado de su objeto. Bytes vacíos cuando ninguno lo tiene, o para un stack vacío. | `bad_handle` para una entrada que no es un tipo de componente. `bad_argument` para un stack que no se lee como tal. `bad_layout` si `stack` no es NBT. `wrong_phase` antes de que el mundo tenga sus registros. |
+| `item_crafting_remainder(item)` | Devuelve el objeto que suele quedar en la cuadrícula de fabricación al gastar una unidad del ingrediente. Queda uno, con sus componentes por defecto. | `not_found` si no queda ningún objeto o si no está disponible. `bad_handle` si la entrada no es válida, se ha retirado el objeto o la entrada es de otro registro. `wrong_phase` durante la carga o antes de que estén listos los registros de objetos. |
+
+Un cubo de agua deja un cubo vacío. Para un objeto personalizado, asigna a `ItemType.crafting_remainder` un valor como `some(String("minecraft:bowl"))` antes de registrarlo. Cada receta puede decidir qué dejar, como ocurre al copiar un libro. El componente `minecraft:use_remainder` se aplica al usar un objeto.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -335,6 +338,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 El éxito de la llamada solo deja preparado el plan. Si falla el comando, se cancela el uso o hay cualquier otra escritura en el inventario de ese jugador, el plan aún puede descartarse sin aviso. Un teletransporte por sí solo no lo descarta. Si se completa el uso, la recarga se aplica al objeto original.
 
 Empieza con `player_item_sequence(player)` más uno. Mantén una sola solicitud pendiente por plugin y jugador. Comprueba el número en otra llamada y reutilízalo si repites la misma solicitud. El servidor guarda el recibo con el inventario. Un fallo antes de guardar o la restauración de una copia de seguridad puede revertir ambos. Vanilla elimina los recibos al guardar. Los datos del plugin, los comandos y los pagos externos son independientes.
+
+### Planificar un traslado parcial {#planning-a-partial-transfer}
+
+Pasa a `StoragePlan.of` las instantáneas exactas de `inventory_get` de un solo jugador. Elige ranuras distintas de la 0 a la 35 en el orden en que quieras usarlas. Omite las reservadas. Este ejemplo intenta guardar 80 manzanas en solo tres ranuras.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` rellena primero las pilas que coincidan y después las ranuras vacías. Se aplica el menor valor entre `max_stack_size` del objeto y el límite opcional por ranura (de 1 a 99, por defecto 99). `remove` retira los objetos que coincidan en el orden indicado. Ambas operaciones usan la cantidad solicitada, ignoran la cantidad de la muestra y devuelven cuánto movieron. Deben coincidir los datos privados, las cantidades anidadas y los encantamientos inactivos. `stack(slot)` lee el resultado previsto.
+
+El plan no cambia el inventario. Si nada ha cambiado, `transaction()` devuelve `none`. En caso contrario, construye la solicitud y envíala con `player_item_transaction` para el mismo jugador. Solo se cotejan con la instantánea las ranuras modificadas. Cada instantánea admite hasta 262144 bytes. La solicitud completa sigue sujeta al límite anterior.
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

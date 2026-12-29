@@ -296,6 +296,25 @@ A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo,
 
 A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
 
+### Altura do fluido {#fluid-height}
+
+`FluidState.of(info)` lê um `BlockInfo` sem chamar o servidor. Em um bloco seco, `entry` vale `none` e `amount` vale 0. Tanto uma fonte (`source`) quanto um fluido em queda têm quantidade 8. Use `is_falling()` para verificar se o fluido está caindo.
+
+`own_height()` expressa a quantidade em nonos de bloco. `height(above)` retorna 1 se o bloco logo acima contiver o mesmo fluido. Nos demais casos, retorna a altura do próprio fluido no bloco. A fonte e seus estados de fluxo compartilham uma entrada no registro. A água de um bloco alagado também conta como água.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
@@ -496,6 +515,10 @@ Cada mundo tem seu próprio registro de mudanças, com seus próprios números, 
 `Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
+
+Para cada linha de `rows_in`, use `edit.row(row)` para mantê-la ou pule a linha. Pule `ROW_ADD_ENTITY` para excluir uma entidade copiada. Em uma linha com pelo menos cinco blocos, `edit.row(try row.block_span(3, 2))` mantém o quarto e o quinto, contando para leste antes de girar. Use `edit.row(try row.block_span(3, 1, some(stone)))` para substituir o quarto. Um bloco isolado tem deslocamento 0. O resultado mantém `expect` e só descarta os dados da entidade de bloco se o estado mudar. Para girar um baú e manter os itens, coloque os dados de volta com `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` de `calcite.world_tools` lê em ordem um resultado anterior de `live_tree`, incluindo o ar. Passe a posição da muda como `origin` para obter coordenadas do mundo ou omita essa posição para obter deslocamentos. Chamar `live_tree` avança o gerador de números aleatórios do mundo. Ler as linhas mantém o estado do gerador. As linhas contêm apenas estados de bloco, então um ninho de abelhas sai vazio.
 
 Para devolver uma área a como foi gerada, abra um mundo temporário com `world_like`, que põe `like` nas configurações acima, e use `copy_area` nele com a mesma caixa. Cole as linhas no mundo real sem movê-las e remova o mundo temporário com `world_delete`. Isso precisa da capacidade `dynamic_worlds`.
 
@@ -890,6 +913,12 @@ Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para um handle de chunk que não vale mais. `budget_exceeded` com buffers temporários demais. |
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
+
+Em uma chamada de região ou de `whole_world`, `calcite.chunk_view.ChunkView` guarda uma cópia de um chunk carregado. Use `ChunkView.section(ctx, world, cx, sy, cz)` para uma seção com `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` lê todas as seções em ordem. Nenhuma das chamadas carrega terreno. Se uma leitura falhar, a captura é interrompida.
+
+`state(x, y, z)` e `biome(x, y, z)` usam X e Z locais de 0 a 15 e o Y do mundo. Retornam `none` fora da cópia. `section_non_air(sy)` conta os blocos da seção que não são ar. `contains_state` e `contains_biome` pesquisam na cópia. Essas consultas não voltam a ler o mundo.
+
+Para obter as alturas das colunas, passe `some(HEIGHTMAP_WORLD_SURFACE)` como último argumento de `capture`. Isso acrescenta 256 leituras. `top_y(x, z)` retorna o Y logo acima do bloco mais alto que satisfaz a condição, ou `none` se não houver mapa ou a coluna ficar fora do chunk.
 
 ## Espelhar e girar uma seleção {#mirror-and-rotate-a-selection}
 

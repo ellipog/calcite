@@ -296,6 +296,25 @@ Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie k
 
 Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
 
+### Wysokość płynu {#fluid-height}
+
+`FluidState.of(info)` odczytuje `BlockInfo` bez wywołania serwera. W suchym bloku `entry` ma wartość `none`, a `amount` wynosi 0. Zarówno źródło (`source`), jak i spadający płyn mają ilość równą 8. Funkcja `is_falling()` pozwala sprawdzić, czy płyn spada.
+
+`own_height()` podaje ilość płynu w dziewiątych częściach bloku. Jeśli blok bezpośrednio powyżej zawiera ten sam płyn, `height(above)` zwraca 1. W pozostałych przypadkach zwraca wysokość samego płynu w bloku. Źródło i strumień tego samego płynu mają wspólny wpis w rejestrze. Woda w zalanym bloku też liczy się jako woda.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.
@@ -496,6 +515,10 @@ Każdy świat ma własny dziennik z własną numeracją. Serwer nie zapisuje go 
 Obiekt `Edit` gromadzi bloki, a metoda `queue` rozkłada ich ustawianie na kolejne ticki i wczytuje potrzebne chunki. Każdy blok ustawiaj tylko raz, ponieważ serwer wykonuje części dużej edycji równolegle. Funkcja `read_edit` zwraca postęp operacji, a po jej zakończeniu również wiersze potrzebne do jej cofnięcia. Funkcja `queue_rows` stosuje te wiersze, pomijając bloki, które od tego czasu się zmieniły. Jeśli edycja ustawiła niektóre bloki dwukrotnie, a wiersze do jej cofnięcia zajmują więcej niż jedną stronę, dodawaj każdą stronę do kolejki dopiero po zakończeniu edycji z poprzedniej. W przeciwnym razie część tych bloków pozostanie bez zmian. Zatrzymanie serwera przerywa edycję bez możliwości jej wznowienia. Blok chroniony przez obszar innej wtyczki liczy się jako konflikt. Od wersji 1.31 API pole `refused` podaje liczbę takich konfliktów tylko przy `stream: true`, a w pozostałych przypadkach ma wartość zero. Dzięki `set_line` i `fill` każdy rząd bloków biegnący na wschód może zajmować tyle miejsca co pojedynczy blok. Funkcja `set_biome` ustawia biomy, a `add_entity` i `remove_entity` dodają i usuwają byty. Wszystkie te zmiany można cofnąć. Jeśli edycja z możliwością cofnięcia nie może zapisać danych NBT bytu blokowego, pozostawia blok na miejscu i dolicza błąd do `failed`. Tylko przy `stream: true` pomija też blok lub byt i dolicza błąd, gdy wiersz cofania wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Wiersze cofania nie obejmują tego, co zniszczy się obok edytowanych bloków, np. pochodni na usuniętej ścianie lub drugiej połowy drzwi. Aby takie elementy pozostały bez zmian, przekaż `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`.
 
 Funkcja `copy_area` kopiuje prostopadłościenny obszar o wielkości do 268 435 456 bloków, niezależnie od odległości. Kopiuje również dane bytów blokowych, a na żądanie także biomy i byty. Po zakończeniu operacji odczytaj wiersze za pomocą `read_edit`, a następnie wklej każdą stronę za pomocą `paste` z dowolnym przesunięciem. Jeśli chcesz najpierw obrócić lub przefiltrować dane, przejdź po wierszach za pomocą `rows_in`. Podczas edycji lub kopiowania w danym świecie obrazy i ramki na przedmioty nie odpadają nawet wtedy, gdy brakuje ściany, więc możesz je wkleić przed ścianą. Kopie, edycje i wiersze służące do cofania zmian jednej wtyczki mogą łącznie zajmować w danym świecie do 64 MiB. Gdy zabraknie miejsca, bieżąca operacja zatrzymuje się ze stanem `EDIT_STOPPED`. Przy `stream: true` kopiowanie zatrzymuje się przed wierszem, który wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Sprawdzenie ochrony zajmuje znacznie mniej niż mikrosekundę niezależnie od liczby obszarów. Obserwowanie świata nieznacznie zwiększa koszt każdej zmiany bloku. W świecie, którego nie obserwuje żadna wtyczka, serwer niczego nie rejestruje.
+
+Każdy wiersz z `rows_in` możesz zachować za pomocą `edit.row(row)` lub pominąć. Pomiń `ROW_ADD_ENTITY`, aby wykluczyć skopiowany byt. W rzędzie co najmniej pięciu bloków `edit.row(try row.block_span(3, 2))` zachowuje czwarty i piąty blok, licząc na wschód przed obrotem. Aby zastąpić czwarty, użyj `edit.row(try row.block_span(3, 1, some(stone)))`. Pojedynczy blok ma przesunięcie 0. Wynik zachowuje `expect` i pomija dane bytu bloku tylko wtedy, gdy zmienia się stan. Aby obrócić skrzynię i zachować jej zawartość, przywróć dane przez `data: row.data.copy()`.
+
+Funkcja `tree_rows(bytes, origin)` z `calcite.world_tools` odczytuje po kolei wcześniejszy wynik `live_tree`, w tym powietrze. Podaj pozycję sadzonki jako `origin`, aby uzyskać współrzędne świata, lub pomiń ją, aby uzyskać przesunięcia. Wywołanie `live_tree` zmienia stan generatora liczb losowych świata. Odczyt wierszy pozostawia ten stan bez zmian. Wiersze zawierają tylko stany bloków, więc gniazdo pszczół będzie puste.
 
 Aby przywrócić obszar do stanu z chwili wygenerowania, otwórz tymczasowy świat za pomocą `world_like`. Funkcja ta ustawia pole `like` w opisanych wyżej ustawieniach. Skopiuj z tymczasowego świata ten sam obszar za pomocą `copy_area`. Wklej wiersze do właściwego świata bez przesunięcia, po czym usuń tymczasowy świat za pomocą `world_delete`. Ta operacja wymaga uprawnienia `dynamic_worlds`.
 
@@ -890,6 +913,12 @@ Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_wr
 | `chunk_nbt_read(chunk)` | Umieszcza dane NBT chunka w formacie zapisu Anvil w buforze tymczasowym do odczytu przez `scratch_read`. | `out_of_region`, `not_found`. `stale_handle`, jeśli uchwyt chunka stracił ważność. `budget_exceeded`, jeśli jest za dużo buforów tymczasowych. |
 
 Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania regionalnego i w pełni wczytanego chunka w danym regionie. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. Odczyty zwracają zatwierdzone dane. Uchwyt zwrócony przez `chunk_at` możesz zachować między wywołaniami. Uchwyt przekazany w zdarzeniu dotyczącym chunka jest ważny tylko w trakcie obsługi tego zdarzenia. Przy każdym odczycie serwer sprawdza, czy chunk jest nadal w pełni wczytany w regionie wywołania. Odczytaj nieskompresowane dane NBT w formacie Anvil za pomocą `scratch_read`, a następnie zwolnij bufor za pomocą `scratch_free`.
+
+W wywołaniu regionu lub `whole_world` moduł `calcite.chunk_view.ChunkView` zachowuje kopię wczytanego chunka. Aby odczytać jedną sekcję, użyj `ChunkView.section(ctx, world, cx, sy, cz)`, gdzie `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` odczytuje kolejno wszystkie sekcje. Żadne z tych wywołań nie wczytuje terenu. Błąd odczytu przerywa kopiowanie.
+
+`state(x, y, z)` i `biome(x, y, z)` przyjmują lokalne współrzędne X i Z od 0 do 15 oraz współrzędną Y świata. Poza zakresem kopii zwracają `none`. `section_non_air(sy)` zlicza w sekcji bloki inne niż powietrze. `contains_state` i `contains_biome` przeszukują kopię. Te zapytania nie odczytują ponownie danych świata.
+
+Aby pobrać wysokości kolumn, przekaż `some(HEIGHTMAP_WORLD_SURFACE)` jako ostatni argument `capture`. Wymaga to 256 dodatkowych odczytów. `top_y(x, z)` zwraca współrzędną Y tuż nad najwyższym pasującym blokiem lub `none`, jeśli nie ma mapy wysokości albo kolumna leży poza chunkiem.
 
 ## Odbicie lustrzane i obracanie zaznaczenia {#mirror-and-rotate-a-selection}
 

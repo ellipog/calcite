@@ -42,6 +42,8 @@ import test.support.hurt_crowd.{same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, published, run_child_on}
 import world.digging.{DROP_ITEM}
 import world.level_queue.{LATE_SPAWNS, MAX_SPAWN_CHAIN}
+import world.entity_facts.{AMBIENT, AXOLOTLS, MONSTER, UNDERGROUND_WATER_CREATURE, WATER_AMBIENT, WATER_CREATURE}
+import world.natural.{MobSettings, max_per_chunk}
 import world.pos.{BlockPos}
 
 // Whatever lives glows once it's there. The plugin lets nothing come north of z = 0 but what a command
@@ -51,12 +53,14 @@ import world.pos.{BlockPos}
 // lane 41 300 interactions for a marker and an item display for each of those. In lane 42 it hurts what
 // comes, and spawns a pig for each that's hurt. What comes by itself south of z = 0 is in none of these.
 const GATE: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, RegionCtx, RegistryEntry, SPAWN_REASON_COMMAND, SPAWN_REASON_NATURAL, Vec3}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, RegionCtx, RegistryEntry, SPAWN_REASON_COMMAND, SPAWN_REASON_NATURAL, STATUS_BAD_ARGUMENT, STATUS_DENIED, Vec3}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Source, Text, str_required}
 
-@plugin(id: "gate", api: "1.20")
+@plugin(id: "gate", api: "1.82")
 pub struct Gate {
+    reach: Reach
+    reach_seen: ReachSeen
     asked: Asked
     seen: Seen
     hurt: Hurt
@@ -72,6 +76,48 @@ fn kind_of(ctx: RegionCtx, kind: u64) -> String ! AbiError {
 
 fn spawn(ctx: RegionCtx, kind: str, at: Vec3) ! AbiError {
     _ = try ctx.entity_spawn(try ctx.world_by_name(String("minecraft:overworld")), try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}"), at, [])
+}
+
+// A small circle in each live region. On the shared chunk y selects the
+// answer without moving the player horizontally or changing the tickets.
+@on("player_natural_spawning")
+pub fn reach(ctx: RegionCtx, e: Event) ! AbiError {
+    let who = e.player("player")!
+    let at = try ctx.player_location(who)
+    let name = try ctx.player_name(who)
+    assert(at.world == e.get<u64>("world")! and e.get<i32>("radius") == some(8))
+    var edit = e.copy()
+    if name == "Steve" {
+        try edit.set(ctx, "radius", 6i32)
+        return
+    }
+    if name != "West" and name != "East" { return }
+    for n in [-1i32, 9i32] {
+        let err(problem) = edit.set(ctx, "radius", n) else fail AbiError { code: -1 }
+        assert(problem.code == STATUS_BAD_ARGUMENT)
+    }
+    if at.x != 8.0 {
+        try edit.set(ctx, "radius", 1i32)
+    } else if at.y == -59.0 {
+        try Event.cancel(ctx, true)
+    } else if at.y == -57.0 {
+        // What a handler set before it failed is dropped.
+        try edit.set(ctx, "radius", 0i32)
+        fail AbiError { code: -1 }
+    } else if at.y == -58.0 {
+        try edit.set(ctx, "radius", if name == "West" { 2i32 } else { 0i32 })
+    }
+}
+
+@on("player_natural_spawning", priority: Priority.Observe)
+pub fn reach_seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let name = try ctx.player_name(e.player("player")!)
+    if name != "West" and name != "East" and name != "Steve" { return }
+    var edit = e.copy()
+    let err(problem) = edit.set(ctx, "radius", 1i32) else fail AbiError { code: -1 }
+    assert(problem.code == STATUS_DENIED)
+    let state = if try ctx.event_cancelled() { "off" } else { "on" }
+    try ctx.log(LOG_LEVEL_INFO, "reach {name} {e.get<i32>("radius")!} {state}")
 }
 
 @on("entity_spawn")
@@ -216,6 +262,21 @@ fn lines(notices: List<Notice>) -> List<String> {
 fn heard(rig: mut Rig) -> List<String> {
     let d = mut rig.server.driver.value else panic("no plugins")
     return lines(d.host.take_notices())
+}
+
+// The same where some handlers are meant to fail, and how many did.
+fn heard_faults(rig: mut Rig) -> (List<String>, i32) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    var faults = 0
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(_) => faults += 1,
+            _ => {},
+        }
+    }
+    return (out, faults)
 }
 
 // Ticks till each of `rows` was heard, at most `most` times. All that was heard, in order.
@@ -725,6 +786,7 @@ fn natural(rig: mut Rig, trace: mut List<String>, steve: usize) {
         if got.contains("zombie natural false") and got.any(|l| l.ends_with(" natural true")) { break }
     }
     rig.console("gamerule spawn_mobs false")
+    check(got.contains("reach Steve 6 on"), "no radius on the recorded tick: {got}")
     check(got.contains("zombie natural false") and got.any(|l| l.ends_with(" natural true")), "nothing came by itself: {got}")
     // What they shot or dropped as well.
     let came = got.filter(|l| l.ends_with(" false")).len()
@@ -833,6 +895,93 @@ fn apart(dir: String, id: str) -> (Rig, usize, usize) {
     return (rig, west, east)
 }
 
+// Exercise the split turns before gathering both players onto the same
+// chunk. Empty biome lists keep the population fixed between passes.
+fn test_reach(rig: mut Rig, west: usize, east: usize) {
+    rig.server.set_mobs_for_test(0, MobSettings.empty())
+    rig.server.set_record_spawn_state_for_test(true)
+    for c in ["difficulty hard", "weather clear", "gamerule spawn_mobs true", "gamerule spawn_monsters true"] { rig.console(String(c)) }
+    _ = heard(mut rig)
+    rig.server.tick_chunks_for_test(0)
+    let apart_rows = heard(mut rig).filter(|s| s.starts_with("reach "))
+    check(apart_rows == ["reach West 1 on", "reach East 1 on"], "split: {apart_rows}")
+    let (near, all) = rig.server.last_spawn_chunks_attempted_for_test()
+    check(near == 8usize and all > near, "four chunk centers per player: {near}/{all}")
+    rig.console("gamerule spawn_mobs false")
+    for who in ["West", "East"] { rig.console("tp {who} 8.0 -60 8.0") }
+    for c in [west, east] { rig.accept_pending(c) }
+    rig.tick_n(20)
+    rig.console("summon zombie 10 -60 8 \{NoAI:1b\}")
+    rig.console("weather thunder 6000")
+    rig.server.force_thunder_for_test(0)
+    rig.console("gamerule spawn_mobs true")
+    rig.console("gamerule spawn_monsters true")
+    _ = heard(mut rig)
+    // The same pass with no plugin gives the reference stream and mob caps.
+    let saved = rig.server.driver.value.take()!
+    rig.server.set_game_time_for_test(0, 1)
+    rig.server.set_level_random_for_test(0, 2788)
+    rig.server.tick_chunks_for_test(0)
+    let baseline = rig.server.last_spawn_state_for_test()!
+    let (permitted, candidates) = rig.server.last_spawn_chunks_attempted_for_test()
+    var random = rig.server.peek_level_random_for_test(0)
+    rig.server.driver.value = some(saved)
+    check(baseline.chunks > 0 and baseline.counts.any(|n| n > 0) and permitted > 9usize, "no mobs or attempts")
+    for (y, left, right, want) in [
+        (-60, "8 on", "8 on", 0), (-59, "8 on", "8 off", 1),
+        (-58, "2 on", "0 on", 2), (-59, "8 off", "8 off", 3),
+    ] {
+        let wy = if want == 1 { -60 } else { y }
+        rig.console("tp West 8.0 {wy} 8.0")
+        rig.console("tp East 8.0 {y} 8.0")
+        for c in [west, east] { rig.accept_pending(c) }
+        for plain in [false, true] {
+            rig.server.set_force_unhoisted_spawning_for_test(plain)
+            rig.server.set_game_time_for_test(0, 1)
+            rig.server.set_level_random_for_test(0, 2788)
+            let before = rig.server.inhabited_total_for_test(0, 10)
+            rig.server.tick_chunks_for_test(0)
+            let rows = heard(mut rig).filter(|s| s.starts_with("reach "))
+            check(rows == ["reach West {left}", "reach East {right}"], "case {want}: {rows}")
+            let (attempts, total) = rig.server.last_spawn_chunks_attempted_for_test()
+            check(total == candidates and rig.server.inhabited_total_for_test(0, 10) - before == i64.wrap(total), "inhabited {total}")
+            let state = rig.server.last_spawn_state_for_test()!
+            check(state.chunks == baseline.chunks and state.counts == baseline.counts and state.local_counts_for_test() == baseline.local_counts_for_test(), "caps in case {want}")
+            let draws = rig.server.peek_level_random_for_test(0)
+            if plain or want <= 1 { check(draws == random, "RNG in case {want}: {draws} vs {random}") }
+            if not plain {
+                random = draws
+                if want <= 1 { check(attempts == permitted, "lost overlap: {attempts}") }
+                if want == 2 { check(attempts == 9usize, "strict two-chunk circle: {attempts}") }
+                if want == 3 { check(attempts == 0usize, "all cancelled: {attempts}") }
+            }
+        }
+    }
+    rig.console("gamemode spectator West")
+    rig.server.tick_chunks_for_test(0)
+    let rows = heard(mut rig).filter(|s| s.starts_with("reach "))
+    check(rows == ["reach East 8 off"], "spectators: {rows}")
+    rig.console("tp East 8.0 -57 8.0")
+    rig.accept_pending(east)
+    rig.server.tick_chunks_for_test(0)
+    let (told, faults) = heard_faults(mut rig)
+    let failed = told.filter(|s| s.starts_with("reach "))
+    check(failed == ["reach East 8 on"] and faults == 1, "a failed handler: {failed}, {faults} faults")
+    // With every category at its cap nobody is asked, on a tick that isn't for creatures.
+    for (kind, category) in [("zombie", MONSTER), ("bat", AMBIENT), ("axolotl", AXOLOTLS), ("glow_squid", UNDERGROUND_WATER_CREATURE), ("squid", WATER_CREATURE), ("cod", WATER_AMBIENT)] {
+        for _ in 0..max_per_chunk(category) { rig.console_fast("summon {kind} 10 -60 8 \{NoAI:1b\}") }
+    }
+    rig.settle()
+    _ = heard(mut rig)
+    rig.server.set_game_time_for_test(0, 1)
+    rig.server.tick_chunks_for_test(0)
+    let full = heard(mut rig).filter(|s| s.starts_with("reach "))
+    check(full.is_empty(), "asked with every cap full: {full}, {rig.server.last_spawn_state_for_test()!.counts}")
+    rig.console("gamerule spawn_mobs false")
+    rig.server.tick_chunks_for_test(0)
+    check(not heard(mut rig).any(|s| s.starts_with("reach ")), "disabled")
+}
+
 // What comes and goes in the turns of mobs in both regions at once, and of what's ticked beside them.
 fn split(dir: String) {
     let threads = case_workers()
@@ -870,6 +1019,7 @@ fn split(dir: String) {
     let (a, b) = rig.server.peek_level_random_for_test(0)
     trace.push("level random {a} {b}")
     write_text(join(dir, "split-{threads}.txt"), trace.join("\n"))!
+    test_reach(mut rig, west, east)
     stopped(mut rig)
 }
 
@@ -1047,7 +1197,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(made.copy(), "plugins"))!
         } else {
             for (id, code) in [("gate", GATE), ("idle", IDLE), ("mourns", MOURNS)] {
-                check(build_plugin(made.copy(), id, String(code), "\"events\", \"world_write\", \"commands\"", runtime == "wasm", "1.20"), "building {id} needs calx")
+                check(build_plugin(made.copy(), id, String(code), "\"events\", \"world_write\", \"commands\"", runtime == "wasm", if id == "gate" { "1.82" } else { "1.20" }), "building {id} needs calx")
             }
         }
         if published(made.copy(), publish, runtime) { continue }

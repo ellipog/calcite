@@ -296,6 +296,25 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Fluid height
+
+`FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.
+
+`own_height()` gives the amount in ninths of a block. `height(above)` returns 1 if the block directly above holds the same fluid. Otherwise it returns the fluid's own height. A source and its flowing states share one registry entry. Water in a waterlogged block counts as water.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.
@@ -496,6 +515,10 @@ Each world has a log of its own, with its own numbers, and it isn't saved. A new
 `Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
 `copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. With `stream: true`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
+
+For each row from `rows_in`, keep it with `edit.row(row)` or skip it. Skip `ROW_ADD_ENTITY` to leave out a copied entity. In a line of at least five blocks, `edit.row(try row.block_span(3, 2))` keeps the fourth and fifth blocks going east before any turn. Use `edit.row(try row.block_span(3, 1, some(stone)))` to replace the fourth. A single block starts at offset 0. The result keeps `expect` and drops the block entity data only if the state changes. To turn a chest and keep its items, put the data back with `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` in `calcite.world_tools` reads an existing `live_tree` result in order, including air. Give the sapling's position as `origin` for world coordinates or omit it for offsets. Calling `live_tree` advances the world's random generator. Reading the rows leaves it alone. The rows hold block states only, so a bee nest comes out empty.
 
 To put an area back as it was first generated, open a scratch world with `world_like`, which sets `like` in the settings above, and use `copy_area` on it for the same box. Paste the rows into the real world without moving them, then remove the scratch world with `world_delete`. This needs the `dynamic_worlds` capability.
 
@@ -890,6 +913,12 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
+
+`calcite.chunk_view.ChunkView` keeps a copy of a loaded chunk in a region or `whole_world` call. Use `ChunkView.section(ctx, world, cx, sy, cz)` for one section at `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` reads all sections in turn. Neither loads terrain. A failed read stops the capture.
+
+`state(x, y, z)` and `biome(x, y, z)` take local X and Z from 0 to 15 and a world Y. They return `none` outside the copy. `section_non_air(sy)` counts blocks other than air in that section. `contains_state` and `contains_biome` search the copy. These reads never consult the world again.
+
+For column heights, pass `some(HEIGHTMAP_WORLD_SURFACE)` as the last argument to `capture`. This adds 256 reads. `top_y(x, z)` gives the Y one above the highest matching block, or `none` without a map or outside the chunk.
 
 ## Mirror and rotate a selection
 
