@@ -69,6 +69,29 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` aceita valores de -32768 a 32767. Aos 6000 ticks o item desaparece. `FROZEN_AGE` interrompe o envelhecimento. `pickup_delay` aceita de 0 a 32767 ticks. Algumas criaturas também verificam esse tempo de espera. `NEVER_PICKUP` interrompe a contagem regressiva. Os dois valores especiais impedem a união de pilhas. Defina o campo correspondente como 0 para reiniciar o tempo de vida ou encerrar a espera. Uma instância ao vivo pode alterar os tempos imediatamente com `live_set_age` e `live_set_pickup_delay`.
 
+## Nuvens de efeito de área {#area-effect-clouds}
+
+Use `CloudState.read` em uma `minecraft:area_effect_cloud` existente na região ou com `whole_world`. A chamada lê todo o NBT da entidade. Aqui o UUID do dono é somente leitura. A duração dos efeitos salvos ainda não inclui o fator de escala. `custom_color` indica apenas uma cor definida explicitamente.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` conta os ticks após a espera. `-1` desativa o limite de tempo. A alteração preserva a idade da nuvem. O raio deve ser finito e estar entre 0 e 32. A espera e o intervalo entre aplicações não podem ser negativos. Use apenas poções e efeitos integrados.
+
+`put_custom` ignora os tipos existentes por padrão. `replace: true` substitui a primeira ocorrência. `remove_custom` remove todas as ocorrências. `CloudEdit.apply` enfileira uma única mesclagem com `world_write`. Os campos omitidos permanecem iguais. `custom_effects` substitui a lista inteira, então reúna as mudanças antes de aplicá-las. Uma lista vazia apaga os efeitos personalizados. Confira o resultado em uma chamada posterior.
+
 ## Fofocas dos aldeões {#villager-gossip}
 
 Leia os dados de um aldeão ou aldeão zumbi em uma região ou com `whole_world`. Uma instância ao vivo pode usar `VillagerGossip.live(ctx, entity)`. Ambas as chamadas leem o composto NBT completo da entidade uma vez. Guarde o resultado para consultar vários UUIDs.
@@ -212,6 +235,28 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain dele continuam rodando e podem mudar o caminho ou o alvo depois disso, então repita a ordem para mantê-la. Vale a última ordem de cada tipo. Se um [provedor `"mob_ai"`](providers.md#mob-ai) substitui ou encapsula o tipo, o que o `act` dele ordena vem antes de uma ordem do mesmo tipo dada aqui.
 
 Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
+
+## Equipamento de criaturas {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` obtém uma captura do equipamento salvo da criatura e das chances básicas de ela soltá-lo. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Os dados da entidade devem caber em 1 MiB. Jogadores, suportes de armadura e manequins não usam esse sorteio. `occupied()` lista os espaços ocupados na ordem do jogo, primeiro as mãos, depois a armadura dos pés à cabeça, a proteção do corpo e a sela. `item(ctx, slot)` retorna uma cópia independente do item ou `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Uma chance básica de `0` pula o sorteio normal de equipamento. Até `1` inclusive, a morte precisa ser atribuída a um jogador e o item pode sofrer danos. Acima de `1` não é preciso que um jogador dê o golpe e o dano original é preservado. Encantamentos, a maldição do desaparecimento e as regras de saque da criatura também podem afetar o resultado.
+
+Use valores finitos e não negativos. `set_drop_chance(slot)` restaura o padrão de `0.085`. Vale a última edição de cada espaço. `apply(ctx)` coloca na fila uma única mesclagem com `world_write` apenas para as chances alteradas. Leia novamente em uma chamada posterior para ver o resultado. Em uma instância ao vivo, use `MobEquipment.live(ctx, mob)` e `apply_live(ctx)` para aplicar a alteração imediatamente.
 
 ## Suportes de armaduras {#armor-stands}
 

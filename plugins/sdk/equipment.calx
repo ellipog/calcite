@@ -1,11 +1,11 @@
-/// Helpers for committed equipment snapshots. Count a set by distinct
-/// slots, including only the pieces the plugin named. Call once per event.
+/// Committed player equipment snapshots, set bonuses and mob equipment.
 module equipment
 
-import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT}
-import kit.{Event, to_bytes}
-import item_nbt.{item_bytes}
+import block_data.{BlockCtx}
+import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, LiveCtx, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
+import item_nbt.{item_bytes, item_size}
 import items.{ItemEdit, edit_item}
+import kit.{Ctx, Event, one_tag, to_bytes}
 import std.nbt.{Tag}
 
 pub enum Slot {
@@ -29,6 +29,125 @@ fn key(slot: Slot) -> String {
         Slot.Feet => "feet",
         Slot.Body => "body",
         Slot.Saddle => "saddle",
+    }
+}
+
+/// The base chance a mob uses when its saved data omits the slot.
+pub const DEFAULT_DROP_CHANCE: f32 = 0.085f32
+
+/// One mob's equipment and base death drop chances. An edit follows the mob
+/// that was read, and writes only the chances set on this snapshot.
+pub struct MobEquipment {
+    entity: Entity
+    identity: (u64, u64, u64)
+    stacks: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+    chances: LinkedMap<String, f32> = LinkedMap<String, f32>()
+    pending: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+fn mob_slots() -> List<Slot> {
+    return [Slot.MainHand, Slot.OffHand, Slot.Feet, Slot.Legs, Slot.Chest, Slot.Head, Slot.Body, Slot.Saddle]
+}
+
+fn check_living(flags: u32) ! AbiError {
+    // The living and player bits are the same on EntitySnapshot and LiveEntity.
+    if flags & 64 == 0 or flags & 128 != 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+}
+
+impl MobEquipment {
+    /// Read in a region or with `whole_world`. The equipment and chances come
+    /// from the same saved compound. A player, stand or mannequin has no rolls.
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> MobEquipment ! AbiError {
+        let region = ctx.blocks_ctx()
+        let seen = try region.entity_snapshot(entity)
+        try check_living(seen.flags)
+        return try Self.decode(entity, (seen.kind, seen.uuid_most, seen.uuid_least), try region.entity_nbt_read(entity))
+    }
+
+    /// Read the same fields in a live instance.
+    pub fn live(ctx: LiveCtx, entity: Entity) -> MobEquipment ! AbiError {
+        let seen = try ctx.live_entity(entity)
+        try check_living(seen.flags)
+        return try Self.decode(entity, (seen.kind, seen.uuid_most, seen.uuid_least), try ctx.live_entity_read(entity))
+    }
+
+    fn decode(entity: Entity, identity: (u64, u64, u64), bytes: List<u8>) -> MobEquipment ! AbiError {
+        if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        let malformed = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(data) = try one_tag(bytes) else fail malformed
+        // Mobs, including those with no equipment, always save these two
+        // flags. Armor stands and mannequins save only the living fields.
+        let Tag.Byte(_) = data.find("CanPickUpLoot") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        let Tag.Byte(_) = data.find("PersistenceRequired") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        var out = MobEquipment { entity, identity }
+        if let raw = data.find("equipment") {
+            let Tag.Compound(worn) = raw else fail malformed
+            for slot in mob_slots() {
+                let name = key(slot)
+                let stack = worn.find(name) else continue
+                let Tag.Compound(_) = stack else fail malformed
+                _ = try item_size(stack)
+                out.stacks.insert(name, stack.copy())
+            }
+        }
+        if let raw = data.find("drop_chances") {
+            let Tag.Compound(chances) = raw else fail malformed
+            for slot in mob_slots() {
+                let name = key(slot)
+                let value = chances.find(name) else continue
+                let Tag.Float(chance) = value else fail malformed
+                if not chance.is_finite() or chance < 0.0f32 { fail malformed }
+                out.chances.insert(name, chance)
+            }
+        }
+        return out
+    }
+
+    /// Occupied hands, then armor from feet to head, body armor and saddle.
+    pub fn occupied(self) -> List<Slot> {
+        return mob_slots().filter(|slot| self.stacks.contains(key(slot)))
+    }
+
+    /// A detached item, checked against the current registries.
+    pub fn item<C: Ctx>(self, ctx: C, slot: Slot) -> ItemEdit? ! AbiError {
+        let stack = self.stacks.find(key(slot)) else return none
+        return some(try edit_item(ctx, try item_bytes(stack)))
+    }
+
+    /// Includes edits on this snapshot. Zero skips the roll. Above one the
+    /// ordinary roll no longer requires a player kill or adds wear.
+    pub fn drop_chance(self, slot: Slot) -> f32 {
+        return self.chances.get(key(slot)) ?? DEFAULT_DROP_CHANCE
+    }
+
+    /// Omit the chance to restore the default. The last edit to a slot wins.
+    pub fn set_drop_chance(mut self, slot: Slot, chance: f32 = DEFAULT_DROP_CHANCE) ! AbiError {
+        if not chance.is_finite() or chance < 0.0f32 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.chances.insert(key(slot), chance)
+        self.pending.insert(key(slot), Tag.Float(chance))
+    }
+
+    fn patch(self, current: (u64, u64, u64)) -> List<u8> ! AbiError {
+        if current != self.identity { fail AbiError { code: STATUS_STALE_HANDLE } }
+        if self.pending.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var data = LinkedMap<String, Tag>()
+        data.insert("drop_chances", Tag.Compound(self.pending.copy()))
+        return to_bytes(Tag.Compound(data))
+    }
+
+    /// Queue one `world_write` merge. Read again in a later callback to see it.
+    pub fn apply<C: BlockCtx>(self, ctx: C) ! AbiError {
+        let region = ctx.blocks_ctx()
+        let seen = try region.entity_snapshot(self.entity)
+        let patch = try self.patch((seen.kind, seen.uuid_most, seen.uuid_least))
+        try region.entity_nbt_merge(self.entity, patch)
+    }
+
+    /// Apply immediately in a live instance.
+    pub fn apply_live(self, ctx: LiveCtx) ! AbiError {
+        let seen = try ctx.live_entity(self.entity)
+        let patch = try self.patch((seen.kind, seen.uuid_most, seen.uuid_least))
+        try ctx.live_entity_write(self.entity, patch)
     }
 }
 
