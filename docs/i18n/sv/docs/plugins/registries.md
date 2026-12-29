@@ -493,7 +493,7 @@ På en `ItemEdit` stöder `ArmorTrim.set` och `ArmorTrim.read` både namngivna o
 
 `recipe_register(name, definition)` lägger till ett recept medan pluginen laddas. `definition` är JSON-text i samma form som ett datapaketsrecept har, med en fullständig `type`. Anropet kräver `registries`.
 
-I ett recept med eller utan mönster kan en ruta innehålla en tagg som `"#minecraft:planks"`. Använd den ensam. Listor och komponentkontroller kräver fortfarande föremåls-ID:n. När servern bygger recepttabellen slår den upp taggarna i de valda paketen. Den hoppar över hela receptet om en tagg saknas, är tom eller innehåller luft eller ett anpassat föremål. När paketen läses in på nytt kan alternativen ändras eller ett överhoppat recept bli tillgängligt igen.
+Från och med API 1.107 kan en ruta i ett recept med eller utan mönster innehålla en tagg som `"#minecraft:planks"`. Använd den ensam. Listor och komponentkontroller kräver fortfarande föremåls-ID:n. När servern bygger recepttabellen slår den upp taggarna i de valda paketen. Om en tagg saknas eller är tom hoppar den över hela receptet och skriver det i loggen. En tagg kan också innehålla föremål från pluginer. När paketen läses in på nytt kan alternativen ändras eller ett överhoppat recept bli tillgängligt igen.
 
 En plugin som synkroniserar recept till klienter med moddar kan anropa `recipe_stream` när recepttabellen är klar. Ange de serialiserar-ID:n som klienten har annonserat. Anropet kodar aktiva recept och kompatibla plugindeklarationer med vanillas nätverkskodekar. Pluginen väljer när och på vilken kanal data skickas. Använd `recipe_holders_stream` för vanillas recepthållare.
 
@@ -548,7 +548,7 @@ impl Part for Recipes {
 
 Varje typ börjar med `minecraft:`. I tillverkningstyperna lämnar `"player_only": true` receptet åt spelare: tillverkarblock hoppar över det. För att låta ett recept bero på vem som tillverkar det kontrollerar du i [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredienser utanför tillverkningsrutnätet är vanilla-föremål. Ett resultat kan vara ett av pluginens egna föremål om det redan är registrerat och har en `base`.
 
-Använd `GridIngredient` och `IngredientPart` från `calcite.ingredients` för ett värde i `key` i ett format recept eller en post i `ingredients`. Anropa `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med ett `RegistrySet` som innehåller minst ett uttryckligen angivet föremål. Luft och taggar ger `bad_argument`. Receptläsaren har inte tillgång till föremålstaggar vid registreringen.
+Använd `GridIngredient` och `IngredientPart` från `calcite.ingredients` för ett värde i `key` i ett format recept eller en post i `ingredients`. Anropa `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med ett `RegistrySet` som inte är tomt eller en föremålstagg från `RegistrySet.tag`. Luft ger `bad_argument`. Det gör även en tagg på en server före API 1.107.
 
 Med `Json` från `std.json` kräver `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok med namnet Notes. Du kan också kontrollera `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` och `PotionDurationScale`. Ange varje villkor högst en gång. Det gällande värdet för varje angiven komponent måste stämma, även när det är ett standardvärde. Ytterligare komponenter är tillåtna. `recipe_register` kontrollerar hela receptet.
 
