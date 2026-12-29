@@ -338,7 +338,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
 | `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
-| `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 `LIVE_SLOT_ITEM` はコンポーネントを含むスタック全体を読み取るか置き換えます。額縁と大小の火の玉は 1 個だけ受け取ります。空にすると、火の玉はファイヤーチャージに、矢やトライデントを拾うときのスタックは既定値に戻ります。アイテムディスプレイの他の設定は変わりません。このスロットから乗り物のインベントリを開くことはできません。 |
+| `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 `LIVE_SLOT_ITEM` はコンポーネントを含むスタック全体を読み取るか置き換えます。額縁と大小の火の玉は 1 個だけ受け取ります。空にすると、火の玉はファイヤーチャージに、矢やトライデントを拾うときのスタックは既定値に戻ります。アイテムディスプレイの他の設定は変わりません。このスロットから乗り物のインベントリを開くことはできません。1.93 より前は、ドロップしたアイテムとプラグインの型だけが対象でした。それ以外は、他の投げたアイテムも含めて `bad_argument` を返します。飛んでいるトライデントの忠誠と輝きは、投げたときのままです。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | クライアントに伝えること：同期される値、見え始めたときのデータ、MOD 独自のスポーンパケット、プラグインのものではないエンティティの同期値。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |

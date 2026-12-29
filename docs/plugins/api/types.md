@@ -996,7 +996,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. |
+| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`. |
 
 ### LiveActKind
 

@@ -996,7 +996,7 @@ Var en entitet har en stack.
 | `head` | 5 | Huvudet. |
 | `body` | 6 | Kroppen, till exempel en hästs rustning. |
 | `saddle` | 7 | Sadeln. |
-| `item` | 8 | Ett släppt föremål, föremålet i en visning eller ram, stapeln som plockas upp från en pil eller treudd, stapeln för ett litet eller stort eldklot eller det första `item`-fältet i en plugintyp. |
+| `item` | 8 | Ett släppt föremål, föremålet i en visning eller ram, stapeln som plockas upp från en pil eller treudd, stapeln för ett litet eller stort eldklot eller det första `item`-fältet i en plugintyp. Före 1.93 bara det släppta föremålet och plugintypen: de andra gav `bad_argument`. |
 
 ### LiveActKind
 

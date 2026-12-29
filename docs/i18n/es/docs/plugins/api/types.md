@@ -996,7 +996,7 @@ Dónde tiene una pila una entidad.
 | `head` | 5 | Su cabeza. |
 | `body` | 6 | Su cuerpo, como la armadura de un caballo. |
 | `saddle` | 7 | Su silla de montar. |
-| `item` | 8 | Un objeto tirado, el de un visualizador o marco, la pila que se recoge de una flecha o un tridente, la de una bola de fuego pequeña o grande o el primer campo `item` de un tipo del plugin. |
+| `item` | 8 | Un objeto tirado, el de un visualizador o marco, la pila que se recoge de una flecha o un tridente, la de una bola de fuego pequeña o grande o el primer campo `item` de un tipo del plugin. Antes de 1.93, solo el objeto tirado y el tipo del plugin: los demás daban `bad_argument`. |
 
 ### LiveActKind
 
