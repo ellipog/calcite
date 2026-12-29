@@ -304,12 +304,12 @@ Po ustawieniu `agent-tools=true` agenci AI, tacy jak Claude Code i Codex, mogą 
 2. Wpisz w konsoli `agents add <name> <level>`. Klucz zostanie zapisany w pliku `agents/<name>.key`.
 3. Podaj agentowi adres oraz klucz jako bearer token: `Authorization: Bearer <key>`.
 
-Poziom to `look`, `play` lub `full`. Na razie są tylko narzędzia poziomu `look`, dostępne na każdym poziomie: stan serwera i lista graczy online. Niczego nie zmieniają.
+Poziom to `look`, `play` lub `full`. Na razie są tylko narzędzia poziomu `look`, dostępne na każdym poziomie. Pokazują stan serwera i graczy online, czasy ticków, pamięć i obciążenie przez każdą wtyczkę, log i ustawienia oraz bloki, byty i mapę wybranego obszaru. Niczego nie zmieniają.
 
 - **Kto może się połączyć:** Tylko programy na tym komputerze. Aby dopuścić inne, ustaw `management-server-host` na adres, do którego mają dostęp, a `management-server-tls-keystore` na swój certyfikat. Bez TLS agenci nie połączą się pod tym adresem.
 - **Przy włączonym serwerze zarządzania:** Agenci używają jego adresu i portu. Ustaw `management-server-port`, bo 0 oznacza nowy port przy każdym uruchomieniu.
 - **Log:** Działania każdego agenta są zapisywane w `logs/agents/<name>.log`.
-- **Dane poufne:** Agenci nigdy nie widzą haseł ani kluczy. Tekst napisany przez graczy jest odpowiednio oznaczony, więc agent odróżni go od Twojego.
+- **Dane poufne:** Agenci nigdy nie widzą haseł ani kluczy. Tekst napisany przez graczy jest odpowiednio oznaczony, więc agent odróżni go od Twojego. Resztę logu i ustawień widzą, na przykład adresy IP graczy i ziarno świata.
 - **Usuwanie:** `agents remove <name>`. Klucz natychmiast przestaje działać.
 
 ### Katalog wtyczek {#the-plugin-directory}

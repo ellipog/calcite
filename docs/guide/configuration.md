@@ -304,12 +304,12 @@ With `agent-tools=true`, AI agents such as Claude Code and Codex can use the ser
 2. Type `agents add <name> <level>` in the console. The key is written to `agents/<name>.key`.
 3. Give the agent the address, and the key as a bearer token: `Authorization: Bearer <key>`.
 
-The level is `look`, `play` or `full`. So far there are only tools for `look`, which every level has: how the server is doing and who's on. They change nothing.
+The level is `look`, `play` or `full`. So far there are only tools for `look`, which every level has. They show how the server is doing and who's on, tick times, memory and what each plugin costs, the log and the settings, and the blocks, the entities and a map of an area. They change nothing.
 
 - **Who can connect:** Only programs on this computer. For others, set `management-server-host` to an address they can reach and `management-server-tls-keystore` to your certificate. Without TLS, agents can't connect there.
 - **With the management server on:** Agents use its address and port. Set `management-server-port`, as 0 picks a new one at each start.
 - **Log:** What each agent does is in `logs/agents/<name>.log`.
-- **Secrets:** Agents never see passwords or keys. Text that players wrote is marked as theirs, so an agent can tell it from yours.
+- **Secrets:** Agents never see passwords or keys. Text that players wrote is marked as theirs, so an agent can tell it from yours. They do see the rest of the log and the settings, such as players' IP addresses and the world's seed.
 - **Removing one:** `agents remove <name>`. Its key stops working at once.
 
 ### The plugin directory

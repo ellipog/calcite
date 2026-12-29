@@ -304,12 +304,12 @@ Com `agent-tools=true`, agentes de IA como Claude Code e Codex podem usar o serv
 2. Digite `agents add <name> <level>` no console. A chave é gravada em `agents/<name>.key`.
 3. Passe ao agente o endereço, e a chave como bearer token: `Authorization: Bearer <key>`.
 
-O nível é `look`, `play` ou `full`. Por enquanto só existem ferramentas de `look`, que todos os níveis têm: como está o servidor e quem está online. Elas não mudam nada.
+O nível é `look`, `play` ou `full`. Por enquanto só existem ferramentas de `look`, que todos os níveis têm. Elas mostram como está o servidor e quem está online, os tempos de tick, a memória e quanto cada plugin custa, o log e as configurações, e os blocos, as entidades e um mapa de uma área. Elas não mudam nada.
 
 - **Quem pode se conectar:** Só programas deste computador. Para outros, defina em `management-server-host` um endereço que eles alcancem e em `management-server-tls-keystore` o seu certificado. Sem TLS, os agentes não conseguem se conectar por ali.
 - **Com o servidor de gerenciamento ativado:** Os agentes usam o endereço e a porta dele. Defina `management-server-port`, pois 0 escolhe uma nova a cada início.
 - **Log:** O que cada agente faz fica em `logs/agents/<name>.log`.
-- **Segredos:** Os agentes nunca veem senhas nem chaves. O texto que os jogadores escreveram vem marcado como deles, para o agente não confundir com o seu.
+- **Segredos:** Os agentes nunca veem senhas nem chaves. O texto que os jogadores escreveram vem marcado como deles, para o agente não confundir com o seu. Eles veem o resto do log e das configurações, como os endereços IP dos jogadores e a seed do mundo.
 - **Remover um:** `agents remove <name>`. A chave para de funcionar na hora.
 
 ### O diretório de plugins {#the-plugin-directory}

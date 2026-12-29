@@ -304,12 +304,12 @@ Mit `agent-tools=true` können KI-Agenten wie Claude Code und Codex den Server �
 2. Gib `agents add <name> <level>` in der Konsole ein. Der Schlüssel wird in `agents/<name>.key` geschrieben.
 3. Gib dem Agenten die Adresse und den Schlüssel als Bearer-Token: `Authorization: Bearer <key>`.
 
-Die Stufe ist `look`, `play` oder `full`. Bisher gibt es nur Werkzeuge für `look`, die jede Stufe hat: wie es dem Server geht und wer online ist. Sie ändern nichts.
+Die Stufe ist `look`, `play` oder `full`. Bisher gibt es nur Werkzeuge für `look`, die jede Stufe hat. Sie zeigen, wie es dem Server geht und wer online ist, Tickzeiten, Speicher und was jedes Plugin kostet, das Log und die Einstellungen sowie die Blöcke, die Entitys und eine Karte eines Bereichs. Sie ändern nichts.
 
 - **Wer sich verbinden kann:** Nur Programme auf diesem Rechner. Für andere setzt du `management-server-host` auf eine Adresse, die sie erreichen, und `management-server-tls-keystore` auf dein Zertifikat. Ohne TLS können sich Agenten dort nicht verbinden.
 - **Bei aktivem Verwaltungsserver:** Agenten nutzen dessen Adresse und Port. Setze `management-server-port`, denn 0 wählt bei jedem Start einen neuen.
 - **Log:** Was jeder Agent tut, steht in `logs/agents/<name>.log`.
-- **Geheimnisse:** Agenten sehen nie Passwörter oder Schlüssel. Text von Spielern ist als solcher markiert, damit ein Agent ihn von deinem unterscheiden kann.
+- **Geheimnisse:** Agenten sehen nie Passwörter oder Schlüssel. Text von Spielern ist als solcher markiert, damit ein Agent ihn von deinem unterscheiden kann. Den Rest des Logs und der Einstellungen sehen sie, etwa die IP-Adressen der Spieler und den Seed der Welt.
 - **Einen entfernen:** `agents remove <name>`. Der Schlüssel funktioniert sofort nicht mehr.
 
 ### Das Plugin-Verzeichnis {#the-plugin-directory}

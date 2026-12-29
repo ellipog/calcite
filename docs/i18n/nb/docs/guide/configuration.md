@@ -304,12 +304,12 @@ Med `agent-tools=true` kan KI-agenter som Claude Code og Codex bruke serveren ov
 2. Skriv `agents add <name> <level>` i konsollen. Nøkkelen skrives til `agents/<name>.key`.
 3. Gi agenten adressen, og nøkkelen som bearer-token: `Authorization: Bearer <key>`.
 
-Nivået er `look`, `play` eller `full`. Foreløpig finnes det bare verktøy for `look`, og dem har alle nivåene: hvordan det går med serveren, og hvem som er på. De endrer ingenting.
+Nivået er `look`, `play` eller `full`. Foreløpig finnes det bare verktøy for `look`, og dem har alle nivåene. De viser hvordan det går med serveren og hvem som er på, ticktider, minne og hva hver plugin koster, loggen og innstillingene, og blokkene, entitetene og et kart over et område. De endrer ingenting.
 
 - **Hvem som kan koble til:** Bare programmer på denne maskinen. Skal andre slippe til, setter du `management-server-host` til en adresse de når, og `management-server-tls-keystore` til sertifikatet ditt. Uten TLS kan ikke agenter koble til der.
 - **Når administrasjonsserveren er på:** Agentene bruker adressen og porten dens. Sett `management-server-port`, for 0 velger en ny ved hver oppstart.
 - **Logg:** Det hver agent gjør, står i `logs/agents/<name>.log`.
-- **Hemmeligheter:** Agenter ser aldri passord eller nøkler. Tekst som spillere har skrevet, er merket som deres, så en agent kan skille den fra din.
+- **Hemmeligheter:** Agenter ser aldri passord eller nøkler. Tekst som spillere har skrevet, er merket som deres, så en agent kan skille den fra din. Resten av loggen og innstillingene ser de, for eksempel IP-adressene til spillerne og seeden til verdenen.
 - **Fjerne en:** `agents remove <name>`. Nøkkelen slutter å virke med en gang.
 
 ### Pluginkatalogen {#the-plugin-directory}

@@ -304,12 +304,12 @@ Med `agent-tools=true` kan AI-agenter som Claude Code och Codex använda servern
 2. Skriv `agents add <name> <level>` i konsolen. Nyckeln skrivs till `agents/<name>.key`.
 3. Ge agenten adressen, och nyckeln som bearer-token: `Authorization: Bearer <key>`.
 
-Nivån är `look`, `play` eller `full`. Än så länge finns det bara verktyg för `look`, och dem har alla nivåer: hur det går för servern och vilka som är inne. De ändrar ingenting.
+Nivån är `look`, `play` eller `full`. Än så länge finns det bara verktyg för `look`, och dem har alla nivåer. De visar hur det går för servern och vilka som är inne, ticktider, minne och vad varje plugin kostar, loggen och inställningarna, och blocken, entiteterna och en karta över ett område. De ändrar ingenting.
 
 - **Vilka som kan ansluta:** Bara program på den här datorn. För andra sätter du `management-server-host` till en adress de når och `management-server-tls-keystore` till ditt certifikat. Utan TLS kan agenter inte ansluta där.
 - **Med hanteringsservern på:** Agenterna använder dess adress och port. Sätt `management-server-port`, eftersom 0 väljer en ny vid varje start.
 - **Logg:** Det varje agent gör står i `logs/agents/<name>.log`.
-- **Hemligheter:** Agenter ser aldrig lösenord eller nycklar. Text som spelare har skrivit är märkt som deras, så att en agent kan skilja den från din.
+- **Hemligheter:** Agenter ser aldrig lösenord eller nycklar. Text som spelare har skrivit är märkt som deras, så att en agent kan skilja den från din. Resten av loggen och inställningarna ser de, till exempel spelarnas IP-adresser och världens seed.
 - **Ta bort en:** `agents remove <name>`. Nyckeln slutar fungera direkt.
 
 ### Pluginkatalogen {#the-plugin-directory}
