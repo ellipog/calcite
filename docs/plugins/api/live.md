@@ -2457,13 +2457,35 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.
 
+## live_entity_swing_animation
+
+Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, with the animation and base duration you choose.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand. |
+| `hand` | `u32` | 0 for the main hand, 1 for the off hand. |
+| `kind` | `u32` | 0 for no animation, 1 for a whack, 2 for a stab. |
+| `duration` | `i32` | Base duration in ticks, zero or more. |
+| `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
+
+Returns 0 on success.
+
 ## live_fishing_distance
 
 Reads a fishing hook's distance limit. Set it with `live_entity_set` and `LiveField.fishing_distance`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | live | `live` | `live` | version-resilient |
+| 465 | 1.78 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);

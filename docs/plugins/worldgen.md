@@ -75,6 +75,12 @@ If the plugin has settings that change its chunks, let the world keep them. Whil
 
 If the owner changes the plugin's settings later, that world goes on with the ones it has, so new chunks match, and the log says so at each start. Clearing the list, as above, has it take the new ones. The server compares the bytes, so offer the same bytes for the same settings. A new version of the plugin gets the config the old one offered, so only name a version in `continues` if you can read its config.
 
+A tree can grow into the next chunk and affect what grows there later. To replay those changes in a fixed order, use `calcite.population` (API 1.46 or later). Offer `population_config(x, z, width, depth, origins)` with `worldgen_config_offer`. The first four numbers set a repeating grid of windows, in chunks. List each chunk to populate (an origin) once, relative to the window's lowest X and Z. Origins can also lie in the ring one chunk around the window.
+
+In each call, get the window with `for_stage(ctx)` and call `window.run(terrain)` with a fresh `Populator` holding your own terrain and random stream. It calls `populate` for each origin in the saved order, with absolute chunk coordinates. Write only the requested chunk after it succeeds. Seed the stream from `worldgen_raw_seed()` and the window's `x` and `z`, since `worldgen_seed()` varies by chunk. With the raw seed alone, every window looks the same. Each request populates the whole window again, so keep windows small. The order is independent of where players go.
+
+Windows share no writes, so a feature that crosses a window's edge can be cut off there. For an origin in the ring to do the same as in its own window, seed each origin from the raw seed and its own chunk coordinates, and don't let it depend on what other origins wrote.
+
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
 ## Worker cache
@@ -124,13 +130,13 @@ Only a `WorldgenCtx` has these. Called through the ABI from another scope, they 
 | `worldgen_raw_seed()` | The original world seed (`i64`). Vanilla dimensions share it; dynamic worlds use the seed supplied to `world_create`. | |
 | `worldgen_config()` | The plugin's config for the world being generated: the one the world keeps, or the one from `worldgen_config_offer`. | Empty if there is none. |
 | `worldgen_section_read(section_y)` | A `ChunkSection`: 4096 block-state IDs at index `(y * 16 + z) * 16 + x`, 64 biome IDs, and the non-air count. `section_y` is the section's index, block Y divided by 16. | `bad_argument` for a section outside the world. |
-| `worldgen_section_write(section_y, section)` | Nothing. The host recounts `non_air`. | `bad_argument` for a section outside the world or an unknown state or biome ID. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. |
-| `worldgen_heightmap_write(heightmap, heights)` | Nothing. | 256 little-endian `i32` first-free heights, in `z * 16 + x` order, between `min_y` and `min_y + height` inclusive. |
-| `worldgen_add_entity(kind, at, nbt)` | Nothing. | The position must be inside the chunk. Extra NBT is empty or one unnamed compound without passengers. The host sets the type and position. |
-| `worldgen_add_block_entity(pos, nbt)` | Nothing. | One unnamed compound with a known block entity `id`. The host uses the supplied position and keeps the result only if the finished terrain has a matching block there. |
-| `worldgen_density(function, x, y, z)` | The density at a block. | Resolve the function in `REGISTRY_DENSITY_FUNCTION` with `id_resolve` during the stage. Sampling uses the generating dimension's seed and data packs, without consuming stage random draws. |
+| `worldgen_section_write(section_y, section)` | Nothing. The host recounts `non_air`. | `bad_argument` for a section outside the world or an unknown state or biome ID. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `wrong_phase` in `initial_mobs`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Nothing. | 256 little-endian `i32` first-free heights, in `z * 16 + x` order, between `min_y` and `min_y + height` inclusive. `bad_argument` for a heightmap there isn't, or a height outside that range. `bad_layout` if `heights` isn't 1024 bytes. `wrong_phase` in `initial_mobs`. |
+| `worldgen_add_entity(kind, at, nbt)` | Nothing. | The position must be inside the chunk. Extra NBT is empty or one unnamed compound without passengers. The host sets the type and position. `bad_argument` when a coordinate isn't finite or is past the world's limits, non-empty NBT isn't one compound, or the NBT has `Passengers`; `out_of_region` outside the chunk, or above or below the world; `bad_handle` for a handle that isn't an entity type; `bad_layout` for malformed NBT. |
+| `worldgen_add_block_entity(pos, nbt)` | Nothing. | One unnamed compound with a known block entity `id`. The host uses the supplied position and keeps the result only if the finished terrain has a matching block there. `bad_layout` for malformed NBT; `bad_argument` when the NBT isn't one compound or `id` is missing, isn't an identifier or names no block entity; `out_of_region` outside the chunk, or above or below the world; `wrong_phase` in `initial_mobs`. |
+| `worldgen_density(function, x, y, z)` | The density at a block. | Resolve the function in `REGISTRY_DENSITY_FUNCTION` with `id_resolve` during the stage. Sampling uses the generating dimension's seed and data packs, without consuming stage random draws. `bad_handle` for a handle that isn't a density function registry entry. `wrong_phase` when the stage has no density source. `bad_argument` if sampling fails. |
 
-Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections.
+Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections. `bad_layout` if `bytes` isn't `height / 16` records or a record has a non-zero `reserved`; `bad_argument` for an unknown state or biome ID; `wrong_phase` in `initial_mobs`.
 
 Section, heightmap and entity effects are published only on success.
 
@@ -140,8 +146,8 @@ Where a feature type places a feature:
 | --- | --- | --- |
 | `worldgen_random_next(bits)` | The next `bits` bits of the feature's random, `BitRandomSource.next`. | `bad_argument` for a number of bits other than 1 to 32. |
 | `worldgen_height(heightmap, x, z)` | One above the highest block the heightmap counts in the column, `getHeight`. | `bad_argument` for a heightmap there isn't. `out_of_region` past the 3 by 3 chunks around the one being decorated. |
-| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | The states of a box, a little-endian `u32` each, by Y, then Z, then X. The largest `u32` where the feature may not write. | `bad_argument` for more than 33 blocks a side. |
-| `worldgen_blocks_write(blocks)` | Nothing. Puts states down as ores are: no heightmap or neighbour changes, and no block entity is made. | A row a block: X, Y, Z and the state. `out_of_region` where the feature may not write. |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | The states of a box, a little-endian `u32` each, by Y, then Z, then X. The largest `u32` where the feature may not write. | `bad_argument` for a box the wrong way round or more than 33 blocks a side. |
+| `worldgen_blocks_write(blocks)` | Nothing. Puts states down as ores are: no heightmap or neighbour changes, and no block entity is made. | A row a block: X, Y, Z and the state. `bad_layout` if the bytes aren't a whole number of 16-byte rows. `bad_argument` for a row with an unknown block state. `out_of_region` where the feature may not write. |
 
 `world_name` also works in a worldgen call, for the world in `StageInfo`. So do `block_info` and `block_shape`, from [What a block is like](worlds-and-blocks.md#what-a-block-is-like), though not in `init` or `shutdown`, where they return `wrong_phase`.
 

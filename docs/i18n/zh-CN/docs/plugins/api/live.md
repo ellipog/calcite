@@ -2457,13 +2457,35 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 结果： `i64`. 已移动的数量，使用 `simulate` 时为将会移动的数量：物品个数、流体 droplet 数或能量单位。
 
+## live_entity_swing_animation
+
+立即让生物挥臂。遵循 `live_entity_swing` 的规则，可指定动作和基础时长。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、生物或盔甲架。 |
+| `hand` | `u32` | 主手为 0，副手为 1。 |
+| `kind` | `u32` | 0 表示无动作，1 表示挥击，2 表示刺击。 |
+| `duration` | `i32` | 基础时长，以游戏刻为单位，不能为负。 |
+| `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
+
+成功时返回 0。
+
 ## live_fishing_distance
 
 读取鱼钩的距离上限。可通过 `live_entity_set` 和 `LiveField.fishing_distance` 修改。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | live | `live` | `live` | 不绑定协议版本 |
+| 465 | 1.78 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);

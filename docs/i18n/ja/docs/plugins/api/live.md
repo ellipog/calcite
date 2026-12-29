@@ -2457,13 +2457,35 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 結果: `i64`. 移動した量。`simulate` のときは移動するはずの量。アイテムの個数、液体の droplet 数、またはエネルギー単位。
 
+## live_entity_swing_animation
+
+生物の腕をすぐに振る。`live_entity_swing` と同じ規則で、動作と基本時間を指定できる。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、モブ、防具立てのいずれか。 |
+| `hand` | `u32` | メインハンドは 0、オフハンドは 1。 |
+| `kind` | `u32` | 動作なしは 0、振り下ろしは 1、突きは 2。 |
+| `duration` | `i32` | 基本時間。0 以上のティック数。 |
+| `to_self` | `bool` | 腕を振るプレイヤー本人にも動作を送る。 |
+
+成功時は 0 を返します。
+
 ## live_fishing_distance
 
 釣り針の距離の上限を読み取ります。変更には `live_entity_set` と `LiveField.fishing_distance` を使います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 465 | 1.78 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);

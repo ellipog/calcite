@@ -1534,3 +1534,64 @@ Un proyectil entró en agua o lava. El servidor registra cada entrada a lo largo
 | `pos` | `block_pos` | no | El primer bloque del tramo de líquido en el que ha entrado el proyectil. |
 | `fluid` | `str` | no | `minecraft:water` o `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | La entidad viva a la que pertenece el proyectil, si está disponible en este mundo. Opcional. |
+
+## jukebox_playlist_advance
+
+Un tocadiscos va a intercambiar un disco con el contenedor de encima. Cancelar deja las dos pilas en su sitio. El cursor permanece en la casilla elegida. Si se iba a repetir el disco anterior, se repite. Un tocadiscos vacío puede volver a intentarlo en el siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El tocadiscos. |
+| `playlist` | `block_pos` | no | El contenedor de encima. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | Una copia de solo lectura de la lista, válida solo en este manejador. En un cofre doble, solo la mitad sobre el tocadiscos. |
+| `slot` | `i32` | no | La casilla elegida de la lista, empezando en cero. |
+| `next_disc` | `item` | no | El disco de esa casilla. |
+| `current_disc` | `item` | no | El disco del tocadiscos. Se omite si está vacío. Opcional. |
+
+## experience_orb_rules
+
+Define cómo se fusionan y recogen los orbes de experiencia en todos los mundos durante este tick. Cada tick empieza con los valores de Vanilla.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | sí | A cuántos bloques, más allá de cada lado de su caja, busca un orbe otros con los que fusionarse, de 0 a 8. Por defecto, 0,5. |
+| `combine_values` | `bool` | sí | Si los orbes de cualquier valor se fusionan en uno con el total, hasta 32 767 puntos de experiencia. Por defecto es false y solo se fusionan los mismos que en Vanilla. |
+| `pickup_limit` | `i32` | sí | Cuántos orbes recoge un jugador a la vez, de 1 a 1024. Por defecto, 1. Con una espera de 0 pueden ser de varias pilas. Si no, solo de la primera. |
+| `pickup_delay` | `i32` | sí | Ticks hasta la próxima recogida, de 0 a 20. Por defecto son 2. |
+
+## player_client_tick_end
+
+El servidor procesa un paquete `client_tick_end` antes de restablecer los indicadores de movimiento del jugador. El cliente puede enviar varios en un tick del servidor o ninguno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
+## player_sign_command
+
+Se dispara antes de cada comando de la cara pulsada de un cartel con comandos habilitados. Al cancelar se omiten el comando y el resto de las acciones de ese clic. Solo un plugin con `console` puede cambiar el comando.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que hizo clic en el cartel. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del cartel. |
+| `pos` | `block_pos` | no | La posición del bloque del cartel. |
+| `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
+| `command` | `str` | sí | El comando sin la primera `/` inicial, si la hay. |

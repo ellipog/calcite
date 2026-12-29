@@ -2457,13 +2457,35 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
 
+## live_entity_swing_animation
+
+Bewegt den Arm eines Lebewesens sofort. Es gelten die Regeln von `live_entity_swing` mit frei wählbarer Animation und Grunddauer.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, Mob oder Rüstungsständer. |
+| `hand` | `u32` | 0 für die Haupthand, 1 für die Nebenhand. |
+| `kind` | `u32` | 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. |
+| `duration` | `i32` | Grunddauer in Ticks, mindestens null. |
+| `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## live_fishing_distance
 
 Liest die Reichweite eines Angelhakens. Mit `live_entity_set` und `LiveField.fishing_distance` lässt sie sich ändern.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | live | `live` | `live` | versionsunabhängig |
+| 465 | 1.78 | live | `live` | `live` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);

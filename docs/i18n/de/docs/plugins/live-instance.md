@@ -344,6 +344,8 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
 | `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` hat dieselben Argumente wie `entity_swing` und wirkt sofort. In der ersten Hälfte eines Schwungs ist kein weiterer möglich. Auch der Gegenstand in der Hand des Spielers kann ihn verhindern. `live_entity_swing` führt weiterhin einen Schlag von sechs Ticks aus.
+
 Eigene Entitätstypen [registrierst](registries.md#what-can-be-registered) du beim Laden. Wie bei einer Blockentität hältst du den Zustand in einem Struct im Arbeitsspeicher und speicherst dauerhafte Daten mit `live_entity_keep`. Bei `entity_unload` ist es dafür schon zu spät. Speichere die Daten entweder bei jeder Änderung oder antworte auf `entity_save` mit den zu speichernden NBT-Daten. Dieser Aufruf erfolgt unmittelbar vor dem Speichern oder Auslesen der Entität.
 
 ```calx
@@ -476,6 +478,32 @@ Der Ordner `data/` deines Plugins ist ein [Datenpaket](registries.md#in-a-data-p
 | `live_data_fix` | Eine Struktur, ein Text, ein Blockzustand oder ein Stapel, den die Funktion von einer älteren Spielversion auf die aktuelle Version aktualisiert hat. |
 
 Lies die benötigten Daten bei `start` und erneut bei `reload` ein. So sparst du dir das Einlesen in jedem Tick. Bei beiden Aufrufen kannst du auch eigene Dateien des Plugins lesen, die Vanilla nicht verwendet, etwa Rezepte für deine Maschinen. Ein unbekannter Name liefert `not_found`. Solche Fehler übersieht man im Protokoll leicht. Lass deshalb einen Test alle Tags, Geräusche und Fortschritte nachschlagen, die im Code vorkommen.
+
+### Tiervarianten {#animal-variants}
+
+Mit `calcite.variants` erstellst du Varianten für Katzen, Hühner, Kühe, Frösche, Schweine, Wölfe und Zombie-Nautilusse. Frösche und Zombie-Nautilusse haben nur Texturvarianten. Wölfe verwenden `Assets.Wolf` mit Texturen für wilde, gezähmte und wütende Tiere. Speichere den ersten JSON-Wert unter `Animal.Pig.skin_path("farm:reed")` und den zweiten unter `Animal.Pig.sound_path("farm:reed")`. Lege die Textur ins Ressourcenpaket.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Für das natürliche Spawnen fügst du `SpawnRule`-Einträge zu `spawn_conditions` hinzu. Eine Regel ohne Bedingung gilt überall. Beim Erstellen werden fehlende, aber erforderliche Werte für Jungtiere von den erwachsenen Tieren übernommen. Eine ausdrücklich leere Klanggruppe bleibt leer. Kühe verwenden eine gemeinsame Klanggruppe. `SkinVariant.read` und `SoundVariant.read` lesen JSON. Ihre `live`-Methoden lesen die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Beim Lesen sind beide Gruppen erforderlich, wenn das Format sie verlangt.
 
 ## Die reguläre API {#the-ordinary-api}
 

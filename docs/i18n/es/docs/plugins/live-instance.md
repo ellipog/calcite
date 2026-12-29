@@ -344,6 +344,8 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_watchers` | Los jugadores que la ven. |
 | `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
+
 Un tipo de entidad del plugin se [registra](registries.md#what-can-be-registered) durante la carga. Su estado se guarda como el de una entidad de bloque: un struct en memoria, y `live_entity_keep` para lo que debe durar. En `entity_unload` ya es tarde para conservar nada. O lo conservas cuando cambia, o respondes a `entity_save` con el NBT que conservar, que llega justo antes de que la entidad se guarde o se lea.
 
 ```calx
@@ -476,6 +478,32 @@ La carpeta `data/` de un plugin es un [paquete de datos](registries.md#in-a-data
 | `live_data_fix` | Lleva una estructura, un texto, un estado de bloque o una pila de una versión anterior del juego a la de esta. |
 
 Lee lo que necesites en `start` y de nuevo en `reload`, no en cada tick. Las dos primeras pueden leer archivos propios del plugin que vanilla no usa, como las recetas de sus propias máquinas. Un nombre que no tiene nada da `not_found`, y es fácil registrarlo y no mirarlo nunca, así que haz que una prueba busque cada etiqueta, sonido y avance que nombra el código.
+
+### Variantes de animales {#animal-variants}
+
+Usa `calcite.variants` para gatos, gallinas, vacas, ranas, cerdos, lobos y nautilos zombis. Las ranas y los nautilos zombis solo tienen variantes de aspecto. Los lobos usan `Assets.Wolf` con texturas para los estados salvaje, domesticado y enfadado. Guarda el primer valor JSON en `Animal.Pig.skin_path("farm:reed")` y el segundo en `Animal.Pig.sound_path("farm:reed")`. Incluye la textura en el paquete de recursos.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Añade entradas `SpawnRule` a `spawn_conditions` para la aparición natural. Una regla sin condición se aplica en todas partes. Al generar el JSON, si omites un conjunto obligatorio para las crías se copian los valores de los adultos. Un conjunto de sonidos vacío explícito se conserva vacío. Las vacas comparten un solo conjunto de sonidos. `SkinVariant.read` y `SoundVariant.read` leen JSON. Sus métodos `live` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. La lectura exige ambos conjuntos cuando el formato lo requiere.
 
 ## La API normal {#the-ordinary-api}
 

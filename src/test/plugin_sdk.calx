@@ -736,6 +736,7 @@ fn runner_source() -> String {
     return String(#"
 import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, EVENT_RESOURCE_PACK_STATUS, EVENT_TICK_END, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
 import calcite.kit.{Configured, Nbt, Part, Request, SqlValue, bytes_of, decode_record, encode_record, from_bytes, publish_targets, signed}
+import calcite.population.{Populator, population_config, window}
 import std.nbt.{decode_any}
 
 extern "C" fn test_host_bind()
@@ -931,9 +932,55 @@ fn result_bytes() {
     println("result bytes match")
 }
 
+// Each origin reads the previous write and advances one shared stream.
+struct Pass {
+    blocks: [i32; 3] = [0; 3]
+    draw: i32 = 0
+}
+
+impl Populator for Pass {
+    fn populate(mut self, x: i32, z: i32) ! AbiError {
+        if z != -1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.draw += 1
+        let i = usize.wrap(x + 3)
+        self.blocks[i + 1] = self.blocks[i] + self.draw
+    }
+}
+
+fn population_order() {
+    let kept = population_config(0, -1, 2, 1, [(-1, 0), (0, 0)])!
+    // Request the last output first, then rebuild the window for its neighbor and a retry.
+    for x in [-1, -2, -1] {
+        let w = window(kept, x, -1)!
+        assert(w.x == -2 and w.z == -1, "wrong window")
+        let pass = w.run(Pass {})!
+        assert(pass.blocks == [0, 1, 3], "lost a neighbor write or restarted the stream")
+    }
+    let other = population_config(0, -1, 2, 1, [(0, 0), (-1, 0)])!
+    assert(window(other, -1, -1)!.run(Pass {})!.blocks == [0, 2, 1], "reordered the origins")
+    let bad_row = population_config(0, -1, 2, 1, [(-1, 0), (0, 1)])!
+    if let ok(_) = window(bad_row, -1, -1)!.run(Pass {}) { panic("returned a partial pass") }
+
+    var broken = kept.copy()
+    broken.push(0)
+    if let ok(_) = window(broken, 0, 0) { panic("truncated origin") }
+    broken = kept.copy()
+    broken[9] = 0
+    if let ok(_) = window(broken, 0, 0) { panic("empty window") }
+    if let ok(_) = window(kept, 2147483647, 0) { panic("wrapped the outer ring") }
+    if let ok(_) = window(kept, -2147483648, 0) { panic("wrapped the lower ring") }
+    if let ok(_) = window([], 0, 0) { panic("no plan") }
+    if let ok(_) = window(kept[..11].copy(), 0, 0) { panic("no origins") }
+    let wide = window(population_config(-3, 5, 254, 254, [(-1, -1), (254, 254)])!, -4, 4)!
+    assert(wide.x == -257 and wide.z == -249 and wide.width == 254 and wide.depth == 254, "wrong wide window")
+    if let ok(_) = population_config(0, 0, 2, 1, [(0, 0), (0, 0)]) { panic("duplicate origin") }
+    if let ok(_) = population_config(0, 0, 2, 1, [(0, 2)]) { panic("origin outside the ring") }
+}
+
 fn main() {
     geometry_checks()
     println("geometry checks passed")
+    population_order()
     result_bytes()
     unsafe { test_host_bind() }
     println("load {calcite_v1_on_load(LOAD)}")

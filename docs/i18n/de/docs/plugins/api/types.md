@@ -1834,6 +1834,23 @@ Die Eigenschaften eines Blockzustands, unabhängig davon, wo er platziert ist. 9
 | `map_color` | `u32` | 84 | Die Grundfarbe auf Karten. 0 für keine, 1 für Gras und 12 für Wasser. Eine Karte speichert diesen Wert mal 4 plus die Schattierung von 0 bis 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
 
+### TaskInfo
+
+Eine ausstehende Aufgabe des aufrufenden Plugins. 56 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Das Handle der Aufgabe. |
+| `delay` | `u32` | 8 | Ticks bis zur Fälligkeit, 0 wenn bereits fällig. |
+| `period` | `u32` | 12 | Ticks zwischen Ausführungen, 0 für eine einmalige Aufgabe. |
+| `callback` | `u32` | 16 | Die Callback-Nummer. |
+| `owner` | `u32` | 20 | Die Art des Besitzers als `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Die höherwertige Hälfte der UUID des Spielers oder der Entität, 0 bei einem anderen Besitzer. |
+| `uuid_least` | `u64` | 32 | Die niederwertige Hälfte der UUID des Spielers oder der Entität, 0 bei einem anderen Besitzer. |
+| `world` | `u64` | 40 | Das Handle der Welt des Chunks, 0 bei einem anderen Besitzer und bei einer nicht geladenen Welt. |
+| `chunk_x` | `i32` | 48 | Die X-Koordinate des Chunks, 0 bei einem anderen Besitzer. |
+| `chunk_z` | `i32` | 52 | Die Z-Koordinate des Chunks, 0 bei einem anderen Besitzer. |
+
 ### DataFolderStat
 
 Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.

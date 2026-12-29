@@ -2457,13 +2457,35 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 Resultat: `i64`. Mengden som ble flyttet, eller ville blitt flyttet med `simulate`: antall gjenstander, droplets av en væske eller energienheter.
 
+## live_entity_swing_animation
+
+Svinger armen til en levende figur straks. Følger reglene for `live_entity_swing` med valgt bevegelse og grunnvarighet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, skapning eller et rustningsstativ. |
+| `hand` | `u32` | 0 for hovedhånden, 1 for den andre hånden. |
+| `kind` | `u32` | 0 uten bevegelse, 1 for et slag, 2 for et stikk. |
+| `duration` | `i32` | Grunnvarighet i tikk, minst null. |
+| `to_self` | `bool` | Send også bevegelsen til spilleren som svinger armen. |
+
+Returnerer 0 når kallet lykkes.
+
 ## live_fishing_distance
 
 Leser avstandsgrensen for en fiskekrok. Endre den med `live_entity_set` og `LiveField.fishing_distance`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.72 | live | `live` | `live` | versjonsuavhengig |
+| 465 | 1.78 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);

@@ -30,7 +30,7 @@ Result: [`handle:subscription`](README.md#handles). The subscription.
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot be revoked, and trying returns `denied`.
+Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check`, `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

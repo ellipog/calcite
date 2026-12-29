@@ -344,6 +344,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_watchers` | それが見えているプレイヤー。 |
 | `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
+
 プラグインのエンティティの種類は、読み込み時に[登録](registries.md#what-can-be-registered)します。状態の持ち方はブロックエンティティと同じで、メモリの構造体と、残したいもののための `live_entity_keep` です。`entity_unload` では、もう何も残せません。変わるたびに残すか、エンティティが保存や読み取りをされる直前に届く `entity_save` に、残す NBT で応答してください。
 
 ```calx
@@ -476,6 +478,32 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_data_fix` | 古いバージョンのゲームの構造物、テキスト、ブロックステート、スタックを、このバージョンのものにします。 |
 
 必要なものは `start` で読み取り、`reload` で読み直してください。毎ティック読み取らないでください。最初の 2 つは、独自の機械のレシピのように、バニラが使わないプラグイン自身のファイルも読み取れます。存在しない名前は `not_found` になります。それをログに残すだけで見ないままにしやすいので、コードが使うタグ、音、進捗をすべて調べるテストを用意してください。
+
+### 動物のバリエーション {#animal-variants}
+
+`calcite.variants` はネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに対応します。カエルとゾンビオウムガイは外見のみ設定できます。オオカミには `Assets.Wolf` を使い、野生、手懐けた状態、敵対時のテクスチャを指定します。次の 2 つの JSON 値を順に `Animal.Pig.skin_path("farm:reed")` と `Animal.Pig.sound_path("farm:reed")` が返すパスに保存します。テクスチャはリソースパックに含めます。
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+自然スポーンの条件は `spawn_conditions` に `SpawnRule` として追加します。条件のないルールはすべての場所に適用されます。生成時に必須の子ども用セットを省略すると、大人用の値がコピーされます。子ども用のサウンドセットを明示的に空にすると空のままです。ウシは全年齢で同じサウンドセットを使います。JSON の読み取りには `SkinVariant.read` と `SoundVariant.read` を使います。それぞれの `live` メソッドは選択中のパックのうち、ファイルを含む最優先のパックから読み込みます。形式上 2 つのセットが必要な場合、読み込み時に両方が必要です。
 
 ## 通常の API {#the-ordinary-api}
 
