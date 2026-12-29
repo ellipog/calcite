@@ -19875,8 +19875,8 @@ impl Network {
             self.read_before_pause()
         }
         // The saver takes it all at once, so that it finds the base after the files and writes them while
-        // the journal goes on (CAL-3049).
-        let held = not flush and self.journal_every > 0 and not (if let s = self.saving { s.is_held() } else { true })
+        // the journal goes on (CAL-3049). In a flush the chunks don't wait for the players' files then.
+        let held = self.journal_every > 0 and not (if let s = self.saving { s.is_held() } else { true })
         if held { self.hold_saves() }
         self.save_players()
         self.rpc_notify("server/saving", none)
@@ -19923,10 +19923,19 @@ impl Network {
             // Something may pause it before its next tick, or have it paused again (CAL-3520).
             self.pause_batched = false
         }
-        self.journal_base(complete)
+        // Asked before the files are written. The stores needn't wait for those.
+        var journaled: Receiver<bool>? = none
+        if flush {
+            if let s = mut self.saving { journaled = some(s.ask_journaled()) }
+        } else {
+            self.journal_base(complete)
+        }
         if held { self.release_saves() }
         // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
-        let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
+        let worked = if flush { self.saved_synced(journaled) } else { self.journal_takes(force) }
+        // A flush is done once its files and stores are on the disk. Till the journal's next file is, a
+        // crash finds the one before, whose records are of what's there already, so nobody waits for that.
+        if flush { self.journal_base(complete) }
         let saved = self.link.flushed(worked)
         self.let_go_of_paper()
         if saved {
@@ -19948,26 +19957,38 @@ impl Network {
     // What a flush saved on the disk before it's done (CAL-1130), as `saveAllChunks(true)` ends
     // with `synchronize(true).join()`, which waits for the chunk IO worker's writes and forces
     // each region file, and `entityManager.saveAll` with `permanentStorage.flush(true)`: first
-    // the saver's writes waited for, the rescue journal's batch the players' save made this tick
-    // among them, so no chunk goes to the disk ahead of the journal (CAL-1040); then each level's
+    // the rescue journal's batches waited for, the one the players' save made this tick among
+    // them, so no chunk goes to the disk ahead of the journal (CAL-1040); then each level's
     // chunk IO thread writes all it holds, those waiting for the journal's next batch too, which
     // are no newer than the batch just written, and forces its region files to the disk; then
-    // its entity thread the same.
-    fn saved_synced(mut self) -> bool {
-        self.wait_saves()
+    // its entity thread the same. The saver writes the players' files and `level.dat` beside
+    // those, and they're waited for last. `asked` answers once the journal has its batches.
+    fn saved_synced(mut self, asked: own Receiver<bool>?) -> bool {
         let began = self.tick_waits.start()
-        let (journal_ok, live_ok) = if let s = mut self.saving { s.flush_status() } else { (true, true) }
+        var journaled = true
+        if let answer = asked {
+            var reply = answer
+            journaled = reply.wait() ?? false
+            // What the disk refused is tried once more before the chunks are given up (CAL-2891).
+            if not journaled {
+                if let s = mut self.saving { journaled = s.catch_up() }
+            }
+        }
         self.tick_waits.end(WAIT_SAVES, began)
-        // Never force gated writes past a failed journal.
-        if not journal_ok {
-            for d in self.all_levels() { self.levels[d].full_save_given_up() }
-            return false
-        }
-        var durable = live_ok
+        var durable = true
         for d in self.all_levels() {
-            if not self.sync_level(d) { durable = false }
+            // Never force gated writes past a failed journal.
+            if not journaled {
+                self.levels[d].full_save_given_up()
+            } else if not self.sync_level(d) {
+                durable = false
+            }
         }
-        return durable
+        self.wait_saves()
+        let rest = self.tick_waits.start()
+        let (journal_ok, live_ok) = if let s = mut self.saving { s.flush_status() } else { (true, true) }
+        self.tick_waits.end(WAIT_SAVES, rest)
+        return journaled and journal_ok and live_ok and durable
     }
 
     fn saver_durable(self) -> bool {
