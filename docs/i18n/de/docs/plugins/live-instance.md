@@ -471,6 +471,23 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 
 Für `live_portal_exit` muss der Server unter Umständen Chunks laden. Während eines Aufrufs ist das nicht möglich. Beim ersten Versuch erhältst du dann `conflict`. Ab dem Ende dieses Ticks liefert derselbe Aufruf 100 Ticks lang das Ergebnis. Merke dir daher die Anfrage und wiederhole sie im nächsten Tick.
 
+### Blockeffekte {#block-effects}
+
+Ein `BlockCue` zeigt mit `live_level_event` einen Effekt, ohne die Welt zu verändern. Seine `BlockData` können vom Block an `pos` abweichen.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen die Abbaupartikel, außer `player`. Lass `silent` weg, um auch das Geräusch abzuspielen. Ohne `some(player)` sehen alle in der Nähe den Effekt. `BlockCue.brush_complete(state)` und `BlockCue.bone_meal()` sendest du genauso. Im Paket kann `pos.y` Werte von -2048 bis 2047 annehmen.
+
 ### Markierungen auf Karten {#marks-on-maps}
 
 Mit `live_map_mark` setzt du eine Kartenmarkierung. Dafür brauchst du die Karten-ID aus `minecraft:map_id` des Stapels und einen eigenen Schlüssel deines Plugins. Verwendest du denselben Schlüssel erneut, änderst du die Markierung. Ihr Aussehen bestimmt ein `minecraft:map_decoration_type` aus Vanilla oder ein vom Plugin [registrierter Typ](registries.md#what-can-be-registered). Die Markierung ist innerhalb von 63 Pixeln um die Kartenmitte sichtbar. Die Funktion gibt zurück, ob sie sichtbar ist. In `data` kann dein Plugin eigene Bytes hinterlegen, etwa die Position des markierten Blocks. Ein Client mit der Mod erhält Markierungen eines vom Plugin registrierten Typs erst, nachdem das Plugin `registry_remap` für `REGISTRY_MAP_DECORATION_TYPE` aufgerufen hat.

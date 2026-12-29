@@ -471,6 +471,23 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 `live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
 
+### ブロックの演出 {#block-effects}
+
+`BlockCue` は `live_level_event` を使い、ワールドを変更せずに演出を表示します。`BlockData` には `pos` にあるブロックと異なる状態も指定できます。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+この例では、同じワールド内で距離が 64 ブロック未満のプレイヤーのうち、`player` 以外にブロック破壊時のパーティクルを表示します。`silent` を省略すると音も鳴ります。`some(player)` を省略すると付近の全員が対象になります。`BlockCue.brush_complete(state)` と `BlockCue.bone_meal()` も同じ方法で送れます。パケットで表現できる `pos.y` の範囲は -2048 から 2047 までです。
+
 ### 地図の印 {#marks-on-maps}
 
 `live_map_mark` は、地図の ID（スタックの `minecraft:map_id`）とプラグインのキーを指定して、地図に印を付けます。同じキーをもう一度使うと、その印が変わります。見た目は `minecraft:map_decoration_type` で、バニラのものでも、プラグインが[登録](registries.md#what-can-be-registered)したものでもかまいません。地図の中心から 63 ピクセル以内なら表示され、関数は表示されるかどうかを返します。`data` のバイト列は、印が表すブロックの場所など、プラグイン自身のものです。プラグインが登録した種類の印は、プラグインが `REGISTRY_MAP_DECORATION_TYPE` に `registry_remap` を呼び出した後にだけ、プラグインの MOD を入れたクライアントに送られます。

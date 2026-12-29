@@ -471,6 +471,23 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
 
+### Block effects
+
+A `BlockCue` uses `live_level_event` to show an effect without changing the world. Its `BlockData` can differ from the block at `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+This shows breaking particles to players less than 64 blocks away in the same world, except `player`. Omit `silent` to include the sound. Omit `some(player)` to include everyone nearby. Send `BlockCue.brush_complete(state)` and `BlockCue.bone_meal()` the same way. The packet can represent `pos.y` from -2048 to 2047.
+
 ### Marks on maps
 
 `live_map_mark` puts a mark on a map, by the map's ID, the `minecraft:map_id` of its stack, and a key of the plugin's. The same key again changes that mark. It looks like a `minecraft:map_decoration_type`, vanilla's or one the plugin [registered](registries.md#what-can-be-registered). It's shown within 63 pixels of the map's middle, and the function says whether it is. The bytes in `data` are the plugin's own, such as where the block is that the mark stands for. A client with the plugin's mod is sent a mark of a type the plugin registered only once the plugin has called `registry_remap` for `REGISTRY_MAP_DECORATION_TYPE`.

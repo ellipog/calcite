@@ -471,6 +471,23 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 
 Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
 
+### Efekty bloków {#block-effects}
+
+`BlockCue` korzysta z `live_level_event`, aby pokazać efekt bez zmieniania świata. Wartość `BlockData` może różnić się od stanu bloku w pozycji `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Cząsteczki niszczonego bloku zobaczą wszyscy gracze w tym samym świecie oddaleni o mniej niż 64 bloki, z wyjątkiem `player`. Pomiń `silent`, aby odtworzyć również dźwięk. Pomiń `some(player)`, aby uwzględnić wszystkich w pobliżu. W ten sam sposób wyślesz `BlockCue.brush_complete(state)` i `BlockCue.bone_meal()`. Pakiet obsługuje wartości `pos.y` od -2048 do 2047.
+
 ### Znaczniki na mapach {#marks-on-maps}
 
 Funkcja `live_map_mark` umieszcza znacznik na mapie. Podaj identyfikator mapy z komponentu `minecraft:map_id` jej stosu oraz własny klucz wtyczki. Ponowne użycie tego samego klucza zmienia istniejący znacznik. O wyglądzie znacznika decyduje typ `minecraft:map_decoration_type` z podstawowej wersji gry lub typ, który wtyczka sama [zarejestrowała](registries.md#what-can-be-registered). Znacznik jest widoczny w odległości do 63 pikseli od środka mapy. Funkcja zwraca informację o tym, czy go widać. W polu `data` wtyczka może umieścić własne bajty, na przykład położenie bloku, który oznacza znacznik. Klient z modem wtyczki otrzyma znacznik typu zarejestrowanego przez wtyczkę dopiero wtedy, gdy wywoła ona `registry_remap` dla `REGISTRY_MAP_DECORATION_TYPE`.

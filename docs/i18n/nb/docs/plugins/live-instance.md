@@ -471,6 +471,23 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 
 `live_portal_exit` må kanskje laste chunker, og det kan ikke skje under et kall. Første gang gir den `conflict`, og det samme kallet gir svaret fra slutten av den ticken og i 100 tick. Husk derfor ønsket, og spør igjen neste tick.
 
+### Blokkeffekter {#block-effects}
+
+En `BlockCue` bruker `live_level_event` til å vise en effekt uten å endre verden. Du kan velge en annen `BlockData` enn den blokken på `pos` har.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Alle spillere i samme verden som er mindre enn 64 blokker unna, unntatt `player`, ser partiklene fra en knust blokk. Utelat `silent` for å spille av lyden også. Utelat `some(player)` for å ta med alle i nærheten. Send `BlockCue.brush_complete(state)` og `BlockCue.bone_meal()` på samme måte. Pakken kan angi verdier fra -2048 til 2047 for `pos.y`.
+
 ### Merker på kart {#marks-on-maps}
 
 `live_map_mark` setter et merke på et kart, etter kartets ID, `minecraft:map_id` på stabelen, og en nøkkel fra pluginen. Den samme nøkkelen igjen endrer det merket. Det ser ut som en `minecraft:map_decoration_type`, fra vanilla eller en pluginen har [registrert](registries.md#what-can-be-registered). Det vises innenfor 63 piksler fra midten av kartet, og funksjonen sier om det gjør det. Bytene i `data` er pluginens egne, for eksempel hvor blokken merket står for, er. En klient med pluginens mod får først tilsendt et merke av en type pluginen har registrert, når pluginen har kalt `registry_remap` for `REGISTRY_MAP_DECORATION_TYPE`.
