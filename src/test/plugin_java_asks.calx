@@ -4,8 +4,9 @@
 /// what's in them, by the methods 26.4.1's have. What the server reads an argument as is only seen here.
 module test.plugin_java_asks
 
-import protocol.play.{ServerboundChangeGameMode, ServerboundCommandSuggestion, ServerboundEditBook, ServerboundPlayerInput, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundSystemChat, ServerboundChangeGameMode, ServerboundCommandSuggestion, ServerboundEditBook, ServerboundPlayerInput, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{State}
+import protocol.wire.{Reader}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.time.{Instant}
@@ -532,6 +533,16 @@ endclass
 const PACK: str = "\{\"pack\":\{\"description\":\"asks\",\"min_format\":129,\"max_format\":129\}\}"
 
 /// What Ann is told by the plugin after a command of hers.
+fn system_chats(sent: List<(String, List<u8>)>) -> List<String> {
+    var out = List<String>()
+    for (name, body) in sent {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return out
+}
+
 fn asked(s: mut Server, ann: usize, line: String) -> String {
     return s.run(ann, line).map(|l| l.trim_prefix("\"asks: ").trim_suffix("\"").copy()).join(" | ")
 }
@@ -563,7 +574,8 @@ pub fn main() {
     let functions = join(dir.copy(), "datapacks/asks/data/shop/function")
     make_dir_all(functions)!
     write_text(join(dir.copy(), "datapacks/asks/pack.mcmeta"), PACK)!
-    write_text(join(functions, "open.mcfunction"), "scoreboard players set shop kills 9\n")!
+    write_text(join(functions.copy(), "open.mcfunction"), "scoreboard players set shop kills 9\n")!
+    write_text(join(functions, "three.mcfunction"), "tellraw @s \"x\"\nsay hi\ntime set day\ntellraw Bob \"named\"\n")!
     let tags = join(dir.copy(), "datapacks/asks/data/shop/tags/function")
     make_dir_all(tags)!
     write_text(join(tags, "all.json"), "\{\"values\":[\"shop:open\"]\}")!
@@ -582,7 +594,7 @@ pub fn main() {
     // A pack of the world's own is off here until somebody puts it on, and the server reads it as it goes on.
     s.rig.console("datapack enable \"file/asks\"")
     let began = unsafe { Instant.now() }
-    while asked(mut s, ann, "call shop:open") != "shop:open of [shop:open]" and unsafe { Instant.now() }.secs_since(began) < 30.0 { s.rig.tick_n(1) }
+    while not asked(mut s, ann, "call shop:open").starts_with("shop:open of [shop:open, shop:three]") and unsafe { Instant.now() }.secs_since(began) < 30.0 { s.rig.tick_n(1) }
     let wanted: List<(str, str)> = [
         ("objective kills", "kills"),
         ("objective hearts", "arguments.objective.readonly"),
@@ -607,17 +619,18 @@ pub fn main() {
         ("dimension overworld", "ResourceKey[minecraft:dimension / minecraft:overworld]"),
         ("anchor eyes", "EYES"),
         ("hex FF0000", "-65536"),
-        ("call shop:open", "shop:open of [shop:open]"),
+        ("call shop:open", "shop:open of [shop:open, shop:three]"),
         ("call shop:none", "arguments.function.unknown"),
     ]
     for (line, said) in wanted {
         let got = asked(mut s, ann, String(line))
-        s.want(got == said or (said.starts_with("arguments.") and got.contains(said)), "/{line} says {got}, not {said}")
+        // Whoever a function runs for is told what its commands say, after the plugin's own word.
+        s.want(got == said or got.starts_with("{said} | ") or (said.starts_with("arguments.") and got.contains(said)), "/{line} says {got}, not {said}")
     }
     let score = asked(mut s, ann, String("operate ="))
     s.want(score == "a 5 b 5", "then: {score}")
     // The game's own command completes them and their tags as before.
-    for (typed, wanted_names) in [("/function sh", ["shop:open"].to_list()), ("/function #", ["#shop:all"].to_list()), ("/function ", ["#shop:all", "shop:open"].to_list())] {
+    for (typed, wanted_names) in [("/function sh", ["shop:open", "shop:three"].to_list()), ("/function #", ["#shop:all"].to_list()), ("/function ", ["#shop:all", "shop:open", "shop:three"].to_list())] {
         _ = s.sent(ann)
         s.rig.send(ann, packet(ServerboundCommandSuggestion { request: 1, command: String(typed) }, State.Play))
         s.rig.tick_n(2)
@@ -631,7 +644,21 @@ pub fn main() {
     let bob = s.join("Bob")
     let bobs = asked(mut s, bob, "call shop:open")
     let second = score_of(mut s, "shop")
-    s.want(bobs == "shop:open of [shop:open]" and second == "9", "for Bob it says {bobs} and sets {second}")
+    s.want(bobs.starts_with("shop:open of [shop:open, shop:three]") and bobs.contains("commands.scoreboard.players.set.success") and second == "9", "for Bob it says {bobs} and sets {second}")
+    // As recorded on Paper 26.4.1 (round 135): its commands run for whoever may not use them, and they're told, but an `@`
+    // asks for what they may do themselves. The line that fails stops none of the others.
+    _ = s.sent(ann)
+    let sent = s.packets_of(bob, "call shop:three")
+    let heard_by_bob = system_chats(sent)
+    for part in ["argument.entity.selector.not_allowed", "commands.time.set", "named"] {
+        s.want(heard_by_bob.any(|t| t.contains(part)), "Bob is told {heard_by_bob}, without {part}")
+    }
+    let said_hi = sent.any(|p| p.0 == "disguised_chat")
+    s.want(said_hi and not heard_by_bob.contains("\"x\""), "he hears hi and no x: {sent.map(|p| p.0.copy())}, {heard_by_bob}")
+    let admins = system_chats(s.sent(ann))
+    s.want(admins.any(|t| t.contains("chat.type.admin") and t.contains("Bob") and t.contains("commands.time.set")), "an operator is told what he did: {admins}")
+    let hers = system_chats(s.packets_of(ann, "call shop:three"))
+    s.want(hers.contains("\"x\"") and hers.any(|t| t.contains("commands.time.set")), "an operator may use an @: {hers}")
 
     // What the handler reads of packets.
     _ = heard(mut s)
