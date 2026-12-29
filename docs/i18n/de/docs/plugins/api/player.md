@@ -1443,7 +1443,7 @@ Ergebnis: `bytes`. Alle Werte in Little Endian: die Größe des Kopfs als `u32` 
 
 ## player_teleport_request
 
-Fordert eine Teleportation an, sobald die Zielchunks bereit sind. Erfordert ein Abonnement von `player_teleport_result`. Auch innerhalb einer Region wartet die Anfrage auf die Barriere. Außerhalb des eigenen Aufrufs oder ohne Abonnement gilt `wrong_phase`, bei 256 offenen Reisen `budget_exceeded`.
+Fordert eine Teleportation an, sobald die Zielchunks bereit sind. Erfordert ein Abonnement von `player_teleport_result`. Auch innerhalb einer Region wartet die Anfrage auf die Barriere. Außerhalb des eigenen Aufrufs oder ohne Abonnement gilt `wrong_phase`, bei 8 wartenden Reisen dieses Spielers oder 256 auf dem Server (alle Plugins zusammen) `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

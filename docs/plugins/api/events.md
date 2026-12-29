@@ -1607,7 +1607,7 @@ The result of `player_teleport_request`, sent only to the plugin load that asked
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `request` | `i64` | no | The number returned by the call. |
-| `reason` | `str` | no | `moved`, `unavailable` for a lost player or world, `unloaded` for missing chunks or `denied` for a refused move. |
+| `reason` | `str` | no | `moved`, `unavailable` for a lost, dead or respawning player or a lost world, `unloaded` for missing chunks or `denied` for a refused move. |
 | `world` | [`handle:world`](README.md#handles) | no | The world after the move. Optional. |
 | `position` | `vec3` | no | The player's feet after redirects. Optional. |
 | `yaw` | `f32` | no | The resulting yaw in degrees. Optional. |

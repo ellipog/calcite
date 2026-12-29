@@ -1443,7 +1443,7 @@ Resultat: `bytes`. Alle verdier er little-endian: størrelsen på hodet som `u32
 
 ## player_teleport_request
 
-Be om å teleportere en spiller når målchunkene er klare. Krever abonnement på `player_teleport_result`. Forespørselen venter på barrieren også innenfor én region. Gir `wrong_phase` utenfor eget kall eller uten abonnement og `budget_exceeded` ved 256 ventende reiser.
+Be om å teleportere en spiller når målchunkene er klare. Krever abonnement på `player_teleport_result`. Forespørselen venter på barrieren også innenfor én region. Gir `wrong_phase` utenfor eget kall eller uten abonnement og `budget_exceeded` når 8 reiser venter for denne spilleren eller 256 på serveren, alle plugins medregnet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

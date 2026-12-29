@@ -517,6 +517,7 @@ These don't work, and have a live function instead:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` and other calls on a region's entities | `wrong_phase` or `unsupported` | `live_entity_spawn` and the others |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 A command that `command_run_console` runs comes after the call as well, so its effect can't be read in the same call.
 

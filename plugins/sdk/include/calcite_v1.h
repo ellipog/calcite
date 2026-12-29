@@ -4790,7 +4790,7 @@ CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t
 /* Ask to teleport a player once the destination chunks are ready. Requires a
  * `player_teleport_result` subscription. The request waits at the barrier even within one region.
  * Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded`
- * with 256 trips pending. (ID 469)
+ * with 8 trips waiting for this player or 256 on the server, all plugins counted. (ID 469)
  */
 CALCITE_V1_IMPORT("player_teleport_request") int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
 

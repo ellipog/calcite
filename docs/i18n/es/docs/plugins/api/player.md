@@ -1443,7 +1443,7 @@ Resultado: `bytes`. Todos los valores van en little-endian: el tamaño de la cab
 
 ## player_teleport_request
 
-Solicita teletransportar al jugador cuando estén listos los chunks de destino. Requiere una suscripción a `player_teleport_result`. Espera a la barrera incluso dentro de una región. Devuelve `wrong_phase` fuera de la llamada propia o sin suscripción y `budget_exceeded` con 256 viajes pendientes.
+Solicita teletransportar al jugador cuando estén listos los chunks de destino. Requiere una suscripción a `player_teleport_result`. Espera a la barrera incluso dentro de una región. Devuelve `wrong_phase` fuera de la llamada propia o sin suscripción y `budget_exceeded` con 8 viajes en espera para este jugador o 256 en el servidor, contando todos los plugins.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -1607,7 +1607,7 @@ Solo la instancia del plugin que llamó a `player_teleport_request` recibe el re
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `request` | `i64` | no | El número que devolvió la llamada. |
-| `reason` | `str` | no | `moved` si se completó, `unavailable` si falta el jugador o el mundo, `unloaded` si faltan chunks o `denied` si se rechazó. |
+| `reason` | `str` | no | `moved` si se completó, `unavailable` si el jugador se ha ido, está muerto o está reapareciendo, o si falta el mundo, `unloaded` si faltan chunks o `denied` si se rechazó. |
 | `world` | [`handle:world`](README.md#handles) | no | El mundo tras el viaje. Opcional. |
 | `position` | `vec3` | no | La posición de los pies tras las redirecciones. Opcional. |
 | `yaw` | `f32` | no | El giro horizontal final en grados. Opcional. |

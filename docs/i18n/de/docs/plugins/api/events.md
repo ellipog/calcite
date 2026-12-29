@@ -1607,7 +1607,7 @@ Das Ergebnis von `player_teleport_request` erhält nur die Plugin-Instanz, die d
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `request` | `i64` | nein | Die zurückgegebene Nummer. |
-| `reason` | `str` | nein | `moved` bei Erfolg, `unavailable` bei fehlendem Spieler oder fehlender Welt, `unloaded` bei fehlenden Chunks oder `denied` bei Ablehnung. |
+| `reason` | `str` | nein | `moved` bei Erfolg, `unavailable`, wenn der Spieler weg ist, tot ist oder noch nicht wieder eingestiegen ist oder die Welt fehlt, `unloaded` bei fehlenden Chunks oder `denied` bei Ablehnung. |
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt nach dem Wechsel. Optional. |
 | `position` | `vec3` | nein | Die Fußposition nach Umleitungen. Optional. |
 | `yaw` | `f32` | nein | Der endgültige Gierwinkel in Grad. Optional. |

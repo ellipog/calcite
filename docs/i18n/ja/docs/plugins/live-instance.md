@@ -517,6 +517,7 @@ live 呼び出しの中では、リージョンとグローバルのスコープ
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` が実行するコマンドも呼び出しの後に来るので、その効果を同じ呼び出しの中では読み取れません。
 

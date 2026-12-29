@@ -1607,7 +1607,7 @@ Wynik trafia tylko do instancji wtyczki, która wywołała `player_teleport_requ
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
 | `request` | `i64` | nie | Numer zwrócony przez wywołanie. |
-| `reason` | `str` | nie | `moved` po udanej teleportacji, `unavailable` przy braku gracza lub świata, `unloaded` przy braku chunków lub `denied` w razie odmowy. |
+| `reason` | `str` | nie | `moved` po udanej teleportacji, `unavailable`, gdy gracz wyszedł, nie żyje lub się odradza albo brakuje świata, `unloaded` przy braku chunków lub `denied` w razie odmowy. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat po teleportacji. Opcjonalne. |
 | `position` | `vec3` | nie | Położenie stóp po przekierowaniach. Opcjonalne. |
 | `yaw` | `f32` | nie | Końcowy kąt obrotu w poziomie w stopniach. Opcjonalne. |

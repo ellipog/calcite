@@ -1607,7 +1607,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `request` | `i64` | いいえ | 呼び出しが返した番号。 |
-| `reason` | `str` | いいえ | `moved` は移動完了、`unavailable` はプレイヤーまたはワールドが利用不可、`unloaded` はチャンクが未ロード、`denied` は移動の拒否を表します。 |
+| `reason` | `str` | いいえ | `moved` は移動完了、`unavailable` はプレイヤーの退出、死亡、リスポーン待ち、またはワールドが利用不可、`unloaded` はチャンクが未ロード、`denied` は移動の拒否を表します。 |
 | `world` | [`handle:world`](README.md#handles) | いいえ | 移動後のワールド。 省略できます。 |
 | `position` | `vec3` | いいえ | 転送先の変更を反映した足元の位置。 省略できます。 |
 | `yaw` | `f32` | いいえ | 移動後のヨー角（度）。 省略できます。 |

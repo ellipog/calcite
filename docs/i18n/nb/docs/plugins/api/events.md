@@ -1607,7 +1607,7 @@ Bare plugininstansen som kalte `player_teleport_request` får resultatet. Krever
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `request` | `i64` | nei | Nummeret kallet ga tilbake. |
-| `reason` | `str` | nei | `moved` ved fullført flytting, `unavailable` hvis spilleren eller verdenen mangler, `unloaded` hvis det mangler chunker eller `denied` ved avslag. |
+| `reason` | `str` | nei | `moved` ved fullført flytting, `unavailable` hvis spilleren har gått, er død eller ikke har respawnet, eller hvis verdenen mangler, `unloaded` hvis det mangler chunker eller `denied` ved avslag. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen etter flyttingen. Valgfritt. |
 | `position` | `vec3` | nei | Føttenes posisjon etter omdirigeringer. Valgfritt. |
 | `yaw` | `f32` | nei | Den endelige horisontale vinkelen i grader. Valgfritt. |

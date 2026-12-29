@@ -1607,7 +1607,7 @@ Bara den plugininstans som anropade `player_teleport_request` får resultatet. K
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `request` | `i64` | nej | Numret som anropet gav. |
-| `reason` | `str` | nej | `moved` vid genomförd flytt, `unavailable` om spelaren eller världen saknas, `unloaded` om chunkar saknas eller `denied` vid avslag. |
+| `reason` | `str` | nej | `moved` vid genomförd flytt, `unavailable` om spelaren har lämnat, är död eller inte har återuppstått, eller om världen saknas, `unloaded` om chunkar saknas eller `denied` vid avslag. |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen efter flytten. Valfritt. |
 | `position` | `vec3` | nej | Fötternas position efter omdirigeringar. Valfritt. |
 | `yaw` | `f32` | nej | Den slutliga horisontella vinkeln i grader. Valfritt. |

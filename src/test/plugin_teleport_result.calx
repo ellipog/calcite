@@ -9,7 +9,7 @@ import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, stopped}
 import test.support.plugin_fixture.{
-    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+    build_plugin, case_workers, closed, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child, run_child_on, typed,
 }
 
 const CODE: str = #"
@@ -38,6 +38,10 @@ pub fn ride(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
         "pair" => 8.5,
         "decline" => 9.5,
         "invalid" => f64.NAN,
+        "kick" => 12.5,
+        "east" => 640.5,
+        "west" => -640.5,
+        "far" => 1280.5,
         _ => 4.5,
     }
     var to = Location { world: here.world, x: x, y: -60.0, z: 0.5, yaw: 390.0f32, pitch: -10.0f32 }
@@ -48,7 +52,7 @@ pub fn ride(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
     }
     if mode == "limit" {
         var last = 0i64
-        for _ in 0..256 {
+        for _ in 0..8 {
             let got = try ctx.player_teleport_request(p, to)
             assert(got > last)
             last = got
@@ -81,6 +85,8 @@ pub fn route(ctx: RegionCtx, e: Event) ! AbiError {
     let at = e.get<Vec3>("to")!
     if at.x == 5.5 {
         try Event.cancel(ctx, true)
+    } else if at.x == 12.5 {
+        try ctx.player_kick(p, to_bytes(Tag.String("out")))
     } else if at.x == 6.5 or at.x == 7.5 {
         let dest = if at.x == 6.5 { -2.5 } else { 100000.5 }
         try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(dest), Tag.Double(at.y), Tag.Double(at.z)])))
@@ -172,6 +178,74 @@ fn scene(rig: mut Rig) {
     check(mut rig, steve, "remote", 320.5, ["moved 641"])
 }
 
+// Asks as the client at `at`, which has to be taken.
+fn ask(rig: mut Rig, at: usize, mode: str) {
+    let said = typed(mut rig, at, "rider:ride {mode}")
+    assert(said.contains("asked {mode}"), said)
+}
+
+// The answers that came, without the numbers, once all of them have or `ticks` are over.
+fn came_back(rig: mut Rig, ticks: usize) -> List<String> {
+    var heard = logs(mut rig)
+    for _ in 0..ticks {
+        if rig.server.driver.value!.host.trip_count == 0 { break }
+        rig.tick()
+        heard.extend(logs(mut rig))
+    }
+    let left = rig.server.driver.value!.host.trip_count
+    assert(left == 0, "{left} still wait after {heard}")
+    return heard.filter(|l| not l.starts_with("id "))
+}
+
+fn tickets(rig: mut Rig, limit: usize) {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    d.host.settings.terrain_ticket_limit = limit
+}
+
+// Trips that find the terrain queue full, and players who go before they're moved.
+fn crowd(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let names = ["Ann", "Bob", "Cid", "Dee"]
+    var at = List<usize>()
+    for name in names {
+        at.push(rig.join(name))
+        rig.console("tp {name} 0.5 -60 0.5")
+        rig.tick()
+        rig.accept_pending(at[at.len() - 1])
+    }
+    _ = logs(mut rig)
+    // One free ticket for three far places: each gets there in its turn.
+    tickets(mut rig, 1)
+    for (i, mode) in [(0usize, "east"), (1usize, "west"), (2usize, "far")] { ask(mut rig, at[i], mode) }
+    var came = came_back(mut rig, 1000)
+    came.sort()
+    assert(came == ["moved -1281", "moved 1281", "moved 2561"], "{came}")
+    for i in 0usize..3 { rig.accept_pending(at[i]) }
+
+    // No ticket at all. A player has eight waiting at most, and others can still ask.
+    tickets(mut rig, 0)
+    for _ in 0..8 { ask(mut rig, at[0], "remote") }
+    let said = typed(mut rig, at[0], "rider:ride remote")
+    assert(not said.contains("asked"), said)
+    ask(mut rig, at[1], "remote")
+    rig.tick_n(5)
+    assert(rig.server.driver.value!.host.trip_count == 9)
+    rig.console("kill Ann")
+    closed(mut rig, at[1])
+    let gone = came_back(mut rig, 40)
+    assert(gone.len() == 9 and gone.all(|r| r == "unavailable"), "{gone}")
+
+    // It doesn't wait for a ticket for ever.
+    ask(mut rig, at[2], "remote")
+    let late = came_back(mut rig, 1210)
+    assert(late == ["unloaded"], "{late}")
+
+    // A listener that sends the player away.
+    ask(mut rig, at[3], "kick")
+    let kicked = came_back(mut rig, 40)
+    assert(kicked == ["unavailable"], "{kicked}")
+}
+
 fn scopes() {
     for scope in [SCOPE_REGION, SCOPE_SERVER] {
         let token = CtxToken.make(scope, false, 1, 1)
@@ -201,6 +275,12 @@ pub fn main() {
         assert(report.same() and report.compared > 0, report.to_string())
         return
     }
+    if let dir = variable("CALCITE_TRIP_CROWD") {
+        let (start, _) = recorded_with_data(dir.copy(), ["rider", "bystander"], join(dir, "world-crowd"), false)
+        var rig = start
+        crowd(mut rig)
+        return
+    }
     scopes()
     let prebuilt = variable("CALCITE_TRIP_FIXTURES")
     let publish = "CALCITE_BUILD_TRIP_FIXTURES"
@@ -209,7 +289,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "rider", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.81"))
+            assert(build_plugin(dir.copy(), "rider", String(CODE), "\"commands\", \"events\", \"player_admin\", \"world_write\"", runtime == "wasm", "1.81"))
             assert(build_plugin(dir.copy(), "bystander", String(OTHER), "\"events\", \"world_write\"", runtime == "wasm", "1.81"))
         }
         if published(dir.copy(), publish, runtime) { continue }
@@ -217,6 +297,7 @@ pub fn main() {
         for workers in [1usize, 4usize] {
             run_child_on("plugin_teleport_result", "CALCITE_TRIP_REPLAY", dir.copy(), workers, true)
         }
+        if runtime != "wasm" { run_child("plugin_teleport_result", "CALCITE_TRIP_CROWD", dir.copy(), true) }
         remove_dir_all(dir)!
         println("{runtime} teleport results and 1 and 4 worker replay")
     }

@@ -1607,7 +1607,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `request` | `i64` | 否 | 调用返回的编号。 |
-| `reason` | `str` | 否 | `moved` 表示传送成功，`unavailable` 表示玩家或世界已不可用，`unloaded` 表示区块未就绪，`denied` 表示传送被拒绝。 |
+| `reason` | `str` | 否 | `moved` 表示传送成功，`unavailable` 表示玩家已离开、死亡或正在重生，或世界已不可用，`unloaded` 表示区块未就绪，`denied` 表示传送被拒绝。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 传送后的世界。 可选。 |
 | `position` | `vec3` | 否 | 重定向后玩家双脚的位置。 可选。 |
 | `yaw` | `f32` | 否 | 最终偏航角，单位为度。 可选。 |
