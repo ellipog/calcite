@@ -497,6 +497,10 @@ La carpeta `data/` de un plugin es un [paquete de datos](registries.md#in-a-data
 
 Lee lo que necesites en `start` y de nuevo en `reload`, no en cada tick. Las dos primeras pueden leer archivos propios del plugin que vanilla no usa, como las recetas de sus propias máquinas. Un nombre que no tiene nada da `not_found`, y es fácil registrarlo y no mirarlo nunca, así que haz que una prueba busque cada etiqueta, sonido y avance que nombra el código.
 
+En `calcite.pack_entries`, `pack_files(ctx, "recipe")` enumera cada archivo seleccionado una sola vez, en orden de ID, incluidas las subcarpetas. Pasa un ID completo como `probe:recipe/turning/cog.json` a `ctx.live_resource` para leer el archivo del paquete de mayor prioridad que lo contenga.
+
+`pack_keys(ctx, "recipe")` enumera las claves válidas de las entradas JSON en el mismo orden sin leer el contenido. En el ejemplo se obtiene `probe:turning/cog`. Con `pack_keys(ctx, "recipe/turning")` se obtiene `probe:cog`. Usa esa clave en `pack_value(ctx, "recipe/turning", "probe:cog")`. Solo se quita el sufijo `.json` final. Una carpeta vacía devuelve una lista vacía.
+
 ### Variantes de animales {#animal-variants}
 
 Usa `calcite.variants` para gatos, gallinas, vacas, ranas, cerdos, lobos y nautilos zombis. Las ranas y los nautilos zombis solo tienen variantes de aspecto. Los lobos usan `Assets.Wolf` con texturas para los estados salvaje, domesticado y enfadado. Guarda el primer valor JSON en `Animal.Pig.skin_path("farm:reed")` y el segundo en `Animal.Pig.sound_path("farm:reed")`. Incluye la textura en el paquete de recursos.

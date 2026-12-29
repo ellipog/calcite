@@ -497,6 +497,10 @@ For at et klikk med et kart skal sette eller fjerne et merke, som med et banner,
 
 Les det du trenger ved `start` og på nytt ved `reload`, ikke hver tick. De to første kan lese pluginens egne filer som vanilla ikke bruker, som oppskriftene til egne maskiner. Et navn ingenting har, gir `not_found`, og det er lett å logge det og aldri se etter, så ha en test som slår opp hver tagg, lyd og advancement koden nevner.
 
+I `calcite.pack_entries` lister `pack_files(ctx, "recipe")` hver valgte fil én gang i rekkefølge etter fil-ID, også filer i undermapper. Send en fullstendig ID som `probe:recipe/turning/cog.json` til `ctx.live_resource` for å lese filen fra pakken med høyest prioritet som inneholder den.
+
+`pack_keys(ctx, "recipe")` lister gyldige nøkler for JSON-oppføringer i samme rekkefølge uten å lese innholdet. Eksemplet gir `probe:turning/cog`. Med `pack_keys(ctx, "recipe/turning")` blir nøkkelen `probe:cog`. Bruk den i `pack_value(ctx, "recipe/turning", "probe:cog")`. Bare den siste endelsen `.json` fjernes. En tom mappe gir en tom liste.
+
 ### Dyrevarianter {#animal-variants}
 
 Bruk `calcite.variants` for katter, høns, kyr, frosker, griser, ulver og zombienautiluser. Frosker og zombienautiluser har bare utseendevarianter. Ulver bruker `Assets.Wolf` med teksturer for ville, tamme og sinte ulver. Lagre den første JSON-verdien under `Animal.Pig.skin_path("farm:reed")` og den andre under `Animal.Pig.sound_path("farm:reed")`. Legg teksturen i ressurspakken.

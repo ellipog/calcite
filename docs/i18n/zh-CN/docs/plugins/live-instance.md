@@ -497,6 +497,10 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 在 `start` 时读取需要的内容，在 `reload` 时再读一次，不要每刻都读。前两个函数可以读取插件自己的、原版用不到的文件，例如自己机器的配方。不存在的名称会返回 `not_found`，而人们很容易只把它记入日志却从不查看，因此请写一个测试，查找代码中提到的每个标签、声音和进度。
 
+在 `calcite.pack_entries` 中，`pack_files(ctx, "recipe")` 按文件 ID 顺序列出所选文件，包括子目录中的文件。每个 ID 只出现一次。将 `probe:recipe/turning/cog.json` 这样的完整 ID 传给 `ctx.live_resource`，即可读取优先级最高的数据包提供的文件。
+
+`pack_keys(ctx, "recipe")` 按相同顺序列出有效的 JSON 条目键，不读取文件内容。上例得到 `probe:turning/cog`。改用 `pack_keys(ctx, "recipe/turning")` 会得到 `probe:cog`，可用 `pack_value(ctx, "recipe/turning", "probe:cog")` 读取。只去掉末尾的 `.json`。空目录返回空列表。
+
 ### 动物变种 {#animal-variants}
 
 `calcite.variants` 支持猫、鸡、牛、青蛙、猪、狼和僵尸鹦鹉螺。青蛙和僵尸鹦鹉螺只有外观变种。狼使用 `Assets.Wolf` 指定野生、驯服和愤怒状态的纹理。将下面返回的两个 JSON 值分别保存到 `Animal.Pig.skin_path("farm:reed")` 和 `Animal.Pig.sound_path("farm:reed")` 指定的路径。请将纹理放入资源包。

@@ -497,6 +497,10 @@ Katalog `data/` wtyczki to [paczka danych](registries.md#in-a-data-pack) z jej r
 
 Odczytaj potrzebne dane przy `start`, a następnie ponownie przy `reload`. Nie rób tego w każdym ticku. W obu wywołaniach możesz czytać własne pliki wtyczki, których podstawowa wersja gry nie używa, na przykład receptury dla maszyn wtyczki. Jeśli pod daną nazwą nic nie ma, funkcja zwraca `not_found`. Taki błąd łatwo przeoczyć w dzienniku, więc napisz test, który wyszuka każdy tag, dźwięk i postęp wymieniony w kodzie.
 
+W module `calcite.pack_entries` funkcja `pack_files(ctx, "recipe")` wymienia każdy wybrany plik raz, w kolejności identyfikatorów, również w podfolderach. Przekaż pełny identyfikator, np. `probe:recipe/turning/cog.json`, do `ctx.live_resource`, aby odczytać plik z paczki o najwyższym priorytecie, która go zawiera.
+
+`pack_keys(ctx, "recipe")` zwraca prawidłowe klucze wpisów JSON w tej samej kolejności bez odczytywania treści plików. W przykładzie otrzymasz `probe:turning/cog`. Z kolei `pack_keys(ctx, "recipe/turning")` zwraca `probe:cog`. Użyj go w `pack_value(ctx, "recipe/turning", "probe:cog")`. Usuwana jest tylko końcówka `.json`. Pusty folder daje pustą listę.
+
 ### Warianty zwierząt {#animal-variants}
 
 Użyj `calcite.variants` dla kotów, kur, krów, żab, świń, wilków i łodzików zombie. Żaby i łodziki zombie mają tylko warianty wyglądu. Dla wilków `Assets.Wolf` przechowuje tekstury dzikiego, oswojonego i rozgniewanego wilka. Zapisz pierwszy wynik JSON pod ścieżką `Animal.Pig.skin_path("farm:reed")`, a drugi pod `Animal.Pig.sound_path("farm:reed")`. Umieść teksturę w paczce zasobów.
