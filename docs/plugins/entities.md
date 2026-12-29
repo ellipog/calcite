@@ -132,6 +132,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
 
+## Entity templates
+
+`EntityTemplate.parse(ctx, text)` reads up to 64 KiB of SNBT with at most 64 levels of nesting. Use `EntityTemplate.from_nbt(ctx, tag)` for a compound you already have. Both resolve the string `id` as an entity type. `id()` gives the full name and `nbt()` returns a fresh copy. You can keep the template between calls.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Supply the position when spawning. Templates reject `Pos` at the root and reserve `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` and `RootVehicle` at every depth, even in custom data.
+
+`spawn` resolves the name again and calls `entity_spawn` in a region or server call with `world_write`. An ID alone keeps the usual spawn defaults. Parsing doesn't check whether the type can be summoned. Each accepted request reserves a new handle. The world can still refuse the spawn after the call.
+
 ## Displays and interactions
 
 `calcite.displays` edits saved entities for everyone tracking them. Use `RegionCtx` or `ServerCtx` with `whole_world`. Spawns and edits require `world_write` and take effect at step end. Use a virtual object for a view that only one player sees.

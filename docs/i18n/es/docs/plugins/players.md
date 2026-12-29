@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Cada resultado de `next()` tiene un mundo, X y Z. `key()` guarda X en los 32 bits bajos y Z en los 32 altos. `rewind()` vuelve al principio. Devuelve `stale_handle` para un jugador que se ha ido o que murió y no está en ningún mundo, `out_of_region` para uno en otra región, `wrong_phase` mientras su cliente se reconfigura o cambia de mundo, `not_found` mientras su vista se oculta al grabar o reproducir, y `unsupported` en una llamada que no puede acceder a su conexión.
 
+## Libro de recetas {#recipe-book}
+
+Usa `RecipeBook.read(ctx, player)` en una llamada de región, de servidor o en vivo con acceso de lectura a la entidad del jugador. Lee el compuesto completo una vez, con el límite de 1 MiB de `entity_nbt_read`. Si ya lo tienes, usa `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Si falta `recipeBook`, el resultado es `none`. Un libro vacío tiene dos conjuntos vacíos. `known` contiene las recetas que el jugador ha aprendido y `highlighted` las que siguen marcadas para mostrarse. Cada conjunto conserva el orden guardado de los identificadores con espacio de nombres. Tras una recarga, ambos pueden conservar identificadores de recetas eliminadas. Conocer una receta no significa que el jugador pueda elaborarla.
+
+En `crafting`, `furnace`, `blast_furnace` y `smoker`, `open` y `filtering` indican si la pestaña está abierta y si el jugador ha activado el filtro de recetas que puede elaborar.
+
 ## Cambiar un jugador {#changing-a-player}
 
 | Llamada | Hace | Falla con |

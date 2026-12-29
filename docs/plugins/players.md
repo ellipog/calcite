@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 bits and Z in the high 32. Use `rewind()` to start over. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
 
+## Recipe book
+
+Use `RecipeBook.read(ctx, player)` in a region, server or live call that can read the player's entity. It reads the whole compound once, subject to the 1 MiB limit of `entity_nbt_read`. If you already have it, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+A missing `recipeBook` gives `none`. An empty book has two empty sets. `known` holds the recipes the player has learned and `highlighted` those still marked for display. Each keeps the saved order of namespaced IDs. A reload can leave IDs for removed recipes in either set. Knowing a recipe doesn't mean the player can craft it.
+
+The `open` and `filtering` flags on `crafting`, `furnace`, `blast_furnace` and `smoker` tell you whether each tab is open and whether the player selected the filter for craftable recipes.
+
 ## Changing a player
 
 | Call | Does | Fails with |

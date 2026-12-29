@@ -370,6 +370,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` przyjmuje jeden zapisany tag złożony `minecraft:campfire` o rozmiarze do 1 MiB. Pole `Items` można pominąć lub zapisać tylko zajęte miejsca. Każdy stos wymaga innej wartości `Slot` typu bajt od 0 do 3. Brakujące wartości `CookingTimes` i `CookingTotalTimes` zaczynają od zera. Liczą się tylko cztery pierwsze liczby całkowite w każdej tablicy. Inny typ encji bloku zwraca `bad_argument`. Nieprawidłowy format miejsca lub czasu zwraca `bad_layout`. Błędy bloku i przedmiotów są przekazywane dalej.
 
+## Statywy alchemiczne {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` odczytuje naraz cztery liczniki menu w bieżącym regionie lub na serwerze z `whole_world`. Pierwsza para pokazuje pozostały i całkowity czas w tickach. Druga pokazuje liczbę pozostałych jednostek paliwa i ich łączną liczbę przy ostatnim uzupełnieniu. W slocie paliwa nadal może znajdować się niewykorzystany przedmiot.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+W chwili `brew_start` statyw zużył już jedną jednostkę paliwa. Zmiany proponowanego czasu obowiązują po zakończeniu obsługi zdarzenia. W chwili `brew` pozostał jeden tick, przed ewentualnym uzupełnieniem paliwa w tym ticku i zużyciem składnika.
+
+`BrewingStand.decode(bytes)` przyjmuje jeden zapisany tag złożony `minecraft:brewing_stand` o rozmiarze do 1 MiB. Brakujące wartości `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) i `total_fuel` mają domyślnie odpowiednio 0, 400, 0 i 20. Licznik o wartości innej niż liczba daje `bad_layout`, a inna encja bloku daje `bad_argument`.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.

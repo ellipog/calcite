@@ -132,6 +132,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 `events` と `world_write` が必要です。リージョンの端の近くでは範囲がリージョンの外に出ることがあり、その場合 `entities_in_box` は `out_of_region` で失敗します。
 
+## エンティティのテンプレート {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` は最大 64 KiB、ネストの深さが 64 以下の SNBT を読み取ります。すでに複合タグがある場合は `EntityTemplate.from_nbt(ctx, tag)` を使います。どちらも文字列 `id` をエンティティの種類として解決します。`id()` は完全な名前を、`nbt()` は新しいコピーを返します。テンプレートは次の呼び出しでも使えます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+位置はスポーン時に指定します。テンプレートのルートには `Pos` を指定できません。`UUID`、`UUIDMost`、`UUIDLeast`、`Passengers`、`Riding`、`RootVehicle` はカスタムデータ内も含め、すべての階層で予約されています。
+
+`spawn` は名前を再解決し、`world_write` が付与されたリージョンまたはサーバーの呼び出しで `entity_spawn` を実行します。ID だけなら通常のスポーン時の既定値を使います。解析時にはその種類を召喚できるかどうかは確認しません。受理された要求ごとに新しいハンドルが予約されます。呼び出し後にワールド側でスポーンが拒否されることもあります。
+
 ## 表示エンティティとインタラクション {#displays-and-interactions}
 
 `calcite.displays` は保存対象のエンティティを編集します。変更はそのエンティティを追跡する全員に反映されます。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。生成と編集には `world_write` が必要で、ステップの終了時に反映されます。特定のプレイヤーだけに見せる場合は仮想オブジェクトを使います。

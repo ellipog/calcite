@@ -132,6 +132,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 实体模板 {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` 最多可读取 64 KiB 的 SNBT，嵌套深度上限为 64 层。已有复合标签时可用 `EntityTemplate.from_nbt(ctx, tag)`。两个方法都会用字符串 `id` 查找实体类型。`id()` 返回完整名称，`nbt()` 返回一份新副本。模板可以留到下次调用时使用。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+位置在生成实体时指定。模板的根标签中不能有 `Pos`。`UUID`、`UUIDMost`、`UUIDLeast`、`Passengers`、`Riding` 和 `RootVehicle` 在所有层级都是保留字段，包括自定义数据内的字段。
+
+`spawn` 会重新查找名称，并在获得 `world_write` 权限的区域或服务器调用中执行 `entity_spawn`。只提供 ID 时会使用通常的生成默认值。解析时不会检查该类型能否被召唤。每个获准的请求都会预留一个新句柄。调用结束后，世界仍可能拒绝生成该实体。
+
 ## 展示实体与交互实体 {#displays-and-interactions}
 
 `calcite.displays` 编辑会随世界保存的实体，所有追踪该实体的玩家都能看到更改。使用 `RegionCtx` 或具有 `whole_world` 权限的 `ServerCtx`。生成和编辑需要 `world_write`，在当前步骤结束时生效。如果只想让一位玩家看到，请使用虚拟对象。

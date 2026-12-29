@@ -370,6 +370,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` akzeptiert einen gespeicherten NBT-Verbund vom Typ `minecraft:campfire` bis 1 MiB. `Items` darf fehlen oder Lücken haben. Jeder Stapel braucht einen eigenen `Slot` als Byte von 0 bis 3. Fehlende Werte in `CookingTimes` oder `CookingTotalTimes` beginnen bei null. Nur die ersten vier Ganzzahlen jedes Arrays zählen. Ein anderer Blockentitätstyp ergibt `bad_argument`, fehlerhafte Plätze oder Zeitangaben ergeben `bad_layout`. Fehler beim Lesen des Blocks oder Prüfen der Gegenstände werden weitergegeben.
 
+## Braustände {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` liest die vier Menüwerte einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Das erste Wertepaar zeigt die verbleibende Zeit und die Gesamtdauer in Ticks. Das zweite zeigt die übrigen Ladungen und die Gesamtzahl der Ladungen beim letzten Nachfüllen. Im Brennstoffplatz kann noch ungenutzter Brennstoff liegen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Bei `brew_start` hat der Braustand bereits eine Ladung verbraucht. Eine Änderung der vorgeschlagenen Dauer wird erst nach der Rückkehr der Handler wirksam. Bei `brew` bleibt noch ein Tick, bevor der Braustand in diesem Tick gegebenenfalls Brennstoff nachfüllt und die Zutat verbraucht.
+
+`BrewingStand.decode(bytes)` akzeptiert einen gespeicherten `minecraft:brewing_stand`-Verbund bis 1 MiB. Fehlen Werte für `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) oder `total_fuel`, gelten in dieser Reihenfolge 0, 400, 0 und 20. Ein nicht numerischer Wert ergibt `bad_layout`, eine andere Blockentität `bad_argument`.
+
 ## Wann der Server Blöcke setzt {#when-blocks-are-set}
 
 Während eines Aufrufs prüft der Host jeden Schreibzugriff sofort und merkt ihn für diesen Aufruf vor. Er setzt die Blöcke erst, wenn der Aufruf erfolgreich war. Gibt der Aufruf einen Fehler zurück, tritt ein Laufzeitfehler auf oder läuft die Zeit ab, entfällt der gesamte Schreibvorgang dieses Aufrufs. Änderungen aus einem früheren erfolgreichen Aufruf im selben Schritt bleiben erhalten.

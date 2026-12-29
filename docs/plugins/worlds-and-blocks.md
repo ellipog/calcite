@@ -370,6 +370,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` accepts one saved `minecraft:campfire` compound up to 1 MiB. `Items` can be absent or sparse. Each stack needs a distinct byte `Slot` from 0 to 3. Missing `CookingTimes` or `CookingTotalTimes` entries start at zero and only the first four integers in each array count. A different block entity gives `bad_argument`. Malformed slots or timers give `bad_layout`. Block and item errors pass through.
 
+## Brewing stands
+
+`BrewingStand.read(ctx, world, pos)` reads the four menu counters once in the current region, or on the server with `whole_world`. The first pair below shows time left and total time in ticks. The second shows remaining charges and the total supplied by the last refuel. An item in the fuel slot can still be waiting to refill the stand.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+During `brew_start` the stand has spent one charge. A change to the proposed duration takes effect after the handlers return. During `brew` one tick remains, before any refill on that tick and before the ingredient is consumed.
+
+`BrewingStand.decode(bytes)` accepts one saved `minecraft:brewing_stand` compound up to 1 MiB. Missing `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) and `total_fuel` values default to 0, 400, 0 and 20 respectively. A nonnumeric counter gives `bad_layout`. A different block entity gives `bad_argument`.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.

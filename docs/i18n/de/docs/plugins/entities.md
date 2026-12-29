@@ -132,6 +132,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
 
+## Entitätsvorlagen {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` liest bis zu 64 KiB SNBT mit höchstens 64 Verschachtelungsebenen. Wenn du bereits einen Verbund hast, verwende `EntityTemplate.from_nbt(ctx, tag)`. Beide lösen die Zeichenkette `id` als Entitätstyp auf. `id()` liefert den vollständigen Namen und `nbt()` eine neue Kopie. Du kannst die Vorlage zwischen Aufrufen aufbewahren.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Gib die Position beim Erzeugen an. Vorlagen erlauben kein `Pos` auf der obersten Ebene. `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` und `RootVehicle` sind auf jeder Ebene reserviert, auch in eigenen Daten.
+
+`spawn` löst den Namen erneut auf und ruft `entity_spawn` in einem Regions- oder Serveraufruf mit `world_write` auf. Bei einer ID ohne weitere Daten gelten die üblichen Standardwerte. Beim Einlesen wird nicht geprüft, ob sich der Typ beschwören lässt. Jede angenommene Anfrage reserviert ein neues Handle. Die Welt kann die Erzeugung nach dem Aufruf noch ablehnen.
+
 ## Anzeige- und Interaktionsentitäten {#displays-and-interactions}
 
 `calcite.displays` bearbeitet gespeicherte Entitäten für alle, die sie sehen. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Erstellen und Bearbeiten erfordern `world_write` und wirken am Ende des Schritts. Für eine Anzeige, die nur ein Spieler sieht, eignet sich ein virtuelles Objekt.

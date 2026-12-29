@@ -370,6 +370,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` tar imot én lagret sammensatt NBT-tagg av typen `minecraft:campfire` på opptil 1 MiB. `Items` kan mangle eller ha hull. Hver stabel må ha en egen `Slot` som byte fra 0 til 3. Manglende verdier i `CookingTimes` eller `CookingTotalTimes` starter på null. Bare de fire første heltallene i hver tabell teller. En annen type blokkenhet gir `bad_argument`. Feil format på plasser eller tider gir `bad_layout`. Feil fra blokken og gjenstandene sendes videre.
 
+## Bryggestativer {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` leser de fire tellerne i menyen på én gang i gjeldende region eller på serveren med `whole_world`. Det første paret viser gjenstående og samlet tid i tikk. Det andre viser hvor mange ladninger som er igjen, og hvor mange den siste påfyllingen ga. Det kan fortsatt ligge ubrukt brensel i brenselplassen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Ved `brew_start` har stativet brukt én ladning. Endringer i foreslått varighet trer i kraft når alle hendelsesbehandlerne er ferdige. Ved `brew` gjenstår ett tikk, før eventuell påfylling i det tikket og før ingrediensen brukes opp.
+
+`BrewingStand.decode(bytes)` godtar én lagret sammensatt tagg for `minecraft:brewing_stand` på opptil 1 MiB. Manglende verdier for `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) og `total_fuel` får henholdsvis 0, 400, 0 og 20. En teller som ikke er et tall, gir `bad_layout`. En annen blokkenhet gir `bad_argument`.
+
 ## Når blokker endres {#when-blocks-are-set}
 
 Blokker endres ikke mens kallet kjører. Hosten kontrollerer hver skriveoperasjon fortløpende og lagrer den sammen med kallet. Bare vellykkede kall endrer blokker. Et kall som returnerer en feil, krasjer eller går tom for tid, endrer ingen blokker. Et tidligere vellykket kall i samme trinn endrer fortsatt sine blokker.

@@ -132,6 +132,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
 
+## Szablony bytów {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` odczytuje do 64 KiB danych SNBT o maksymalnie 64 poziomach zagnieżdżenia. Jeśli masz już tag złożony, użyj `EntityTemplate.from_nbt(ctx, tag)`. Obie metody wyszukują typ bytu na podstawie tekstu w polu `id`. `id()` zwraca pełną nazwę, a `nbt()` nową kopię. Szablon można zachować między wywołaniami.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Podaj pozycję przy tworzeniu bytu. Szablony odrzucają `Pos` na najwyższym poziomie. Klucze `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` i `RootVehicle` są zarezerwowane na każdym poziomie, również w danych własnych.
+
+`spawn` ponownie wyszukuje nazwę i uruchamia `entity_spawn` w wywołaniu regionalnym lub serwerowym z uprawnieniem `world_write`. Sam identyfikator zachowuje zwykłe wartości domyślne. Odczyt nie sprawdza, czy dany typ można przywołać. Każde przyjęte żądanie rezerwuje nowy uchwyt. Świat może jeszcze odrzucić utworzenie bytu po wywołaniu.
+
 ## Byty wyświetlające i interaktywne {#displays-and-interactions}
 
 `calcite.displays` zmienia zapisywane byty dla wszystkich graczy, którzy je widzą. Użyj `RegionCtx` lub `ServerCtx` z `whole_world`. Tworzenie i zmiany wymagają `world_write` i wchodzą w życie z końcem kroku. Dla obiektu widocznego tylko dla jednego gracza użyj obiektu wirtualnego.

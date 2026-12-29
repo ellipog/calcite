@@ -370,6 +370,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
 
+## 醸造台 {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` は現在のリージョン、または `whole_world` を持つサーバーコンテキストでメニューの 4 つの値を一度に読み取ります。下の例の最初の組は残り時間と合計時間をティック単位で示します。次の組は燃料の残り使用回数と前回の補給で得た合計回数です。燃料スロットに未使用のアイテムが残っている場合もあります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+`brew_start` ではすでに燃料を 1 回分消費しています。提案された時間の変更はハンドラーの終了後に反映されます。`brew` では残り 1 ティックで、そのティックの燃料補給や材料の消費はまだ行われていません。
+
+`BrewingStand.decode(bytes)` は保存済みの `minecraft:brewing_stand` の複合タグを 1 つ、最大 1 MiB まで受け取ります。`ticks_left` (`BrewTime`)、`total_ticks` (`total_brew_time`)、`fuel` (`Fuel`)、`total_fuel` に対応する値がない場合、既定値は順に 0、400、0、20 です。数値以外のカウンターには `bad_layout`、別のブロックエンティティには `bad_argument` を返します。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。

@@ -370,6 +370,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` aceita um único composto salvo do tipo `minecraft:campfire` de até 1 MiB. `Items` pode estar ausente ou conter só as posições ocupadas. Cada pilha precisa de um `Slot` distinto do tipo byte de 0 a 3. Os valores ausentes em `CookingTimes` e `CookingTotalTimes` começam em zero. Só contam os quatro primeiros inteiros de cada vetor. Outro tipo de entidade de bloco resulta em `bad_argument`. Posições ou tempos malformados resultam em `bad_layout`. Os erros do bloco e dos itens são propagados.
 
+## Suportes de poções {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` lê de uma só vez os quatro contadores do menu na região atual ou no servidor com `whole_world`. O primeiro par mostra o tempo restante e a duração total em ticks. O segundo mostra as cargas restantes e o total fornecido no último abastecimento. Ainda pode haver combustível sem uso no espaço reservado a ele.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Em `brew_start` o suporte já gastou uma carga. As alterações na duração proposta entram em vigor ao fim dos manipuladores. Em `brew` falta um tick, antes de qualquer reabastecimento nesse tick e do consumo do ingrediente.
+
+`BrewingStand.decode(bytes)` recebe uma única tag composta salva de `minecraft:brewing_stand` com até 1 MiB. Os valores ausentes de `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) e `total_fuel` usam os padrões 0, 400, 0 e 20, respectivamente. Um contador sem valor numérico gera `bad_layout`. Outra entidade de bloco gera `bad_argument`.
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
