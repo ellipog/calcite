@@ -15,15 +15,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 80
+pub const ABI_MINOR: u32 = 81
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10050
+pub const ABI_VERSION: u32 = 0x10051
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 469
+pub const FN_COUNT: u32 = 470
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 101
+pub const EVENT_COUNT: u32 = 102
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -2063,6 +2063,9 @@ pub const EVENT_PLAYER_CLIENT_TICK_END: u32 = 99
 /// Cancelling stops this command and the rest of the click. Only a plugin with `console` can change
 /// the command.
 pub const EVENT_PLAYER_SIGN_COMMAND: u32 = 100
+/// The `player_teleport_result` event. The result of `player_teleport_request`, sent only to the
+/// plugin load that asked. Requires `world_write`. Only a completed move includes its destination.
+pub const EVENT_PLAYER_TELEPORT_RESULT: u32 = 101
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -3270,6 +3273,8 @@ pub const FN_ENTITY_HURT_ANIMATION: u32 = 466
 pub const FN_LIVE_ENTITY_HURT_ANIMATION: u32 = 467
 /// The `game_event_info` function's ID.
 pub const FN_GAME_EVENT_INFO: u32 = 468
+/// The `player_teleport_request` function's ID.
+pub const FN_PLAYER_TELEPORT_REQUEST: u32 = 469
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -8814,6 +8819,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         466 => some(FnInfo { id: 466, name: "entity_hurt_animation", group: "entity", scopes: 97, load_only: false, feature: 0, capability: 2, since_minor: 79, protocol: false, arity: 4, wire: "u64 u64 f32 u64 u32" }),
         467 => some(FnInfo { id: 467, name: "live_entity_hurt_animation", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 79, protocol: false, arity: 4, wire: "u64 u64 f32 u64 u32" }),
         468 => some(FnInfo { id: 468, name: "game_event_info", group: "id", scopes: 127, load_only: false, feature: 0, capability: -1, since_minor: 80, protocol: false, arity: 3, wire: "u64 u64 mptr len" }),
+        469 => some(FnInfo { id: 469, name: "player_teleport_request", group: "player", scopes: 97, load_only: false, feature: 0, capability: 2, since_minor: 81, protocol: false, arity: 4, wire: "u64 u64 cptr len out_i64" }),
         _ => none,
     }
 }
@@ -9290,6 +9296,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "entity_hurt_animation" => some(466),
         "live_entity_hurt_animation" => some(467),
         "game_event_info" => some(468),
+        "player_teleport_request" => some(469),
         _ => none,
     }
 }
@@ -9414,6 +9421,7 @@ pub fn event_info(id: u32) -> EventInfo? {
         98 => some(EventInfo { id: 98, name: "experience_orb_rules", scopes: 2, cancellable: false, feature: 0, since_minor: 75 }),
         99 => some(EventInfo { id: 99, name: "player_client_tick_end", scopes: 1, cancellable: false, feature: 0, since_minor: 76 }),
         100 => some(EventInfo { id: 100, name: "player_sign_command", scopes: 1, cancellable: true, feature: 0, since_minor: 76 }),
+        101 => some(EventInfo { id: 101, name: "player_teleport_result", scopes: 2, cancellable: false, feature: 0, since_minor: 81 }),
         _ => none,
     }
 }
@@ -10206,6 +10214,15 @@ pub fn event_field(id: u32, name: String) -> EventFieldInfo? {
             "command" => some(EventFieldInfo { ty: "str", mutable: true, optional: false }),
             _ => none,
         },
+        101 => match name {
+            "request" => some(EventFieldInfo { ty: "i64", mutable: false, optional: false }),
+            "reason" => some(EventFieldInfo { ty: "str", mutable: false, optional: false }),
+            "world" => some(EventFieldInfo { ty: "handle:world", mutable: false, optional: true }),
+            "position" => some(EventFieldInfo { ty: "vec3", mutable: false, optional: true }),
+            "yaw" => some(EventFieldInfo { ty: "f32", mutable: false, optional: true }),
+            "pitch" => some(EventFieldInfo { ty: "f32", mutable: false, optional: true }),
+            _ => none,
+        },
         _ => none,
     }
 }
@@ -10872,6 +10889,7 @@ pub interface HostV1 {
     /// `block_break_committed`, `item_pickup_committed` and `world_restore_result`,
     /// `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for
     /// `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`.
+    /// `player_teleport_result` also needs `world_write`.
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -13812,6 +13830,14 @@ pub interface HostV1 {
     fn game_event_info(mut self, ctx: CtxToken, event: AbiHandle, out: mut GameEventInfo) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Ask to teleport a player once the destination chunks are ready. Requires a
+    /// `player_teleport_result` subscription. The request waits at the barrier even within one
+    /// region. Returns `wrong_phase` outside the owning call or without the subscription and
+    /// `budget_exceeded` with 256 trips pending.
+    fn player_teleport_request(mut self, ctx: CtxToken, player: AbiHandle, to: Location, out: mut i64) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -14355,6 +14381,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         466 => call_entity_hurt_animation(mut host, ctx, args),
         467 => call_live_entity_hurt_animation(mut host, ctx, args),
         468 => call_game_event_info(mut host, mut mem, ctx, args),
+        469 => call_player_teleport_request(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -20701,4 +20728,28 @@ fn call_game_event_info(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken
     var out = GameEventInfo {}
     let status = host.game_event_info(ctx, event, mut out)
     return give(mut host, mut mem, ctx, status, args[1], args[2], out.encode())
+}
+
+fn call_player_teleport_request(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let player = AbiHandle { raw: args[0] }
+    if not player.is(HANDLE_PLAYER) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(LOCATION_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let to_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let to = Location.decode(to_bytes) else return STATUS_BAD_LAYOUT
+    if not mem.fits(args[3], 8) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: i64 = 0
+    let status = host.player_teleport_request(ctx, player, to, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[3], le_i64(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
 }

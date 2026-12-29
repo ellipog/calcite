@@ -1595,3 +1595,20 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 告示牌的方块位置。 |
 | `front` | `bool` | 否 | 正面为真，背面为假。 |
 | `command` | `str` | 是 | 命令文本。若以 `/` 开头，则移除第一个 `/`。 |
+
+## player_teleport_result
+
+只有发出 `player_teleport_request` 请求的插件实例能收到结果。需要 `world_write`。仅在传送成功时包含目标位置。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 调用返回的编号。 |
+| `reason` | `str` | 否 | `moved` 表示传送成功，`unavailable` 表示玩家或世界已不可用，`unloaded` 表示区块未就绪，`denied` 表示传送被拒绝。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 传送后的世界。 可选。 |
+| `position` | `vec3` | 否 | 重定向后玩家双脚的位置。 可选。 |
+| `yaw` | `f32` | 否 | 最终偏航角，单位为度。 可选。 |
+| `pitch` | `f32` | 否 | 最终俯仰角，单位为度。 可选。 |

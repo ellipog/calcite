@@ -1440,3 +1440,22 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
 
 结果： `bytes`. 所有值均为小端序：头部大小为 `u32`（目前为 32），视距为 `i32`，世界句柄为 `u64`，随后中心 X、中心 Z 和宽度各为 `i32`，再加 4 个零字节。头部之后每个区块占一位，从每个字节的最低位开始，并补齐到 8 字节：按 X 分行，行内按 Z 排列，均从中心减去宽度的一半（向下取整）开始。置位表示区块已发送。宽度为 0 表示还没有视图。以后的版本可能加长头部，因此请跳过头部所写的字节数。可用 `SentChunks.read` 读取。
+
+## player_teleport_request
+
+请求在目标区块就绪后传送玩家。需要订阅 `player_teleport_result`。即使目标在同一区域，也要等到同步点。未订阅或不在自己的调用中时返回 `wrong_phase`，已有 256 个请求待处理时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 绝对目标位置。 |
+
+结果： `i64`. 正数请求编号。此时尚未确认到达。

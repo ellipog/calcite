@@ -1595,3 +1595,20 @@ Se dispara antes de cada comando de la cara pulsada de un cartel con comandos ha
 | `pos` | `block_pos` | no | La posición del bloque del cartel. |
 | `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
 | `command` | `str` | sí | El comando sin la primera `/` inicial, si la hay. |
+
+## player_teleport_result
+
+Solo la instancia del plugin que llamó a `player_teleport_request` recibe el resultado. Requiere `world_write`. Solo incluye el destino si se completó el movimiento.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número que devolvió la llamada. |
+| `reason` | `str` | no | `moved` si se completó, `unavailable` si falta el jugador o el mundo, `unloaded` si faltan chunks o `denied` si se rechazó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo tras el viaje. Opcional. |
+| `position` | `vec3` | no | La posición de los pies tras las redirecciones. Opcional. |
+| `yaw` | `f32` | no | El giro horizontal final en grados. Opcional. |
+| `pitch` | `f32` | no | La inclinación final en grados. Opcional. |

@@ -69,7 +69,7 @@ import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANT
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
-import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
+import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings, Trip}
 import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
@@ -86,7 +86,7 @@ import server.bound_menu.{keeps_bound}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD}
 import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
-import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
@@ -1905,6 +1905,35 @@ fn restore_holds(items: Shared<ItemCodecs>?, want: List<Tag>, now: Tag, given: T
     var normal = List<Tag>()
     for stack in found { normal.push(codecs.value.copied_stack(stack.copy()) ?? stack.copy()) }
     return same_stacks(want, normal)
+}
+
+enum TripLanding {
+    Unavailable
+    Unloaded
+    Denied
+    Moved(PluginLocation)
+    Ordinary
+}
+
+fn trip_input(number: i64, landed: TripLanding) -> List<u8> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("request"), Tag.Long(number))
+    let reason = match landed {
+        TripLanding.Unavailable => "unavailable",
+        TripLanding.Unloaded => "unloaded",
+        TripLanding.Denied => "denied",
+        TripLanding.Moved(to) => {
+            fields.insert(String("world"), Tag.Long(i64.wrap(to.world)))
+            fields.insert(String("position"), Tag.List([Tag.Double(to.x), Tag.Double(to.y), Tag.Double(to.z)]))
+            fields.insert(String("yaw"), Tag.Float(to.yaw))
+            fields.insert(String("pitch"), Tag.Float(to.pitch))
+            "moved"
+        },
+        TripLanding.Ordinary => panic("an ordinary teleport has no receipt"),
+    }
+    fields.insert(String("reason"), Tag.Str(String(reason)))
+    let ok(input) = frame_event(fields) else panic("the fixed teleport result must fit")
+    return input
 }
 
 // The `world_restore_result` event of the request `number` in the world `world`, with `record`;
@@ -24990,6 +25019,7 @@ impl WholeTick for Network {
         self.requested_breaks()
         // Restores plugins asked for, checked against the world as the tick starts (CAL-2537).
         self.requested_restores()
+        self.tell_trips()
         self.requested_edits()
         self.profiler.part(STEP_PLUGIN_REQUESTS)
         self.locates_in()
@@ -25093,6 +25123,7 @@ impl WholeTick for Network {
         self.profiler.part(STEP_CONSOLE)
         self.travel()
         self.plugin_handoffs()
+        self.requested_trips()
         self.show_late()
         self.apply_world_requests()
         self.profiler.part(STEP_BARRIER)
@@ -49047,6 +49078,155 @@ impl Network {
     fn plugin_enabled(self, owner: usize) -> bool {
         let d = self.driver.value else return false
         return owner < d.host.plugins.len() and d.host.plugins[owner].enabled
+    }
+
+    // Ordinary handoffs have gone first. Do one bounded pass. A slower
+    // destination holds back later requests for this player, and only them.
+    fn requested_trips(mut self) {
+        var batch = List<Trip>()
+        if let d = mut self.driver.value {
+            if d.host.trips.is_empty() { return }
+            batch = d.host.trips.copy()
+            d.host.trips.clear()
+        } else { return }
+        var left = List<Trip>()
+        var fresh = List<Trip>()
+        var waiting = Set<u64>()
+        var tried = 0
+        for req in batch {
+            if waiting.contains(req.player) {
+                left.push(req)
+                continue
+            }
+            if tried >= 16 {
+                // Start with players who haven't had a turn next tick.
+                fresh.push(req)
+                continue
+            }
+            if not self.trip_live(req) {
+                self.trip_done()
+                continue
+            }
+            tried += 1
+            let landed = self.try_trip(req)
+            if landed == none and req.waited < 100 {
+                var next = req
+                next.waited += 1
+                waiting.insert(req.player)
+                left.push(next)
+                continue
+            }
+            let input = trip_input(req.request, landed ?? TripLanding.Unloaded)
+            if let d = mut self.driver.value { d.host.trip_results.push((req.owner, req.epoch, input, none)) }
+        }
+        if not fresh.is_empty() or not left.is_empty() {
+            if let d = mut self.driver.value {
+                // Include requests made by the handlers we just called.
+                fresh.extend(left)
+                fresh.extend(d.host.trips)
+                d.host.trips = fresh
+            }
+        }
+    }
+
+    fn trip_live(self, req: Trip) -> bool {
+        let d = self.driver.value else return false
+        return d.host.trip_owner_live(req.owner, req.epoch)
+    }
+
+    fn trip_done(mut self) {
+        if let d = mut self.driver.value { d.host.trip_count -= 1 }
+    }
+
+    // Use the terrain queue, never a blocking read. Recompute the whole
+    // box on each attempt. A player may have changed size or gone to bed.
+    fn try_trip(mut self, req: Trip) -> TripLanding? {
+        let to = req.to
+        let dim = self.plugin_world_slot(to.world) else return some(TripLanding.Unavailable)
+        let slot = self.plugin_teleport_slot(req.player) else return some(TripLanding.Unavailable)
+        let bounds = {
+            let c = self.connections[slot]!.value else return some(TripLanding.Unavailable)
+            if c.player.waiting_for_respawn or not player_alive(c) { return some(TripLanding.Unavailable) }
+            let pose = if c.player.sleeping != none { STANDING } else { c.player.entity_data.number(POSE_ID) }
+            box_in(c.player, pose, to.x, to.y, to.z)
+        }
+        var ready = true
+        for cz in (mth_floor(bounds.min_z) >> 4)..=(mth_floor(bounds.max_z) >> 4) {
+            for cx in (mth_floor(bounds.min_x) >> 4)..=(mth_floor(bounds.max_x) >> 4) {
+                if not self.levels[dim].full(ChunkPos { x: cx, z: cz }) { ready = false }
+            }
+        }
+        if not ready {
+            if req.waited >= 100 { return some(TripLanding.Unloaded) }
+            if let d = mut self.driver.value {
+                for cz in (mth_floor(bounds.min_z) >> 4)..=(mth_floor(bounds.max_z) >> 4) {
+                    for cx in (mth_floor(bounds.min_x) >> 4)..=(mth_floor(bounds.max_x) >> 4) {
+                        let need = TerrainRequest { world: to.world, cx: cx, cz: cz }
+                        if d.host.terrain_requests.contains(need) or d.host.terrain_tickets.any(|t| t.request == need) { continue }
+                        if d.host.terrain_requests.len() + d.host.terrain_tickets.len() >= d.host.settings.terrain_ticket_limit { return none }
+                        d.host.terrain_requests.push(need)
+                        d.host.invalidate_terrain_held()
+                    }
+                }
+            }
+            return none
+        }
+        let name = self.plugin_named(req.owner)
+        return match self.teleport_outcome(slot, dim, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, 0, TELEPORT_CAUSE_PLUGIN, none, name, some(req)) {
+            ok(outcome) => some(outcome),
+            err(_) => some(TripLanding.Denied),
+        }
+    }
+
+    // Rechecking a redirect may not wait or call the listeners a second
+    // time. Keep every chunk under the player through the commit.
+    fn landing_ready(mut self, c: Connection, d: usize, x: f64, y: f64, z: f64) -> bool {
+        let pose = if c.player.sleeping != none { STANDING } else { c.player.entity_data.number(POSE_ID) }
+        let bounds = box_in(c.player, pose, x, y, z)
+        for cz in (mth_floor(bounds.min_z) >> 4)..=(mth_floor(bounds.max_z) >> 4) {
+            for cx in (mth_floor(bounds.min_x) >> 4)..=(mth_floor(bounds.max_x) >> 4) {
+                let pos = ChunkPos { x: cx, z: cz }
+                if not self.levels[d].full(pos) { return false }
+                self.levels[d].mark_non_pregen_dirty()
+                _ = self.levels[d].dm.add_ticket(pos.pack(), Ticket.new(TicketType.Unknown, FULL_STATUS_LEVEL))
+            }
+        }
+        return true
+    }
+
+    fn tell_trips(mut self) {
+        var results = List<(usize, u64, List<u8>, u32?)>()
+        if let d = mut self.driver.value {
+            if d.host.trip_results.is_empty() { return }
+            results = d.host.trip_results.copy()
+            d.host.trip_results.clear()
+        } else { return }
+        var held = Set<usize>()
+        var held_results = List<(usize, u64, List<u8>, u32?)>()
+        var told = 0
+        for (owner, epoch, input, retry) in results {
+            let live = if let d = self.driver.value { d.host.trip_owner_live(owner, epoch) } else { false }
+            if not live {
+                self.trip_done()
+                continue
+            }
+            if held.contains(owner) {
+                held_results.push((owner, epoch, input.copy(), retry))
+                continue
+            }
+            if told >= 16 {
+                if let d = mut self.driver.value { d.host.trip_results.push((owner, epoch, input.copy(), retry)) }
+                continue
+            }
+            told += 1
+            if let again = self.tell_owner(EVENT_PLAYER_TELEPORT_RESULT, owner, input, retry) {
+                held.insert(owner)
+                held_results.push((owner, epoch, input.copy(), some(again)))
+            } else { self.trip_done() }
+        }
+        if not held_results.is_empty() {
+            if let d = mut self.driver.value { d.host.trip_results.extend(held_results) }
+        }
     }
 
     fn plugin_handoffs(mut self) {
@@ -121679,6 +121859,16 @@ impl Network {
             if let d = mut self.driver.value { d.host.restore_results.push((owner, epoch, input, retry)) }
             return
         }
+        if let skipped = self.tell_owner(EVENT_WORLD_RESTORE_RESULT, owner, input, retry) {
+            held.insert(owner)
+            if let d = mut self.driver.value { d.host.restore_results.push((owner, epoch, input, some(skipped))) }
+        }
+    }
+
+    // Deliver a queued result to just the instance that requested it.
+    // Return only the priorities its budget left no time for.
+    fn tell_owner(mut self, event: u32, owner: usize, input: List<u8>, retry: u32?) -> u32? {
+        var skipped: u32? = none
         let slots = self.by_joining()
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, false, mut joined)
@@ -121698,7 +121888,7 @@ impl Network {
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             if let loan = whole { bind_whole(mut d.host, loan) }
-            let out = d.host.dispatch_owned_event(EVENT_WORLD_RESTORE_RESULT, SCOPE_GLOBAL, input.copy(), id, retry)
+            let out = d.host.dispatch_owned_event(event, SCOPE_GLOBAL, input.copy(), id, retry)
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.client = client
             d.host.bindings.profiles = none
@@ -121709,16 +121899,14 @@ impl Network {
             d.host.bindings.worlds = none
             changes = d.host.player_changes.copy()
             d.host.player_changes.clear()
-            if out.skipped {
-                held.insert(owner)
-                d.host.restore_results.push((owner, epoch, input, some(out.skipped_priorities)))
-            }
+            if out.skipped { skipped = some(out.skipped_priorities) }
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
         self.apply_player_changes(changes, slots)
         self.apply_inventory_changes()
         self.drain_between()
+        return skipped
     }
 
     // Compares every block, dropped item and slot `req` expects with the world as it is now and,
@@ -155144,31 +155332,50 @@ impl Network {
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
     fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, Fare)? = none, plugin: String = "") -> bool ! Failure {
+        let outcome = try self.teleport_outcome(slot, d, x, y, z, relatives, y_rot, x_rot, look, from_eyes, settle, client, cause, charge, plugin, none)
+        // Commands have always counted an already removed player as done.
+        return match outcome {
+            TripLanding.Denied | TripLanding.Unloaded => false,
+            _ => true,
+        }
+    }
+
+    fn teleport_outcome(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64, cause: u32, charge: (usize, u64, Fare)?, plugin: String, trip_request: Trip?) -> TripLanding ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
         }
         if slot >= self.connections.len() {
-            return true
+            return TripLanding.Unavailable
         }
-        var con = self.take_conn(slot) else return true
+        var con = self.take_conn(slot) else return TripLanding.Unavailable
         if con.player.removed {
             self.put_conn(slot, con)
-            return true
+            return TripLanding.Unavailable
         }
         if charge != none and con.player.waiting_for_respawn {
             self.put_conn(slot, con)
-            return false
+            return TripLanding.Denied
         }
         let (dest, tx, ty, tz) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
             let to = self.teleport_event(mut con, d, x, y, z, cause, client)
             if to == none {
                 self.put_conn(slot, con)
-                return false
+                return TripLanding.Denied
             }
             to!
         } else { (d, x, y, z) }
-        if self.nowhere(dest, ChunkPos { x: mth_floor(tx) >> 4, z: mth_floor(tz) >> 4 }) {
+        if let req = trip_request {
+            if plugin_player(con) != req.player or con.player.removed or con.player.waiting_for_respawn or
+                con.closing or con.gone or not player_alive(con) or not self.trip_live(req) {
+                self.put_conn(slot, con)
+                return TripLanding.Unavailable
+            }
+            if not self.landing_ready(con, dest, tx, ty, tz) {
+                self.put_conn(slot, con)
+                return TripLanding.Unloaded
+            }
+        } else if self.nowhere(dest, ChunkPos { x: mth_floor(tx) >> 4, z: mth_floor(tz) >> 4 }) {
             let why = unmade_place(self.player_locale(con))
             self.put_conn(slot, con)
             fail Failure.alone(Component.literal(why))
@@ -155178,7 +155385,7 @@ impl Network {
         let kept = if cause == TELEPORT_CAUSE_PLUGIN { self.kept_in_place(mut con, here, dest, (tx, ty, tz), plugin) } else { self.kept_from_arriving(mut con, here, dest, (tx, ty, tz)) }
         if kept {
             self.put_conn(slot, con)
-            return false
+            return TripLanding.Denied
         }
         con.player.let_at = none
         // A previous move or a teleport listener may have spent the same experience.
@@ -155186,7 +155393,7 @@ impl Network {
         if let (owner, epoch, fare) = charge {
             if dest != d or not fare.covered(con.player.status.xp_level, con.player.status.xp_progress) or con.player.removed or con.player.waiting_for_respawn or con.closing or con.gone or not self.travel_authorized(owner, epoch) {
                 self.put_conn(slot, con)
-                return false
+                return TripLanding.Denied
             }
             // A listener can move the landing outside the chunks loaded by the handoff.
             let pose = if con.player.sleeping != none { STANDING } else { con.player.entity_data.number(POSE_ID) }
@@ -155195,7 +155402,7 @@ impl Network {
                 for cx in (mth_floor(bounds.min_x) >> 4)..((mth_floor(bounds.max_x) >> 4) + 1) {
                     if not self.levels[d].full(ChunkPos { x: cx, z: cz }) {
                         self.put_conn(slot, con)
-                        return false
+                        return TripLanding.Denied
                     }
                 }
             }
@@ -155230,7 +155437,7 @@ impl Network {
         // does (CAL-167).
         if not self.change_dimension_by(mut con, dest, cx, cy, cz, c_y_rot, c_x_rot, flags, client) {
             self.put_conn(slot, con)
-            return true
+            return TripLanding.Unavailable
         }
         con.player.y_head_rot = if relatives & 8 != 0 { con.player.y_head_rot + c_y_rot } else { c_y_rot }
         con.player.floating_ticks = 0
@@ -155241,8 +155448,11 @@ impl Network {
             con.player.vy = con.player.vy * 0.0
             con.player.on_ground = true
         }
+        let answer = if trip_request != none {
+            TripLanding.Moved(PluginLocation { world: self.plugin_world_handle(con.player.dim), x: con.player.x, y: con.player.y, z: con.player.z, yaw: con.player.y_rot, pitch: con.player.x_rot })
+        } else { TripLanding.Ordinary }
         self.put_conn(slot, con)
-        return true
+        return answer
     }
 
     fn teleport_event(mut self, con: mut Connection, d: usize, x: f64, y: f64, z: f64, cause: u32, client: u64) -> (usize, f64, f64, f64)? {

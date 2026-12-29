@@ -1595,3 +1595,20 @@ Disparado antes de cada comando do lado clicado de uma placa com comandos habili
 | `pos` | `block_pos` | não | A posição do bloco da placa. |
 | `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
 | `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |
+
+## player_teleport_result
+
+Só a instância do plugin que chamou `player_teleport_request` recebe o resultado. Exige `world_write`. O destino só aparece se o movimento foi concluído.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número retornado pela chamada. |
+| `reason` | `str` | não | `moved` em caso de sucesso, `unavailable` se faltar o jogador ou o mundo, `unloaded` se faltarem chunks ou `denied` se o movimento foi recusado. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo após a viagem. Opcional. |
+| `position` | `vec3` | não | A posição dos pés após redirecionamentos. Opcional. |
+| `yaw` | `f32` | não | O ângulo horizontal final em graus. Opcional. |
+| `pitch` | `f32` | não | A inclinação final em graus. Opcional. |

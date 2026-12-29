@@ -1595,3 +1595,20 @@ Utløses før hver kommando på den siden spilleren klikket på, hvis skiltet ka
 | `pos` | `block_pos` | nei | Blokkposisjonen til skiltet. |
 | `front` | `bool` | nei | Sann for forsiden av skiltet og usann for baksiden. |
 | `command` | `str` | ja | Kommandoen med den første `/` fjernet hvis den står først. |
+
+## player_teleport_result
+
+Bare plugininstansen som kalte `player_teleport_request` får resultatet. Krever `world_write`. Målet følger bare med når spilleren er flyttet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Nummeret kallet ga tilbake. |
+| `reason` | `str` | nei | `moved` ved fullført flytting, `unavailable` hvis spilleren eller verdenen mangler, `unloaded` hvis det mangler chunker eller `denied` ved avslag. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen etter flyttingen. Valgfritt. |
+| `position` | `vec3` | nei | Føttenes posisjon etter omdirigeringer. Valgfritt. |
+| `yaw` | `f32` | nei | Den endelige horisontale vinkelen i grader. Valgfritt. |
+| `pitch` | `f32` | nei | Den endelige vertikale vinkelen i grader. Valgfritt. |

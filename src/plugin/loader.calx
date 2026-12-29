@@ -69,7 +69,7 @@ import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATUR
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, CAP_MODDED_CLIENTS, FEATURE_LIVE, LIVE_CALL_START, REGISTRY_RECIPE_SERIALIZER}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -4310,6 +4310,16 @@ fn target_of_task(follows: Follows) -> Target? {
     }
 }
 
+/// A teleport waiting on the barrier or its destination chunks.
+pub struct Trip {
+    pub owner: usize
+    pub epoch: u64
+    pub player: u64
+    pub to: Location
+    pub request: i64
+    pub waited: u32 = 0
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -4445,6 +4455,12 @@ pub struct PluginHost {
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
+    // One place per accepted trip, including when it is in progress or a
+    // priority has yet to hear its result. A handler may queue another.
+    pub trips: List<Trip> = []
+    pub trip_results: List<(usize, u64, List<u8>, u32?)> = []
+    pub trip_count: usize = 0
+    trip_serial: i64 = 0
     // Each world's guards and who watches its changes, by plugin and world: what of it, and the
     // first change not read yet. `protection` counts how often any of it changed, and `protected` has
     // that count as each world's last did.
@@ -4620,7 +4636,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_TICK_START | EVENT_TICK_END | EVENT_EXPERIENCE_ORB_RULES => true,
         // What went as entities ticked is told once they have (CAL-2896).
         EVENT_ENTITY_REMOVE => true,
-        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
         EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
     }
@@ -6979,6 +6995,16 @@ impl PluginHost {
                     self.batch_serial += 4096
                 }
             }
+        if (fired_in == SCOPE_REGION or whole) and self.hooks.has(EVENT_PLAYER_TELEPORT_RESULT) and kind != CALL_KIND_PROVIDER and
+            not self.bindings.lent and not self.bindings.serving and self.bindings.subject == none and
+            self.trip_owner_live(i, self.plugins[i].reload_epoch) {
+            // Reserve a range even if this call fails. Neither a rollback
+            // nor a different region can issue the same number again.
+            if self.trip_serial <= 9223372036854775551 {
+                self.bindings.travelling = some((id.copy(), 256usize.saturating_sub(self.trip_count), self.trip_serial + 1))
+                self.trip_serial += 256
+            } else { self.bindings.travelling = some((id.copy(), 0, 0)) }
+        }
         // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
         // this tick runs and results not yet told among them, a call has no room, and fails with
         // `budget_exceeded`.
@@ -7047,6 +7073,7 @@ impl PluginHost {
         self.bindings.mining = none
         self.bindings.batch_mining = none
         self.bindings.restoring = none
+        self.bindings.travelling = none
         if let start = since {
             let (wall, held) = self.held_since(start, out.nanos)
             self.note_held(i, handler, wall, held)
@@ -7092,6 +7119,12 @@ impl PluginHost {
                 self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
             self.keep_protection(id, out.effects)
+            if not out.effects.trips.is_empty() and out.effects.replies.position(|r| r.1) == none {
+                for (player, to, number) in out.effects.trips {
+                    self.trips.push(Trip { owner: i, epoch: self.plugins[i].reload_epoch, player: player, to: to, request: number })
+                    self.trip_count += 1
+                }
+            }
             for request in out.effects.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
@@ -7510,6 +7543,10 @@ impl PluginHost {
     fn swap_living(mut self, i: usize) {
         if not self.living_lent { return }
         if let Backend.Native(lib) = mut self.plugins[i].backend { lib.swap_lent(mut self.bindings) }
+    }
+
+    pub fn trip_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return self.can_charge_travel(owner, epoch) and self.subscribed_to(owner, EVENT_PLAYER_TELEPORT_RESULT)
     }
 
     pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {

@@ -3792,4 +3792,12 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
     return t->game_event_info(t->host, ctx, event, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 469u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_teleport_request) + sizeof(t->player_teleport_request) || t->player_teleport_request == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_teleport_request(t->host, ctx, player, to_ptr, to_len, out);
+}
+
 #endif

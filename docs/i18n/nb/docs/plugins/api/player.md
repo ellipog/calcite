@@ -1440,3 +1440,22 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
 
 Resultat: `bytes`. Alle verdier er little-endian: størrelsen på hodet som `u32` (nå 32), synsavstanden som `i32`, verdenens handle som `u64`, så sentrum X, sentrum Z og bredden som `i32` og 4 nullbyte. Etter hodet kommer én bit per chunk, den laveste biten i hver byte først, fylt opp til 8 byte: rader etter X og innenfor en rad etter Z, begge fra sentrum minus halve bredden, rundet ned. En satt bit er en sendt chunk. Bredde 0 betyr at det ikke finnes noen visning ennå. En senere versjon kan gjøre hodet lengre, så hopp over så mange byte som det sier. `SentChunks.read` leser dette.
+
+## player_teleport_request
+
+Be om å teleportere en spiller når målchunkene er klare. Krever abonnement på `player_teleport_result`. Forespørselen venter på barrieren også innenfor én region. Gir `wrong_phase` utenfor eget kall eller uten abonnement og `budget_exceeded` ved 256 ventende reiser.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `to` | [`layout:Location`](types.md#location) | Det absolutte målet. |
+
+Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen ankomst.

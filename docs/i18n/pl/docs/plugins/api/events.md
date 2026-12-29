@@ -1595,3 +1595,20 @@ Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli mo�
 | `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
 | `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
 | `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## player_teleport_result
+
+Wynik trafia tylko do instancji wtyczki, która wywołała `player_teleport_request`. Wymaga `world_write`. Miejsce docelowe jest podane tylko po udanej teleportacji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Numer zwrócony przez wywołanie. |
+| `reason` | `str` | nie | `moved` po udanej teleportacji, `unavailable` przy braku gracza lub świata, `unloaded` przy braku chunków lub `denied` w razie odmowy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat po teleportacji. Opcjonalne. |
+| `position` | `vec3` | nie | Położenie stóp po przekierowaniach. Opcjonalne. |
+| `yaw` | `f32` | nie | Końcowy kąt obrotu w poziomie w stopniach. Opcjonalne. |
+| `pitch` | `f32` | nie | Końcowy kąt nachylenia w stopniach. Opcjonalne. |

@@ -1595,3 +1595,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 看板のブロック座標。 |
 | `front` | `bool` | いいえ | 看板の表面なら真、裏面なら偽。 |
 | `command` | `str` | はい | コマンド。先頭に `/` があれば 1 つ取り除きます。 |
+
+## player_teleport_result
+
+`player_teleport_request` を呼び出したプラグインのインスタンスにだけ結果が届きます。`world_write` が必要です。目的地は移動が完了した場合だけ含まれます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | いいえ | 呼び出しが返した番号。 |
+| `reason` | `str` | いいえ | `moved` は移動完了、`unavailable` はプレイヤーまたはワールドが利用不可、`unloaded` はチャンクが未ロード、`denied` は移動の拒否を表します。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 移動後のワールド。 省略できます。 |
+| `position` | `vec3` | いいえ | 転送先の変更を反映した足元の位置。 省略できます。 |
+| `yaw` | `f32` | いいえ | 移動後のヨー角（度）。 省略できます。 |
+| `pitch` | `f32` | いいえ | 移動後のピッチ角（度）。 省略できます。 |
