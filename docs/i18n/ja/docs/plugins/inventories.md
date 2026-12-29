@@ -177,6 +177,8 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 
 `TextureAsset.new` は ID と PNG を対応付けます。`identifier()` は ID、`texture_path()` はリソースキー、`file()` はプラグインのルートからの相対パスを返します。`TextureAsset.from_file` は通常のパスから ID を推定します。第 2 引数で指定するキーはクライアントが画像を探す場所を表し、参照先は変更できません。
 
+パスを指定する場合は `smith:textures/entity/ash.png` のように `textures/` 配下の PNG を指定します。動物のスキンや着用中の装備のアニメーションには `none` を渡します。アニメーションのメタデータは、ブロックやアイテムのテクスチャなど、アトラス内のスプライトに適用されます。
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}

@@ -177,6 +177,8 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 
 `TextureAsset.new` 把 ID 与 PNG 文件关联起来。`identifier()` 返回 ID，`texture_path()` 返回资源键，`file()` 返回相对于插件根目录的路径。`TextureAsset.from_file` 可以按常规路径推断 ID。显式传入第二个键只描述客户端原本查找图片的位置，无法让客户端改用其他路径。
 
+显式路径必须指向 `textures/` 下的 PNG 文件，例如 `smith:textures/entity/ash.png`。动物皮肤和穿戴的装备应将动画参数设为 `none`。动画元数据适用于图集中的精灵，例如方块和物品纹理。
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}

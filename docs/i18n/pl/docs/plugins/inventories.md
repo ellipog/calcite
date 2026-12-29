@@ -177,6 +177,8 @@ W obsłudze przedmiotów pomagają też poniższe moduły.
 
 `TextureAsset.new` łączy identyfikator z plikiem PNG. `identifier()` zwraca identyfikator, `texture_path()` klucz zasobu, a `file()` ścieżkę względem katalogu głównego wtyczki. `TextureAsset.from_file` ustala typowy identyfikator. Drugi klucz wskazuje, gdzie klient już szuka obrazu. Nie zmienia tego miejsca.
 
+Jawna ścieżka musi wskazywać plik PNG w katalogu `textures/`, na przykład `smith:textures/entity/ash.png`. Dla skórek zwierząt i noszonego wyposażenia przekaż `none` jako animację. Metadane animacji dotyczą obrazów w atlasie, takich jak tekstury bloków i przedmiotów.
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}

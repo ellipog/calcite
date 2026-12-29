@@ -177,6 +177,8 @@ Andra moduler hjälper till med resten:
 
 `TextureAsset.new` kopplar ett ID till en PNG-fil. `identifier()` ger ID:t, `texture_path()` ger resursnyckeln och `file()` ger sökvägen från tilläggets rot. `TextureAsset.from_file` härleder ID:t för en vanlig sökväg. En andra nyckel anger var klienten redan letar efter bilden. Den ändrar inte sökvägen i klienten.
 
+En uttrycklig sökväg måste ange en PNG-fil under `textures/`, till exempel `smith:textures/entity/ash.png`. Ange `none` för animering av djurs utseenden och utrustning som bärs. Animeringsdata gäller bilder i en texturatlas, till exempel block- och föremålstexturer.
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}

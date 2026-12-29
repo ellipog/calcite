@@ -177,6 +177,8 @@ Für weitere Aufgaben stehen dir diese Module zur Verfügung:
 
 `TextureAsset.new` verknüpft eine ID mit ihrer PNG-Datei. `identifier()` liefert die ID, `texture_path()` den Ressourcenschlüssel und `file()` den Pfad ab dem Plugin-Verzeichnis. `TextureAsset.from_file` leitet die übliche ID ab. Ein zweiter Schlüssel beschreibt, wo der Client das Bild bereits sucht. Er ändert den Suchpfad des Clients nicht.
 
+Ein expliziter Pfad muss eine PNG-Datei unter `textures/` angeben, etwa `smith:textures/entity/ash.png`. Verwende für die Animation von Tiertexturen und getragener Ausrüstung `none`. Die Animationsdaten gelten für Sprites in einem Atlas, etwa für Block- und Gegenstandstexturen.
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}

@@ -177,6 +177,8 @@ Otros módulos ayudan con el resto:
 
 `TextureAsset.new` asocia un ID con su PNG. `identifier()` devuelve el ID, `texture_path()` la clave del recurso y `file()` la ruta relativa a la raíz del plugin. `TextureAsset.from_file` deduce el ID habitual. Una segunda clave explícita indica dónde busca ya la imagen el cliente. No cambia esa ubicación.
 
+Una ruta explícita debe indicar un PNG en `textures/`, por ejemplo `smith:textures/entity/ash.png`. Usa `none` como animación para las apariencias de animales y el equipo que se lleva puesto. Los metadatos de animación se aplican a los sprites de un atlas, como las texturas de bloques y objetos.
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}

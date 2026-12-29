@@ -177,6 +177,8 @@ Andre moduler tar seg av resten:
 
 `TextureAsset.new` knytter en ID til en PNG-fil. `identifier()` gir ID-en, `texture_path()` gir ressursnøkkelen og `file()` gir stien fra roten av programtillegget. `TextureAsset.from_file` finner ID-en for en vanlig sti. En egen nøkkel som andre argument beskriver hvor klienten allerede leter etter bildet. Den endrer ikke hvor klienten leter.
 
+En eksplisitt sti må angi en PNG-fil under `textures/`, for eksempel `smith:textures/entity/ash.png`. Bruk `none` for animasjon på dyreskinn og utstyr som bæres. Animasjonsdata gjelder bilder i et teksturatlas, som blokk- og gjenstandsteksturer.
+
 ```calx
 import calcite.{AbiError}
 import calcite.item_models.{ModelPack, TextureAsset}
