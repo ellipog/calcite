@@ -1,0 +1,467 @@
+/// Checks `storage.region_repair` (calcite --repair-world): a good world is left alone, bad
+/// headers and unreadable chunks are dropped while good chunks and their timestamps survive,
+/// shared sectors and orphan space are compacted, truncated tails and external chunk files are
+/// repaired, stale external files are removed, and a bad region file name is reported.
+module test.region_repair
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import server.options.{split}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.path
+import storage.check.{check_world}
+import storage.region.{Compression, RegionFile}
+import storage.region_repair.{repair_world}
+import storage.regions.{RegionStorage, encode_tag}
+import world.pos.{ChunkPos}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_i(got: i64, want: i64, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_bool(got: bool, want: bool, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn block_root(pos: ChunkPos, n: i32) -> Tag {
+    return compound([("xPos", Tag.Int(pos.x)), ("zPos", Tag.Int(pos.z)), ("n", Tag.Int(n))])
+}
+
+fn entity_root(pos: ChunkPos, n: i32) -> Tag {
+    let at: List<i32> = [pos.x, pos.z]
+    return compound([("Position", Tag.IntArray(at)), ("n", Tag.Int(n)), ("Entities", Tag.List([]))])
+}
+
+fn poi_root() -> Tag {
+    return compound([("Sections", compound([("n", Tag.Int(1))]))])
+}
+
+fn raw_region(sectors: usize) -> List<u8> {
+    var bytes = List<u8>()
+    let total = 8192usize + sectors * 4096usize
+    bytes.reserve(total)
+    for _ in 0..total {
+        bytes.push(0u8)
+    }
+    return bytes
+}
+
+fn put_at(bytes: mut List<u8>, at: usize, data: List<u8>) {
+    for i in 0..data.len() {
+        bytes[at + i] = data[i]
+    }
+}
+
+fn set_int(bytes: mut List<u8>, at: usize, v: i32) {
+    bytes[at] = u8.wrap(v >> 24)
+    bytes[at + 1] = u8.wrap(v >> 16)
+    bytes[at + 2] = u8.wrap(v >> 8)
+    bytes[at + 3] = u8.wrap(v)
+}
+
+fn get_int(bytes: List<u8>, at: usize) -> i32 {
+    return (i32(bytes[at]) << 24) | (i32(bytes[at + 1]) << 16) | (i32(bytes[at + 2]) << 8) | i32(bytes[at + 3])
+}
+
+fn set_entry(bytes: mut List<u8>, index: usize, sector: i32, count: i32) {
+    set_int(mut bytes, index * 4, (sector << 8) | count)
+}
+
+fn set_time(bytes: mut List<u8>, index: usize, t: i32) {
+    set_int(mut bytes, 4096 + index * 4, t)
+}
+
+fn write_file(target: String, bytes: List<u8>) {
+    let parent = path.parent_dir(target.copy()) ?? String(".")
+    make_dir_all(parent)!
+    write(target, bytes)!
+}
+
+fn good_world(w: String) {
+    let dim = "{w}/dimensions/minecraft/overworld"
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: -1, z: 33 }
+    var lines: List<Entry> = []
+    var blocks = RegionStorage.new("{dim}/region", true)
+    blocks.write([(a, some(encode_tag(block_root(a, 1), Compression.Deflate))), (b, some(encode_tag(block_root(b, 2), Compression.Lz4)))], 1, mut lines)!
+    blocks.close()!
+    var entities = RegionStorage.new("{dim}/entities", true)
+    entities.write([(a, some(encode_tag(entity_root(a, 1), Compression.Deflate)))], 1, mut lines)!
+    entities.close()!
+    var poi = RegionStorage.new("{dim}/poi", true)
+    poi.write([(a, some(encode_tag(poi_root(), Compression.Deflate)))], 1, mut lines)!
+    poi.close()!
+}
+
+fn read_chunk(folder: String, pos: ChunkPos, what: str) -> Tag {
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder.copy(), false)
+    let root = match storage.read(pos, mut lines) {
+        ok(some(r)) => r,
+        ok(none) => panic("{what}: chunk missing"),
+        err(_) => panic("{what}: chunk read failed"),
+    }
+    storage.close()!
+    return root
+}
+
+fn check_chunk_n(folder: String, pos: ChunkPos, n: i32, what: str) {
+    let got = read_chunk(folder.copy(), pos, what)
+    let want = block_root(pos, n)
+    check_bool(got.to_snbt() == want.to_snbt(), true, "{what}: got {got.to_snbt()}, want {want.to_snbt()}")
+}
+
+fn good_untouched(dir: String) {
+    let w = "{dir}/good"
+    good_world(w.copy())
+    let file = "{w}/dimensions/minecraft/overworld/region/r.0.0.mca"
+    let before = read(file.copy())!
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 4, "good files")
+    check_i(i64.wrap(rep.chunks_kept), 4, "good kept")
+    check_i(i64.wrap(rep.chunks_dropped), 0, "good dropped")
+    check_i(i64.wrap(rep.repaired), 0, "good repaired")
+    check_i(i64.wrap(rep.sidecars_removed), 0, "good sidecars")
+    check_i(i64.wrap(rep.failures), 0, "good failures")
+    check_bool(rep.ok(), true, "good ok")
+    check_i(i64.wrap(rep.lines().len()), 0, "good notes")
+    check(rep.summary(), String("Checked 4 region files: no repairs needed"), "good summary")
+    let after = read(file.copy())!
+    check_bool(before == after, true, "good file unchanged")
+    let checked = check_world(w.copy())
+    check_bool(checked.clean(), true, "good check: {checked.lines()}")
+}
+
+fn damaged_header(dir: String) {
+    let w = "{dir}/damaged"
+    let folder = "{w}/dimensions/minecraft/overworld/region"
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 5, z: 2 }
+    var bytes = raw_region(12)
+    let ra = encode_tag(block_root(a, 1), Compression.Deflate)
+    put_at(mut bytes, 4 * 4096, ra)
+    set_entry(mut bytes, 0, 4, 1)
+    set_time(mut bytes, 0, 1111)
+    let rb = encode_tag(block_root(b, 2), Compression.Lz4)
+    put_at(mut bytes, 7 * 4096, rb)
+    set_entry(mut bytes, 69, 7, 1)
+    set_time(mut bytes, 69, 2222)
+    // Three impossible places, an allocated place with no stream, a chunk with an unknown
+    // compression, and a stream longer than its sector holds.
+    set_entry(mut bytes, 1, 1, 1)
+    set_entry(mut bytes, 2, 2, 0)
+    set_entry(mut bytes, 3, 99, 1)
+    set_entry(mut bytes, 4, 5, 1)
+    set_time(mut bytes, 4, 4444)
+    var bad_id = encode_tag(block_root(ChunkPos { x: 5, z: 0 }, 9), Compression.Deflate)
+    bad_id[4] = 99u8
+    put_at(mut bytes, 8 * 4096, bad_id)
+    set_entry(mut bytes, 5, 8, 1)
+    let trunc: List<u8> = [0, 0, 19, 136, 2, 1, 2, 3]
+    put_at(mut bytes, 9 * 4096, trunc)
+    set_entry(mut bytes, 6, 9, 1)
+    let before = bytes.len()
+    write_file("{folder}/r.0.0.mca", bytes.copy())
+
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 1, "damaged files")
+    check_i(i64.wrap(rep.repaired), 1, "damaged repaired")
+    check_i(i64.wrap(rep.chunks_kept), 2, "damaged kept")
+    check_i(i64.wrap(rep.chunks_dropped), 6, "damaged dropped")
+    check_i(i64.wrap(rep.failures), 0, "damaged failures")
+    check_bool(rep.ok(), true, "damaged ok")
+    check_i(i64.wrap(rep.bytes_before), i64.wrap(before), "damaged before")
+    check_i(i64.wrap(rep.bytes_after), 16384, "damaged after")
+    let notes = rep.lines()
+    check_i(i64.wrap(notes.len()), 7, "damaged notes: {notes}")
+    assert(notes.any(|l| l.contains("chunk [1, 0]: dropped: its place, sector 1, is in the header")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [2, 0]: dropped: its place has no sectors")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [3, 0]: dropped: its place, sector 99, is past the file's end")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [4, 0]: dropped: allocated, but stream is missing")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [5, 0]: dropped:")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [6, 0]: dropped: stream is truncated")), "{notes}")
+    assert(notes.any(|l| l.contains("r.0.0.mca: repaired")), "{notes}")
+
+    let checked = check_world(w.copy())
+    check_bool(checked.clean(), true, "damaged check: {checked.lines()}")
+    check_chunk_n(folder.copy(), a, 1, "damaged a")
+    check_chunk_n(folder.copy(), b, 2, "damaged b")
+    var lines: List<Entry> = []
+    var rf = RegionFile.open("{folder}/r.0.0.mca", folder.copy(), mut lines)!
+    check_i(i64(rf.timestamp(a)), 1111, "a timestamp kept")
+    check_i(i64(rf.timestamp(b)), 2222, "b timestamp kept")
+    rf.close()!
+    let after = read("{folder}/r.0.0.mca")!
+    check_i(i64.wrap(after.len()), 16384, "compact size")
+}
+
+fn shared_sectors(dir: String) {
+    let w = "{dir}/shared"
+    let dim = "{w}/dimensions/minecraft/overworld"
+    let region = "{dim}/region"
+    let poi = "{dim}/poi"
+
+    // Two block entries point at one chunk's sector. Only the entry matching its saved position
+    // survives.
+    let a = ChunkPos { x: 0, z: 64 }
+    var blocks = raw_region(4)
+    let data = encode_tag(block_root(a, 1), Compression.Deflate)
+    put_at(mut blocks, 2 * 4096, data)
+    set_entry(mut blocks, 0, 2, 1)
+    set_time(mut blocks, 0, 123)
+    for k in 0..4usize {
+        blocks[4 + k] = blocks[k]
+    }
+    set_time(mut blocks, 1, 456)
+    write_file("{region}/r.0.2.mca", blocks)
+
+    // Two POI entries point at one section. Both are readable, so each gets its own copy.
+    var poi_bytes = raw_region(3)
+    let pdata = encode_tag(poi_root(), Compression.Deflate)
+    put_at(mut poi_bytes, 4 * 4096, pdata)
+    set_entry(mut poi_bytes, 0, 4, 1)
+    set_time(mut poi_bytes, 0, 55)
+    for k in 0..4usize {
+        poi_bytes[4 + k] = poi_bytes[k]
+    }
+    set_time(mut poi_bytes, 1, 66)
+    write_file("{poi}/r.0.0.mca", poi_bytes)
+
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 2, "shared files")
+    check_i(i64.wrap(rep.repaired), 2, "shared repaired")
+    check_i(i64.wrap(rep.chunks_kept), 3, "shared kept")
+    check_i(i64.wrap(rep.chunks_dropped), 1, "shared dropped")
+    check_i(i64.wrap(rep.failures), 0, "shared failures")
+    let notes = rep.lines()
+    assert(notes.any(|l| l.contains("chunk [1, 64]: dropped: it says it's [0, 64]")), "{notes}")
+    let checked = check_world(w.copy())
+    check_bool(checked.clean(), true, "shared check: {checked.lines()}")
+    check_i(i64.wrap(read("{region}/r.0.2.mca")!.len()), 12288, "shared blocks compacted")
+    check_i(i64.wrap(read("{poi}/r.0.0.mca")!.len()), 16384, "shared poi copied")
+
+    check_chunk_n(region.copy(), a, 1, "shared block a")
+    var lines: List<Entry> = []
+    var rf = RegionFile.open("{region}/r.0.2.mca", region.copy(), mut lines)!
+    check_i(i64(rf.timestamp(a)), 123, "shared timestamp")
+    rf.close()!
+
+    let p0 = ChunkPos { x: 0, z: 0 }
+    let p1 = ChunkPos { x: 1, z: 0 }
+    let r0 = read_chunk(poi.copy(), p0, "shared poi 0")
+    let r1 = read_chunk(poi.copy(), p1, "shared poi 1")
+    check_bool(r0.to_snbt() == poi_root().to_snbt(), true, "poi 0 content")
+    check_bool(r1.to_snbt() == poi_root().to_snbt(), true, "poi 1 content")
+    var plines: List<Entry> = []
+    var pf = RegionFile.open("{poi}/r.0.0.mca", poi.copy(), mut plines)!
+    check_i(i64(pf.timestamp(p0)), 55, "poi 0 timestamp")
+    check_i(i64(pf.timestamp(p1)), 66, "poi 1 timestamp")
+    pf.close()!
+
+    let raw = read("{poi}/r.0.0.mca")!
+    check_bool(get_int(raw, 0) != get_int(raw, 4), true, "poi entries now separate")
+    check_i(i64(get_int(raw, 4) & 0xFF), 1, "poi second entry one sector")
+}
+
+fn external_and_stale(dir: String) {
+    let w = "{dir}/external"
+    let folder = "{w}/dimensions/minecraft/overworld/region"
+    make_dir_all(folder.copy())!
+    let pos7 = ChunkPos { x: 7, z: 96 }
+    let pos9 = ChunkPos { x: 9, z: 96 }
+    var longs: List<i64> = []
+    var x: i64 = 1
+    for _ in 0..140000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        longs.push(x)
+    }
+    let want = compound([("xPos", Tag.Int(7)), ("zPos", Tag.Int(96)), ("noise", Tag.LongArray(longs.copy()))])
+    let encoded = encode_tag(want.copy(), Compression.Deflate)
+    check_bool(encoded.len() >= 256 * 4096, true, "chunk is oversized: {encoded.len()}")
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder.copy(), true)
+    storage.write([(pos7, some(encoded))], 2, mut lines)!
+    storage.close()!
+    let file = "{folder}/r.0.3.mca"
+    let sidecar = "{folder}/c.7.96.mcc"
+    let stale = "{folder}/c.8.96.mcc"
+    let other = "{folder}/c.7.128.mcc"
+    let sidecar_before = read(sidecar.copy())!
+    write(stale.copy(), [1u8, 2u8, 3u8])!
+    write(other.copy(), [4u8, 5u8, 6u8])!
+
+    // Make the stub claim an internal stream too, and point a second missing chunk at it.
+    var bytes = read(file.copy())!
+    let index7 = usize.wrap(7 + (96 & 31) * 32)
+    let offset7 = get_int(bytes.copy(), index7 * 4)
+    let start = i64((offset7 >> 8) & 0xFFFFFF) * 4096
+    set_int(mut bytes, usize.wrap(start), 2)
+    set_int(mut bytes, 4096 + index7 * 4, 777)
+    let index9 = usize.wrap(9 + (96 & 31) * 32)
+    set_int(mut bytes, index9 * 4, offset7)
+    write(file.copy(), bytes.copy())!
+
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 1, "external files")
+    check_i(i64.wrap(rep.repaired), 1, "external repaired")
+    check_i(i64.wrap(rep.chunks_kept), 1, "external kept")
+    check_i(i64.wrap(rep.chunks_dropped), 1, "external dropped")
+    check_i(i64.wrap(rep.sidecars_removed), 1, "external stale removed")
+    check_i(i64.wrap(rep.failures), 0, "external failures")
+    let notes = rep.lines()
+    assert(notes.any(|l| l.contains("chunk [9, 96]: dropped:") and l.contains("c.9.96.mcc")), "{notes}")
+    assert(notes.any(|l| l.contains("removed stale external file c.8.96.mcc")), "{notes}")
+    check_bool(read(other.copy())! == [4u8, 5u8, 6u8], true, "other region's sidecar untouched")
+
+    let sidecar_after = read(sidecar.copy())!
+    check_bool(sidecar_before == sidecar_after, true, "kept sidecar unchanged")
+    match read(stale.copy()) {
+        ok(_) => panic("stale sidecar still there"),
+        err(_) => {},
+    }
+    let checked = check_world(w.copy())
+    check_bool(checked.clean(), true, "external check: {checked.lines()}")
+    var rlines: List<Entry> = []
+    var rf = RegionFile.open(file.copy(), folder.copy(), mut rlines)!
+    check_bool(rf.does_chunk_exist(pos7), true, "external chunk exists")
+    check_bool(rf.does_chunk_exist(pos9), false, "missing external chunk removed")
+    check_i(i64(rf.timestamp(pos7)), 777, "external timestamp kept")
+    rf.close()!
+    let got = read_chunk(folder.copy(), pos7, "external chunk")
+    check_bool(got.to_snbt() == want.to_snbt(), true, "external content")
+}
+
+fn truncated_files(dir: String) {
+    let w = "{dir}/truncated"
+    let folder = "{w}/dimensions/minecraft/overworld/region"
+    let a = ChunkPos { x: 3, z: 40 }
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder.copy(), true)
+    storage.write([(a, some(encode_tag(block_root(a, 4), Compression.Deflate)))], 3, mut lines)!
+    storage.close()!
+    let file = "{folder}/r.0.1.mca"
+    let full = read(file.copy())!
+    check_bool(full.len() >= 8192 + 4096, true, "full region has payload")
+    var cut = List<u8>()
+    for i in 0..4096usize {
+        cut.push(full[i])
+    }
+    write(file.copy(), cut)!
+
+    // A second world has one chunk whose file stops in its last sector after the stream, before
+    // the padding. The stream is whole, so it is kept and padded again.
+    let w2 = "{dir}/tail"
+    let folder2 = "{w2}/dimensions/minecraft/overworld/region"
+    let b = ChunkPos { x: 1, z: 0 }
+    var tail = raw_region(1)
+    let data = encode_tag(block_root(b, 5), Compression.Deflate)
+    put_at(mut tail, 2 * 4096, data)
+    set_entry(mut tail, 1, 2, 1)
+    make_dir_all(folder2.copy())!
+    var short = List<u8>()
+    for i in 0..8192 + data.len() {
+        short.push(tail[i])
+    }
+    write("{folder2}/r.0.0.mca", short)!
+
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 1, "cut files")
+    check_i(i64.wrap(rep.repaired), 1, "cut repaired")
+    check_i(i64.wrap(rep.chunks_kept), 0, "cut kept")
+    check_i(i64.wrap(rep.chunks_dropped), 1, "cut dropped")
+    check_i(i64.wrap(rep.failures), 0, "cut failures")
+    assert(rep.lines().any(|l| l.contains("header is cut off at 4096 bytes")), "{rep.lines()}")
+    check_i(i64.wrap(read(file.copy())!.len()), 8192, "cut rewritten empty")
+    let checked = check_world(w.copy())
+    check_bool(checked.clean(), true, "cut check: {checked.lines()}")
+
+    let rep2 = repair_world(w2.copy())
+    check_i(i64.wrap(rep2.files), 1, "tail files")
+    check_i(i64.wrap(rep2.repaired), 1, "tail repaired")
+    check_i(i64.wrap(rep2.chunks_kept), 1, "tail kept")
+    check_i(i64.wrap(rep2.chunks_dropped), 0, "tail dropped")
+    check_i(i64.wrap(rep2.failures), 0, "tail failures")
+    check_i(i64.wrap(read("{folder2}/r.0.0.mca")!.len()), 12288, "tail repadded")
+    let checked2 = check_world(w2.copy())
+    check_bool(checked2.clean(), true, "tail check: {checked2.lines()}")
+    check_chunk_n(folder2.copy(), b, 5, "tail chunk")
+}
+
+fn entities_and_bad_names(dir: String) {
+    let w = "{dir}/misc"
+    let dim = "{w}/dimensions/minecraft/overworld"
+    let entities = "{dim}/entities"
+    let region = "{dim}/region"
+    let a = ChunkPos { x: 0, z: 0 }
+    var bytes = raw_region(3)
+    let good = encode_tag(entity_root(a, 1), Compression.Deflate)
+    put_at(mut bytes, 2 * 4096, good)
+    set_entry(mut bytes, 0, 2, 1)
+    let wrong = ChunkPos { x: 5, z: 5 }
+    let bad = encode_tag(entity_root(wrong, 2), Compression.Deflate)
+    put_at(mut bytes, 3 * 4096, bad)
+    set_entry(mut bytes, 1, 3, 1)
+    write_file("{entities}/r.0.0.mca", bytes)
+    write_file("{region}/r.9.9.mca", List<u8>())
+    write_file("{region}/bad.mca", [1u8, 2u8, 3u8])
+
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 3, "misc files")
+    check_i(i64.wrap(rep.repaired), 1, "misc repaired")
+    check_i(i64.wrap(rep.chunks_kept), 1, "misc kept")
+    check_i(i64.wrap(rep.chunks_dropped), 1, "misc dropped")
+    check_i(i64.wrap(rep.failures), 1, "misc failures")
+    check_bool(rep.ok(), false, "misc not ok")
+    let notes = rep.lines()
+    assert(notes.any(|l| l.contains("chunk [1, 0]: dropped: it says it's [5, 5]")), "{notes}")
+    assert(notes.any(|l| l.contains("bad.mca: isn't named r.X.Z.mca")), "{notes}")
+    assert(rep.summary().contains("1 failed"), "{rep.summary()}")
+    check_bool(read("{region}/bad.mca")! == [1u8, 2u8, 3u8], true, "bad.mca untouched")
+    check_i(i64.wrap(read("{region}/r.9.9.mca")!.len()), 0, "empty region untouched")
+    let got = read_chunk(entities.copy(), a, "entity chunk")
+    check_bool(got.to_snbt() == entity_root(a, 1).to_snbt(), true, "entity content")
+}
+
+fn options_check() {
+    let words: List<String> = ["--repair-world", "world-folder", "--nogui"]
+    let got = match split(words) {
+        ok(s) => s,
+        err(e) => panic("split failed: {e}"),
+    }
+    check_i(i64.wrap(got.calcite.len()), 2, "option is Calcite's")
+    check(got.calcite[0], String("--repair-world"), "option name")
+    check(got.calcite[1], String("world-folder"), "option argument")
+    check_i(i64.wrap(got.vanilla.len()), 1, "vanilla stays")
+    check(got.vanilla[0], String("--nogui"), "vanilla option")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    good_untouched(dir.copy())
+    damaged_header(dir.copy())
+    shared_sectors(dir.copy())
+    external_and_stale(dir.copy())
+    truncated_files(dir.copy())
+    entities_and_bad_names(dir.copy())
+    options_check()
+    remove_dir_all(dir)!
+    println("ok")
+}

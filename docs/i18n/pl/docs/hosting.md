@@ -440,6 +440,14 @@ To polecenie odczytuje wszystkie pliki świata w folderze `<folder>`, czyli tym,
 
 Polecenie niczego nie zmienia i nie blokuje świata. Uruchom je przy zatrzymanym serwerze, bo plik, do którego serwer właśnie zapisuje dane, może zostać uznany za brakujący. Polecenie zlicza pliki tymczasowe pozostałe po zapisie (`*.tmp`), ale nie traktuje ich jako błędów.
 
+### Naprawianie plików regionów świata {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+odczytuje pliki regionów, bytów i punktów zainteresowania świata w folderze `<folder>`, czyli tym zawierającym `level.dat`, usuwa każdy chunk, który zgłosiłby `--check-world`, i zapisuje pozostałe chunki od nowa od pierwszego sektora po nagłówku. Wpis nagłówka wskazujący do nagłówka, poza koniec pliku lub na żaden sektor jest czyszczony. Chunk, który dzieli sektory z innym, kończy się przed końcem swojego strumienia, ma nieznaną kompresję lub nie daje się odczytać jako NBT w swoim położeniu, zostaje usunięty, a wiersz podaje przyczynę. Zachowane chunki zachowują czas zapisu. Chunk, którego bajty są w jego pliku `c.X.Z.mcc`, zachowuje ten plik i otrzymuje kanoniczny stub; plik `c.X.Z.mcc` regionu, którego nie używa żaden zachowany chunk, jest usuwany. Zmienione pliki regionów są podmieniane atomowo, a polecenie wypisuje wiersz dla każdego usuniętego chunka, usuniętego pliku lub naprawionego pliku regionu, a na końcu podsumowanie. Kończy się kodem 1, jeśli pliku nie udało się odczytać lub zapisać albo nie nazywa się `r.X.Z.mca`, w przeciwnym razie kodem 0. Nie blokuje świata; uruchom je przy zatrzymanym serwerze i najpierw zrób kopię zapasową, jeśli usunięte chunki mogą być jeszcze potrzebne.
+
 ## Ponowne uruchamianie po awarii {#starting-again-after-a-crash}
 
 Po awarii serwer vanilla kończy pracę i wymaga ponownego uruchomienia z zewnątrz. Calcite wznawia pracę samodzielnie. Przy `crash-guard=true`, czyli domyślnie w Linuksie i macOS, uruchamiasz proces nadzorujący. Uruchamia on serwer w osobnym procesie i wznawia jego pracę po awarii. Przez cały czas zachowuje swój identyfikator procesu, więc PID 1 w kontenerze, usługa systemd lub terminal nadal czeka na jego zakończenie. Przy restartach na gorąco pełni on rolę [procesu podtrzymującego](#the-holder).

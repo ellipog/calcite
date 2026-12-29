@@ -440,6 +440,14 @@ lê todos os arquivos do mundo em `<folder>`, a pasta que contém o `level.dat`,
 
 Ele não altera nada e não bloqueia o mundo. Execute-o com o servidor parado: um arquivo que o servidor está escrevendo naquele momento pode aparecer como ausente. Os arquivos temporários que um salvamento deixou para trás (`*.tmp`) são contados, mas não contam como problema.
 
+### Reparar os arquivos de região do mundo {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+lê os arquivos de região, entidades e POI do mundo em `<folder>`, a pasta que contém o `level.dat`, descarta todo chunk que o `--check-world` reportaria e reescreve os demais a partir do primeiro setor depois do cabeçalho. Uma posição de cabeçalho que aponta para dentro do cabeçalho, além do fim do arquivo ou para nenhum setor é apagada. Um chunk que divide setores com outro, termina antes do fim do fluxo, usa uma compressão desconhecida ou não é lido como NBT na sua posição é descartado com uma linha dizendo o motivo. Os chunks mantidos conservam o horário de salvamento. Um chunk cujos bytes estão no arquivo `c.X.Z.mcc` mantém esse arquivo e recebe um stub canônico; um arquivo `c.X.Z.mcc` da região que nenhum chunk mantido usa é removido. Os arquivos de região alterados são substituídos atomicamente, e o comando imprime uma linha para cada chunk descartado, arquivo removido ou arquivo de região reparado, depois um resumo. Ele termina com status 1 se um arquivo não pôde ser lido ou escrito ou não se chama `r.X.Z.mca`, e 0 caso contrário. Ele não bloqueia o mundo; execute com o servidor parado e faça uma cópia de segurança antes se puder precisar dos chunks descartados.
+
 ## Iniciando de novo depois de um crash {#starting-again-after-a-crash}
 
 O vanilla termina quando dá crash, e o que o iniciou precisa iniciá-lo de novo. O Calcite reinicia sozinho. Com `crash-guard=true`, o padrão no Linux e no macOS, o processo que você inicia é um supervisor: ele roda o servidor como um processo separado e o inicia de novo depois de um crash. Ele mantém o ID de processo o tempo todo, então o PID 1 em um contêiner, um serviço do systemd ou um terminal continua esperando por ele, e ele é o [retentor](#the-holder) dos reinícios sem queda.

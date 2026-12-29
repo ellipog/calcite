@@ -440,6 +440,14 @@ reads every file of the world in `<folder>`, the folder that holds `level.dat`, 
 
 It changes nothing and doesn't lock the world. Run it with the server stopped: a file the server is writing at that moment can read as missing. Temporary files that a save left behind (`*.tmp`) are counted but aren't problems.
 
+### Repairing the world's region files
+
+```
+calcite --repair-world <folder>
+```
+
+reads the region, entity and POI files of the world in `<folder>`, the folder that holds `level.dat`, drops every chunk that `--check-world` would report, and writes each other chunk again from the first sector after the header. A header place that points into the header, past the file or at no sectors is cleared. A chunk that shares sectors with another, stops before its stream ends, has an unknown compression or doesn't read as NBT of its place is dropped with a line saying why. Kept chunks keep their saved times. A chunk whose bytes are in its `c.X.Z.mcc` file keeps that file and gets a canonical stub; an `c.X.Z.mcc` file of the region that no kept chunk uses is removed. Changed region files are replaced atomically and the command prints a line for each dropped chunk, removed file or repaired region file, then a summary. It ends with status 1 if a file couldn't be read or written or isn't named `r.X.Z.mca`, 0 otherwise. It doesn't lock the world; run it with the server stopped, and keep a backup first if you may need the dropped chunks.
+
 ## Starting again after a crash
 
 Vanilla ends when it crashes, and whatever started it has to start it again. Calcite starts itself again. With `crash-guard=true`, the default on Linux and macOS, the process you start is a supervisor: it runs the server as a process of its own and starts it again after a crash. It keeps its process ID the whole time, so PID 1 in a container, a systemd service or a terminal goes on waiting on it, and it is the [holder](#the-holder) for hot restarts.

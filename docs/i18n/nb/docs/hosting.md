@@ -440,6 +440,14 @@ leser hver fil i verdenen i `<folder>`, mappen som inneholder `level.dat`, og sk
 
 Den endrer ingenting og låser ikke verdenen. Kjør den mens serveren er stoppet: En fil som serveren skriver akkurat da, kan se ut som den mangler. Midlertidige filer som en lagring har latt ligge igjen (`*.tmp`), telles, men regnes ikke som problemer.
 
+### Reparere verdens regionfiler {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+leser region-, entitets- og POI-filene i verdenen i `<folder>`, mappen som inneholder `level.dat`, forkaster hver chunk som `--check-world` ville rapportert, og skriver hver av de andre chunkene på nytt fra første sektor etter filhodet. En plassering i filhodet som peker inn i filhodet, forbi filens slutt eller på ingen sektorer, blir slettet. En chunk som deler sektorer med en annen, stopper før strømmen sin er slutt, bruker en ukjent komprimering eller ikke kan leses som NBT på plasseringen sin, blir forkastet med en linje som sier hvorfor. Chunkene som beholdes, beholder lagringstidspunktet sitt. En chunk hvis byte ligger i filen `c.X.Z.mcc`, beholder den filen og får en kanonisk stubbe; en `c.X.Z.mcc`-fil i regionen som ingen beholdt chunk bruker, blir fjernet. Endrede regionfiler blir erstattet atomisk, og kommandoen skriver ut en linje for hver forkastede chunk, fjernede fil eller reparerte regionfil, og deretter et sammendrag. Den avslutter med status 1 hvis en fil ikke kunne leses eller skrives, eller ikke heter `r.X.Z.mca`, og 0 ellers. Den låser ikke verdenen; kjør den mens serveren er stoppet, og ta en sikkerhetskopi først hvis du kan komme til å trenger de forkastede chunkene.
+
 ## Ny oppstart etter et krasj {#starting-again-after-a-crash}
 
 Vanilla avslutter når den krasjer, og det som startet den, må starte den igjen. Calcite starter seg selv på nytt. Med `crash-guard=true`, som er standard på Linux og macOS, er prosessen du starter, en supervisor: Den kjører serveren som en egen prosess og starter den på nytt etter et krasj. Supervisoren beholder prosess-ID-en sin hele tiden, så PID 1 i en container, en systemd-tjeneste eller en terminal fortsetter å vente på den, og den er [holderen](#the-holder) ved hot restart.

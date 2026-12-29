@@ -440,6 +440,14 @@ läser varje fil i världen i `<folder>`, mappen som innehåller `level.dat`, oc
 
 Den ändrar ingenting och låser inte världen. Kör den med servern stoppad: en fil som servern skriver just då kan se ut att saknas. Tillfälliga filer som ett sparande lämnat kvar (`*.tmp`) räknas men är inga problem.
 
+### Reparera världens regionfiler {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+läser region-, entitets- och POI-filerna i världen i `<folder>`, mappen som innehåller `level.dat`, slänger varje chunk som `--check-world` skulle rapportera och skriver de övriga på nytt från första sektorn efter huvudet. En plats i huvudet som pekar in i huvudet, förbi filens slut eller på inga sektorer rensas. En chunk som delar sektorer med en annan, slutar före sin ström, använder en okänd komprimering eller inte kan läsas som NBT på sin plats slängs med en rad som säger varför. Behållna chunks behåller sin sparade tid. En chunk vars byte ligger i sin `c.X.Z.mcc`-fil behåller den filen och får en kanonisk stubbe; en `c.X.Z.mcc`-fil i regionen som ingen behållen chunk använder tas bort. Ändrade regionfiler ersätts atomiskt, och kommandot skriver ut en rad för varje slängd chunk, borttagen fil eller reparerad regionfil, och sedan en sammanfattning. Det avslutas med status 1 om en fil inte kunde läsas eller skrivas eller inte heter `r.X.Z.mca`, annars 0. Det låser inte världen; kör det med servern stoppad och gör en säkerhetskopia först om du kan behöva de slängda chunkarna.
+
 ## Starta igen efter en krasch {#starting-again-after-a-crash}
 
 Vanilla avslutas när den kraschar, och det som startade den måste starta den igen. Calcite startar sig själv igen. Med `crash-guard=true`, standard på Linux och macOS, är processen du startar en supervisor: den kör servern som en egen process och startar den igen efter en krasch. Den behåller sitt process-id hela tiden, så PID 1 i en container, en systemd-tjänst eller en terminal fortsätter att vänta på den, och den är [hållaren](#the-holder) för hot restart.

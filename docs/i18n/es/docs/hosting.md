@@ -440,6 +440,14 @@ lee cada archivo del mundo en `<folder>`, la carpeta que contiene `level.dat`, i
 
 No modifica nada ni bloquea el mundo. Ejecútalo con el servidor detenido: un archivo que el servidor esté escribiendo en ese momento puede aparecer como ausente. Los archivos temporales que dejó un guardado (`*.tmp`) se cuentan pero no son problemas.
 
+### Reparar los archivos de región del mundo {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+lee los archivos de región, entidades y POI del mundo en `<folder>`, la carpeta que contiene `level.dat`, descarta cada chunk que `--check-world` reportaría y vuelve a escribir los demás desde el primer sector después de la cabecera. Una entrada de cabecera que apunta dentro de la cabecera, más allá del final del archivo o a ningún sector se borra. Un chunk que comparte sectores con otro, termina antes de su flujo, usa una compresión desconocida o no se lee como NBT en su posición se descarta con una línea que explica por qué. Los chunks conservados mantienen su hora de guardado. Un chunk cuyos bytes están en su archivo `c.X.Z.mcc` conserva ese archivo y recibe un stub canónico; un archivo `c.X.Z.mcc` de la región que ningún chunk conservado utilice se elimina. Los archivos de región modificados se reemplazan de forma atómica y el comando imprime una línea por cada chunk descartado, archivo eliminado o archivo de región reparado, y luego un resumen. Termina con código 1 si un archivo no se pudo leer o escribir o no se llama `r.X.Z.mca`, y con 0 en caso contrario. No bloquea el mundo; ejecútalo con el servidor detenido y haz una copia de seguridad primero si puedes necesitar los chunks descartados.
+
 ## Arrancar de nuevo tras un fallo {#starting-again-after-a-crash}
 
 Vanilla termina cuando falla, y lo que lo inició tiene que arrancarlo otra vez. Calcite se arranca solo de nuevo. Con `crash-guard=true`, el valor predeterminado en Linux y macOS, el proceso que inicias es un supervisor: ejecuta el servidor en un proceso aparte y lo vuelve a arrancar tras un fallo. Conserva su ID de proceso todo el tiempo, así que PID 1 en un contenedor, un servicio de systemd o una terminal siguen esperando por él, y actúa como [retenedor](#the-holder) en los reinicios en caliente.

@@ -440,6 +440,14 @@ Der Befehl liest alle Dateien der Welt in `<folder>`, dem Ordner mit `level.dat`
 
 Der Befehl ändert nichts und sperrt die Welt nicht. Führe ihn bei gestopptem Server aus, da eine gerade geschriebene Datei als fehlend erscheinen kann. Zurückgebliebene temporäre Dateien (`*.tmp`) werden gezählt, gelten aber nicht als Fehler.
 
+### Regionsdateien der Welt reparieren {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+liest die Regions-, Entitäts- und POI-Dateien der Welt in `<folder>`, dem Ordner mit `level.dat`, verwirft jeden Chunk, den `--check-world` melden würde, und schreibt alle übrigen Chunks ab dem ersten Sektor nach dem Header neu. Ein Eintrag im Header, der in den Header, hinter das Dateiende oder auf keinen Sektor zeigt, wird gelöscht. Ein Chunk, der sich Sektoren mit einem anderen teilt, vor dem Ende seines Streams abbricht, eine unbekannte Kompression nutzt oder nicht als NBT an seinem Ort lesbar ist, wird mit einer Zeile und dem Grund verworfen. Behaltene Chunks behalten ihre Speicherzeit. Chunks, deren Bytes in ihrer `c.X.Z.mcc`-Datei liegen, behalten diese Datei und erhalten einen kanonischen Stub; eine `c.X.Z.mcc`-Datei der Region, die kein behaltener Chunk nutzt, wird entfernt. Geänderte Regionsdateien werden atomar ersetzt; der Befehl gibt für jeden verworfenen Chunk, jede entfernte Datei und jede reparierte Regionsdatei eine Zeile und danach eine Zusammenfassung aus. Er endet mit Status 1, wenn eine Datei nicht gelesen oder geschrieben werden konnte oder nicht `r.X.Z.mca` heißt, sonst mit 0. Er sperrt die Welt nicht; führe ihn bei gestopptem Server aus und erstelle zuerst eine Sicherung, falls du die verworfenen Chunks noch brauchst.
+
 ## Neustart nach einem Absturz {#starting-again-after-a-crash}
 
 Nach einem Absturz beendet sich Vanilla. Wer den Server gestartet hat, muss ihn erneut starten. Calcite startet sich selbst neu. Mit `crash-guard=true`, der Standardeinstellung unter Linux und macOS, ist der von dir gestartete Prozess ein Supervisor. Er führt den Server als eigenen Prozess aus und startet ihn nach einem Absturz erneut. Die Prozess-ID des Supervisors bleibt gleich. So können PID 1 im Container, ein systemd-Dienst oder ein Terminal weiter auf ihn warten. Bei Hot Restarts ist er der [Halteprozess](#the-holder).
