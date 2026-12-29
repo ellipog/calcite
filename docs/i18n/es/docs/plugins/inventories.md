@@ -435,6 +435,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 El plan no cambia el inventario. Si nada ha cambiado, `transaction()` devuelve `none`. En caso contrario, construye la solicitud y envíala con `player_item_transaction` para el mismo jugador. Solo se cotejan con la instantánea las ranuras modificadas. Cada instantánea admite hasta 262144 bytes. La solicitud completa sigue sujeta al límite anterior.
 
+### Comprobar un intercambio {#checking-a-trade}
+
+Consulta el plan actual con `stock`. Para tres pilas coincidentes de 5, 2 y 5 esmeraldas, `slots` enumera los números de ranura y las cantidades en el orden elegido. Con una muestra de cinco, `exact` incluye los números de la primera y la tercera ranura. `units` vale 12.
+
+El intercambio cuesta siete esmeraldas y una manzana. `quote` simula hasta 36 cobros en orden antes de intentar colocar hasta 36 recompensas. Cada par indica su cantidad. El cero omite esa entrada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` indica cuánto falta para cada cobro, en orden, y omite las recompensas. `StorageQuote.Overflow` indica cuánto sobra de cada recompensa, en orden. Ambos conservan los ceros. `StorageQuote.Fits` incluye los cambios previos y contiene `none` si no hay cambios netos.
+
+La consulta deja el plan intacto y no reserva nada. Llama a `build` para comprobar el tamaño de la solicitud. Envíala para el mismo jugador y comprueba después `player_item_sequence`. El intercambio aún puede fallar si ha cambiado una ranura o una recompensa está vinculada a otra persona.
+
 ## Entregar un kit completo {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` da a un jugador varios stacks, o ninguno si no caben todos. Solo funciona en un comando que el jugador ejecuta en su propia región (`denied` en cualquier otro caso) y requiere `world_write`.

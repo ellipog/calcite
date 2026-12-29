@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan vara mellan -32768 och 32767. Föremålet försvinner efter 6000 tick. `FROZEN_AGE` stoppar åldrandet. `pickup_delay` kan vara mellan 0 och 32767 tick. Vissa mobbar kontrollerar också väntetiden. `NEVER_PICKUP` stoppar nedräkningen. Båda specialvärdena hindrar sammanslagning. Sätt motsvarande fält till 0 för att starta om livslängden eller avsluta väntetiden. En liveinstans kan ändra tiderna direkt med `live_set_age` och `live_set_pickup_delay`.
 
+## Moln med områdeseffekt {#area-effect-clouds}
+
+Använd `CloudState.read` på en befintlig `minecraft:area_effect_cloud` i en region eller med `whole_world`. Anropet läser entitetens alla NBT-data. Ägarens UUID är skrivskyddat här. De sparade effekternas varaktighet anges före skalning. `custom_color` visar bara en uttryckligen angiven färg.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` räknar tick efter väntetiden. `-1` stänger av tidsgränsen. En ändring bevarar molnets ålder. Radien måste vara ändlig och ligga mellan 0 och 32. Väntetiden och tiden mellan appliceringar får inte vara negativa. Använd endast inbyggda drycker och effekter. Ett krympande moln med en radie under `0.5` försvinner vid nästa aktiva tick.
+
+`put_custom` hoppar som standard över en befintlig typ. `replace: true` ersätter den första träffen. `remove_custom` tar bort alla träffar. `CloudEdit.apply` köar en enda sammanslagning med `world_write`. Utelämnade fält förblir oförändrade. `custom_effects` ersätter hela listan, så samla ändringarna innan du tillämpar dem. En tom lista rensar den. Läs igen vid ett senare återanrop för att kontrollera resultatet.
+
+I `CloudEdit` behåller `none` det nuvarande värdet för `base` eller `custom_color`. Inget av värdena går att ta bort på det sättet. Om två pluginer läser samma effektlista och lägger till varsin effekt kan båda anropen lyckas och den andra listan ersätter den första.
+
 ## Bybors skvaller {#villager-gossip}
 
 Läs uppgifter om en bybo eller zombiebybo i en region eller med `whole_world`. En liveinstans kan använda `VillagerGossip.live(ctx, entity)`. Båda anropen läser entitetens hela NBT-struktur en gång. Spara resultatet för att slå upp flera UUID:n.
@@ -212,6 +237,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Mobben följer en order en gång, nästa gång den tänker. Dess egna mål eller Brain fortsätter att köras och kan ändra dess väg eller mål efter det, så ge ordern igen för att hålla mobben till den. Den sista ordern av varje sort räknas. Om en [`"mob_ai"`-leverantör](providers.md#mob-ai) ersätter eller omsluter typen går det som dess `act` beordrar före en order av samma sort som ges här.
 
 En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, eller om dess chunk inte tickar entiteter. Den väntar medan `/tick freeze` är på. Det som inte är en mobb returnerar `unsupported`, liksom en enderdrake och en skyltdocka. En mobb i en annan region returnerar `out_of_region`. Vilka mål en mobb tar och vad `mob_attack` kan träffa är samma som i [Mobb-AI](providers.md#mob-ai).
+
+## Utrustning på varelser {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` ger en ögonblicksbild av varelsens sparade utrustning och grundchanserna att släppa den. Använd `RegionCtx` eller `ServerCtx` med `whole_world`. Entitetens data måste rymmas inom 1 MiB. Den här lottningen gäller inte spelare, rustningsställ eller skyltdockor. `occupied()` listar upptagna platser i spelets ordning, först händerna, sedan rustning från fötter till huvud, kroppsrustning och sadel. `item(ctx, slot)` ger en fristående kopia av föremålet eller `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+En grundchans på `0` hoppar över den vanliga lottningen av utrustning. Till och med `1` måste en spelare tillgodoräknas dödandet och föremålet kan ta skada. Över `1` försvinner spelarkravet och föremålet behåller sitt befintliga slitage. Förtrollningar, försvinnandets förbannelse och varelsens egna bytesregler kan fortfarande påverka resultatet. Chansen avgör också om en varelse släpper sitt gamla föremål när den plockar upp ett bättre. Vid `0` förstörs det gamla föremålet.
+
+Använd ändliga, icke-negativa värden. `set_drop_chance(slot)` återställer standardvärdet `0.085`. Den sista ändringen per plats gäller. `apply(ctx)` köar en enda sammanslagning med `world_write` som bara innehåller ändrade chanser. Läs igen i ett senare återanrop för att se resultatet. En liveinstans använder `MobEquipment.live(ctx, mob)` och `apply_live(ctx)` för att göra ändringen direkt.
+
+Båda anropen läser varelsens uppgifter på nytt. Om föremålet, antalet eller komponenterna har ändrats på någon av de redigerade platserna avvisas hela ändringen med `STATUS_CONFLICT`. I en region kan utrustningen fortfarande ändras mellan kontrollen och den köade sammanslagningen.
 
 ## Rustningsställ {#armor-stands}
 
