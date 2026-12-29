@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` är ett positivt antal tick. `SoundSettings.push_sound_cooldown` anges i sekunder. Använd `DamageAmount` för fast kontaktskada, likformig fördelning, begränsad normalfördelning eller trapetsfördelning. `location_based_effects` bevarar JSON för varje effekt och dess valfria villkor. Servern kontrollerar innehållet och registerreferenserna när paketet läses in.
 
+## Skadetyper {#damage-types}
+
+Använd `calcite.damage_types` för att skapa ett datapaket. Spara JSON-innehållet från `frost_file` på sökvägen som funktionen returnerar, `data/bells/damage_type/frost.json`. När servern har läst in paketet kan du skicka `bells:frost` till `live_entity_hurt`. Fältet `message_id` är suffixet i översättningsnyckeln för dödsmeddelandet.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` läser JSON och `DamageType.live` läser den valda filen i datapaketet. Ingen av funktionerna ändrar registret. `exhaustion` måste kunna uttryckas som ett ändligt `f32`-värde. `DamageType.json` utelämnar `effects` och `death_message_type` när de har standardvärdena `hurt` och `default`. Taggar för skadetyper hör hemma i separata filer.
+
 ## Klienter {#clients}
 
 Biomer, dimensionstyper, förtrollningar och skadetyper är synkroniserade register: servern skickar dem till varje klient när den konfigureras, och egna poster läggs till i det som skickas.

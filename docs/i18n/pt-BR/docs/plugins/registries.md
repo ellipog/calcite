@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` é um número positivo de ticks. `SoundSettings.push_sound_cooldown` é expresso em segundos. Use `DamageAmount` para dano de contato constante ou com distribuição uniforme, normal limitada ou trapezoidal. `location_based_effects` preserva o JSON de cada efeito e de sua condição opcional. O servidor verifica o conteúdo e as referências ao registro ao carregar o pacote.
 
+## Tipos de dano {#damage-types}
+
+Use `calcite.damage_types` para preparar um pacote de dados. Salve o JSON de `frost_file` no caminho retornado, `data/bells/damage_type/frost.json`. Quando o servidor carregar o pacote, passe `bells:frost` para `live_entity_hurt`. O campo `message_id` é o sufixo da chave de tradução da mensagem de morte.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` lê JSON e `DamageType.live` lê o arquivo selecionado do pacote. Nenhuma das funções altera o registro. O valor de `exhaustion` deve ser um número finito representável em `f32`. `DamageType.json` omite `effects` e `death_message_type` quando têm os valores padrão, `hurt` e `default`. As tags de tipos de dano ficam em arquivos separados.
+
 ## Clientes {#clients}
 
 Biomas, tipos de dimensão, encantamentos e tipos de dano são registros sincronizados: o servidor os envia a cada cliente durante a configuração, e as entradas personalizadas são acrescentadas ao que ele envia.

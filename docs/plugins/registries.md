@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` is a positive number of ticks. `SoundSettings.push_sound_cooldown` is in seconds. Use `DamageAmount` for constant, uniform, clamped normal or trapezoidal contact damage. `location_based_effects` keeps the JSON for each effect and its optional condition. The server checks their contents and registry references when the pack loads.
 
+## Damage types
+
+Use `calcite.damage_types` to prepare a data pack. Save the JSON from `frost_file` at the returned path, `data/bells/damage_type/frost.json`. After the server loads the pack, pass `bells:frost` to `live_entity_hurt`. The `message_id` is the suffix of a death message translation key.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` takes JSON and `DamageType.live` reads the selected pack file. Neither changes the registry. `exhaustion` must fit a finite `f32`. `DamageType.json` omits `effects` and `death_message_type` when they have their defaults, `hurt` and `default`. Damage type tags belong in separate files.
+
 ## Clients
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.

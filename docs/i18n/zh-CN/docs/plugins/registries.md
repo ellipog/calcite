@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` 表示引信时长，单位为游戏刻，值必须为正整数。`SoundSettings.push_sound_cooldown` 的单位是秒。使用 `DamageAmount` 设置固定的接触伤害，或选择均匀分布、限定上下界的正态分布或梯形分布。`location_based_effects` 保留每种效果及其可选条件的 JSON。服务器会在加载数据包时检查其内容和注册表引用。
 
+## 伤害类型 {#damage-types}
+
+使用 `calcite.damage_types` 制作数据包。将 `frost_file` 返回的 JSON 保存到它返回的路径 `data/bells/damage_type/frost.json`。服务器加载数据包后，即可将 `bells:frost` 传给 `live_entity_hurt`。`message_id` 是死亡消息翻译键的后缀。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` 读取 JSON，`DamageType.live` 读取选中的数据包文件。两者都不会修改注册表。`exhaustion` 必须是 `f32` 可表示的有限数。当 `effects` 和 `death_message_type` 分别取默认值 `hurt` 和 `default` 时，`DamageType.json` 会省略对应的字段。伤害类型标签应单独保存到其他文件中。
+
 ## 客户端 {#clients}
 
 生物群系、维度类型、魔咒和伤害类型是同步注册表：服务器在每个客户端配置时把它们发送给客户端，自定义条目会加入发送的内容中。

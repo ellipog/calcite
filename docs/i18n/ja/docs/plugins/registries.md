@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` は正のティック数です。`SoundSettings.push_sound_cooldown` の単位は秒です。接触ダメージには `DamageAmount` で固定値、一様分布、上下限を設けた正規分布、台形分布のいずれかを指定します。`location_based_effects` は各効果と任意の条件の JSON を保持します。パックの読み込み時にサーバーが内容とレジストリ参照を検証します。
 
+## ダメージタイプ {#damage-types}
+
+`calcite.damage_types` でデータパックを作成できます。`frost_file` が返す JSON を、戻り値のパス `data/bells/damage_type/frost.json` に保存します。サーバーがパックを読み込んだら、`live_entity_hurt` に `bells:frost` を渡せます。`message_id` は死亡メッセージの翻訳キーの末尾に付く文字列です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` は JSON を、`DamageType.live` は選択されたパックのファイルを読み込みます。どちらもレジストリを変更しません。`exhaustion` には `f32` で表せる有限の値を指定します。`DamageType.json` は `effects` と `death_message_type` がそれぞれ既定値の `hurt` と `default` なら、その項目を省略します。ダメージタイプのタグは別ファイルに記述します。
+
 ## クライアント {#clients}
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。

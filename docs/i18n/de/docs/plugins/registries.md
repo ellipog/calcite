@@ -337,6 +337,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` ist eine positive Anzahl von Ticks. `SoundSettings.push_sound_cooldown` wird in Sekunden angegeben. Mit `DamageAmount` wählst du für Berührungsschaden einen festen Wert, eine Gleichverteilung, eine begrenzte Normalverteilung oder eine Trapezverteilung. `location_based_effects` bewahrt das JSON jedes Effekts und seiner optionalen Bedingung. Beim Laden des Pakets prüft der Server den Inhalt und die Registrierungsverweise.
 
+## Schadensarten {#damage-types}
+
+Mit `calcite.damage_types` bereitest du ein Datenpaket vor. Speichere die JSON-Daten aus `frost_file` unter dem zurückgegebenen Pfad `data/bells/damage_type/frost.json`. Sobald der Server das Paket geladen hat, kannst du `bells:frost` an `live_entity_hurt` übergeben. `message_id` ist das Suffix des Übersetzungsschlüssels für die Todesmeldung.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` liest JSON und `DamageType.live` die ausgewählte Datei des Datenpakets. Beide lassen die Registry unverändert. `exhaustion` muss als endlicher `f32` darstellbar sein. `DamageType.json` lässt `effects` und `death_message_type` bei ihren Standardwerten `hurt` und `default` weg. Tags für Schadensarten gehören in eigene Dateien.
+
 ## Clients {#clients}
 
 Biome, Dimensionstypen, Verzauberungen und Schadensarten gehören zu den synchronisierten Registries. Der Server sendet sie bei der Konfiguration an jeden Client und ergänzt dabei die eigenen Einträge.

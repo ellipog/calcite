@@ -31,6 +31,7 @@ import std.bytes.{u64_le}
 import calcite.artwork.{BannerPattern, DecoratedPotPattern, PaintingVariant, TrimMaterial, TrimPattern}
 
 import calcite.sulfur.{Archetype, DamageAmount, Items}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType, DeathMessageType}
 import calcite.maps.{Canvas, filled_map, map_id}
 
 struct Probe {
@@ -44,6 +45,68 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ITEM, "wrench", nbt("\{max_stack:1\}"))
     _ = try register_sound(ctx, "clank")
     _ = try ctx.registry_register(REGISTRY_PARTICLE_TYPE, "steam", nbt("\{\}"))
+}
+
+fn damage_types(ctx: LiveCtx, world: World) ! AbiError {
+    let fire = try DamageType.live(ctx, "on_fire")
+    if fire.message_id != "onFire" or fire.effects != DamageEffect.Burning { fail bad_entry() }
+    let key = String("probe:hazards/frost")
+    let frost = try DamageType.live(ctx, key)
+    if frost.message_id != "probe.frostBite" or frost.scaling != DamageScaling.Always or frost.exhaustion != 0.375f32 { fail bad_entry() }
+    if frost.effects != DamageEffect.Freezing or frost.death_message_type != DeathMessageType.FallVariants { fail bad_entry() }
+    if (try frost.json()) != (try pack_value(ctx, "damage_type", key)) { fail bad_entry() }
+
+    let quiet = try DamageType.live(ctx, "probe:quiet")
+    if quiet.scaling != DamageScaling.Never or quiet.exhaustion != 0.0f32 { fail bad_entry() }
+    if quiet.effects != DamageEffect.Hurt or quiet.death_message_type != DeathMessageType.Default { fail bad_entry() }
+    let Json.Object(fields) = try quiet.json() else fail bad_entry()
+    if fields.len() != 3 { fail bad_entry() }
+    var explicit = fields.copy()
+    explicit.insert("effects", Json.Str("hurt"))
+    explicit.insert("death_message_type", Json.Str("default"))
+    let defaults = try DamageType.read(Json.Object(explicit))
+    if defaults != quiet or (try defaults.json()) != (try quiet.json()) { fail bad_entry() }
+    var omitted = fields.copy()
+    omitted.insert("effects", Json.Null)
+    omitted.insert("death_message_type", Json.Null)
+    omitted.insert("extra", Json.Int(1))
+    if (try DamageType.read(Json.Object(omitted))) != quiet { fail bad_entry() }
+
+    for effect in [DamageEffect.Thorns, DamageEffect.Drowning, DamageEffect.Burning, DamageEffect.Poking] {
+        let kind = DamageType {
+            message_id: "onFire",
+            scaling: DamageScaling.WhenCausedByLivingNonPlayer,
+            exhaustion: -0.125f32,
+            effects: effect,
+            death_message_type: DeathMessageType.IntentionalGameDesign,
+        }
+        let back = try DamageType.read(try kind.json())
+        if back != kind { fail bad_entry() }
+    }
+    for bad in [f32.INFINITY, f32.NEG_INFINITY, f32.NAN] {
+        var invalid = quiet.copy()
+        invalid.exhaustion = bad
+        if let ok(_) = invalid.json() { fail bad_entry() }
+    }
+    if let ok(_) = DamageType.read(Json.Array([])) { fail bad_entry() }
+    for (field, value) in [
+        ("message_id", Json.Null), ("message_id", Json.Int(7)), ("scaling", Json.Null), ("scaling", Json.Str("Always")),
+        ("exhaustion", Json.Null), ("exhaustion", Json.Str("1")), ("exhaustion", Json.Float(1.0e100)),
+        ("effects", Json.Int(0)), ("effects", Json.Str("ice")), ("death_message_type", Json.Str("fall")), ("death_message_type", Json.Bool(false)),
+    ] {
+        var bad = fields.copy()
+        bad.insert(String(field), value.copy())
+        if let ok(_) = DamageType.read(Json.Object(bad)) { fail bad_entry() }
+    }
+    if let err(e) = DamageType.live(ctx, "probe:missing") { say(ctx, "missing damage: {e.name()}") }
+    if let err(e) = DamageType.live(ctx, "probe:../bad") { say(ctx, "damage path: {e.name()}") }
+
+    // The same key must reach combat through the loaded registry.
+    let at = Location { x: 5.5, y: -60.0, z: 5.5, yaw: 0.0f32, pitch: 0.0f32 }
+    let pig = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), at, nbt("\{NoAI:1b,Silent:1b,Health:7f\}"))
+    let hurt = try ctx.live_entity_hurt(pig, key, 2.0f32, none, none)
+    say(ctx, "frost {hurt} health {(try ctx.live_entity(pig)).health}")
+    try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
 }
 
 fn ids(bytes: List<u8>) -> List<u32> {
@@ -186,6 +249,8 @@ impl Probe {
                 if let DamageAmount.Uniform(lo, hi) = damage.amount { say(ctx, "{damage.damage_type} {lo} {hi}") }
             }
             if let err(e) = Archetype.live(ctx, "probe:missing") { say(ctx, "missing cube: {e.name()}") }
+        } else if n == 19 {
+            try damage_types(ctx, world)
         } else if n == 5 {
             let wrench = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "probe:wrench")).raw)
             let coal = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "coal")).raw)
@@ -300,6 +365,8 @@ pub fn main() {
     write_text(join(layer, "data/zinc/pigment/tones/light.json"), String(#"{}"#))!
     let data = join(dir.copy(), "plugins/probe/data")
     for (path, text) in [
+        ("probe/damage_type/hazards/frost.json", #"{"message_id":"probe.frostBite","scaling":"always","exhaustion":0.375,"effects":"freezing","death_message_type":"fall_variants"}"#),
+        ("probe/damage_type/quiet.json", #"{"message_id":"probe.quiet","scaling":"never","exhaustion":0}"#),
         ("probe/pigment/tones/dusk.json.json", #"{}"#),
         ("probe/pigment/tones/ink.json/drop.json", #"{}"#),
         ("probe/pigment/tones/label.txt", "label"),
@@ -353,6 +420,7 @@ pub fn main() {
         "5 label [probe:dusk.json, probe:ink.json/drop, probe:night, zinc:light] plugin",
         "nested true empty true", "folder: bad_argument",
     ])
+    says(mut rig, steve, 19, ["missing damage: not_found", "damage path: bad_argument", "frost true health 5.0"])
     remove_file(join(data.copy(), "probe/pigment/tones/night.json"))!
     remove_file(join(data.copy(), "probe/pigment/tones/dusk.json.json"))!
     let tag = join(data, "probe/tags/entity_type/things.json")
