@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
 
 结果： `bytes`. 每个框 48 字节：依次为最小角的 X、Y、Z 和最大角的 X、Y、Z，均为小端序 `f64`，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。框可能超出方块，例如栅栏的碰撞箱。
+
+## block_poi
+
+此方块状态对应的兴趣点。调用条件与 `block_info` 相同，不读取区块。有效状态没有兴趣点时返回 `not_found`，状态无效时返回 `bad_argument`，加载期间或缺少注册表时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `type`（带命名空间的字符串）、`max_tickets`（Int，该类型的容量）和 `valid_range`（Int，生物到达该点所需接近的距离，单位为方块）。

@@ -316,6 +316,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
 
+### 関心地点 {#points-of-interest}
+
+API 1.96 以降、`calcite.blocks` の `point_of_interest(ctx, state)` は `PointOfInterest` または `none` を返します。赤色のベッドの頭側では `kind` が `minecraft:home` になります。足側やわらのベッドには関心地点がありません。プラグインのブロックはテンプレートの関心地点を引き継ぎません。
+
+鐘の場合、`kind` は `minecraft:meeting`、`max_tickets` は 32、`valid_range` は 6 ブロックです。Mob がチケットを取得しても定員は変わりません。養蜂箱は定員が 0 の関心地点です。この関数は `block_poi(state)` の `not_found` を `none` に変換し、それ以外のエラーはそのまま返します。`block_info` と同様にワールドや権限は不要です。
+
 ### 流体の高さ {#fluid-height}
 
 `FluidState.of(info)` はサーバーを呼び出さずに `BlockInfo` を読み取ります。流体のないブロックでは `entry` は `none`、`amount` は 0 です。流体源（`source`）も落下中の流体も量は 8 です。落下中かどうかは `is_falling()` で確認できます。

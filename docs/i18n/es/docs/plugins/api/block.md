@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qué forma. |
 
 Resultado: `bytes`. 48 bytes por caja: X, Y y Z de su esquina menor y luego de la mayor, como `f64` en little-endian, en bloques desde la esquina menor del bloque. Nada para una forma vacía. Una caja puede salirse del bloque, como la colisión de una valla.
+
+## block_poi
+
+El punto de interés de este estado de bloque. Está disponible en las mismas condiciones que `block_info` y no lee ningún chunk. Devuelve `not_found` para un estado válido sin punto de interés, `bad_argument` para un estado no válido y `wrong_phase` durante la carga o si faltan los registros.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con `type` (cadena con espacio de nombres), `max_tickets` (Int, capacidad del tipo) y `valid_range` (Int, distancia en bloques a la que debe acercarse una criatura).

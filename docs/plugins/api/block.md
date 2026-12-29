@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
 
 Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
+## block_poi
+
+The point of interest for this block state, with the same availability as `block_info`. Reads no chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an invalid state and `wrong_phase` during loading or without registries.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound with `type` (namespaced string), `max_tickets` (Int, the type's capacity) and `valid_range` (Int, how close a mob must be in blocks).

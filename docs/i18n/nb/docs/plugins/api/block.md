@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
 
 Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## block_poi
+
+Interessepunktet for denne blokktilstanden. Kallet er tilgjengelig på samme vilkår som `block_info` og leser ingen chunk. Det gir `not_found` for en gyldig tilstand uten interessepunkt, `bad_argument` for en ugyldig tilstand og `wrong_phase` under innlasting eller når registrene mangler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med `type` (streng med navnerom), `max_tickets` (Int, kapasiteten til typen) og `valid_range` (Int, hvor nær en skapning må komme i blokker).

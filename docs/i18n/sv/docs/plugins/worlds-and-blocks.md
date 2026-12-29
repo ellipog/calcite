@@ -316,6 +316,12 @@ Formen är blockets egen, utan hänsyn till det som finns runt om. I världen st
 
 Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
 
+### Intressepunkter {#points-of-interest}
+
+Från API 1.96 ger `point_of_interest(ctx, state)` i `calcite.blocks` en `PointOfInterest` eller `none`. Huvudänden av en röd säng har `kind` lika med `minecraft:home`. Fotänden och en halmsäng saknar intressepunkt. Ett pluginblock ärver ingen intressepunkt från sin mall.
+
+För en klocka är `kind` lika med `minecraft:meeting`, `max_tickets` är 32 och `valid_range` är 6 block. Gränsen är densamma när varelser tar platser. En bikupa har en intressepunkt med gränsen noll. Funktionen omvandlar `not_found` från `block_poi(state)` till `none` och skickar övriga fel vidare. Precis som `block_info` kräver den varken värld eller behörighet.
+
 ### Vätskehöjd {#fluid-height}
 
 `FluidState.of(info)` läser ett `BlockInfo` utan att anropa servern. I ett torrt block är `entry` lika med `none` och `amount` lika med 0. Både en källa (`source`) och en fallande vätska har mängden 8. Använd `is_falling()` för att se om vätskan faller.

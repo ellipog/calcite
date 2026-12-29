@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
 
 Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.
+
+## block_poi
+
+Punkt zainteresowania dla danego stanu bloku. Wywołanie ma takie same warunki dostępności jak `block_info` i nie odczytuje żadnego chunka. Zwraca `not_found` dla prawidłowego stanu bez punktu, `bad_argument` dla nieprawidłowego stanu i `wrong_phase` podczas ładowania lub bez dostępu do rejestrów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Bezimienny związek NBT z polami `type` (ciąg znaków z przestrzenią nazw), `max_tickets` (Int, pojemność typu) i `valid_range` (Int, odległość w blokach, na jaką musi się zbliżyć mob).

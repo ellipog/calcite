@@ -316,6 +316,12 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Points of interest
+
+Since API 1.96, `point_of_interest(ctx, state)` in `calcite.blocks` returns a `PointOfInterest` or `none`. The head of a red bed has `kind` equal to `minecraft:home`. Its foot and a straw bed have no point. A plugin block inherits no point from its template.
+
+For a bell, `kind` is `minecraft:meeting`, `max_tickets` is 32 and `valid_range` is 6 blocks. The limit stays the same as mobs claim tickets. A beehive has a point with a limit of zero. The helper maps `not_found` from `block_poi(state)` to `none` and passes through other errors. Like `block_info`, it needs no world or capability.
+
 ### Fluid height
 
 `FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.

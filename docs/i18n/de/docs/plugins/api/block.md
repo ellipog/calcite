@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Die gewünschte Form. |
 
 Ergebnis: `bytes`. 48 Byte pro Quader. Auf X, Y und Z der Ecke mit den kleinsten Koordinaten folgen die der Ecke mit den größten als Little-Endian-`f64`-Werte, gemessen in Blöcken ab der kleinsten Ecke des Blocks. Bei einer leeren Form ist das Ergebnis leer. Ein Quader kann über den Block hinausragen, etwa bei der Kollisionsform eines Zauns.
+
+## block_poi
+
+Der Ort von Interesse dieses Blockzustands. Der Aufruf ist wie `block_info` verfügbar und liest keinen Chunk. Er liefert `not_found` bei einem gültigen Zustand ohne solchen Ort, `bad_argument` bei einem ungültigen Zustand und `wrong_phase` während des Ladens oder ohne Registries.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit `type` (Zeichenkette mit Namensraum), `max_tickets` (Int, Kapazität des Typs) und `valid_range` (Int, wie nah ein Mob dem Ort in Blöcken kommen muss).
