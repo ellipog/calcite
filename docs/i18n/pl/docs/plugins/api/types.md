@@ -1861,3 +1861,12 @@ Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
 | `modified` | `i64` | 8 | Czas ostatniej zmiany w milisekundach od początku 1970 roku. |
 | `kind` | `u32` | 16 | Rodzaj wpisu typu `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Wartość zerowa. |
+
+### GameEventInfo
+
+Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Promień w blokach, w którym serwer szuka sekcji z odbiorcami. Każdy odbiorca sprawdza też własny zasięg. |
+| `frequency` | `i32` | 4 | Częstotliwość wibracji od 1 do 15 lub 0 dla zdarzenia bez częstotliwości wibracji. |
