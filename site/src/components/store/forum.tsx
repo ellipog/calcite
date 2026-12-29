@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { signInTo } from '@/lib/store/admin';
 import { FORUM_BASE, projectPath } from '@/lib/store/config';
 import { KINDS, appendPage, filtersFrom, queryFor, threadPath, type Filter, type Filters, type Kind, type Listing, type Plugin, type Thread } from '@/lib/store/forum';
@@ -64,10 +64,15 @@ export function Forum({ plugins }: { plugins: Plugin[] }) {
 	const router = useRouter();
 	const params = useSearchParams();
 	const filters = filtersFrom(params, plugins);
-	// Keep trailing spaces while typing but follow the address on back, forward and area links.
-	const [input, setInput] = useState(filters.q);
-	const search = input.trim() === filters.q ? input : filters.q;
-	if (search !== input) setInput(search);
+	// The router can finish an old navigation after another keystroke. Let the browser own
+	// the field while typing, and sync it on back, forward and links to other areas.
+	const search = useRef<HTMLInputElement>(null);
+	useEffect(() => {
+		const field = search.current;
+		if (field && field.value.trim() !== filters.q && filtersFrom(new URLSearchParams(location.search), plugins).q === filters.q) {
+			field.value = filters.q;
+		}
+	}, [filters.q, plugins]);
 	const [writing, setWriting] = useState(false);
 	const query = queryFor(filters);
 	const update = (changes: Partial<Filters>) => {
@@ -75,7 +80,7 @@ export function Forum({ plugins }: { plugins: Plugin[] }) {
 		window.history.replaceState(null, '', path);
 	};
 	const reset = () => {
-		setInput('');
+		if (search.current) search.current.value = '';
 		window.history.replaceState(null, '', href(FORUM_BASE));
 	};
 	const tabs: [Filter | '', string][] = [['', d.all], ['unanswered', d.unanswered], ['solved', d.solved]];
@@ -106,12 +111,12 @@ export function Forum({ plugins }: { plugins: Plugin[] }) {
 				<div>
 					<div className="forum-search">
 						<Icon name="search" size={22} />
-						<input type="search" aria-label={d.search} placeholder={d.search} value={search} onChange={(e) => {
+						<input type="search" ref={search} aria-label={d.search} placeholder={d.search} defaultValue={filters.q} onChange={(e) => {
 							const q = [...e.target.value].slice(0, 200).join('');
-							setInput(q);
+							if (q !== e.target.value) e.target.value = q;
 							update({ q });
 						}} />
-						{search && <button aria-label={d.clearSearch} onClick={() => { setInput(''); update({ q: '' }); }}><Icon name="close" /></button>}
+						{filters.q && <button aria-label={d.clearSearch} onClick={() => { update({ q: '' }); search.current?.focus(); }}><Icon name="close" /></button>}
 					</div>
 					<ThreadList key={query} query={query} plugins={plugins} reset={query ? reset : undefined} />
 				</div>
