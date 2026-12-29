@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）、`global`（控制台也可运行）或 `live`（两者皆可，由插件的 live 实例运行）。另有 `replace`（布尔值，用于占用原版已有的名称）、`replace_calcite`（对 Calcite 自己的名称作用相同；两者都需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 |
+| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）、`global`（控制台也可运行）或 `live`（两者皆可，由插件的 live 实例运行）。另有 `replace`（布尔值，用于占用原版已有的名称）、`replace_calcite`（对 Calcite 自己的名称作用相同；两者都需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 自 1.900 起还有 `joins`（布尔值），用于给原版或其他插件已有的命令添加一部分：路径为 `team` 和 `shop` 时，`/team shop` 属于该插件，`/team` 的其余部分保持不变，可使用的人也不变。它同样需要 `whole_world`。 |
 
 结果： [`handle:command`](README.md#handles). 命令。
 

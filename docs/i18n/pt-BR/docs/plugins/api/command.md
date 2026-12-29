@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `spec` | `bytes` | Um composto NBT: `path`, as palavras literais, a primeira das quais pode começar com uma `/` própria; `args`, os argumentos com seus analisadores do Brigadier; `optional_from`, o índice do primeiro opcional; `permission`, o nó; e `scope`, `region` para jogadores, `global` também para o console, ou `live` para ambos, executado pela instância live do plugin. Além disso, `replace` (um bool, para tomar um nome que o vanilla tem), `replace_calcite` (o mesmo para um do próprio Calcite; ambos exigem `whole_world`) e `namespace` (uma das pastas de dados do plugin em minúsculas, que fica antes do nome no lugar do ID do plugin). |
+| `spec` | `bytes` | Um composto NBT: `path`, as palavras literais, a primeira das quais pode começar com uma `/` própria; `args`, os argumentos com seus analisadores do Brigadier; `optional_from`, o índice do primeiro opcional; `permission`, o nó; e `scope`, `region` para jogadores, `global` também para o console, ou `live` para ambos, executado pela instância live do plugin. Além disso, `replace` (um bool, para tomar um nome que o vanilla tem), `replace_calcite` (o mesmo para um do próprio Calcite; ambos exigem `whole_world`) e `namespace` (uma das pastas de dados do plugin em minúsculas, que fica antes do nome no lugar do ID do plugin). Desde 1.900 também `joins`, um bool, para uma parte de um comando que o vanilla ou outro plugin tem: com o caminho `team` e `shop`, `/team shop` é do plugin, e o resto de `/team` fica como estava, para as mesmas pessoas. Também exige `whole_world`. |
 
 Resultado: [`handle:command`](README.md#handles). O comando.
 

@@ -6,7 +6,7 @@ module plugin.command_trees
 
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Tag}
-import plugin.commands.{Merged, ask_server, shown_parser}
+import plugin.commands.{Merged, Part, ask_server, shown_parser}
 import plugin.escape.{clipped}
 import protocol.play.{ClientboundCommands, CommandNode, CustomSuggestion, NodeKind}
 import protocol.wire.{MAX_STRING}
@@ -38,11 +38,18 @@ struct Named {
 pub interface CommandPaths {
     /// The words before the arguments of the command with this handle, for each name it goes by.
     fn paths_of(self, handle: u64) -> List<List<String>>
+
+    /// What the command with this handle is of another's, or none where it's one by itself.
+    fn part_with(self, handle: u64) -> Part?
 }
 
 impl CommandPaths for Merged {
     fn paths_of(self, handle: u64) -> List<List<String>> {
         return self.words_before(handle)
+    }
+
+    fn part_with(self, handle: u64) -> Part? {
+        return self.part_of(handle)
     }
 }
 
@@ -53,6 +60,11 @@ impl CommandPaths for NoCommands {
     fn paths_of(self, handle: u64) -> List<List<String>> {
         _ = handle
         return []
+    }
+
+    fn part_with(self, handle: u64) -> Part? {
+        _ = handle
+        return none
     }
 }
 
@@ -248,16 +260,30 @@ fn places_of(packet: ClientboundCommands, path: List<String>) -> List<usize>? {
 
 // Takes the arguments of the command at the end of `places` away, and the words that lead to nothing
 // then.
-fn hide(packet: mut ClientboundCommands, places: List<usize>, there: usize) {
+fn hide(packet: mut ClientboundCommands, places: List<usize>, there: usize, part: Part?) {
     let last = places[places.len() - 1]
-    packet.nodes[last].executable = false
-    packet.nodes[last].children = words_under(packet, last, there)
+    packet.nodes[last].executable = if let p = part { p.ran } else { false }
+    packet.nodes[last].children = kept_under(packet, last, there, part)
     for k in 1..places.len() {
         let i = places.len() - k
         let node = places[i]
         if packet.nodes[node].executable or not packet.nodes[node].children.is_empty() { return }
         packet.nodes[places[i - 1]].children.retain(|c| usize.wrap(c) != node)
     }
+}
+
+// What stays under the node at `at` as a command there is shown otherwise: other commands' words, and for a `part` of
+// another's command all that isn't an argument of its own.
+fn kept_under(packet: ClientboundCommands, at: usize, there: usize, part: Part?) -> List<i32> {
+    let p = part else return words_under(packet, at, there)
+    var out = List<i32>()
+    for c in packet.nodes[at].children {
+        if let NodeKind.Argument { name, .. } = packet.nodes[usize.wrap(c)].kind {
+            if usize.wrap(c) < there and p.args.contains(name) { continue }
+        }
+        out.push(c)
+    }
+    return out
 }
 
 // The words after the node at `at` that are other commands', of the `there` nodes the packet had.
@@ -317,14 +343,15 @@ pub fn with_trees<T: CommandPaths>(packet: own ClientboundCommands, trees: Tag, 
                 continue
             },
         }
-        var found = List<List<usize>>()
+        var found = List<(List<usize>, Part?)>()
         for handle in tree.commands {
+            let part = paths.part_with(handle)
             for path in paths.paths_of(handle) {
-                if let places = places_of(out, path) { found.push(places) }
+                if let places = places_of(out, path) { found.push((places, part.copy())) }
             }
         }
         if tree.nodes.is_empty() {
-            for places in found { hide(mut out, places, there) }
+            for (places, part) in found { hide(mut out, places, there, part) }
             continue
         }
         if found.is_empty() and tree.named.is_empty() { continue }
@@ -337,11 +364,17 @@ pub fn with_trees<T: CommandPaths>(packet: own ClientboundCommands, trees: Tag, 
             if let to = n.redirect { node.redirect = some(if to == TO_ROOT { root } else { to + first }) }
             out.nodes.push(node)
         }
-        for places in found {
+        for (places, part) in found {
             // Other commands' words after it stay.
             let at = places[places.len() - 1]
-            let words = words_under(out, at, there)
-            put(mut out, at, usize.wrap(first), words)
+            let kept = kept_under(out, at, there, part)
+            let had = out.nodes[at].copy()
+            put(mut out, at, usize.wrap(first), kept)
+            if let p = part {
+                out.nodes[at].executable = p.ran or out.nodes[at].executable
+                out.nodes[at].restricted = had.restricted or out.nodes[at].restricted
+                if out.nodes[at].redirect == none { out.nodes[at].redirect = had.redirect }
+            }
         }
         for one in tree.named {
             left -= one.names.len()
@@ -405,6 +438,11 @@ impl CommandPaths for Names {
             4 => [["alone", "under"]],
             _ => [],
         }
+    }
+
+    fn part_with(self, handle: u64) -> Part? {
+        _ = handle
+        return none
     }
 }
 

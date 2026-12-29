@@ -1,0 +1,130 @@
+/// A plugin's part of a command that isn't its own, `joins` in a command's spec (CAL-2839): `/team shop` is read beside
+/// vanilla's `/team add`, as Brigadier merges two trees. Vanilla's keeps its name, who may use it and what it does, a
+/// client is shown both, and a sender who has no plugins' commands has the one as it was.
+module test.plugin_joined_commands
+
+import command.dispatcher.{Tree}
+import nbt.snbt.{parse as parse_snbt}
+import plugin.abi_v1.{STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_OK}
+import plugin.command_trees.{with_trees}
+import plugin.commands.{CommandRegistry, VanillaParsers}
+import protocol.play.{ClientboundCommands, NodeKind}
+import server.commands.{full_tree}
+import std.nbt.{Tag, encode_any}
+
+fn spec(path: List<str>, takes: bool, runs: bool, flag: str = "joins") -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("path", Tag.List(path.map(|w| Tag.String(String(w)))))
+    var args = List<Tag>()
+    if takes {
+        var a = LinkedMap<String, Tag>()
+        a.insert("name", Tag.String("args"))
+        a.insert("parser", Tag.String("greedy_string"))
+        a.insert("suggest", Tag.String("ask_server"))
+        args.push(Tag.Compound(a))
+    }
+    m.insert("args", Tag.List(args))
+    m.insert("optional_from", Tag.Int(if runs { 0 } else { 1 }))
+    m.insert("scope", Tag.String("global"))
+    m.insert("blocks", Tag.Byte(1))
+    m.insert(String(flag), Tag.Byte(1))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+fn under(t: Tree, node: usize) -> List<String> {
+    return t.nodes[node].children.map(|c| t.nodes[c].name.copy())
+}
+
+// The command a node runs, by its handle, or 0 for the server's own.
+fn run(t: Tree, node: usize) -> u64 {
+    return if let r = t.plugin_runs.find(node) { r.handle } else { 0 }
+}
+
+// The place of the node at the end of `path` in a packet, or none.
+fn place(p: ClientboundCommands, path: str) -> usize? {
+    var at = usize.wrap(p.root)
+    for word in path.split(" ") {
+        var next: usize? = none
+        for c in p.nodes[at].children {
+            let name = match p.nodes[usize.wrap(c)].kind {
+                NodeKind.Literal(n) => n.copy(),
+                NodeKind.Argument { name, .. } => name.copy(),
+                NodeKind.Root => String(),
+            }
+            if name == word { next = some(usize.wrap(c)) }
+        }
+        let there = next else return none
+        at = there
+    }
+    return some(at)
+}
+
+pub fn main() {
+    var reg = CommandRegistry.new()
+    let (refused, _) = reg.register_with("asks", 9, spec(["team", "shop"], false, true), VanillaParsers {})
+    assert(refused == STATUS_MISSING_CAPABILITY, "without whole_world it's {refused}")
+    for (plugin, handle, given) in [
+        ("asks", 1u64, spec(["team", "shop"], true, true)), ("asks", 2, spec(["team"], true, false)), ("asks", 3, spec(["team", "list"], false, true)),
+        ("asks", 4, spec(["seed", "of"], false, true)), ("best", 5, spec(["seed"], true, true, "replace")), ("asks", 6, spec(["nobodys", "part"], false, true)),
+        ("asks", 7, spec(["save-all", "now"], false, true)),
+    ] {
+        let (status, why) = reg.register_with(plugin, handle, given, VanillaParsers {}, may_replace: true)
+        assert(status == STATUS_OK, "{plugin}'s {handle} gave {status}: {why}")
+    }
+    let (again, _) = reg.register_with("asks", 8, spec(["team", "shop"], false, true), VanillaParsers {}, may_replace: true)
+    assert(again == STATUS_CONFLICT, "the same part twice is {again}")
+    let called = reg.names()
+    assert(called == ["seed", "best:seed"], "a part has no name: {called}")
+
+    let before = full_tree()
+    let merged = reg.merge(full_tree())
+    let t = merged.tree.copy()
+    let team = t.literal_under(0, "team")!
+    assert(some(team) == before.literal_under(0, "team") and t.nodes[team].level == before.nodes[team].level and t.nodes[team].level > 0, "/team is vanilla's, and so is who may use it")
+    var want = under(before, team)
+    want.extend(["shop", "args"])
+    assert(under(t, team) == want, "beside vanilla's: {under(t, team)}")
+    let shop = t.literal_under(team, "shop")!
+    let list = t.literal_under(team, "list")!
+    assert(run(t, shop) == 1 and run(t, t.nodes[shop].children[0]) == 1 and run(t, list) == 3 and run(t, t.literal_under(team, "add")!) == 0, "what each runs")
+    assert(not t.nodes[team].executable and list < merged.first() and t.nodes[list].children == before.nodes[list].children, "/team list is vanilla's but for what it runs")
+    // The one that has the name now is another plugin's.
+    let seeds = t.nodes[0].children.filter(|c| t.nodes[c].name == "seed")
+    let theirs = seeds[seeds.len() - 1]
+    assert(run(t, theirs) == 5 and t.literal_under(theirs, "of") != none, "/seed of is a part of the plugin's /seed")
+    assert(run(t, t.literal_under(t.literal_under(0, "nobodys")!, "part")!) == 6, "a command nobody has is there for its part")
+
+    // Who has no plugins' commands.
+    var bare = merged.tree.copy()
+    merged.hide(mut bare)
+    assert(under(bare, team) == under(before, team), "without the parts: {under(bare, team)}")
+
+    // The client of somebody who may use /team, and of somebody who mayn't.
+    let none_of_it = merged.packet_for(0, Set<String>())
+    assert(place(none_of_it, "team") == none and place(none_of_it, "nobodys part") != none, "only who may use it is shown /team")
+    let packet = merged.packet_for(4, Set<String>())
+    let ok(trees) = parse_snbt(#"
+        [{commands:[L;1L],nodes:[{name:"shop",runs:1b,children:[I;1]},{name:"what",parser:"word",runs:1b}]},
+        {commands:[L;2L],nodes:[{name:"team",children:[I;1]},{name:"side",parser:"word",children:[I;2]},{name:"count",parser:"integer",runs:1b}]},
+        {commands:[L;7L],nodes:[]}]
+        "#.trim()) else panic("the trees don't read")
+    let (shown, wrong) = with_trees(packet.copy(), trees, merged)
+    assert(wrong.is_empty(), "{wrong}")
+    for path in ["team add team", "team shop what", "team side count", "team list team", "save-all flush"] {
+        assert(place(shown, path) != none, "/{path} isn't shown")
+    }
+    for path in ["team args", "team shop args", "save-all now"] {
+        assert(place(shown, path) == none, "/{path} is shown")
+    }
+    assert(shown.nodes[place(shown, "team list")!].executable and not shown.nodes[place(shown, "team")!].executable, "what runs by itself")
+    assert(shown.nodes[place(shown, "save-all")!].executable, "vanilla's still runs")
+
+    // A part that isn't for them leaves the word vanilla has as it was.
+    let ok(gone) = parse_snbt("[\{commands:[L;1L,2L,3L],nodes:[]\}]") else panic("the trees don't read")
+    let (less, _) = with_trees(packet, gone, merged)
+    let list_at = place(less, "team list") else panic("/team list is gone")
+    assert(place(less, "team shop") == none and place(less, "team args") == none and less.nodes[list_at].executable and place(less, "team list team") != none, "only the parts are hidden")
+    println("ok")
+}
