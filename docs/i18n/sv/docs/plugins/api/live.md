@@ -2671,3 +2671,28 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
 
 Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_explode_with_source
+
+Utlöser en explosion med en källa. Andra pluginer kan avbryta den, ändra styrkan eller skona block. Chunken i mitten måste vara inläst. Ger true om explosionen gick av och false om den avbröts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t include_source);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
+| `power` | `f32` | Styrka från 0 till 128, 4 för TNT. |
+| `fire` | `bool` | Om den lämnar eld efter sig. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Vad den gör med block. |
+| `source` | [`handle:entity`](README.md#handles) | Entiteten som utlöste explosionen. |
+| `damage` | `str` | Skadetypens id, eller ingenting för en explosions egen. |
+| `include_source` | `bool` | Om explosionen kan skada och knuffa undan källan. Vanliga skyddsregler gäller. |
+
+Returnerar 1 för ja och 0 för nej.

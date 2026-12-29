@@ -2671,3 +2671,28 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
 
 Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
+
+## live_explode_with_source
+
+Utløser en eksplosjon med en kilde. Andre plugins kan avbryte den, endre styrken eller skåne blokker. Chunken i sentrum må være lastet inn. Gir true hvis det smalt, false hvis eksplosjonen ble avbrutt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t include_source);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `power` | `f32` | Styrke fra 0 til 128, 4 for TNT. |
+| `fire` | `bool` | Om den etterlater ild. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Hva den gjør med blokker. |
+| `source` | [`handle:entity`](README.md#handles) | Enheten som utløste eksplosjonen. |
+| `damage` | `str` | Skadetypens ID, eller ingenting for den en eksplosjon har selv. |
+| `include_source` | `bool` | Om eksplosjonen kan skade og skyve bort kilden. Vanlige vern gjelder. |
+
+Returnerer 1 for ja og 0 for nei.

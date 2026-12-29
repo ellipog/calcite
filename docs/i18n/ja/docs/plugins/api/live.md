@@ -2671,3 +2671,28 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
 
 結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。
+
+## live_explode_with_source
+
+発生元を指定して爆発を起こします。他のプラグインは爆発をキャンセルしたり、威力を変えたり、ブロックを破壊対象から外したりできます。中心のチャンクは読み込み済みである必要があります。爆発した場合は true、キャンセルされた場合は false を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t include_source);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 0 から 128 までの威力。TNT は 4 です。 |
+| `fire` | `bool` | 火を残すかどうか。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | ブロックに与える影響。 |
+| `source` | [`handle:entity`](README.md#handles) | 爆発を起こしたエンティティ。 |
+| `damage` | `str` | ダメージタイプの ID。空なら爆発自身のもの。 |
+| `include_source` | `bool` | 爆発で発生元にもダメージとノックバックを与えられるかどうか。通常の保護が適用されます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

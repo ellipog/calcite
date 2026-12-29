@@ -2671,3 +2671,28 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
 
 Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.
+
+## live_explode_with_source
+
+Provoca uma explosão com uma entidade de origem. Outros plugins podem cancelá-la, mudar a potência ou poupar blocos. O chunk do centro precisa estar carregado. Retorna true se houve explosão e false se foi cancelada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t include_source);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
+| `power` | `f32` | Potência de 0 a 128, 4 para TNT. |
+| `fire` | `bool` | Se deixa fogo. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | O que ela faz com os blocos. |
+| `source` | [`handle:entity`](README.md#handles) | A entidade que causou a explosão. |
+| `damage` | `str` | O ID do tipo de dano, ou nada para o próprio de uma explosão. |
+| `include_source` | `bool` | Se a explosão pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

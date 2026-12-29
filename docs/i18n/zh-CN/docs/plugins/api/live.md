@@ -2671,3 +2671,28 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
 
 结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_explode_with_source
+
+指定来源实体并引发爆炸。其他插件可以取消爆炸、调整威力或保留部分方块。爆心所在的区块必须已加载。爆炸发生时返回 true，取消时返回 false。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t include_source);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 威力范围为 0 至 128，TNT 的威力为 4。 |
+| `fire` | `bool` | 是否留下火焰。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | 对方块的作用。 |
+| `source` | [`handle:entity`](README.md#handles) | 引发爆炸的实体。 |
+| `damage` | `str` | 伤害类型的 ID；没有内容则为爆炸自身的类型。 |
+| `include_source` | `bool` | 爆炸能否伤害和击退来源实体。常规保护规则仍然生效。 |
+
+是则返回 1，否则返回 0。
