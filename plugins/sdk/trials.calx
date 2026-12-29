@@ -1,0 +1,163 @@
+/// Read-only snapshots of trial spawners and vaults. Phases and ominous mode
+/// come from the block. The saved block entity supplies the timers and ranges.
+module trials
+
+import block_data.{BlockCtx, BlockData}
+import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import kit.{field, one_tag}
+import std.nbt.{Tag}
+
+pub enum TrialPhase {
+    Inactive
+    WaitingForPlayers
+    Active
+    WaitingForRewardEjection
+    EjectingReward
+    Cooldown
+}
+
+pub enum VaultPhase {
+    Inactive
+    Active
+    Unlocking
+    Ejecting
+}
+
+/// Pass the same server_tick() to compare several deadlines. Zero means unset.
+/// An elapsed deadline doesn't guarantee an action on the next tick.
+pub fn ticks_until(game_time: i64, deadline: i64) -> i64 {
+    if deadline == 0 { return 0 }
+    return deadline.saturating_sub(game_time).max(0)
+}
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn at<C: BlockCtx>(ctx: C, world: World, pos: BlockPos, kind: str) -> (BlockData, List<u8>) ! AbiError {
+    let region = ctx.blocks_ctx()
+    let state = try BlockData.at(region, world, pos)
+    if state.name() != kind { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return (state, try region.block_entity_nbt_read(world, pos))
+}
+
+fn saved(state: BlockData, bytes: List<u8>, kind: str) -> LinkedMap<String, Tag> ! AbiError {
+    if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let Tag.Compound(data) = try one_tag(bytes) else fail malformed()
+    if let Tag.String(id) = data.find("id") {
+        if id != kind or state.name() != kind { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    } else {
+        fail malformed()
+    }
+    return data
+}
+
+fn ominous(state: BlockData) -> bool ! AbiError {
+    return match state.get("ominous") ?? String() {
+        "true" => true,
+        "false" => false,
+        _ => fail malformed(),
+    }
+}
+
+pub struct TrialSpawner {
+    pub phase: TrialPhase
+    pub ominous: bool
+    pub cooldown_ends_at: i64
+    pub next_mob_spawns_at: i64
+    pub target_cooldown_length: i32
+    pub required_player_range: i32
+}
+
+impl TrialSpawner {
+    /// Read a loaded spawner in this region or on the server with whole_world.
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> TrialSpawner ! AbiError {
+        let (state, bytes) = try at(ctx, world, pos, "minecraft:trial_spawner")
+        return try TrialSpawner.decode(state, bytes)
+    }
+
+    /// Use a block state and the saved tag from the same position and tick.
+    /// Both configurations share the outer cooldown and player range.
+    pub fn decode(state: BlockData, bytes: List<u8>) -> TrialSpawner ! AbiError {
+        let data = try saved(state, bytes, "minecraft:trial_spawner")
+        let phase = match state.get("trial_spawner_state") ?? String() {
+            "inactive" => TrialPhase.Inactive,
+            "waiting_for_players" => TrialPhase.WaitingForPlayers,
+            "active" => TrialPhase.Active,
+            "waiting_for_reward_ejection" => TrialPhase.WaitingForRewardEjection,
+            "ejecting_reward" => TrialPhase.EjectingReward,
+            "cooldown" => TrialPhase.Cooldown,
+            _ => fail malformed(),
+        }
+        let ok(end) = field<i64>(data, ["cooldown_ends_at"]) else fail malformed()
+        let ok(next) = field<i64>(data, ["next_mob_spawns_at"]) else fail malformed()
+        let ok(length) = field<i32>(data, ["target_cooldown_length"]) else fail malformed()
+        let ok(range) = field<i32>(data, ["required_player_range"]) else fail malformed()
+        let cooldown = length ?? 36000
+        let player_range = range ?? 14
+        if cooldown < 0 or player_range < 1 or player_range > 128 { fail malformed() }
+        return TrialSpawner {
+            phase: phase, ominous: try ominous(state), cooldown_ends_at: end ?? 0, next_mob_spawns_at: next ?? 0,
+            target_cooldown_length: cooldown, required_player_range: player_range,
+        }
+    }
+}
+
+fn distance(config: LinkedMap<String, Tag>, key: str, fallback: f64) -> f64 ! AbiError {
+    let value = config.find(String(key)) else return fallback
+    let n = match value {
+        Tag.Double(d) => d,
+        Tag.Float(f) => f64(f),
+        Tag.Long(l) => f64.nearest(l),
+        Tag.Int(i) => f64(i),
+        Tag.Short(s) => f64(s),
+        Tag.Byte(b) => f64(b),
+        _ => fail malformed(),
+    }
+    if not n.is_finite() { fail malformed() }
+    return n
+}
+
+pub struct Vault {
+    pub phase: VaultPhase
+    pub ominous: bool
+    pub state_updating_resumes_at: i64
+    pub activation_range: f64
+    pub deactivation_range: f64
+}
+
+impl Vault {
+    /// Read a loaded vault without opening it or checking a player's eligibility.
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> Vault ! AbiError {
+        let (state, bytes) = try at(ctx, world, pos, "minecraft:vault")
+        return try Vault.decode(state, bytes)
+    }
+
+    /// A full saved tag includes the next server update time.
+    pub fn decode(state: BlockData, bytes: List<u8>) -> Vault ! AbiError {
+        let data = try saved(state, bytes, "minecraft:vault")
+        let phase = match state.get("vault_state") ?? String() {
+            "inactive" => VaultPhase.Inactive,
+            "active" => VaultPhase.Active,
+            "unlocking" => VaultPhase.Unlocking,
+            "ejecting" => VaultPhase.Ejecting,
+            _ => fail malformed(),
+        }
+        var resumes = 0i64
+        if let raw = data.find("server_data") {
+            let Tag.Compound(server) = raw else fail malformed()
+            let ok(time) = field<i64>(server, ["state_updating_resumes_at"]) else fail malformed()
+            resumes = time ?? 0
+        }
+        var start = 4.0
+        var stop = 4.5
+        if let raw = data.find("config") {
+            let Tag.Compound(config) = raw else fail malformed()
+            start = try distance(config, "activation_range", start)
+            stop = try distance(config, "deactivation_range", stop)
+            if start > stop { fail malformed() }
+        }
+        return Vault {
+            phase: phase, ominous: try ominous(state), state_updating_resumes_at: resumes,
+            activation_range: start, deactivation_range: stop,
+        }
+    }
+}

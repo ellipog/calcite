@@ -420,7 +420,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 ## player_entity
 
-このリージョンのプレイヤーのエンティティを `entity_snapshot` 用に返します。リスポーン、ワールドの移動、切断でハンドルは無効になります。他のエンティティ呼び出しにも使えますが、`entity_remove` と `entity_nbt_merge` はプレイヤーに対して `denied` を返します。
+このリージョンのプレイヤーのエンティティを `entity_snapshot` 用に返します。リスポーン、ワールドの移動、切断でハンドルは無効になります。他のエンティティ呼び出しにも使えますが、`entity_remove`、`entity_nbt_merge`、`entity_nbt_remove` はプレイヤーに対して `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1459,5 +1459,43 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | `ticks` | `i32` | 持続時間のティック数です。1 から 1200 を指定します。0 は現在の回転を終了します。 |
 | `damage` | `f32` | クールダウンなどの補正前の基本ダメージ。0 以上の有限値です。 |
 | `item` | `bytes` | 独立した武器として使う NBT スタック。素手で回転する場合は空のバイト列です。 |
+
+成功時は 0 を返します。
+
+## player_teleport_request
+
+目的地のチャンクが用意できたらプレイヤーをテレポートするよう依頼します。`player_teleport_result` の購読が必要です。同じリージョン内でも同期点まで待ちます。自身の呼び出し以外や未購読の場合は `wrong_phase`、このプレイヤーの保留中の依頼が 8 件、またはサーバー全体 (全プラグインの合計) で 256 件ある場合は `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `to` | [`layout:Location`](types.md#location) | 絶対座標で指定した目的地。 |
+
+結果: `i64`. 正のリクエスト番号。到着はまだ確定していません。
+
+## player_reconfigure
+
+プレイ中のプレイヤーに再度コンフィグレーションを要求します。`modded_clients` も必要です。次のティックの同期点では、各プレイヤーへの最初の要求だけが処理されます。レジストリの同期後に実行されるのは、このプラグインが選んだタスクだけです。そのネットワークコールバックで `config_task_finish` を呼び、プレイを再開させるか、接続を拒否します。成功は要求がキューに入ったことを示します。手を離せないプレイヤーには `conflict`、プロトコル変換中またはゲート経由のクライアントと記録中は `unsupported`、別のプラグインのタスクには `denied`、死亡中または設定中のプレイヤーには `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `task` | [`handle:config_task`](README.md#handles) | このプラグインが登録したコンフィグレーションタスク。 |
 
 成功時は 0 を返します。
