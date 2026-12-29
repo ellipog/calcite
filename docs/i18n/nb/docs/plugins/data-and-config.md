@@ -145,6 +145,28 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 | `config_read()` | Henter teksten i `config.toml` for denne ticken. Regional eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurasjon hvis filen ikke finnes, ellers legges manglende nøkler til. Filen skrives når innlastingen lykkes. Kalles av `@config`. Bare i den globale instansen ved innlasting. | `bad_argument` hvis `toml` ikke er TOML. `io_error` hvis den eksisterende filen ikke kan leses. Skrivefeil logges. `wrong_phase` etter innlasting. |
 
+## Deler av konfigurasjonen {#config-sections}
+
+Bruk `calcite.configuration` for nøstede innstillinger eller nøkler som først blir kjent når programmet kjører. Stier følger reglene for anførselstegn i TOML. `quote` gjør et hvilket som helst navn til én del av stien, også når det inneholder et punktum eller et anførselstegn. Bare når innstillingen mangler, brukes verdien 3. Ugyldig sti, feil type eller en verdi utenfor intervallet gir en feil.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
+
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 
 Be om `commands` og `ore_settings` i `plugin.toml` (`api_version = "1.68"`), og be eieren om å [gi rettigheten uttrykkelig](../guide/configuration.md#anti-xray). La bare administratorer bruke kommandoen. Bruk `try ctx.ore_setting("hide-ores", "true")` i en kommandobehandler for en region, den globale instansen eller serveren. Oppgi hver nøkkel høyst én gang per kommando.
