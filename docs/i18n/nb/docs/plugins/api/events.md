@@ -368,7 +368,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
-| `parent` | [`handle:entity`](README.md#handles) | nei | Bare når en shulker deler seg. Den opprinnelige shulkeren har allerede teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Valgfritt. |
+| `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
 
 ## entity_remove
 

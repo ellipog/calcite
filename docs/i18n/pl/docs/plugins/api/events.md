@@ -368,7 +368,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
-| `parent` | [`handle:entity`](README.md#handles) | nie | Tylko przy podziale shulkera. Pierwotny shulker już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Opcjonalne. |
+| `parent` | [`handle:entity`](README.md#handles) | nie | Ustawione przy podziale shulkera: pierwotny shulker, który już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Późniejsze wersje mogą ustawiać je także dla innych bytów, więc sprawdź typ bytu. Opcjonalne. |
 
 ## entity_remove
 

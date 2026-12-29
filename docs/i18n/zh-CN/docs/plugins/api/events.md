@@ -368,7 +368,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
-| `parent` | [`handle:entity`](README.md#handles) | 否 | 仅在潜影贝复制自身时出现。原来的潜影贝已经传送。取消后不会生成新的潜影贝，原来的潜影贝仍在传送目的地。 可选。 |
+| `parent` | [`handle:entity`](README.md#handles) | 否 | 潜影贝复制自身时设置，指向已经传送的原潜影贝。取消后不会生成新的潜影贝，原来的潜影贝仍在传送目的地。以后的版本可能会为其他生成设置它，因此请检查实体的类型。 可选。 |
 
 ## entity_remove
 

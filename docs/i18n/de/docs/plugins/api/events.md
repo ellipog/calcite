@@ -368,7 +368,7 @@ Eine Entität kommt gleich in eine Welt, unabhängig vom Auslöser. Ein Abbruch 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
-| `parent` | [`handle:entity`](README.md#handles) | nein | Nur bei der Verdopplung eines Shulkers. Der ursprüngliche Shulker hat sich bereits teleportiert. Ein Abbruch verhindert das Duplikat und lässt den Shulker am Ziel. Optional. |
+| `parent` | [`handle:entity`](README.md#handles) | nein | Bei der Verdopplung eines Shulkers gesetzt: der ursprüngliche Shulker, der sich bereits teleportiert hat. Ein Abbruch verhindert das Duplikat und lässt den Shulker am Ziel. Spätere Versionen können es auch bei anderen Entitäten setzen, prüfe daher den Typ der Entität. Optional. |
 
 ## entity_remove
 

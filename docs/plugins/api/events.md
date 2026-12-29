@@ -368,7 +368,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
-| `parent` | [`handle:entity`](README.md#handles) | no | Only for a shulker duplicate. The original shulker has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Optional. |
+| `parent` | [`handle:entity`](README.md#handles) | no | Set for a shulker duplicate: the original shulker, which has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Later versions may set it for other spawns, so check the entity's type. Optional. |
 
 ## entity_remove
 

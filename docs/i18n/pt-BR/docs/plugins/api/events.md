@@ -368,7 +368,7 @@ Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
-| `parent` | [`handle:entity`](README.md#handles) | não | Apenas quando um shulker se duplica. O original já se teleportou. Cancelar impede a criação da cópia e mantém o original no destino. Opcional. |
+| `parent` | [`handle:entity`](README.md#handles) | não | Presente quando um shulker se duplica: o shulker original, que já se teleportou. Cancelar impede a criação da cópia e mantém o original no destino. Versões futuras podem incluí-lo em outros surgimentos, então confira o tipo da entidade. Opcional. |
 
 ## entity_remove
 
