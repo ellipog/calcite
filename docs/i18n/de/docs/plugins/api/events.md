@@ -1562,6 +1562,7 @@ Legt für diesen Tick in allen Welten fest, wie Erfahrungskugeln verschmelzen un
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `radius` | `i32` | ja | Abstand zum Verschmelzen in Hundertstel Blöcken (1 bis 800) oder 0 für Vanilla (Standard). |
-| `batch` | `i32` | ja | `batch` begrenzt die Gesamtzahl der Einheiten pro Kontaktprüfung eines Spielers (1–1024, Standard 1). Bei `delay` 0 kann der Spieler bis zu dieser Grenze aus mehreren berührten Stapeln sammeln. Bei positiver Verzögerung zählt nur der erste Stapel. |
-| `delay` | `i32` | ja | Ticks bis zur nächsten Aufnahme, von 0 bis 20. Standard ist 2. |
+| `merge_distance` | `f64` | ja | Wie viele Blöcke weit eine Kugel über jede Seite ihres Begrenzungsrahmens hinaus nach anderen zum Verschmelzen sucht, von 0 bis 8. Standard ist 0,5. |
+| `combine_values` | `bool` | ja | Ob Kugeln mit beliebigen Werten zu einer mit der Summe verschmelzen, bis zu 32.767 EP. Standard ist false, dann verschmelzen nur Kugeln wie in Vanilla. |
+| `pickup_limit` | `i32` | ja | Wie viele Kugeln ein Spieler auf einmal einsammelt, von 1 bis 1.024. Standard ist 1. Bei einer Wartezeit von 0 dürfen sie aus mehreren Stapeln kommen, sonst nur aus dem ersten. |
+| `pickup_delay` | `i32` | ja | Ticks bis zur nächsten Aufnahme, von 0 bis 20. Standard ist 2. |

@@ -1562,6 +1562,7 @@ Define cómo se fusionan y recogen los orbes de experiencia en todos los mundos 
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `radius` | `i32` | sí | Distancia de fusión en centésimas de bloque (de 1 a 800) o 0 para usar las reglas de Vanilla (por defecto). |
-| `batch` | `i32` | sí | `batch` limita el total de unidades por comprobación de los orbes en contacto con un jugador (1–1024, por defecto 1). Si `delay` vale 0, el jugador puede recoger unidades de varias pilas hasta ese límite. Con una espera positiva solo recoge de la primera pila. |
-| `delay` | `i32` | sí | Ticks hasta la próxima recogida, de 0 a 20. Por defecto son 2. |
+| `merge_distance` | `f64` | sí | A cuántos bloques, más allá de cada lado de su caja, busca un orbe otros con los que fusionarse, de 0 a 8. Por defecto, 0,5. |
+| `combine_values` | `bool` | sí | Si los orbes de cualquier valor se fusionan en uno con el total, hasta 32 767 puntos de experiencia. Por defecto es false y solo se fusionan los mismos que en Vanilla. |
+| `pickup_limit` | `i32` | sí | Cuántos orbes recoge un jugador a la vez, de 1 a 1024. Por defecto, 1. Con una espera de 0 pueden ser de varias pilas. Si no, solo de la primera. |
+| `pickup_delay` | `i32` | sí | Ticks hasta la próxima recogida, de 0 a 20. Por defecto son 2. |

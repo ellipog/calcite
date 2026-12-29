@@ -1562,6 +1562,7 @@ Bestämmer hur erfarenhetsklot slås ihop och plockas upp i alla världar under 
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `radius` | `i32` | ja | Avstånd för sammanslagning i hundradels block (1 till 800), eller 0 för Vanilla (standard). |
-| `batch` | `i32` | ja | `batch` begränsar det totala antalet enheter per kontroll av kloten som en spelare rör vid (1–1024, standard 1). När `delay` är 0 kan spelaren plocka upp från flera staplar upp till gränsen. Med positiv väntetid kan spelaren bara ta från den första stapeln. |
-| `delay` | `i32` | ja | Tick till nästa upplockning, från 0 till 20. Standard är 2. |
+| `merge_distance` | `f64` | ja | Hur många block utanför varje sida av sin begränsningslåda ett klot letar efter andra att slås ihop med, från 0 till 8. Standard är 0,5. |
+| `combine_values` | `bool` | ja | Om klot med alla värden slås ihop till ett med summan, upp till 32 767 erfarenhetspoäng. Standard är false, och då slås bara samma klot ihop som i Vanilla. |
+| `pickup_limit` | `i32` | ja | Hur många klot en spelare plockar upp på en gång, från 1 till 1 024. Standard är 1. Med väntetid 0 kan de komma från flera staplar, annars bara från den första. |
+| `pickup_delay` | `i32` | ja | Tick till nästa upplockning, från 0 till 20. Standard är 2. |

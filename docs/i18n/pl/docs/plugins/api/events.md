@@ -1562,6 +1562,7 @@ Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światac
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
-| `radius` | `i32` | tak | Odległość łączenia w setnych częściach bloku (od 1 do 800) lub 0 dla zasad gry Vanilla (domyślnie). |
-| `batch` | `i32` | tak | `batch` ogranicza łączną liczbę jednostek zbieranych podczas jednego sprawdzenia, których kul dotyka gracz (1–1024, domyślnie 1). Gdy `delay` wynosi 0, gracz może zbierać z wielu stosów aż do osiągnięcia limitu. Przy dodatnim opóźnieniu zbiera tylko z pierwszego stosu. |
-| `delay` | `i32` | tak | Liczba taktów do następnego zebrania, od 0 do 20. Domyślnie 2. |
+| `merge_distance` | `f64` | tak | Na ile bloków poza każdy bok swojej obwiedni kula szuka innych do połączenia, od 0 do 8. Domyślnie 0,5. |
+| `combine_values` | `bool` | tak | Czy kule o dowolnych wartościach łączą się w jedną o wartości równej sumie, do 32 767 punktów doświadczenia. Domyślnie false: łączą się tylko te kule, co w Vanilla. |
+| `pickup_limit` | `i32` | tak | Ile kul gracz zbiera naraz, od 1 do 1024. Domyślnie 1. Przy opóźnieniu 0 mogą pochodzić z wielu stosów, w przeciwnym razie tylko z pierwszego. |
+| `pickup_delay` | `i32` | tak | Liczba ticków do następnego zebrania, od 0 do 20. Domyślnie 2. |

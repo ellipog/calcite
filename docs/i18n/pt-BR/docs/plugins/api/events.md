@@ -1562,6 +1562,7 @@ Define como os orbes de experiência se juntam e são coletados em todos os mund
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `radius` | `i32` | sim | Distância de fusão em centésimos de bloco (1 a 800) ou 0 para usar as regras do Vanilla (padrão). |
-| `batch` | `i32` | sim | `batch` limita o total de unidades por verificação dos orbes em contato com um jogador (1–1024, padrão 1). Com `delay` igual a 0, o jogador pode coletar de várias pilhas até esse limite. Com uma espera positiva, só coleta da primeira pilha. |
-| `delay` | `i32` | sim | Ticks até a próxima coleta, de 0 a 20. O padrão é 2. |
+| `merge_distance` | `f64` | sim | A quantos blocos além de cada lado da sua caixa delimitadora um orbe procura outros para se juntar, de 0 a 8. O padrão é 0,5. |
+| `combine_values` | `bool` | sim | Se orbes de qualquer valor se juntam em um só com o total, até 32.767 pontos de experiência. O padrão é false, e só se juntam os mesmos orbes que no Vanilla. |
+| `pickup_limit` | `i32` | sim | Quantos orbes um jogador coleta de uma vez, de 1 a 1.024. O padrão é 1. Com espera 0, podem vir de várias pilhas. Caso contrário, só da primeira. |
+| `pickup_delay` | `i32` | sim | Ticks até a próxima coleta, de 0 a 20. O padrão é 2. |

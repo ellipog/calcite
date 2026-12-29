@@ -1562,6 +1562,7 @@ Bestemmer hvordan erfaringskuler slås sammen og plukkes opp i alle verdener det
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `radius` | `i32` | ja | Avstand for sammenslåing i hundredels blokker (1 til 800), eller 0 for Vanilla (standard). |
-| `batch` | `i32` | ja | `batch` begrenser det samlede antallet enheter per sjekk av kulene en spiller berører (1–1024, standard 1). Med `delay` satt til 0 kan spilleren plukke opp fra flere stabler opp til grensen. Ved positiv ventetid kan spilleren bare ta fra den første stabelen. |
-| `delay` | `i32` | ja | Tikk til neste opptak, fra 0 til 20. Standard er 2. |
+| `merge_distance` | `f64` | ja | Hvor mange blokker utenfor hver side av avgrensningsboksen en kule leter etter andre å slå seg sammen med, fra 0 til 8. Standard er 0,5. |
+| `combine_values` | `bool` | ja | Om kuler med alle verdier slås sammen til én med summen, opptil 32 767 erfaringspoeng. Standard er false, og da slås bare de samme kulene sammen som i Vanilla. |
+| `pickup_limit` | `i32` | ja | Hvor mange kuler en spiller plukker opp på én gang, fra 1 til 1024. Standard er 1. Med ventetid 0 kan de komme fra flere stabler, ellers bare fra den første. |
+| `pickup_delay` | `i32` | ja | Tikk til neste opptak, fra 0 til 20. Standard er 2. |

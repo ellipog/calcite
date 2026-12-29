@@ -822,7 +822,7 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 | Event | Cancellable | Fields |
 | --- | --- | --- |
 | `"tick_start"` | no | `tick` |
-| `"experience_orb_rules"` | no | `radius`*, `batch`*, `delay`* |
+| `"experience_orb_rules"` | no | `merge_distance`*, `combine_values`*, `pickup_limit`*, `pickup_delay`* |
 | `"tick_end"` | no | `tick` |
 | `"player_break_result"` | no | `request`, `origin`, `op`, `pos`, `reason`, `check_failed`? |
 | `"datapack_reload"` | no | |
@@ -836,7 +836,7 @@ These run in the global instance. `"tick_end"` runs in each region too: a handle
 
 After the world phase and before the barrier, `"tick_end"` runs once per active region in dimension order and then by region ID, followed by one global call. Ticking tickets can keep a region active without a player. With no regions only the global call runs. A frozen tick can repeat the same game time. No end event runs during level preparation or an empty-server pause. All calls share the tick's remaining budget. A handler cannot change `tick`, cancel this event or fire it recursively.
 
-`"experience_orb_rules"` fires once per tick in the global instance. Its three writable integers start at their defaults each tick. An out-of-range field falls back to its own default. `radius` defaults to 0 for vanilla merging. Set it to 1–800 to expand each side of the orb’s bounding box by that many hundredths of a block on periodic scans. Even orbs of different values can then merge into one value if the total is 1–32767 XP. `batch` caps the total units collected in one check of the orbs touching a player (1–1024, default 1). With `delay` at 0, the player can collect from multiple stacks up to that limit. A positive delay restricts pickup to the first stack. Mending processes each unit separately. `delay` sets the wait in ticks before the next pickup (0–20, default 2).
+`"experience_orb_rules"` fires once per tick in the global instance, before `"tick_start"`, and covers every world. Its four writable fields start at vanilla's values each tick. A value outside its range gives `bad_argument` and changes nothing. `merge_distance` is how far in blocks an orb looks past each side of its box for orbs to merge with (0 to 8, default 0.5). It looks every 20 ticks, through walls too. With `combine_values`, orbs of any value merge into one orb worth the total, up to 32,767 XP. Mending and `"player_experience_gain"` then see the total as one orb. If the total is higher, vanilla's merging still applies. `pickup_limit` is how many orbs a player collects at once from those they touch (1 to 1,024, default 1), counting each orb in a stack. Each goes through Mending on its own. `pickup_delay` is the wait in ticks before the next pickup (0 to 20, default 2). At 0 a player can take from several stacks up to the limit. With a longer wait they take only from the first stack.
 
 `"server_started"` fires once after startup completes. `"server_stopping"` fires before plugins unload and before the final save on stop or transfer shutdown. A hot handoff does not fire `"server_stopping"` during its reversible freeze. `"player_quit"` does not fire for players who are online when the server stops, with or without a transfer, so save what you keep for them in `"server_stopping"` or `on_unload` too. Both events use the global instance, and each handler has the 5 seconds `on_load` has. `game_port` is the port Java clients connect to, and is there only when the server uses its local identity provider and knows the port.
 

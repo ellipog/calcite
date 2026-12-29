@@ -1562,6 +1562,7 @@ Sets experience orb merging and pickup for this tick in all worlds. Each tick st
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `radius` | `i32` | yes | Merge distance in hundredths of a block (1 to 800), or 0 for vanilla merging (default). |
-| `batch` | `i32` | yes | Units per player contact pass, from 1 (default) to 1024. Zero delay shares this limit across touching stacks. A positive delay restricts pickup to the first stack. |
-| `delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
+| `merge_distance` | `f64` | yes | How far in blocks an orb looks past each side of its box for others to merge with, from 0 to 8. Defaults to 0.5. |
+| `combine_values` | `bool` | yes | Whether orbs of any value merge into one worth the total, up to 32,767 XP. Defaults to false, where only orbs that vanilla merges do. |
+| `pickup_limit` | `i32` | yes | How many orbs a player collects at once, from 1 to 1,024. Defaults to 1. With a delay of 0 they can come from several stacks, otherwise only from the first. |
+| `pickup_delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
