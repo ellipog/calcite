@@ -75,6 +75,12 @@ If the plugin has settings that change its chunks, let the world keep them. Whil
 
 If the owner changes the plugin's settings later, that world goes on with the ones it has, so new chunks match, and the log says so at each start. Clearing the list, as above, has it take the new ones. The server compares the bytes, so offer the same bytes for the same settings. A new version of the plugin gets the config the old one offered, so only name a version in `continues` if you can read its config.
 
+A tree can grow into the next chunk and affect what grows there later. To replay those changes in a fixed order, use `calcite.population` (API 1.46 or later). Offer `population_config(x, z, width, depth, origins)` with `worldgen_config_offer`. The first four numbers set a repeating grid of windows, in chunks. List each chunk to populate (an origin) once, relative to the window's lowest X and Z. Origins can also lie in the ring one chunk around the window.
+
+In each call, get the window with `for_stage(ctx)` and call `window.run(terrain)` with a fresh `Populator` holding your own terrain and random stream. It calls `populate` for each origin in the saved order, with absolute chunk coordinates. Write only the requested chunk after it succeeds. Seed the stream from `worldgen_raw_seed()` and the window's `x` and `z`, since `worldgen_seed()` varies by chunk. With the raw seed alone, every window looks the same. Each request populates the whole window again, so keep windows small. The order is independent of where players go.
+
+Windows share no writes, so a feature that crosses a window's edge can be cut off there. For an origin in the ring to do the same as in its own window, seed each origin from the raw seed and its own chunk coordinates, and don't let it depend on what other origins wrote.
+
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
 ## Worker cache

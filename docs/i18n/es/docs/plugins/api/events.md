@@ -1540,7 +1540,7 @@ Define cómo se fusionan y recogen los orbes de experiencia en todos los mundos 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 97 | 1.72 | global | no | `core` |
+| 97 | 1.73 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

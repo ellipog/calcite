@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 72u
-#define CALCITE_V1_ABI_VERSION 0x10048u
-#define CALCITE_V1_FN_COUNT 453u
+#define CALCITE_V1_ABI_MINOR 73u
+#define CALCITE_V1_ABI_VERSION 0x10049u
+#define CALCITE_V1_FN_COUNT 457u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1939,6 +1939,31 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, slipperiness) == 80, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, map_color) == 84, "CalciteV1BlockInfo.map_color is at 84");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockInfo, reserved) == 88, "CalciteV1BlockInfo.reserved is at 88");
 
+/* One of the calling plugin's pending tasks. */
+typedef struct CalciteV1TaskInfo {
+    uint64_t task;
+    uint32_t delay;
+    uint32_t period;
+    uint32_t callback;
+    uint32_t owner;
+    uint64_t uuid_most;
+    uint64_t uuid_least;
+    uint64_t world;
+    int32_t chunk_x;
+    int32_t chunk_z;
+} CalciteV1TaskInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1TaskInfo) == 56, "CalciteV1TaskInfo is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, task) == 0, "CalciteV1TaskInfo.task is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, delay) == 8, "CalciteV1TaskInfo.delay is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, period) == 12, "CalciteV1TaskInfo.period is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, callback) == 16, "CalciteV1TaskInfo.callback is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, owner) == 20, "CalciteV1TaskInfo.owner is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, uuid_most) == 24, "CalciteV1TaskInfo.uuid_most is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, uuid_least) == 32, "CalciteV1TaskInfo.uuid_least is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, world) == 40, "CalciteV1TaskInfo.world is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, chunk_x) == 48, "CalciteV1TaskInfo.chunk_x is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, chunk_z) == 52, "CalciteV1TaskInfo.chunk_z is at 52");
+
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
     uint64_t size;
@@ -2416,6 +2441,10 @@ typedef struct CalciteHostV1 {
     int32_t (*ore_setting)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*live_storage_read)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_storage_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+    int32_t (*task_current)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*task_queued)(void* host, uint64_t ctx, uint64_t task, uint32_t* out);
+    int32_t (*task_pending)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*task_cancel_all)(void* host, uint64_t ctx, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4665,6 +4694,20 @@ CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint
  * `abi_version()` is at least `0x10045` (1.69). (ID 452)
  */
 CALCITE_V1_IMPORT("live_storage_move") int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+/* Returns the task running this callback. Other calls give `not_found`. (ID 453) */
+CALCITE_V1_IMPORT("task_current") int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+/* Checks whether this plugin's task is queued in this call's view. A stale or foreign task gives
+ * false. (ID 454)
+ */
+CALCITE_V1_IMPORT("task_queued") int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+/* Lists this plugin's visible tasks, including changes in this call. Captures are private to the
+ * callback. (ID 455)
+ */
+CALCITE_V1_IMPORT("task_pending") int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Cancels this plugin's visible pending runs, whoever they follow, and the timers of `@every` too.
+ * The current callback continues. A failed call discards the cancellations. (ID 456)
+ */
+CALCITE_V1_IMPORT("task_cancel_all") int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -1540,7 +1540,7 @@ Sets experience orb merging and pickup for this tick in all worlds. Each tick st
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 97 | 1.72 | global | no | `core` |
+| 97 | 1.73 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

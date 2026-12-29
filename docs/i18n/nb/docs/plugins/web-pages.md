@@ -98,6 +98,7 @@ Har eieren av serveren satt `plugin-web-url`, starter alle adressene med den i s
 
 | Feil | Årsak |
 | --- | --- |
+| `bad_argument` | Stien kan ikke være en sidesti: den starter ikke med `/`, starter med `//`, har en `.`- eller `..`-del i stien (også escaped), er over 2048 byte, eller har et kontrolltegn eller et tegn utenfor ASCII eller et forbudt tegn som mellomrom eller omvendt skråstrek |
 | `not_found` | Stien er ikke under noen av rutene til pluginen |
 | `denied` | Calcite kan ikke vite adressen: Serveren står bak Velocity-videresending, klienten sendte en vert som ikke er et vanlig navn eller en IP-adresse, eller bare denne maskinen når adressen i `plugin-web-bind`. Eieren må sette `plugin-web-url` |
 

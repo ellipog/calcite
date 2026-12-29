@@ -1540,7 +1540,7 @@ Bestämmer hur erfarenhetsklot slås ihop och plockas upp i alla världar under 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 97 | 1.72 | global | nej | `core` |
+| 97 | 1.73 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

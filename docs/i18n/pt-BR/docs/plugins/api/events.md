@@ -1540,7 +1540,7 @@ Define como os orbes de experiência se juntam e são coletados em todos os mund
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 97 | 1.72 | global | não | `core` |
+| 97 | 1.73 | global | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

@@ -1,0 +1,164 @@
+/// Cached `inventory_changed` advancement plans preserve listener order across revokes,
+/// filter muted and non-listening criteria, and invalidate on `/reload`.
+module test.inventory_adv_plans
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"inventory adv plans","min_format":129,"max_format":129}}"#
+
+fn put(dir: String, name: str, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+fn adv_json(item: str, func: str) -> String {
+    return "\{\"criteria\":\{\"go\":\{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":\{\"items\":[\{\"items\":\"{item}\"\}]\}\}\},\"requirements\":[[\"go\"]],\"rewards\":\{\"function\":\"{func}\"\}\}"
+}
+
+fn expect_score(rig: mut Rig, case: str, who: str, objective: str, want: i32) {
+    let got = answer(mut rig, "scoreboard players get {who} {objective}")
+    assert(got.contains(" has {want} "), "{case}: want {want}: {got}")
+}
+
+fn revoke(rig: mut Rig, who: str, what: str) {
+    let said = answer(mut rig, "advancement revoke {who} only {what}")
+    assert(said.contains("Revoked"), "revoking {what} from {who}: {said}")
+}
+
+fn clear_and_zero(rig: mut Rig, who: str) {
+    rig.console("clear {who}")
+    rig.console("scoreboard players set {who} pair 0")
+}
+
+pub fn main() {
+    let packs = join(variable("TMPDIR") ?? temp_dir()!, "calcite-inventory-adv-plans-packs")
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    let root = join(packs.copy(), "on")
+    put(root.copy(), "pack.mcmeta", String(MCMETA))
+    let adv_dir = join(root.copy(), "data/t/advancement")
+    let fn_dir = join(root.copy(), "data/t/function")
+    // `t:an` and `t:c0` share a hash bucket in vanilla's `HashMap`, so revoking one before the
+    // other reverses their iteration order in `opened`.
+    put(adv_dir.copy(), "an.json", adv_json("minecraft:stick", "t:an"))
+    put(adv_dir.copy(), "c0.json", adv_json("minecraft:stick", "t:c0"))
+    put(adv_dir.copy(), "pick.json", adv_json("minecraft:stone", "t:pick"))
+    put(fn_dir.copy(), "an.mcfunction", String("scoreboard players operation @s pair *= #ten ten\nscoreboard players add @s pair 1\n"))
+    put(fn_dir.copy(), "c0.mcfunction", String("scoreboard players operation @s pair *= #ten ten\nscoreboard players add @s pair 2\n"))
+    put(fn_dir.copy(), "pick.mcfunction", String("scoreboard players add @s reloaded 1\n"))
+
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("inventory-adv-plans"), String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("invadv"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("invadv"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console(String("reload"))
+    rig.tick()
+
+    rig.console(String("scoreboard objectives add ten dummy"))
+    rig.console(String("scoreboard objectives add pair dummy"))
+    rig.console(String("scoreboard objectives add reloaded dummy"))
+    rig.console(String("scoreboard players set #ten ten 10"))
+    rig.console(String("scoreboard players set A reloaded 0"))
+
+    // 1. Default player: warms `inventory_decoded` and `inventory_plans["minecraft:stick"]`.
+    clear_and_zero(mut rig, "A")
+    rig.console(String("item replace entity A container.0 with minecraft:stick 1"))
+    rig.tick()
+    expect_score(mut rig, "initial default order", "A", "pair", 12)
+    let (decoded1, plans1) = rig.server.inventory_adv_plan_stats()
+    assert(decoded1 and plans1 >= 1, "expected cached decoded entries and stick plan")
+
+    // 2. Muted criteria on default player: giving stick again does not re-award.
+    rig.console(String("item replace entity A container.1 with minecraft:stick 1"))
+    rig.tick()
+    expect_score(mut rig, "muted default skips granted", "A", "pair", 12)
+
+    // 3. Revoked order (`using_default == false`, `opened` populated):
+    // Revoking `t:c0` then `t:an` puts `t:c0` first in `opened`.
+    clear_and_zero(mut rig, "A")
+    revoke(mut rig, "A", "t:c0")
+    revoke(mut rig, "A", "t:an")
+    rig.console(String("item replace entity A container.0 with minecraft:stick 1"))
+    rig.tick()
+    expect_score(mut rig, "c0 revoked before an", "A", "pair", 21)
+
+    // Revoking `t:an` then `t:c0` restores `t:an` before `t:c0`.
+    clear_and_zero(mut rig, "A")
+    revoke(mut rig, "A", "t:an")
+    revoke(mut rig, "A", "t:c0")
+    rig.console(String("item replace entity A container.0 with minecraft:stick 1"))
+    rig.tick()
+    expect_score(mut rig, "an revoked before c0", "A", "pair", 12)
+
+    // Revoking only `t:c0` leaves `t:an` non-listening (`still_listening` filters it out).
+    clear_and_zero(mut rig, "A")
+    revoke(mut rig, "A", "t:c0")
+    rig.console(String("item replace entity A container.0 with minecraft:stick 1"))
+    rig.tick()
+    expect_score(mut rig, "only c0 revoked", "A", "pair", 2)
+
+    // Revoked player (`using_default == false`) receiving a brand-new item populates the shared
+    // per-item plan cache rather than falling back to `listening_kept`.
+    let (_, plans_before_revoked_item) = rig.server.inventory_adv_plan_stats()
+    rig.console(String("item replace entity A container.1 with minecraft:emerald 1"))
+    rig.tick()
+    let (_, plans_after_revoked_item) = rig.server.inventory_adv_plan_stats()
+    assert(plans_after_revoked_item == plans_before_revoked_item + 1, "expected revoked player to populate inventory_plans cache")
+
+    // 4. Second player joins with default listeners and reuses the cached stick plan.
+    _ = rig.join("B")
+    rig.tick_n(3)
+    clear_and_zero(mut rig, "B")
+    rig.console(String("item replace entity B container.0 with minecraft:stick 1"))
+    rig.tick()
+    expect_score(mut rig, "second player default order", "B", "pair", 12)
+
+    // 5. Clearing a slot (`changed == none`, `not item.known()`) hits the fallback cleanly without
+    // adding a cache entry.
+    let (_, plans_before_clear) = rig.server.inventory_adv_plan_stats()
+    rig.console(String("item replace entity A container.0 with minecraft:air"))
+    rig.tick()
+    let (_, plans_after_clear) = rig.server.inventory_adv_plan_stats()
+    assert(plans_after_clear == plans_before_clear, "clearing slot should not add a plan entry")
+
+    // 6. `/reload` invalidation: warm `minecraft:stone`, change `t:pick` to `minecraft:dirt`,
+    // reload, and verify stale stone plan is gone and dirt now awards `t:pick`.
+    rig.console(String("clear A"))
+    rig.console(String("item replace entity A container.0 with minecraft:stone 1"))
+    rig.tick()
+    expect_score(mut rig, "before reload stone awards", "A", "reloaded", 1)
+
+    put(adv_dir, "pick.json", adv_json("minecraft:dirt", "t:pick"))
+    revoke(mut rig, "A", "t:pick")
+    rig.console(String("reload"))
+    rig.tick()
+    let (decoded_after, plans_after) = rig.server.inventory_adv_plan_stats()
+    assert(not decoded_after and plans_after == 0, "expected reload to clear inventory adv caches")
+
+    rig.console(String("clear A"))
+    rig.console(String("item replace entity A container.0 with minecraft:stone 1"))
+    rig.tick()
+    expect_score(mut rig, "after reload stone does not award", "A", "reloaded", 1)
+
+    rig.console(String("item replace entity A container.1 with minecraft:dirt 1"))
+    rig.tick()
+    expect_score(mut rig, "after reload dirt awards", "A", "reloaded", 2)
+
+    stopped(mut rig)
+    remove_dir_all(packs)!
+    println("ok")
+}

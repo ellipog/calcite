@@ -95,6 +95,31 @@ Eles envolvem `load`, `save` e `forget` do SDK, que recebem qualquer tipo que im
 
 Quando os campos mudarem, aumente `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Um registro guardado em uma versão mais antiga é passado à função `@migrate` `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` antes de ser lido. Um campo renomeado pode continuar lendo o nome antigo com `@was("old")`. Um registro guardado em uma versão mais nova que a do plugin não é lido: `of` registra o motivo no log e falha com `bad_layout`.
 
+## Dados persistentes por chave {#persistent-data-by-key}
+
+Use `calcite.persistent_data` quando as chaves variarem em tempo de execução. `PersistentData.new()` cria um contêiner vazio. `load(ctx, per)` e `save(ctx, per)` usam um registro salvo por plugin e proprietário, separado de `@save`. Passe um `Per` de `calcite.kit`. É preciso ter a capacidade `persistence` e respeitar o limite de 1 MiB por registro. Na instância global, `load_player` e `save_player` usam um UUID e também funcionam com jogadores desconectados.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Use caminhos como `craft/rank` com letras ASCII minúsculas, dígitos, `_`, `-`, `.` ou `/`. Em itens, `write_item` substitui os caminhos válidos no espaço de nomes do seu plugin em `custom_data`. As outras chaves são preservadas. As chaves que seu plugin colocou no item depois de `from_item`, também com `put_data`, são removidas. Construa o [item editado](inventories.md) antes de gravá-lo em um slot. Os clientes podem ver esses dados. Mantenha os valores de referência no servidor.
+
+`set` e `get<T>` usam `Nbt`, que aceita listas e contêineres aninhados. Use `set_string` e `get_string` para strings, `set_tag` e `tag` para arrays e outras tags brutas. `keys()` retorna uma cópia das chaves naquele momento. `has` verifica a presença de uma chave e `has_type` verifica o `DataKind` armazenado. Se o caminho não existir, o resultado será `none` ou o valor padrão passado a `get_or`. Um tipo incorreto, mesmo que a diferença seja só a largura de um inteiro, resulta em `bad_layout`. Dentro de um registro `@nbt`, um inteiro menor é ampliado, como no resto da API.
+
+`copy_to(mut target, false)` mantém os valores existentes. Passe `true` para sobrescrever as chaves em comum. `bytes()` codifica um único composto NBT sem nome com caminhos relativos. `read_bytes(bytes)` substitui o conteúdo e `read_bytes(bytes, false)` mescla os dados, dando preferência aos valores recebidos em caso de conflito. O limite é de 64 contêineres aninhados e 2 MiB tanto para os dados codificados quanto para a memória contabilizada. Se a importação falhar, o conteúdo ficará intacto.
+
 ## Chamadas de dados {#data-calls}
 
 Estas funcionam em uma região e na instância global, e exigem `persistence`.
