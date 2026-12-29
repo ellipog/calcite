@@ -1153,6 +1153,14 @@ What restores health in `entity_heal`. Later versions may add more.
 | `interaction` | 6 | A player feeds or repairs a mob. |
 | `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
 
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

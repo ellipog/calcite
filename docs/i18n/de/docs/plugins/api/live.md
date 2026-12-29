@@ -2751,3 +2751,28 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | Ein Spieler, der in dieser Welt online ist, oder 0 zur Freigabe. Kann das Null-Handle sein. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_explode_with_source
+
+Löst eine Explosion mit einem Verursacher aus. Andere Plugins können sie absagen, die Stärke ändern oder Blöcke verschonen. Der Chunk mit dem Mittelpunkt muss geladen sein. Gibt bei einer Explosion true zurück, sonst false, meist weil sie abgesagt wurde.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
+| `power` | `f32` | Stärke von 0 bis 128, bei TNT 4. |
+| `fire` | `bool` | Ob die Explosion Feuer entfacht. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Die Auswirkung auf Blöcke. |
+| `source` | [`handle:entity`](README.md#handles) | Die Entität, die die Explosion ausgelöst hat. |
+| `damage` | `str` | Die ID der Schadensart oder ein leerer Wert für die Standard-Schadensart der Explosion. |
+| `flags` | `u32` | Bits aus `LiveExplodeFlag`. Jedes andere Bit ergibt `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.

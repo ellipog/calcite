@@ -1153,6 +1153,14 @@ O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outro
 | `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
 | `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
 
+### LiveExplodeFlag
+
+Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriores podem adicionar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

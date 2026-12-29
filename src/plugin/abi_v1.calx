@@ -15,13 +15,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 117
+pub const ABI_MINOR: u32 = 118
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10075
+pub const ABI_VERSION: u32 = 0x10076
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 496
+pub const FN_COUNT: u32 = 497
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 110
 /// How many providers the ABI defines.
@@ -1787,6 +1787,9 @@ pub const HEAL_SOURCE_FOOD: u32 = 5
 pub const HEAL_SOURCE_INTERACTION: u32 = 6
 /// `HealSource.wither_skull`: A wither skull kills an entity and heals its shooter.
 pub const HEAL_SOURCE_WITHER_SKULL: u32 = 7
+/// `LiveExplodeFlag.include_source`: The blast can hurt and push its source too. The usual
+/// protections apply.
+pub const LIVE_EXPLODE_FLAG_INCLUDE_SOURCE: u32 = 1
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -3440,6 +3443,8 @@ pub const FN_PLAYER_ALLY_RULES: u32 = 493
 pub const FN_PLAYER_SET_ALLY_RULE: u32 = 494
 /// The `player_remove_ally_rule` function's ID.
 pub const FN_PLAYER_REMOVE_ALLY_RULE: u32 = 495
+/// The `live_explode_with_source` function's ID.
+pub const FN_LIVE_EXPLODE_WITH_SOURCE: u32 = 496
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -8589,6 +8594,11 @@ pub fn valid_heal_source(v: u64) -> bool {
     return v == 0 or v == 1 or v == 2 or v == 3 or v == 4 or v == 5 or v == 6 or v == 7
 }
 
+/// Whether `v` is a `LiveExplodeFlag` value this version defines.
+pub fn valid_live_explode_flag(v: u64) -> bool {
+    return v == 1
+}
+
 /// Whether `v` is an event this version defines or a plugin event's ID.
 pub fn valid_event(v: u64) -> bool {
     return v < u64(EVENT_COUNT) or (v >= u64(PLUGIN_EVENT_BASE) and v <= 0xFFFFFFFF)
@@ -9125,6 +9135,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         493 => some(FnInfo { id: 493, name: "player_ally_rules", group: "player", scopes: 97, load_only: false, feature: 0, capability: 2, since_minor: 112, protocol: false, arity: 3, wire: "u64 u64 mptr len" }),
         494 => some(FnInfo { id: 494, name: "player_set_ally_rule", group: "player", scopes: 97, load_only: false, feature: 0, capability: 2, since_minor: 112, protocol: false, arity: 5, wire: "u64 u64 cptr len cptr len" }),
         495 => some(FnInfo { id: 495, name: "player_remove_ally_rule", group: "player", scopes: 97, load_only: false, feature: 0, capability: 2, since_minor: 112, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
+        496 => some(FnInfo { id: 496, name: "live_explode_with_source", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 118, protocol: false, arity: 10, wire: "u64 u64 cptr len f32 u32 u32 u64 cptr len u32" }),
         _ => none,
     }
 }
@@ -9628,6 +9639,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "player_ally_rules" => some(493),
         "player_set_ally_rule" => some(494),
         "player_remove_ally_rule" => some(495),
+        "live_explode_with_source" => some(496),
         _ => none,
     }
 }
@@ -14445,6 +14457,13 @@ pub interface HostV1 {
     fn player_remove_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Sets off an explosion with a source. Other plugins can cancel it, change its power or spare
+    /// blocks. The center chunk must be loaded. Returns true if it went off, false if it didn't,
+    /// usually because it was cancelled.
+    fn live_explode_with_source(mut self, ctx: CtxToken, world: AbiHandle, at: Vec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String, flags: u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -15015,6 +15034,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         493 => call_player_ally_rules(mut host, mut mem, ctx, args),
         494 => call_player_set_ally_rule(mut host, mem, ctx, args),
         495 => call_player_remove_ally_rule(mut host, mem, ctx, args),
+        496 => call_live_explode_with_source(mut host, mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -21711,4 +21731,30 @@ fn call_player_remove_ally_rule(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxT
     let key_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
     let key = String.from_utf8(key_bytes) else return STATUS_BAD_UTF8
     return host.player_remove_ally_rule(ctx, player, key)
+}
+
+fn call_live_explode_with_source(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let world = AbiHandle { raw: args[0] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(VEC3_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let at_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let at = Vec3.decode(at_bytes) else return STATUS_BAD_LAYOUT
+    let power = f32.from_bits(u32.wrap(args[3]))
+    let fire = wire_bool(args[4]) else return STATUS_BAD_ARGUMENT
+    if not valid_live_explosion(args[5]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    let blocks = u32.wrap(args[5])
+    let source = AbiHandle { raw: args[6] }
+    if not source.is(HANDLE_ENTITY) {
+        return STATUS_BAD_HANDLE
+    }
+    let damage_bytes = mem.read(args[7], args[8]) else return STATUS_BAD_ARGUMENT
+    let damage = String.from_utf8(damage_bytes) else return STATUS_BAD_UTF8
+    let flags = u32.wrap(args[9])
+    return host.live_explode_with_source(ctx, world, at, power, fire, blocks, source, damage, flags)
 }

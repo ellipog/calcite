@@ -1153,6 +1153,14 @@ Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
 | `interaction` | 6 | En spiller mater eller reparerer en mob. |
 | `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
 
+### LiveExplodeFlag
+
+Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

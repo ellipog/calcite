@@ -1153,6 +1153,14 @@ Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till 
 | `interaction` | 6 | En spelare matar eller reparerar en mobb. |
 | `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
 
+### LiveExplodeFlag
+
+Det som `flags` i `live_explode_with_source` består av. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

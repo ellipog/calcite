@@ -2751,3 +2751,28 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | En pålogget spiller i denne verdenen, eller 0 for å frigjøre skiltet. Nullhandlet er tillatt. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_explode_with_source
+
+Utløser en eksplosjon med en kilde. Andre plugins kan avbryte den, endre styrken eller skåne blokker. Chunken i sentrum må være lastet inn. Gir true hvis det smalt, false hvis ikke, som oftest fordi eksplosjonen ble avbrutt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `power` | `f32` | Styrke fra 0 til 128, 4 for TNT. |
+| `fire` | `bool` | Om den etterlater ild. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Hva den gjør med blokker. |
+| `source` | [`handle:entity`](README.md#handles) | Enheten som utløste eksplosjonen. |
+| `damage` | `str` | Skadetypens ID, eller ingenting for den en eksplosjon har selv. |
+| `flags` | `u32` | Biter fra `LiveExplodeFlag`. Alle andre biter gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.

@@ -2751,3 +2751,28 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | Um jogador conectado neste mundo ou 0 para liberar a placa. Pode ser um identificador nulo. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_explode_with_source
+
+Provoca uma explosão com uma entidade de origem. Outros plugins podem cancelá-la, mudar a potência ou poupar blocos. O chunk do centro precisa estar carregado. Retorna true se houve explosão e false se não houve, normalmente porque foi cancelada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
+| `power` | `f32` | Potência de 0 a 128, 4 para TNT. |
+| `fire` | `bool` | Se deixa fogo. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | O que ela faz com os blocos. |
+| `source` | [`handle:entity`](README.md#handles) | A entidade que causou a explosão. |
+| `damage` | `str` | O ID do tipo de dano, ou nada para o próprio de uma explosão. |
+| `flags` | `u32` | Bits de `LiveExplodeFlag`. Qualquer outro bit dá `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

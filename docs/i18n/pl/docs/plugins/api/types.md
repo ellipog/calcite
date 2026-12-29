@@ -1153,6 +1153,14 @@ Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojaw
 | `interaction` | 6 | Gracz karmi lub naprawia moba. |
 | `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
 
+### LiveExplodeFlag
+
+Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje mogą dodać kolejne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

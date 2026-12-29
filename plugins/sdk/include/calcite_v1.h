@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 117u
-#define CALCITE_V1_ABI_VERSION 0x10075u
-#define CALCITE_V1_FN_COUNT 496u
+#define CALCITE_V1_ABI_MINOR 118u
+#define CALCITE_V1_ABI_VERSION 0x10076u
+#define CALCITE_V1_FN_COUNT 497u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -737,6 +737,7 @@ extern "C" {
 #define CALCITE_V1_HEAL_SOURCE_FOOD 5u
 #define CALCITE_V1_HEAL_SOURCE_INTERACTION 6u
 #define CALCITE_V1_HEAL_SOURCE_WITHER_SKULL 7u
+#define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2565,6 +2566,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
     int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+    int32_t (*live_explode_with_source)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5023,6 +5025,11 @@ CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint
 CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
 /* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
 CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+/* Sets off an explosion with a source. Other plugins can cancel it, change its power or spare
+ * blocks. The center chunk must be loaded. Returns true if it went off, false if it didn't,
+ * usually because it was cancelled. (ID 496)
+ */
+CALCITE_V1_IMPORT("live_explode_with_source") int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

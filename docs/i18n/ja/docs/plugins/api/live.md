@@ -2751,3 +2751,28 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | このワールドでオンラインのプレイヤー。解除するには 0。 ヌルハンドルを指定できます。 |
 
 成功時は 0 を返します。
+
+## live_explode_with_source
+
+発生元を指定して爆発を起こします。他のプラグインは爆発をキャンセルしたり、威力を変えたり、ブロックを破壊対象から外したりできます。中心のチャンクは読み込み済みである必要があります。爆発した場合は true、爆発しなかった場合（たいていはキャンセルされたとき）は false を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 0 から 128 までの威力。TNT は 4 です。 |
+| `fire` | `bool` | 火を残すかどうか。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | ブロックに与える影響。 |
+| `source` | [`handle:entity`](README.md#handles) | 爆発を起こしたエンティティ。 |
+| `damage` | `str` | ダメージタイプの ID。空なら爆発自身のもの。 |
+| `flags` | `u32` | `LiveExplodeFlag` のビット。ほかのビットは `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

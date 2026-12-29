@@ -1153,6 +1153,14 @@ Qué restaura la salud en `entity_heal`. Versiones posteriores pueden añadir m�
 | `interaction` | 6 | Un jugador alimenta o repara a una criatura. |
 | `wither_skull` | 7 | Una calavera de wither mata a una entidad y cura a quien la disparó. |
 
+### LiveExplodeFlag
+
+De qué se componen los `flags` de `live_explode_with_source`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | La explosión también puede dañar y empujar a la entidad que la causó. Se aplican las protecciones habituales. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

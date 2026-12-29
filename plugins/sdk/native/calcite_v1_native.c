@@ -4008,4 +4008,12 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
     return t->player_remove_ally_rule(t->host, ctx, player, key_ptr, key_len);
 }
 
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 496u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_explode_with_source) + sizeof(t->live_explode_with_source) || t->live_explode_with_source == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_explode_with_source(t->host, ctx, world, at_ptr, at_len, power, fire, blocks, source, damage_ptr, damage_len, flags);
+}
+
 #endif

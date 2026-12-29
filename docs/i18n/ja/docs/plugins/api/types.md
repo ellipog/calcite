@@ -1153,6 +1153,14 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `interaction` | 6 | プレイヤーがモブに餌を与えるか、モブを修理します。 |
 | `wither_skull` | 7 | ウィザースカルがエンティティを倒し、発射した側の体力が回復します。 |
 
+### LiveExplodeFlag
+
+`live_explode_with_source` の `flags` を構成するビット。今後のバージョンで増えることがあります。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `include_source` | 1 | 爆発で発生元にもダメージとノックバックを与えられます。通常の保護が適用されます。 |
+
 ## レイアウト {#layouts}
 
 レイアウトは固定のリトルエンディアンレコードで、C、Calx、WASM で共通です。オフセットとサイズの単位はバイトです。

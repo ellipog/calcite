@@ -1153,6 +1153,14 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `interaction` | 6 | 玩家喂养或修复生物。 |
 | `wither_skull` | 7 | 凋灵之首杀死实体，使发射者恢复生命值。 |
 
+### LiveExplodeFlag
+
+`live_explode_with_source` 的 `flags` 由哪些位组成。后续版本可能会增加更多。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `include_source` | 1 | 爆炸也能伤害和击退来源实体。常规保护规则仍然生效。 |
+
 ## 布局 {#layouts}
 
 布局为固定的小端序记录，在 C、Calx 和 WASM 中相同。偏移量和大小以字节为单位。

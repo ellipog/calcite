@@ -1153,6 +1153,14 @@ Was bei `entity_heal` die Gesundheit wiederherstellt. In späteren Versionen kö
 | `interaction` | 6 | Ein Spieler füttert oder repariert einen Mob. |
 | `wither_skull` | 7 | Ein Witherschädel tötet eine Entität und heilt den Schützen. |
 
+### LiveExplodeFlag
+
+Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen können weitere ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
