@@ -1443,7 +1443,7 @@ Result: `bytes`. All values are little-endian: the header's size as a `u32` (now
 
 ## player_spin_attack
 
-Starts a player's spin attack after a successful call. A trident's push, lift and sound are separate.
+Starts a player's spin attack after a successful call, or ends it. A trident's push, lift and sound are separate. Returns `denied` for a spectator or a riding player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | A living player in this region. |
-| `ticks` | `i32` | Duration in ticks, greater than zero. |
+| `ticks` | `i32` | Duration in ticks, 1 to 1200, or 0 to end the current spin. |
 | `damage` | `f32` | Finite, nonnegative base damage before cooldown and other modifiers. |
 | `item` | `bytes` | An NBT stack to use as a separate weapon, or empty bytes for an unarmed spin. |
 

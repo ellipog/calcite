@@ -1443,7 +1443,7 @@ Resultado: `bytes`. Todos os valores são little-endian: o tamanho do cabeçalho
 
 ## player_spin_attack
 
-Inicia o ataque giratório do jogador após uma chamada bem-sucedida. O impulso, a elevação e o som do tridente são independentes.
+Inicia o ataque giratório do jogador após uma chamada bem-sucedida, ou o encerra. O impulso, a elevação e o som do tridente são independentes. Retorna `denied` para um espectador ou um jogador montado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Um jogador vivo nesta região. |
-| `ticks` | `i32` | Duração em ticks, maior que zero. |
+| `ticks` | `i32` | Duração em ticks, de 1 a 1200, ou 0 para encerrar o giro atual. |
 | `damage` | `f32` | Dano base finito e não negativo, antes da recarga e de outros modificadores. |
 | `item` | `bytes` | Uma pilha NBT como arma separada ou uma sequência vazia de bytes para atacar sem arma. |
 

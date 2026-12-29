@@ -1443,7 +1443,7 @@ Ergebnis: `bytes`. Alle Werte in Little Endian: die Größe des Kopfs als `u32` 
 
 ## player_spin_attack
 
-Startet nach erfolgreichem Aufruf den Drehangriff eines Spielers. Schub, Anheben und Klang eines Dreizacks sind davon unabhängig.
+Startet nach erfolgreichem Aufruf den Drehangriff eines Spielers oder beendet ihn. Schub, Anheben und Klang eines Dreizacks sind davon unabhängig. Gibt bei Zuschauern und reitenden Spielern `denied` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ein lebender Spieler in dieser Region. |
-| `ticks` | `i32` | Dauer in Ticks, größer als null. |
+| `ticks` | `i32` | Dauer in Ticks, 1 bis 1200, oder 0, um den laufenden Drehangriff zu beenden. |
 | `damage` | `f32` | Endlicher, nicht negativer Grundschaden vor Abklingzeit und weiteren Modifikatoren. |
 | `item` | `bytes` | Ein NBT-Stapel als separate Waffe oder leere Bytes für einen unbewaffneten Angriff. |
 

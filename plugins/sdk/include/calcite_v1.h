@@ -4844,8 +4844,8 @@ CALCITE_V1_IMPORT("live_raider_join") int32_t calcite_v1_live_raider_join(uint64
  * the raid's center refuses or a region turn is using it. (ID 473)
  */
 CALCITE_V1_IMPORT("live_raider_leave") int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
-/* Starts a player's spin attack after a successful call. A trident's push, lift and sound are
- * separate. (ID 474)
+/* Starts a player's spin attack after a successful call, or ends it. A trident's push, lift and
+ * sound are separate. Returns `denied` for a spectator or a riding player. (ID 474)
  */
 CALCITE_V1_IMPORT("player_spin_attack") int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
 

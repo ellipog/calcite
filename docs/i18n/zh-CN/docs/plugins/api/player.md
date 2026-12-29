@@ -1443,7 +1443,7 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 
 ## player_spin_attack
 
-调用成功后让玩家开始旋转攻击。三叉戟的推进、抬升和音效由其他操作处理。
+调用成功后让玩家开始或结束旋转攻击。三叉戟的推进、抬升和音效由其他操作处理。玩家是旁观者或正在骑乘时返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 本区域内存活的玩家。 |
-| `ticks` | `i32` | 持续的游戏刻数，必须大于零。 |
+| `ticks` | `i32` | 持续的游戏刻数，1 到 1200，或用 0 结束当前的旋转。 |
 | `damage` | `f32` | 应用冷却与其他修正前的基础伤害，须为非负有限数。 |
 | `item` | `bytes` | 作为独立武器的 NBT 物品堆。空手旋转时传入空字节序列。 |
 

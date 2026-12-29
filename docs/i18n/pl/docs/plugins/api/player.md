@@ -1443,7 +1443,7 @@ Wynik: `bytes`. Wszystkie wartości w kolejności little-endian: rozmiar nagłó
 
 ## player_spin_attack
 
-Rozpoczyna atak obrotowy gracza po udanym wywołaniu. Pchnięcie, uniesienie i dźwięk trójzębu są oddzielne.
+Rozpoczyna atak obrotowy gracza po udanym wywołaniu lub go kończy. Pchnięcie, uniesienie i dźwięk trójzębu są oddzielne. Zwraca `denied` dla obserwatora lub gracza, który na czymś jedzie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Żywy gracz w tym regionie. |
-| `ticks` | `i32` | Czas trwania w tickach, większy od zera. |
+| `ticks` | `i32` | Czas trwania w tickach, od 1 do 1200, lub 0, aby zakończyć trwający atak. |
 | `damage` | `f32` | Skończone, nieujemne obrażenia podstawowe przed uwzględnieniem odnowienia i innych modyfikatorów. |
 | `item` | `bytes` | Stos NBT jako oddzielna broń lub pusty ciąg bajtów dla ataku bez broni. |
 

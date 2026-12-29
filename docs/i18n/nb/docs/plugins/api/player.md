@@ -1443,7 +1443,7 @@ Resultat: `bytes`. Alle verdier er little-endian: størrelsen på hodet som `u32
 
 ## player_spin_attack
 
-Starter spillerens spinnangrep etter et vellykket kall. Treforkens skyv, løft og lyd håndteres separat.
+Starter spillerens spinnangrep etter et vellykket kall, eller avslutter det. Treforkens skyv, løft og lyd håndteres separat. Returnerer `denied` for tilskuere og spillere som rir.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | En levende spiller i denne regionen. |
-| `ticks` | `i32` | Varighet i tikk, større enn null. |
+| `ticks` | `i32` | Varighet i tikk, 1 til 1200, eller 0 for å avslutte det pågående angrepet. |
 | `damage` | `f32` | Endelig, ikke-negativ grunnskade før nedkjøling og andre justeringer. |
 | `item` | `bytes` | En NBT-stabel som eget våpen, eller en tom bytesekvens for et ubevæpnet angrep. |
 

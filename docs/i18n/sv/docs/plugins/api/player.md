@@ -1443,7 +1443,7 @@ Resultat: `bytes`. Alla värden är little-endian: huvudets storlek som `u32` (n
 
 ## player_spin_attack
 
-Startar spelarens snurrattack efter ett lyckat anrop. Treuddens knuff, lyft och ljud hanteras separat.
+Startar spelarens snurrattack efter ett lyckat anrop, eller avslutar den. Treuddens knuff, lyft och ljud hanteras separat. Returnerar `denied` för åskådare och spelare som rider.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1456,7 +1456,7 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | En levande spelare i den här regionen. |
-| `ticks` | `i32` | Varaktighet i tick, större än noll. |
+| `ticks` | `i32` | Varaktighet i tick, 1 till 1200, eller 0 för att avsluta den pågående snurren. |
 | `damage` | `f32` | Ändlig, icke-negativ grundskada före återhämtning och andra justeringar. |
 | `item` | `bytes` | En NBT-stack som separat vapen, eller en tom byteföljd för en obeväpnad attack. |
 
