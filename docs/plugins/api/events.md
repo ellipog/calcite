@@ -1566,3 +1566,31 @@ Sets experience orb merging and pickup for this tick in all worlds. Each tick st
 | `combine_values` | `bool` | yes | Whether orbs of any value merge into one worth the total, up to 32,767 XP. Defaults to false, where only orbs that vanilla merges do. |
 | `pickup_limit` | `i32` | yes | How many orbs a player collects at once, from 1 to 1,024. Defaults to 1. With a delay of 0 they can come from several stacks, otherwise only from the first. |
 | `pickup_delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
+
+## player_client_tick_end
+
+The server is handling a `client_tick_end` packet, before it clears the player's movement flags. A client may send several in one server tick or none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## player_sign_command
+
+Before each command on the clicked side of an enabled sign. Cancelling stops this command and the rest of the click. Only a plugin with `console` can change the command.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who clicked the sign. |
+| `world` | [`handle:world`](README.md#handles) | no | The sign's world. |
+| `pos` | `block_pos` | no | The sign's block position. |
+| `front` | `bool` | no | True for the front of the sign, false for the back. |
+| `command` | `str` | yes | The command with one leading `/` removed if present. |

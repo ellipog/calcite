@@ -1566,3 +1566,31 @@ Legt für diesen Tick in allen Welten fest, wie Erfahrungskugeln verschmelzen un
 | `combine_values` | `bool` | ja | Ob Kugeln mit beliebigen Werten zu einer mit der Summe verschmelzen, bis zu 32.767 EP. Standard ist false, dann verschmelzen nur Kugeln wie in Vanilla. |
 | `pickup_limit` | `i32` | ja | Wie viele Kugeln ein Spieler auf einmal einsammelt, von 1 bis 1.024. Standard ist 1. Bei einer Wartezeit von 0 dürfen sie aus mehreren Stapeln kommen, sonst nur aus dem ersten. |
 | `pickup_delay` | `i32` | ja | Ticks bis zur nächsten Aufnahme, von 0 bis 20. Standard ist 2. |
+
+## player_client_tick_end
+
+Der Server verarbeitet ein `client_tick_end`-Paket, bevor er die Bewegungsflags des Spielers zurücksetzt. Der Client kann in einem Server-Tick mehrere solcher Pakete senden oder auch keines.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+
+## player_sign_command
+
+Wird vor jedem Befehl auf der angeklickten Seite eines Schilds ausgelöst, wenn Befehle dort erlaubt sind. Ein Abbruch verhindert diesen Befehl und die restlichen Aktionen des Klicks. Nur ein Plugin mit `console` darf den Befehl ändern.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der auf das Schild geklickt hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Schilds. |
+| `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
+| `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
+| `command` | `str` | ja | Der Befehl ohne den ersten führenden `/`, falls vorhanden. |

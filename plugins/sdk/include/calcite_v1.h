@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 75u
-#define CALCITE_V1_ABI_VERSION 0x1004bu
+#define CALCITE_V1_ABI_MINOR 76u
+#define CALCITE_V1_ABI_VERSION 0x1004cu
 #define CALCITE_V1_FN_COUNT 463u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -796,6 +796,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PROJECTILE_ENTER_LIQUID 96u
 #define CALCITE_V1_EVENT_JUKEBOX_PLAYLIST_ADVANCE 97u
 #define CALCITE_V1_EVENT_EXPERIENCE_ORB_RULES 98u
+#define CALCITE_V1_EVENT_PLAYER_CLIENT_TICK_END 99u
+#define CALCITE_V1_EVENT_PLAYER_SIGN_COMMAND 100u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2742,8 +2744,8 @@ CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
  * uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
  * such as a `block_break` that can't be. What a handler does is committed when it returns, whether
- * or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot
- * be revoked, and trying returns `denied`. (ID 75)
+ * or not the event ends up cancelled. A veto in `player_break_check`, `block_break_check` or
+ * `player_sign_command` cannot be revoked, and trying returns `denied`. (ID 75)
  */
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */

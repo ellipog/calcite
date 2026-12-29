@@ -97,9 +97,9 @@ import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, E
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
-import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome, RESERVATION_WAIT_TICKS}
 import plugin.escape.{clipped as clip_log_text, escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -10450,6 +10450,17 @@ impl ScheduledPacket {
         }
     }
 
+    fn ends_client_tick(self) -> bool {
+        return match self {
+            ScheduledPacket.TickEnd => true,
+            ScheduledPacket.Other(bx) => match bx.value {
+                Inbound.Play(PlayIn.ClientTickEnd(_)) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn audit_bucket(self) -> usize {
         return match self {
             ScheduledPacket.MovePos(_, _, _, _) => 0usize,
@@ -10470,6 +10481,16 @@ impl ScheduledPacket {
             },
         }
     }
+}
+
+@test
+fn compact_and_boxed_client_tick_end() {
+    let compact = try_decode_fast_scheduled(5, [5u8], 1, 2, 3, 4, 5)!
+    let boxed = ScheduledPacket.Other(Box(Inbound.Play(PlayIn.ClientTickEnd(ServerboundClientTickEnd {}))))
+    assert(compact.ends_client_tick() and boxed.ends_client_tick())
+    assert(not ScheduledPacket.MoveStatus(0u8).ends_client_tick())
+    let batch = ScheduledPacket.Other(Box(Inbound.Play(PlayIn.ChunkBatchReceived(ServerboundChunkBatchReceived { desired_chunks_per_tick: 1.0f32 }))))
+    assert(not batch.ends_client_tick())
 }
 
 @test
@@ -114080,12 +114101,34 @@ impl Network {
         return some(done)
     }
 
+    // The sign runs at the game masters' level even for a player without it. Only a
+    // plugin with `console` can replace its command. The caller has lent the player.
+    fn sign_command(mut self, con: Connection, dim: usize, at: (i32, i32, i32), front: bool, input: own String) -> String? {
+        let world = self.plugin_world_handle(dim)
+        if world == 0 or not self.owns(con.conn) { return none }
+        let slot = con.conn.slot()
+        let (x, y, z) = at
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("front"), Tag.Byte(if front { 1i8 } else { 0i8 }))
+        fields.insert(String("command"), Tag.Str(input.copy()))
+        let outcome = self.slot_event(slot, EVENT_PLAYER_SIGN_COMMAND, fields, sent: true)
+        if outcome.cancelled or not self.owns(con.conn) { return none }
+        if let actor = self.connections[slot]!.value {
+            if actor.closing or actor.gone or not in_world(actor) { return none }
+        } else { return none }
+        self.sync_command_registry()
+        return event_command(outcome, input, self.plugin_commands)
+    }
+
     // `SignBlockEntity.executeClickCommandsIfPresent` of the sign at `at` with op features, for the
     // player of `con` (CAL-503): each click event in turn, a command run from the sign's middle,
     // unturned, in the player's level, as the player at the game masters' level with nothing
     // said, `CommandSource.NULL`, its leading slash dropped, `performPrefixedCommand`; a dialog
     // shown them, `openDialog`; a custom action, which the server only logs, nothing.
-    fn sign_clicked(mut self, con: mut Connection, at: (i32, i32, i32), events: List<Tag>) {
+    fn sign_clicked(mut self, con: mut Connection, at: (i32, i32, i32), front: bool, events: List<Tag>) {
         let (x, y, z) = at
         let d = con.player.dim
         for e in events {
@@ -114109,12 +114152,17 @@ impl Network {
                 let client = if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) or self.plugins_listen(EVENT_PLAYER_TELEPORT) { plugin_player(con) } else { 0 }
                 let source = Source { output: Output.Player(slot), entity: some(slot), x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: GAMEMASTERS, silent: true, client: client }
                 let input = if command.starts_with("/") { command[1..command.len()] } else { command.copy() }
-                self.run_command(source, input, List<(String, ChatMessage)>())
+                let line = if self.plugins_listen(EVENT_PLAYER_SIGN_COMMAND) {
+                    self.sign_command(con, d, at, front, input)
+                } else { some(input) }
+                if let text = line { self.run_command(source, text, List<(String, ChatMessage)>()) }
                 if lent {
                     if let back = self.take_conn(slot) {
                         con = back
                     }
                 }
+                // Earlier lines have run. A refusal stops the rest of this click.
+                if line == none { return }
             } else if action == "show_dialog" {
                 let dialog = event.find("dialog") else continue
                 let holder = dialog_holder(dialog, self.world.registries)
@@ -114238,10 +114286,10 @@ impl Network {
                 Handed.Berries(_, _, _) => {},
                 Handed.SignEdit(sx, sy, sz, front) => self.open_sign_editor(mut con, sx, sy, sz, front),
                 Handed.ClickDisabled => self.send(mut con, ClientboundSystemChat { content: Component.translatable("sign.click_actions_disabled", []).colored("red"), overlay: true }, State.Play),
-                Handed.SignClicks(at, events) => {
+                Handed.SignClicks(at, front, events) => {
                     // Run as they come, with the items back for the commands (CAL-503).
                     self.items = some(items.copy())
-                    self.sign_clicked(mut con, at, events)
+                    self.sign_clicked(mut con, at, front, events)
                     _ = self.items.take()
                 },
                 Handed.Revived(sx, sy, sz) => {
@@ -124067,6 +124115,9 @@ impl Network {
                 return true
             },
             PlayIn.ClientTickEnd(_) => {
+                if self.plugins_listen(EVENT_PLAYER_CLIENT_TICK_END) {
+                    _ = self.client_player_event(mut con, EVENT_PLAYER_CLIENT_TICK_END, JavaHashMap<String, Tag>())
+                }
                 // `handleClientTickEnd`: a client's tick without a move leaves no known movement
                 // (D417).
                 if not Network.apply_simple_play_state(mut con, p) {
@@ -133624,6 +133675,9 @@ impl Network {
         let share = if self.menu_wait.len() > 16 { 3 } else { 8 }
         var drained = Map<u32, i32>()
         var replayed = 0
+        // New listeners take effect at the plugin barrier. Recheck at dispatch in case
+        // a listener was disabled while handling an earlier packet.
+        let tick_ends = self.plugins_listen(EVENT_PLAYER_CLIENT_TICK_END)
         while let s = self.scheduled.pop_first() {
             let id = s.conn.id()
             let slot = s.conn.slot()
@@ -133737,7 +133791,9 @@ impl Network {
             }
             let packet_start = if audit { some(unsafe { Instant.now() }) } else { none }
             let packet_type = if audit { s.packet.audit_bucket() } else { 0 }
-            if not self.has_pending_cleanup() {
+            // Both encodings need the player's region before the movement flags are cleared.
+            let tell_tick_end = tick_ends and s.packet.ends_client_tick()
+            if not tell_tick_end and not self.has_pending_cleanup() {
                 match s.packet {
                     ScheduledPacket.TickEnd => {
                         var handled = false
@@ -133828,9 +133884,9 @@ impl Network {
                     let wp_past = Network.past_quick_ways(con)
                     let wp_sender_gen = con.player.sender.gen
                     let keeps_player_sync = is_move_packet or match s.packet {
-                        ScheduledPacket.TickEnd => true,
+                        ScheduledPacket.TickEnd => not tell_tick_end,
                         ScheduledPacket.Other(bx) => match bx.value {
-                            Inbound.Play(PlayIn.ClientTickEnd(_)) => true,
+                            Inbound.Play(PlayIn.ClientTickEnd(_)) => not tell_tick_end,
                             Inbound.Play(PlayIn.KeepAlive(_)) => true,
                             Inbound.Play(PlayIn.Pong(_)) => true,
                             Inbound.Play(PlayIn.PlayerInput(_)) => true,
@@ -178694,6 +178750,8 @@ fn durability_int(outcome: EventOutcome, name: str, value: i32) -> i32 {
 // item is being used. Gear can wear out or be repaired mid-action. Wait
 // for the step to end before applying handler writes.
 fn defers_writes(event: u32) -> bool {
+    // A dye, ink sac or honeycomb can still be spent after the sign's commands.
+    if event == EVENT_PLAYER_SIGN_COMMAND { return true }
     return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
 }
 
@@ -178728,6 +178786,7 @@ fn missed_durability(event: u32) -> EventOutcome? {
 // A handler must have the chance to veto the transfer. If an item is too
 // large to frame, leave it with its owner or on the ground.
 fn missed_player_event(event: u32) -> EventOutcome {
+    if event == EVENT_PLAYER_SIGN_COMMAND { return EventOutcome { cancelled: true, skipped: true } }
     if let change = missed_durability(event) { return change }
     let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
     return EventOutcome { cancelled: transfer, skipped: transfer }
