@@ -173,6 +173,26 @@ Other modules help with the rest:
 | `calcite.item_instances` | One-of-a-kind items. Each gets a serial number and a revision in private components and a saved record, and a copy of an old revision is refused. Call it from the global instance only. The module's header explains how to deliver an item safely. |
 | `calcite.item_models` | For a build tool: makes the item definitions, models, textures and equipment files of a resource pack (`ModelPack`), which go in the plugin's folder before it's packed. |
 
+### Check image files before packing
+
+`TextureAsset.new` pairs an ID with its PNG. `identifier()` gives the ID, `texture_path()` gives the resource key and `file()` gives the path under the plugin root. `TextureAsset.from_file` infers the usual ID. An explicit second key describes where the client already looks for the image. It cannot redirect the client.
+
+An explicit path must name a PNG under `textures/`, such as `smith:textures/entity/ash.png`. Pass `none` for animation on animal skins and worn equipment. Animation metadata applies to atlas sprites, such as block and item textures.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` lists each image once, adults first. `EquipmentLayers.textures()` keeps drawing order. Two body parts can use the same ID with different files. `missing_textures` checks each file once in this namespace. Set `include_external` to `true` to list other namespaces too. The check only sees the files added to this build.
+
 ### Equipment sets and stats
 
 `calcite.equipment` reads what a player wears in a `"player_equipment_changed"` handler. `set_count(e, pieces)` counts how many pieces of a set they have on, and `Bonuses` collects up to eight effects and sends them with [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` adds up a number of the plugin's own, such as crit chance, over what the player wears. The plugin decides what it does.
@@ -414,6 +434,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` fills matching stacks before empty slots. The lower of the item's `max_stack_size` and the optional slot limit (1 to 99, default 99) wins. `remove` takes matching items in slot order. Both use the requested quantity, ignore the sample's count and return how many they moved. Private data, nested counts and inactive enchantments must match. `stack(slot)` reads the planned result.
 
 The plan changes no inventory. `transaction()` returns `none` if nothing changed. Otherwise, build the request and submit it with `player_item_transaction` for the same player. Only changed slots are checked against the snapshot. Each snapshot can have up to 262144 bytes. The complete request must still fit the limit above.
+
+### Checking a trade
+
+Use `stock` on the current plan. For matching stacks of 5, 2 and 5 emeralds, `slots` lists the three slot numbers and counts in selection order. With a sample of five, `exact` lists the first and third slot numbers. `units` is 12.
+
+This trade costs seven emeralds and one apple. `quote` tries up to 36 costs in order before fitting up to 36 rewards. Quantities come from the pairs. Zero skips a line.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` gives the unpaid amounts in cost order and skips rewards. `StorageQuote.Overflow` gives the leftovers in reward order. Both keep zeros. `StorageQuote.Fits` includes earlier edits, with `none` for no net change.
+
+The quote leaves the plan unchanged and reserves nothing. Call `build` to check the request size. Submit for the same player and confirm `player_item_sequence` later. A stale slot or a reward bound to someone else can still prevent the trade.
 
 ## Giving a whole kit
 

@@ -7,7 +7,7 @@ description: Calcite 插件 API 的工作方式：调用约定、版本、能力
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.109，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.111，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -153,7 +153,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `storage_jobs` | 17 | 1.44 | `storage_claim` 提供者的作业：服务器会告知它即将读取哪些记录，在其他线程上执行它分派的工作，并在没有其他请求时请它做维护。各项操作见存储提供者指南。 |
 | `data_folder` | 13 | 1.20 | `plugins/` 中的一个文件夹，插件可即时读写，例如它作为 Java 插件时使用的文件夹。 |
 | `web` | 16 | 1.28 | 由本机上的程序响应的网页，使用服务器自己的端口或运营者设置的端口。`plugin-web=false` 的服务器没有此功能。 |
-| `complete_worldgen` | 18 | 1.109 | 仅在 --render-generator 和 --check-generator 使用单个插件时提供此阶段。服务器不提供此功能。 |
+| `complete_worldgen` | 18 | 1.111 | 仅在 --render-generator 和 --check-generator 使用单个插件时提供此阶段。服务器不提供此功能。 |
 
 ## 能力 {#capabilities}
 

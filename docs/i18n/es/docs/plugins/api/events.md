@@ -215,6 +215,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
+| `drop_leads` | `bool` | sí | Indica si las riendas que se sueltan con este clic caen como objetos. El valor inicial es `true`. Usa `false` para evitar que caigan sin cancelar el clic. Desde 1.110. |
 
 ## block_break
 
@@ -1697,3 +1698,19 @@ Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción
 | `amplifier` | `i32` | no | El nivel del efecto menos uno. |
 | `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
 | `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
+## fishing_hook_progress
+
+Un pez ha empezado a acercarse, ha picado o se ha escapado. Este aviso no se puede cancelar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del anzuelo. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | Lo que acaba de ocurrir en el anzuelo. |
+| `ticks` | `i32` | no | El nuevo contador de acercamiento o picada, o cero si el pez escapó. La lluvia y la cubierta afectan al ritmo de acercamiento. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |

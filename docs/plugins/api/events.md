@@ -215,6 +215,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `drop_leads` | `bool` | yes | Whether this click drops the leads it releases. Defaults to `true`. Set it to `false` to keep the leads from dropping without cancelling the click. Since 1.110. |
 
 ## block_break
 
@@ -1697,3 +1698,19 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `amplifier` | `i32` | no | The effect level minus one. |
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
+
+## fishing_hook_progress
+
+A fish has started approaching, bitten or escaped. This notice cannot be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
+| `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |

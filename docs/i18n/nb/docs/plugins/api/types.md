@@ -1118,6 +1118,16 @@ Hvorfor en spiller forlot serveren.
 | `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
 | `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
 
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

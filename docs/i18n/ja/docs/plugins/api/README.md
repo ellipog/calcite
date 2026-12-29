@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.109。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.111。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -153,7 +153,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `storage_jobs` | 17 | 1.44 | `storage_claim` プロバイダー用のジョブ。サーバーは、まもなく読むレコードをプロバイダーに伝え、渡された作業を別のスレッドで実行し、ほかに頼むことがない間に保守を頼みます。操作はストレージプロバイダーのガイドにあります。 |
 | `data_folder` | 13 | 1.20 | プラグインがその場で読み書きする `plugins/` 内の 1 つのフォルダー。Java プラグインだったときに使っていたフォルダーなど。 |
 | `web` | 16 | 1.28 | サーバー自身のポート、または運営者が設定したポートで公開し、同じマシンのプログラムが応答するウェブページ。`plugin-web=false` のサーバーにはありません。 |
-| `complete_worldgen` | 18 | 1.109 | プラグインが 1 つの --render-generator と --check-generator でのみ利用できます。サーバーでは利用できません。 |
+| `complete_worldgen` | 18 | 1.111 | プラグインが 1 つの --render-generator と --check-generator でのみ利用できます。サーバーでは利用できません。 |
 
 ## 権限 {#capabilities}
 

@@ -90,7 +90,7 @@ import plugin.abi_v1.{EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.abi_v1.{QUIT_CAUSE_DISCONNECTED, QUIT_CAUSE_FAULT, QUIT_CAUSE_IDLE, QUIT_CAUSE_KICKED, QUIT_CAUSE_REPLACED, QUIT_CAUSE_SERVER, QUIT_CAUSE_TIMED_OUT, QUIT_CAUSE_TRANSFERRED}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_EFFECT_TICK, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_TARGET, EVENT_FISHING_HOOK_STATE, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_EFFECT_TICK, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_TARGET, EVENT_FISHING_HOOK_PROGRESS, EVENT_FISHING_HOOK_STATE, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, FISHING_HOOK_PROGRESS_BITE, FISHING_HOOK_PROGRESS_LURED, FISHING_HOOK_PROGRESS_MISSED, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
@@ -13298,6 +13298,9 @@ pub struct Network {
     agent_names: List<String> = List<String>()
     // The thread with the clients of the agents' players, once one has joined (CAL-3710).
     agent_players: AgentPlayers? = none
+    // The agents' calls of `leave_game` that aren't answered yet, the connections their players had
+    // then, and what their clients said to them.
+    agent_leaves: List<(u64, List<Conn>, AgentAnswer?)> = []
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -22117,6 +22120,8 @@ impl Network {
         }
         // Agents' calls that had no time left are run at the loop's next turn (CAL-3676).
         if not self.agent_jobs.is_empty() or not self.agent_runs.is_empty() { return false }
+        // A tick sees the player out before its agent hears that it left (CAL-3881).
+        if not self.agent_leaves.is_empty() { return false }
         // What a command asked of the updater is handed on at the loop's next turn.
         if not self.hot.update_asked.is_empty() or not self.hot.upgrade_asked.is_empty() { return false }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
@@ -53175,47 +53180,8 @@ impl Network {
             if not ints_hold(field_of(bounds, "full"), full) or not ints_hold(field_of(bounds, "empty"), empty) or not ints_hold(field_of(bounds, "occupied"), occupied) {
                 continue
             }
-            let wanted = match field_of(conditions.value, "items") {
-                Tag.List(l) => l.copy(),
-                _ => List<Tag>(),
-            }
-            if wanted.len() == 1 {
-                if changed == none or not item_holds(shared.value, wanted[0], changed, mut missing) {
-                    continue
-                }
-            } else if not wanted.is_empty() {
-                var left = wanted.copy()
-                for s in con.player.inventory.items {
-                    if left.is_empty() {
-                        break
-                    }
-                    if s != none {
-                        var still = List<Tag>()
-                        for p in left {
-                            if not item_may_hold(p, s) or not item_holds(shared.value, p, s, mut missing) {
-                                still.push(p.copy())
-                            }
-                        }
-                        left = still
-                    }
-                }
-                for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
-                    if left.is_empty() {
-                        break
-                    }
-                    if con.player.inventory.equipment[e] != none {
-                        var still = List<Tag>()
-                        for p in left {
-                            if not item_may_hold(p, con.player.inventory.equipment[e]) or not item_holds(shared.value, p, con.player.inventory.equipment[e], mut missing) {
-                                still.push(p.copy())
-                            }
-                        }
-                        left = still
-                    }
-                }
-                if not left.is_empty() {
-                    continue
-                }
+            if not Network.inventory_items_hold(shared.value, conditions.value, changed, con.player.inventory, mut missing) {
+                continue
             }
             if not self.player_holds(con, conditions.value) {
                 continue
@@ -53227,6 +53193,43 @@ impl Network {
         }
         self.award_all(mut con, matched)
         return not matched.is_empty()
+    }
+
+    // A single predicate tests only the changed stack. For several, keep the indices still
+    // needed, so each occupied slot can use the same predicates without copying their NBT.
+    fn inventory_items_hold(loot: Loot, conditions: Tag, changed: Tag?, inv: Inventory, missing: mut List<String>) -> bool {
+        let Tag.Compound(m) = conditions else return true
+        let Tag.List(wanted) = m.find("items") else return true
+        if wanted.len() == 1 {
+            return changed != none and item_holds(loot, wanted[0], changed, mut missing)
+        }
+        var left = List<usize>()
+        left.reserve(wanted.len())
+        for i in 0..wanted.len() { left.push(i) }
+        for stack in inv.items {
+            if left.is_empty() { return true }
+            Network.match_inventory_slot(loot, wanted, mut left, stack, mut missing)
+        }
+        for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
+            if left.is_empty() { return true }
+            Network.match_inventory_slot(loot, wanted, mut left, inv.equipment[e], mut missing)
+        }
+        return left.is_empty()
+    }
+
+    fn match_inventory_slot(loot: Loot, wanted: List<Tag>, left: mut List<usize>, stack: Tag?, missing: mut List<String>) {
+        if stack == none { return }
+        // One stack can meet several predicates. Keep the rest in order so later slots
+        // report unsupported predicates in the same order too.
+        var kept = 0usize
+        for i in 0..left.len() {
+            let at = left[i]
+            if not item_may_hold(wanted[at], stack) or not item_holds(loot, wanted[at], stack, mut missing) {
+                left[kept] = at
+                kept += 1
+            }
+        }
+        left.truncate(kept)
     }
 
     // `CriteriaTriggers.CONSUME_ITEM.trigger` for the player, who used up `stack` (CAL-164).
@@ -66177,6 +66180,7 @@ impl Network {
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
             es.list.watches_liquids = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_ENTER_LIQUID)
             es.list.watches_hook_states = self.dry == none and self.plugins_listen(EVENT_FISHING_HOOK_STATE)
+            es.list.watches_hook_progress = self.dry == none and self.plugins_listen(EVENT_FISHING_HOOK_PROGRESS)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             self.read_scored(mut es.list)
             es.list.game_time = self.world.game_time
@@ -69010,7 +69014,7 @@ impl Network {
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
             Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
-            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.HookState(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
+            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.HookState(_, _) | Shown.HookProgress(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
             Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
             Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
             Shown.Fell(_) | Shown.Plate(_) | Shown.Tripwire(_) | Shown.Dripleaf(_) | Shown.Rail(_) | Shown.Pressed(_) | Shown.Door(_) | Shown.Shrieked(_) | Shown.SensorStep(_) | Shown.Hopper(_) | Shown.EggFall(_) | Shown.EggStep(_) | Shown.BrittleIce(_) | Shown.BrittleStep(_) | Shown.Snow(_) | Shown.Bubbles(_) | Shown.Honey(_) | Shown.Melted(_) | Shown.Doused(_) | Shown.Emptied(_) | Shown.Trampled(_) | Shown.PassedFall(_) | Shown.ChangedBlock | Shown.Waypoint(_) | Shown.Walls(_) | Shown.EquipLocated => return self.show_touch(es, d, id, what),
@@ -69061,7 +69065,7 @@ impl Network {
             Shown.FireballShot(shown) => return self.shown_fireball_shot(es, d, shown),
             Shown.HitAsk(target, pos) => return self.shown_hit_ask(es, d, id, target, pos),
             Shown.LiquidEntry(pos, lava) => return self.shown_liquid_entry(es, d, id, pos, lava),
-            Shown.HookState(before, after) => return self.shown_hook_state(es, d, id, before, after),
+            Shown.HookState(_, _) | Shown.HookProgress(_, _) => return self.shown_hook(es, d, id, what),
             Shown.Struck(struck) => return self.shown_struck(es, d, id, struck),
             Shown.Splashed(splash) => return self.shown_splashed(es, d, splash),
             Shown.Pearled(landed) => return self.shown_pearled(es, d, id, landed),
@@ -70076,17 +70080,36 @@ impl Network {
         return self.take_entities(d)
     }
 
-    // The hook is still in its old state. As for projectile hits, keep writes
-    // until its turn is over. Only the hook's chunk is lent to this event.
-    fn shown_hook_state(mut self, es: own LevelEntities, d: usize, id: i32, before: i32, after: i32) -> LevelEntities {
+    // A state change is still pending. Progress while bobbing has already
+    // happened. In both cases lend only the hook's chunk and keep writes
+    // until its turn is over.
+    fn shown_hook(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         let (px, _, pz) = es.list.place(id) else return es
         let (x, z) = (mth_floor(px), mth_floor(pz))
         let sent = es.list.mail_sent() ?? 0
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("hook"), Tag.Long(i64.wrap(mob_handle(id))))
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
-        fields.insert(String("before"), Tag.Int(before))
-        fields.insert(String("after"), Tag.Int(after))
+        let event = match what {
+            Shown.HookState(before, after) => {
+                fields.insert(String("before"), Tag.Int(before))
+                fields.insert(String("after"), Tag.Int(after))
+                EVENT_FISHING_HOOK_STATE
+            },
+            Shown.HookProgress(approach, nibble) => {
+                let (phase, ticks) = if nibble > 0 {
+                    (FISHING_HOOK_PROGRESS_BITE, nibble)
+                } else if approach > 0 {
+                    (FISHING_HOOK_PROGRESS_LURED, approach)
+                } else {
+                    (FISHING_HOOK_PROGRESS_MISSED, 0)
+                }
+                fields.insert(String("phase"), Tag.Int(i32.wrap(phase)))
+                fields.insert(String("ticks"), Tag.Int(ticks))
+                EVENT_FISHING_HOOK_PROGRESS
+            },
+            _ => return es,
+        }
         if let owner = es.list.shot_by(id) {
             if let slot = self.slot_of_uuid(d, owner) {
                 fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(self.connections[slot]!.value!))))
@@ -70094,7 +70117,7 @@ impl Network {
         }
         self.put_entities(d, es)
         let queued = self.levels[d].queue.len()
-        _ = self.located_region_event(d, EVENT_FISHING_HOOK_STATE, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        _ = self.located_region_event(d, event, fields, x, z, none, 0, [(x >> 4, z >> 4)])
         self.keep_orders(d, queued, sent)
         return self.take_entities(d)
     }
@@ -90907,7 +90930,7 @@ impl Network {
     // their hand holding what a swap gives them, what it puts on heard, `SUCCESS_SERVER`, their
     // arm swung; then, where it did something, their `PLAYER_INTERACTED_WITH_ENTITY` of what they
     // held.
-    fn use_stand(mut self, con: mut Connection, d: usize, es: own LevelEntities, stand: own ArmorStand, hand: i32, at_y: f64) {
+    fn use_stand(mut self, con: mut Connection, d: usize, es: own LevelEntities, stand: own ArmorStand, hand: i32, at_y: f64, drop_leads: bool) {
         var all = es
         var a = stand
         let b = a.living.body.bounding_box()
@@ -90970,7 +90993,7 @@ impl Network {
         // `ArmorStand.interact` calls `super.interact` when marker or when `swapItem` did not
         // consume (CAL-1441).
         if fall_through and item == "minecraft:shears" {
-            if self.shear_holder(mut con, d, id, hand, kind, duration) {
+            if self.shear_holder(mut con, d, id, hand, kind, duration, drop_leads) {
                 return
             }
         }
@@ -107319,7 +107342,7 @@ impl Network {
     // sound first. Either swings their arm, and is `BLOCK_CHANGE` where the frame is, made by them,
     // and meets their `player_interacted_with_entity` with what their hand held, as
     // `handleInteract` has a `SUCCESS` (CAL-497).
-    fn use_hanging(mut self, con: mut Connection, d: usize, es: own LevelEntities, hanging: own Hanging, hand: i32) {
+    fn use_hanging(mut self, con: mut Connection, d: usize, es: own LevelEntities, hanging: own Hanging, hand: i32, drop_leads: bool) {
         var all = es
         var h = hanging
         let b = h.body.bounding_box()
@@ -107361,7 +107384,7 @@ impl Network {
             all.list.give_back_hanging(h)
             self.put_entities(d, all)
             let (kind, duration) = self.interact_animation(con, hand)
-            _ = self.shear_holder(mut con, d, pid, hand, kind, duration)
+            _ = self.shear_holder(mut con, d, pid, hand, kind, duration, drop_leads)
             return
         }
         if h.fixed {
@@ -107949,7 +107972,7 @@ impl Network {
     // that may be tied to it tied; or, none and not sneaking, those tied to it that may be tied to
     // the player tied to them, the knot gone as the last leaves; either, `item.lead.tied` heard
     // from it, `SUCCESS`. A use that succeeded counts `PLAYER_INTERACTED_WITH_ENTITY`.
-    fn use_knot(mut self, con: mut Connection, d: usize, es: own LevelEntities, knot: own LeashKnot, hand: i32, secondary: bool) {
+    fn use_knot(mut self, con: mut Connection, d: usize, es: own LevelEntities, knot: own LeashKnot, hand: i32, secondary: bool, drop_leads: bool) {
         var all = es
         let kid = knot.body.id
         let kb = knot.body.bounding_box()
@@ -108021,7 +108044,7 @@ impl Network {
         let pre_knot: LootEntity? = if used { level_looted(all.list, kid) } else { none }
         self.put_entities(d, all)
         if not steps.is_empty() {
-            self.send_leash_steps(d, steps, mut con)
+            self.send_leash_steps(d, steps, mut con, drop_leads)
         }
         if let event = knot_event {
             self.post_by_player_at(mut con, event, knot_at)
@@ -108050,7 +108073,7 @@ impl Network {
     // that they lead let go, `dropAllLeashConnections`, its lead dropped and link ended, `SHEAR`
     // posted at their position by `con`, `item.shears.snip` heard at their block's middle, shears
     // worn by 1, `PLAYER_INTERACTED_WITH_ENTITY`, and `SUCCESS` swung for those who see `con`.
-    fn use_player(mut self, con: mut Connection, d: usize, es: own LevelEntities, slot: usize, hand: i32) {
+    fn use_player(mut self, con: mut Connection, d: usize, es: own LevelEntities, slot: usize, hand: i32, drop_leads: bool) {
         let (target_dim, target_id, target_joined, tx, ty, tz, tb) = match self.connections[slot] {
             some(cx_cb_76953) => {
                 let c = cx_cb_76953.value else panic("empty conn")
@@ -108092,7 +108115,7 @@ impl Network {
         if steps.is_empty() {
             return
         }
-        self.send_leash_steps(d, steps, mut con)
+        self.send_leash_steps(d, steps, mut con, drop_leads)
         self.post_by_player_at(mut con, "minecraft:shear", (tx, ty, tz))
         self.play_item_sound(d, EntitySound { sound: String("item.shears.snip"), x: tx.floor() + 0.5, y: ty.floor() + 0.5, z: tz.floor() + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
         self.send_level_events_with(d, mut con)
@@ -108105,7 +108128,7 @@ impl Network {
 
     // `Entity.interact`'s shears check (`heldItem.is(Items.SHEARS) && shearOffAllLeashConnections`)
     // for non-mob/non-boat/non-knot/non-player entities holding leashes (CAL-1441).
-    fn shear_holder(mut self, con: mut Connection, d: usize, id: i32, hand: i32, kind: i32, duration: i32) -> bool {
+    fn shear_holder(mut self, con: mut Connection, d: usize, id: i32, hand: i32, kind: i32, duration: i32, drop_leads: bool) -> bool {
         let held = held_in(con, hand)
         if stack_item(held.copy()) != "minecraft:shears" {
             return false
@@ -108130,7 +108153,7 @@ impl Network {
             return false
         }
         let (tx, ty, tz) = place
-        self.send_leash_steps(d, steps, mut con)
+        self.send_leash_steps(d, steps, mut con, drop_leads)
         self.post_by_player_at(mut con, "minecraft:shear", (tx, ty, tz))
         self.play_item_sound(d, EntitySound { sound: String("item.shears.snip"), x: tx.floor() + 0.5, y: ty.floor() + 0.5, z: tz.floor() + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
         self.send_level_events_with(d, mut con)
@@ -108179,7 +108202,7 @@ impl Network {
         return if let a = answer { answered_handled(a) } else { false }
     }
 
-    fn use_other_entity(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32) {
+    fn use_other_entity(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, drop_leads: bool) {
         let b = es.list.bounds_of(id) else {
             self.put_entities(d, es)
             return
@@ -108198,7 +108221,7 @@ impl Network {
             return
         }
         let (kind, duration) = self.interact_animation(con, hand)
-        _ = self.shear_holder(mut con, d, id, hand, kind, duration)
+        _ = self.shear_holder(mut con, d, id, hand, kind, duration, drop_leads)
     }
 
     // `BlockAttachedEntity.hurtServer` or `push` of the knot `knot` of the level `d`, in `es`, as a
@@ -128293,7 +128316,7 @@ impl Network {
     // `interactWithContainerVehicle`, `SUCCESS`, `open_boat_chest`; either meets their
     // `player_interacted_with_entity`. A spectator only opens a chest boat's chest. Before any of
     // that, its leashes, `Entity.interact`'s, `leash_boat`.
-    fn ride_boat(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool) {
+    fn ride_boat(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool, drop_leads: bool) {
         let all = es
         let b = all.list.bounds_of(id) else {
             self.put_entities(d, all)
@@ -128318,7 +128341,7 @@ impl Network {
             }
             return
         }
-        if self.leash_boat(mut con, d, id, hand, secondary) {
+        if self.leash_boat(mut con, d, id, hand, secondary, drop_leads) {
             return
         }
         let held = held_in(con, hand)
@@ -128357,7 +128380,7 @@ impl Network {
     // one lead used, `SUCCESS_SERVER`. A use that succeeded counts their
     // `player_interacted_with_entity`, and one the server took swings their arm. Whether it took
     // the use, else it passes to the boat's own.
-    fn leash_boat(mut self, con: mut Connection, d: usize, id: i32, hand: i32, secondary: bool) -> bool {
+    fn leash_boat(mut self, con: mut Connection, d: usize, id: i32, hand: i32, secondary: bool, drop_leads: bool) -> bool {
         let held = held_in(con, hand)
         let item = stack_item(held.copy())
         let who = player_id(con)
@@ -128472,7 +128495,7 @@ impl Network {
             }
         }
         if not steps.is_empty() {
-            self.send_leash_steps(d, steps, mut con)
+            self.send_leash_steps(d, steps, mut con, drop_leads)
         }
         if tied_to_player {
             // `item.lead.tied` heard from it once `setLeashedTo` has had it get off what it rode,
@@ -128510,7 +128533,7 @@ impl Network {
     // `SUCCESS_SERVER` or else `CONSUME`, either meeting their `player_interacted_with_entity`. A
     // chest minecart opens, `interactWithContainerVehicle`, `SUCCESS`, for a spectator too, as what
     // offers a menu.
-    fn ride_cart(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool) {
+    fn ride_cart(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32, secondary: bool, drop_leads: bool) {
         let all = es
         let b = all.list.bounds_of(id) else {
             self.put_entities(d, all)
@@ -128591,7 +128614,7 @@ impl Network {
         if not rideable {
             // `MinecartTNT` and `MinecartSpawner` inherit `Entity.interact`, shearing any leashes
             // they hold (CAL-1441).
-            _ = self.shear_holder(mut con, d, id, hand, kind, duration)
+            _ = self.shear_holder(mut con, d, id, hand, kind, duration, drop_leads)
             return
         }
         if secondary or not room {
@@ -132171,7 +132194,7 @@ impl Network {
     // `notifyLeasheeRemoved`: after the link where the leash was let go, `dropLeash`, before it
     // where it was tied to another, `setLeashedTo`; and one that rode something off it after its
     // link, `leashed_off`, each before the next step (CAL-953).
-    fn send_leash_steps(mut self, d: usize, steps: List<LeashStep>, con: mut Connection) {
+    fn send_leash_steps(mut self, d: usize, steps: List<LeashStep>, con: mut Connection, drop_leads: bool = true) {
         let me = con.player.entity_id
         var n = 0usize
         for s in steps {
@@ -132184,9 +132207,11 @@ impl Network {
                 }
                 j += 1
             }
-            if let (x, y, z) = s.drop {
-                if let made = self.make_drop(d, Dropped.Item(x, y, z, lead_stack()), some(me)) {
-                    self.item_sees(d, made, mut con)
+            if drop_leads {
+                if let (x, y, z) = s.drop {
+                    if let made = self.make_drop(d, Dropped.Item(x, y, z, lead_stack()), some(me)) {
+                        self.item_sees(d, made, mut con)
+                    }
                 }
             }
             if last_of_knot and s.dest != 0 {
@@ -132278,18 +132303,19 @@ impl Network {
         return some(interaction_event_entity(es, dim, self.plugin_world_handle(dim), id, owners, body, health, on_fire, shared, kind))
     }
 
-    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32) -> bool {
-        let target = self.entity_interact_handle(id) else return false
+    fn entity_interact_event(mut self, con: mut Connection, id: i32, hand: i32) -> EventOutcome {
+        let target = self.entity_interact_handle(id) else return EventOutcome {}
         let lent = self.lend_player(con)
-        if not lent { return false }
+        if not lent { return EventOutcome {} }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
         fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("drop_leads"), Tag.Byte(1))
         let non_player = if target == mob_handle(id) { some((con.player.dim, id)) } else { none }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
-        return outcome.cancelled
+        return outcome
     }
 
     // Whether plugins let the player hit the entity `id` in their reach, and they're still where
@@ -132673,12 +132699,16 @@ impl Network {
                 if self.barred(mut con, act, x, y, z, what) { return true }
             }
         }
+        // Only the leads this click would drop. Other ways of losing a lead can run
+        // while handling an interaction and must keep their own rules.
+        var drop_leads = true
         if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
-            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand)
-            if cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
+            let outcome = self.entity_interact_event(mut con, p.entity_id, hand)
+            if outcome.cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
                 self.send_inventory(mut con)
                 return true
             }
+            drop_leads = outcome.field("drop_leads") != some(Tag.Byte(0))
         }
         if self.has_live() and self.entity_interact_in_reach(con, d, p.entity_id) and self.live_use(mut con, LIVE_CALL_USE_ENTITY, hand, some(p.entity_id)) { return true }
         if self.live_sent_off(con, d, none) or (self.has_live() and not self.entity_interact_in_reach(con, d, p.entity_id)) {
@@ -132700,7 +132730,7 @@ impl Network {
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
-                self.use_knot(mut con, d, es, knot, hand, secondary)
+                self.use_knot(mut con, d, es, knot, hand, secondary, drop_leads)
                 return true
             }
             if let hanging = es.list.lend_hanging(p.entity_id) {
@@ -132710,7 +132740,7 @@ impl Network {
                 let (kind, duration) = self.interact_animation(con, hand)
                 let cushion = hanging.is_cushion()
                 self.server_swing = false
-                self.use_hanging(mut con, d, es, hanging, hand)
+                self.use_hanging(mut con, d, es, hanging, hand, drop_leads)
                 if self.server_swing {
                     // What the use heard is sent first, before the swing.
                     let here = con.player.dim
@@ -132722,15 +132752,15 @@ impl Network {
             }
             if let stand = es.list.lend_stand(p.entity_id) {
                 let ((_, at_y, _), _) = read_lp_vec3(p.rest, 0)
-                self.use_stand(mut con, d, es, stand, hand, at_y)
+                self.use_stand(mut con, d, es, stand, hand, at_y, drop_leads)
                 return true
             }
             if es.list.is_boat(p.entity_id) {
-                self.ride_boat(mut con, d, es, p.entity_id, hand, secondary)
+                self.ride_boat(mut con, d, es, p.entity_id, hand, secondary, drop_leads)
                 return true
             }
             if es.list.is_cart(p.entity_id) {
-                self.ride_cart(mut con, d, es, p.entity_id, hand, secondary)
+                self.ride_cart(mut con, d, es, p.entity_id, hand, secondary, drop_leads)
                 return true
             }
             if es.list.prop_kind(p.entity_id) == some(INTERACTION) {
@@ -132738,7 +132768,7 @@ impl Network {
                 return true
             }
             if let slot = self.slot_of_entity(p.entity_id) {
-                self.use_player(mut con, d, es, slot, hand)
+                self.use_player(mut con, d, es, slot, hand, drop_leads)
                 return true
             }
             // A custom entity's `interact` first, and the default not where its plugin handled
@@ -132751,7 +132781,7 @@ impl Network {
                 }
             }
             // Any other entity inherits `Entity.interact`, shearing any leashes it holds (CAL-1441).
-            self.use_other_entity(mut con, d, es, p.entity_id, hand)
+            self.use_other_entity(mut con, d, es, p.entity_id, hand, drop_leads)
             return true
         }
         let b = mob.living.body.bounding_box()
@@ -133722,7 +133752,7 @@ impl Network {
         // What the use did to leashes (CAL-179), in order: each lead dropped, `spawnAtLocation`,
         // made and seen by the player too, then the link sent those who see the mob.
         if not leash_steps.is_empty() {
-            self.send_leash_steps(d, leash_steps, mut con)
+            self.send_leash_steps(d, leash_steps, mut con, drop_leads)
             // Its `item.lead.tied` heard once `setLeashedTo` has had it get off what it rode,
             // from where it got off (CAL-465).
             if rides_tied.contains(id) {
@@ -133782,7 +133812,7 @@ impl Network {
                 untied.push(LeashStep { source: id, dest: 0, drop: some(at), knot: knot })
             }
             self.put_entities(d, tied)
-            self.send_leash_steps(d, untied, mut con)
+            self.send_leash_steps(d, untied, mut con, drop_leads)
             let after = self.take_entities(d)
             var seen = List<i32>()
             if after.trackers.contains(id) {
@@ -180161,7 +180191,7 @@ fn durability_int(outcome: EventOutcome, name: str, value: i32) -> i32 {
 fn defers_writes(event: u32) -> bool {
     // A dye, ink sac or honeycomb can still be spent after the sign's commands.
     if event == EVENT_PLAYER_SIGN_COMMAND { return true }
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_FISHING_HOOK_PROGRESS or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
 }
 
 // `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
@@ -185124,6 +185154,7 @@ impl Network {
         self.agents_waker = none
         if let players = mut self.agent_players { players.stop() }
         self.agent_players = none
+        self.agent_leaves = []
     }
 
     // --- AI agents (CAL-3518) ---
@@ -185165,7 +185196,41 @@ impl Network {
             if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
         self.answer_agents()
-        while let (number, a) = self.agent_played() { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        while let (number, a) = self.agent_played() {
+            if let at = self.agent_leaves.position(|l| l.0 == number) { self.agent_leaves[at].2 = some(a.copy()) } else { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        }
+        self.answer_leaves()
+    }
+
+    // Answers each `leave_game` once the player is out of the game. Its client closes its own end of
+    // the connection first, and an agent that joined again before the server saw that was told that its
+    // player is in the game already (CAL-3881). It's the tick that sees a player out, so `calcite.calx`
+    // calls this after each as well.
+    pub fn answer_leaves(mut self) {
+        if self.agent_leaves.is_empty() { return }
+        var left: List<(u64, List<Conn>, AgentAnswer?)> = []
+        let leaves = self.agent_leaves.copy()
+        for (number, conns, said) in leaves {
+            if let a = said {
+                if not conns.any(|c| self.owns(c)) {
+                    self.tell_agents(ToManagement.Answered(number, a.copy()))
+                    continue
+                }
+            }
+            left.push((number, conns.copy(), said.copy()))
+        }
+        self.agent_leaves = left
+    }
+
+    // The connections the agent `name`'s player has, each till a tick has seen it out.
+    fn agent_connections(self, name: String) -> List<Conn> {
+        var all: List<Conn> = []
+        for held in self.connections {
+            let kept = held else continue
+            let c = kept.value else continue
+            if c.agent == some(name.copy()) { all.push(c.conn) }
+        }
+        return all
     }
 
     fn agent_played(mut self) -> (u64, AgentAnswer)? {
@@ -185185,8 +185250,10 @@ impl Network {
     // One of the tools of an agent's player (CAL-3710), or none where its client answers it.
     fn agent_plays(mut self, call: AgentCall) -> AgentAnswer? {
         if call.tool != "join_game" {
+            let conns = if call.tool == "leave_game" { self.agent_connections(call.agent) } else { [] }
             if let players = mut self.agent_players {
                 players.ask(call)
+                if call.tool == "leave_game" { self.agent_leaves.push((call.number, conns, none)) }
                 return none
             }
             return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
