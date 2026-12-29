@@ -1,0 +1,303 @@
+/// Natural spawn decisions on native and Wasm plugins. Use the real insomnia spawner with
+/// a long time since rest, and real bullet hits on open shulkers.
+module test.plugin_spawn_causes
+
+import plugin.abi_v1.{EVENT_ENTITY_SPAWN, EVENT_PHANTOM_SPAWN}
+import plugin.hooks.{ActiveHooks}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, run_child_on}
+import world.pos.{BlockPos}
+
+const GUIDE: str = #"
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Player, RegionCtx, RegistryEntry, SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_NATURAL, STATUS_DENIED, World}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "guide", api: "1.91")
+pub struct Guide {
+    insomnia: Insomnia
+    observe: Observe
+    admission: Admission
+}
+
+@on("phantom_spawn")
+pub fn insomnia(ctx: RegionCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let name = try ctx.player_name(Player { raw: e.get<u64>("player")! })
+    let pos = e.get<BlockPos>("pos")!
+    let i = e.get<i32>("index")!
+    let n = e.get<i32>("count")!
+    assert(name == "First" or name == "Second")
+    assert((try ctx.world_name(World { raw: e.get<u64>("world")! })) == "minecraft:overworld")
+    assert(i >= 0 and i < n and n <= 4 and e.get<bool>("abort_group") == some(false))
+    let err(denied) = e.set(ctx, "count", 1) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    if pos.x >= 56 { try ctx.block_set(World { raw: e.get<u64>("world")! }, pos, 1, 3) }
+    if pos.x >= 24 {
+        if name == "First" {
+            assert(i == 0)
+            try e.set(ctx, "abort_group", true)
+            try Event.cancel(ctx, true)
+        } else if i == 0 {
+            try Event.cancel(ctx, true)
+        } else {
+            // On its own this must not suppress a later member.
+            try e.set(ctx, "abort_group", true)
+        }
+    }
+}
+
+@on("phantom_spawn", priority: Priority.Observe)
+pub fn observe(ctx: RegionCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let err(denied) = e.set(ctx, "abort_group", false) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    let name = try ctx.player_name(Player { raw: e.get<u64>("player")! })
+    let pos = e.get<BlockPos>("pos")!
+    let i = e.get<i32>("index")!
+    let n = e.get<i32>("count")!
+    let refused = try ctx.event_cancelled()
+    let stop = e.get<bool>("abort_group")!
+    assert(refused == (pos.x >= 24 and i == 0))
+    assert(stop == (pos.x >= 24 and (name == "First" or i > 0)))
+    if i == 0 { try ctx.log(LOG_LEVEL_INFO, "roll {name} {n} {pos.x} {pos.y} {pos.z}") }
+    try ctx.log(LOG_LEVEL_INFO, "ask {name} {i}")
+}
+
+@on("entity_spawn")
+pub fn admission(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity")!
+    let reason = u32.wrap(e.get<i32>("reason")!)
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    let kind = try ctx.id_name(RegistryEntry { raw: at.kind })
+    let parent = e.get<u64>("parent")
+    if kind == "minecraft:shulker" and reason == SPAWN_REASON_BREEDING {
+        let original = parent else fail AbiError { code: -1 }
+        assert(original != raw)
+        if at.x < 24.0 { try Event.cancel(ctx, true) }
+        try ctx.log(LOG_LEVEL_INFO, "duplicate {original}")
+        return
+    }
+    assert(parent == none)
+    if kind == "minecraft:shulker" and reason == SPAWN_REASON_COMMAND {
+        try ctx.log(LOG_LEVEL_INFO, "owner {raw}")
+    }
+    if kind == "minecraft:phantom" and reason == SPAWN_REASON_NATURAL {
+        try ctx.log(LOG_LEVEL_INFO, "made {i32.saturate(at.x.floor())} {i32.saturate(at.y.floor())} {i32.saturate(at.z.floor())}")
+    }
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("no plugin driver")
+    var rows = List<String>()
+    for n in driver.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => rows.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return rows
+}
+
+fn count(rig: mut Rig, selector: String) -> i32 {
+    let got = answer(mut rig, "execute if entity @e[{selector}]")
+    return if got.contains("Count: ") { i32.parse(got.split("Count: ")[1].trim())! } else { 0 }
+}
+
+// Only the events in `which` are heard from now on.
+fn hear(rig: mut Rig, which: List<u32>) {
+    let driver = mut rig.server.driver.value else panic("no plugin driver")
+    var hooks = ActiveHooks()
+    for event in which { assert(hooks.add(event)) }
+    driver.host.hooks = hooks
+}
+
+// Both players share a block. The third, also there, is a spectator. Compare the
+// original rolls, all callback indices, and the actual positions of the mobs made.
+fn rolls(rig: mut Rig, listen: bool, veto: bool) -> (List<String>, (i64, i64)) {
+    hear(mut rig, if listen { [EVENT_ENTITY_SPAWN, EVENT_PHANTOM_SPAWN] } else { [EVENT_ENTITY_SPAWN] })
+    let before = count(mut rig, String("type=phantom"))
+    _ = heard(mut rig)
+    rig.server.set_level_random_for_test(0, 2797)
+    var made = List<String>()
+    var first = false
+    var second = false
+    for _ in 0..10 {
+        rig.server.special_spawn_for_test(0, 0, BlockPos { x: 0, y: 0, z: 0 })
+        let rows = heard(mut rig)
+        let actual = rows.filter(|s| s.starts_with("made "))
+        if listen {
+            var expected = List<String>()
+            var asks = List<String>()
+            for row in rows {
+                if not row.starts_with("roll ") { continue }
+                let parts = row.split(" ")
+                let name = parts[1].copy()
+                let n = i32.parse(parts[2])!
+                let stop = veto and name == "First"
+                if name == "First" and n > 1 { first = true }
+                if name == "Second" and n > 2 { second = true }
+                for i in 0..n {
+                    asks.push("ask {name} {i}")
+                    if stop { break }
+                    if not veto or i != 0 { expected.push("made {parts[3]} {parts[4]} {parts[5]}") }
+                }
+            }
+            assert(rows.filter(|s| s.starts_with("ask ")) == asks, "wrong group order {rows}, wanted {asks}")
+            assert(actual == expected, "wrong admissions {rows}, wanted {expected}")
+        } else {
+            assert(rows == actual, "unheard event {rows}")
+        }
+        made.extend(actual)
+    }
+    let next = rig.server.peek_level_random_for_test(0)
+    assert(not made.is_empty() and (not listen or (first and second)), "missing multi-member groups {made}")
+    assert(count(mut rig, String("type=phantom")) == before + i32.wrap(made.len()), "wrong number of phantoms {made}")
+    return (made, next)
+}
+
+fn insomnia(rig: mut Rig, clients: List<usize>) -> List<String> {
+    rig.console("gamemode spectator @a")
+    _ = heard(mut rig)
+    rig.server.set_level_random_for_test(0, 2797)
+    let no_draw = rig.server.peek_level_random_for_test(0)
+    rig.server.set_level_random_for_test(0, 2797)
+    rig.server.special_spawn_for_test(0, 0, BlockPos { x: 0, y: 0, z: 0 })
+    assert(heard(mut rig).is_empty() and rig.server.peek_level_random_for_test(0) == no_draw)
+    rig.console("gamemode creative First")
+    rig.console("gamemode creative Second")
+    var trace = List<String>()
+    for x in [8, 40] {
+        rig.console("tp @a {x}.5 96 8.5")
+        for client in clients { rig.accept_pending(client) }
+        rig.tick_n(8)
+        if x == 8 {
+            let unobserved = rolls(mut rig, false, false)
+            let observed = rolls(mut rig, true, false)
+            assert(unobserved == observed, "listening changed positions or the level random: {unobserved}, {observed}")
+            trace.extend(observed.0)
+        } else {
+            let refused = rolls(mut rig, true, true)
+            trace.extend(refused.0)
+        }
+    }
+    rig.console("kill @e[type=phantom]")
+    rig.tick_n(21)
+    return trace
+}
+
+// A block a handler sets is there before any entity's turn, with nobody hearing `entity_spawn`.
+fn asks_at_once(rig: mut Rig, clients: List<usize>) {
+    rig.console("tp @a 72.5 96 8.5")
+    for client in clients { rig.accept_pending(client) }
+    rig.tick_n(8)
+    hear(mut rig, [EVENT_PHANTOM_SPAWN])
+    _ = heard(mut rig)
+    for _ in 0..20 {
+        rig.server.special_spawn_for_test(0, 0, BlockPos { x: 0, y: 0, z: 0 })
+        let rolled = heard(mut rig).filter(|s| s.starts_with("roll "))
+        if rolled.is_empty() { continue }
+        for row in rolled {
+            let at = row.split(" ")[3..6].map(|n| i32.parse(n)!)
+            assert(rig.server.block_state_for_test(0, at[0], at[1], at[2]) == 1, "the block at {row} waited")
+        }
+        rig.console("kill @e[type=phantom]")
+        rig.tick_n(21)
+        hear(mut rig, [EVENT_PHANTOM_SPAWN, EVENT_ENTITY_SPAWN])
+        return
+    }
+    panic("no phantoms rolled")
+}
+
+// Floors at intervals of three give an open shulker a surface to teleport to.
+// Retry with a fresh mob if all five teleport draws miss.
+fn duplicate(rig: mut Rig, x: i32, clients: List<usize>) {
+    rig.console("tp @a {x}.5 -60 0.5")
+    for client in clients { rig.accept_pending(client) }
+    rig.tick_n(6)
+    for y in [-60, -57, -54, -51, -48, -45] {
+        rig.console("fill {x - 9} {y} -1 {x + 9} {y} 17 stone")
+    }
+    for attempt in 0..8 {
+        let still = if attempt == 0 { 1 } else { 0 }
+        _ = heard(mut rig)
+        rig.console("summon shulker {x}.5 -53 8.5 \{Tags:[\"original\"],Color:5b,Peek:100b,NoAI:{still}b\}")
+        let owners = heard(mut rig)
+        assert(owners.len() == 1 and owners[0].starts_with("owner "), "original shulker {owners}")
+        rig.console("summon shulker_bullet {x - 2}.5 -52.5 8.5 \{NoGravity:1b,Motion:[3d,0d,0d]\}")
+        rig.tick_n(3)
+        let rows = heard(mut rig)
+        assert(count(mut rig, String("tag=original")) == 1, "the original vanished")
+        if attempt == 0 { assert(rows.is_empty(), "a shulker that cannot teleport split: {rows}") }
+        if not rows.is_empty() {
+            assert(rows == [owners[0].replace("owner ", "duplicate ")], "wrong parent or repeated decision {owners}, {rows}")
+            let wanted = if x < 24 { 1 } else { 2 }
+            assert(count(mut rig, String("type=shulker")) == wanted, "wrong shulker count at {x}")
+            if wanted == 2 {
+                let colour = answer(mut rig, "data get entity @e[type=shulker,tag=!original,limit=1] Color")
+                assert(colour.ends_with("5b"), "lost colour {colour}")
+            }
+        }
+        rig.console("kill @e[type=shulker]")
+        rig.console("kill @e[type=shulker_bullet]")
+        rig.tick_n(21)
+        if not rows.is_empty() { return }
+    }
+    panic("no shulker split at {x}")
+}
+
+fn scene(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = exists("{dir}/plugins/guide.wasm")
+    let (start, _) = recorded_with_data(dir.copy(), ["guide"], join(dir.copy(), "world-{workers}"), wasm)
+    var rig = start
+    if workers > 1 { rig.server.enable_live_actors() } else { rig.server.split_entities_for_test() }
+    let first = rig.join("First")
+    let second = rig.join("Second")
+    let watcher = rig.join("Watcher")
+    let clients: List<usize> = [first, second, watcher]
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "difficulty hard", "time set 210000"] {
+        rig.console(String(c))
+    }
+    rig.console("forceload add -16 -16 111 31")
+    rig.tick_n(20)
+    rig.console("fill -4 95 -4 52 95 20 stone")
+    let trace = insomnia(mut rig, clients)
+    asks_at_once(mut rig, clients)
+    duplicate(mut rig, 8, clients)
+    duplicate(mut rig, 40, clients)
+    stopped(mut rig)
+    write_text("{dir}/trace-{workers}", trace.join("\n"))!
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SPAWN_CAUSES_CASE") {
+        scene(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_SPAWN_CAUSES_FIXTURES")
+    let publish = "CALCITE_BUILD_SPAWN_CAUSES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["guide"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "guide", String(GUIDE), "\"events\", \"world_write\"", runtime == "wasm", "1.91"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_spawn_causes", "CALCITE_SPAWN_CAUSES_CASE", dir.copy(), workers, true)
+        }
+        assert(read_text("{dir}/trace-1")!! == read_text("{dir}/trace-4")!!, "phantom trace on {runtime}")
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
