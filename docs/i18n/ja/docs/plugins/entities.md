@@ -54,13 +54,14 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。 |
+| `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。読み込まれていないワールドは `stale_handle`。 |
 | `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
 | `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |
-| `entity_spawn(world, kind, at, nbt)` | `/summon` と同じように、リージョン内での召喚を予約し、ハンドルを返します。`nbt` は追加データの NBT コンパウンドか、空です。 | 召喚できない種類、または難易度ピースフルでは許可されない種類は `denied`。ワールドの外の位置、または `Passengers` を含む `nbt` は `bad_argument`。`out_of_region`。`mob_ai` の呼び出しの中と、エンティティのティック中に起きた死亡の `"player_death"` ハンドラーの中では `wrong_phase`。 |
+| `entity_spawn(world, kind, at, nbt)` | `/summon` と同じように、リージョン内での召喚を予約し、ハンドルを返します。`nbt` は追加データの NBT コンパウンドか、空です。 | 召喚できない種類、または難易度ピースフルでは許可されない種類は `denied`。ワールドの外の位置、`Passengers` を含む `nbt`、またはコンパウンドでないタグは `bad_argument`。1 つの NBT タグでないバイト列は `bad_layout`。`kind` がエンティティタイプでない場合は `bad_handle`。読み込まれていないワールドは `stale_handle`。`out_of_region`。`mob_ai` の呼び出しの中と、エンティティのティック中に起きた死亡の `"player_death"` ハンドラーの中では `wrong_phase`。 |
 | `entity_remove(entity)` | プレイヤー以外のエンティティを、倒さずアイテムも落とさずに削除します。 | プレイヤーは `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 同じリージョンのエンティティをテレポートします。リージョンをまたぐプレイヤーの移動はバリアで処理します。 | ワールドの外の位置、または有限でない角度は `bad_argument`。ワールドについては `bad_handle` または `stale_handle`。`"player_teleport"` ハンドラーの中では `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 速度を設定します。単位は 1 ティックあたりのブロック数です。 | 有限でない軸、または正負どちらかの向きに 10 を超える軸は `bad_argument`。`out_of_region`。 |
+| `entity_swing(entity, hand, kind, duration, to_self)` | 攻撃力をリセットせずに腕振りを予約する。メインハンドは 0、オフハンドは 1。動作なしは 0、振り下ろしは 1、突きは 2。時間はティック単位。`to_self` で本人にも送る。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は、腕を振らずに呼び出しが成功する。腕振りは途中で終了できないため、長い腕振りはその時間の半分の間、ほかの腕振りを隠す。 | 生物以外、未知の手や動作、負の時間は `bad_argument`。`out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | `/damage` と同じように、サーバーのルールに従ってダメージを与えます。`source` はダメージタイプで、`attacker` はこのリージョンのモブ、いなければヌルハンドルです。どのプレイヤーの功績にもなりませんが、プレイヤーが直近 100 ティック以内に傷つけたモブは、そのプレイヤーのキルとして数えられます。 | 負または有限でない量、ダメージタイプでない `source`、または攻撃者がプレイヤーか、飼い主のいる手なずけられた動物の場合は `bad_argument`。`out_of_region`。 |
 | `entity_hurt_animation(entity, yaw, viewer)` | ダメージやノックバックを与えずに被弾の演出をキューに入れます。`yaw` は正面を 0 度とする時計回りの角度です。表示先は呼び出しごとに 1 人、または `none` で追跡中の全員です。本人の視点が傾くのは、本人を指定したときだけです。 | 角度が有限でなければ `bad_argument`、対象または表示先がリージョン外なら `out_of_region`。 |
 | `entity_heal(entity, amount)` | 最大体力まで回復します。 | 負または有限でない量は `bad_argument`。`out_of_region`。 |

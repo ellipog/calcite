@@ -22,7 +22,7 @@ Gib für `PLUGIN` den Wert `vanilla` an, um den spielinternen Generator zu verwe
 ```
 
 ```text
-Drew 1024 chunks of minecraft:overworld, from -256, -256 to 255, 255, into vanilla-blocks.png (512 × 512 pixels)
+1024 Chunks aus minecraft:overworld von -256, -256 bis 255, 255 in vanilla-blocks.png gezeichnet (512 × 512 Pixel)
 ```
 
 ## Eine gespeicherte Welt zeichnen {#draw-a-saved-world}
@@ -109,8 +109,8 @@ Der Vanilla-Generator und Datenpakete wie Terralith formen das Gelände mit Dich
 ![Werte der endgültigen Dichtefunktion im selben Querschnitt, im Boden braun und in der Luft blau](../../../../guide/images/density.png)
 
 ```text
-Drew a slice of minecraft:overworld/final_density, from -256, 0 to 255, 0 and height -64 to 160, into vanilla-density-slice.png (512 × 225 pixels)
-Its values go from -0.45833334 to 0.43309215: blue below 0, brown above 0, and white at 0
+Schnitt durch minecraft:overworld/final_density von -256, 0 bis 255, 0 und Höhe -64 bis 160 in vanilla-density-slice.png gezeichnet (512 × 225 Pixel)
+Werte von -0.45833334 bis 0.43309215: blau unter 0, braun über 0, weiß bei 0
 ```
 
 Die kräftigste Farbe entspricht dem Wert im Bild, der am weitesten von 0 entfernt ist. Deshalb können zwei Bilder trotz unterschiedlicher Werte gleich aussehen. Die letzte Ausgabezeile zeigt den Unterschied.
@@ -170,7 +170,7 @@ Ein Generator muss denselben Chunk immer gleich erzeugen, unabhängig von der Re
 ```
 
 ```text
-The same with --workers 1,4,8, and with --workers 8 in reverse order. Chunks: 1024 of minecraft:overworld, from -256, -256 to 255, 255
+Gleiches Ergebnis mit --workers 1,4,8 und mit --workers 8 in umgekehrter Reihenfolge. 1024 Chunks aus minecraft:overworld von -256, -256 bis 255, 255
 ```
 
 Calcite erzeugt die Chunks mit 1, 4 und 8 Threads und anschließend noch einmal mit 8 Threads in umgekehrter Reihenfolge. Dabei vergleicht es Blöcke, Biome und Entitäten mit denen des ersten Durchlaufs. Mit `--workers 1,16` kannst du andere Threadzahlen ausprobieren. Bis zu 8 Werte sind möglich. Auch `--seed`, `--area` und `--dimension` stehen zur Verfügung.
@@ -178,8 +178,8 @@ Calcite erzeugt die Chunks mit 1, 4 und 8 Threads und anschließend noch einmal 
 Bei einer Abweichung nennt Calcite den betroffenen Chunk und den ersten abweichenden Block oder das erste abweichende Biom. Der Befehl endet mit Status 1:
 
 ```text
-Chunk 3, -2 isn't the same with --workers 4 as with --workers 1
-The block at 51, 64, -27 was minecraft:granite and is now minecraft:diorite
+Chunk 3, -2 unterscheidet sich mit --workers 4 vom Ergebnis mit --workers 1
+Block bei 51, 64, -27: vorher minecraft:granite, jetzt minecraft:diorite
 ```
 
 Meist liegt es daran, dass das Plugin zwischen Chunks einen Zustand beibehält, etwa einen Zähler oder einen eigenen Zufallsgenerator. Verwende stattdessen [`worldgen_seed()`](../plugins/worldgen.md#calls).

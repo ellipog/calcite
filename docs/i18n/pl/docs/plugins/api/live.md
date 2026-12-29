@@ -2457,13 +2457,54 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.
 
+## live_entity_swing_animation
+
+Żywa istota od razu wykonuje wymach. Obowiązują reguły `live_entity_swing` z wybraną animacją i czasem podstawowym.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję. |
+| `hand` | `u32` | 0 dla głównej ręki, 1 dla drugiej. |
+| `kind` | `u32` | 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. |
+| `duration` | `i32` | Podstawowy czas w tickach, co najmniej zero. |
+| `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_get
+
+Odczytuje jedną z właściwości liczbowych bytu, które ustawia `live_entity_set`. Na razie jest to tylko `fishing_max_distance`, a każda inna zwraca `unsupported`. Zwraca `bad_argument` dla bytu bez tej właściwości i dla właściwości, która nie istnieje, oraz `stale_handle` dla bytu, którego już nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Wybór wartości. |
+
+Wynik: `f64`. Wartość. Jeśli właściwość ma typ logiczny, 0 lub 1.
+
 ## live_entity_hurt_animation
 
 Od razu wyświetla animację trafienia. Odbiorców i kierunek określa się jak w `entity_hurt_animation`. Byt nie otrzymuje obrażeń ani odrzutu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 458 | 1.73 | live | `live` | `live` | odporne na zmiany wersji |
+| 467 | 1.79 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);

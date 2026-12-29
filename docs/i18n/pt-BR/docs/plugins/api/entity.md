@@ -409,13 +409,35 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Resultado: `bool`. Se ela passa.
 
+## entity_swing
+
+Agenda o movimento do braço se a chamada tiver sucesso. A entidade deve ser um ser vivo. Mantém a força do ataque. Nada acontece durante a primeira metade de um movimento anterior, nem se o item na mão do jogador não permitir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura ou um suporte de armaduras. |
+| `hand` | `u32` | 0 para a mão principal e 1 para a secundária. |
+| `kind` | `u32` | 0 sem animação, 1 para um golpe e 2 para uma estocada. |
+| `duration` | `i32` | Duração básica em ticks, no mínimo zero. Um movimento não pode ser encerrado antes. |
+| `to_self` | `bool` | Enviar a animação também ao jogador que move o braço. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## entity_hurt_animation
 
 Se a chamada for bem-sucedida, coloca na fila uma animação de impacto sem causar dano nem empurrar a entidade. Só a veem os jogadores que acompanham a entidade e, se for escolhido, o próprio jogador atingido.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.73 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);

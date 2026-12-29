@@ -332,6 +332,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
+| `live_entity_get` | 按 `LIVE_FIELD_*` 读取它的一个数值。目前只有 `LIVE_FIELD_FISHING_MAX_DISTANCE`，即鱼钩最远可以离持有者多远。其余大多可由 `live_entity` 和 `live_entity_read` 得到。 |
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
@@ -343,6 +344,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` 接受与 `entity_swing` 相同的参数并立即生效。一次挥臂的前半段不能开始下一次挥臂。玩家手中的物品也可能禁止挥臂。`live_entity_swing` 仍使用持续 6 游戏刻的挥击。
 
 插件的实体类型在加载时[注册](registries.md#what-can-be-registered)。它的状态与方块实体的一样保存：内存中的结构体，以及用 `live_entity_keep` 保存需要长久保留的内容。到 `entity_unload` 时再保存就太晚了。要么在更改时保存，要么在 `entity_save` 中用要保存的 NBT 应答，该调用在实体即将保存或读取之前到来。
 
@@ -476,6 +479,32 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_data_fix` | 把旧版本游戏的结构、文本、方块状态或物品堆更新到当前版本。 |
 
 在 `start` 时读取需要的内容，在 `reload` 时再读一次，不要每刻都读。前两个函数可以读取插件自己的、原版用不到的文件，例如自己机器的配方。不存在的名称会返回 `not_found`，而人们很容易只把它记入日志却从不查看，因此请写一个测试，查找代码中提到的每个标签、声音和进度。
+
+### 动物变种 {#animal-variants}
+
+`calcite.variants` 支持猫、鸡、牛、青蛙、猪、狼和僵尸鹦鹉螺。青蛙和僵尸鹦鹉螺只有外观变种。狼使用 `Assets.Wolf` 指定野生、驯服和愤怒状态的纹理。将下面返回的两个 JSON 值分别保存到 `Animal.Pig.skin_path("farm:reed")` 和 `Animal.Pig.sound_path("farm:reed")` 指定的路径。请将纹理放入资源包。
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+在 `spawn_conditions` 中添加 `SpawnRule` 来设置自然生成规则。没有条件的规则适用于所有地点。生成 JSON 时，如果省略了必需的幼年组，就会复制成年组的值。显式指定为空的幼年声音组会保持为空。牛的两个年龄段共用一个声音组。`SkinVariant.read` 和 `SoundVariant.read` 用于读取 JSON。它们的 `live` 方法从包含该文件的已选数据包中读取优先级最高的版本。如果格式要求提供两组数据，读取时必须同时包含这两组。
 
 ## 普通 API {#the-ordinary-api}
 

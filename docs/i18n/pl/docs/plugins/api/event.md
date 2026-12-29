@@ -30,7 +30,7 @@ Wynik: [`handle:subscription`](README.md#handles). Subskrypcja.
 
 ## event_cancel
 
-Anuluje bieżące zdarzenie lub cofa jego anulowanie. Anulowanie pozostaje w mocy, dopóki kolejna funkcja obsługi go nie cofnie. Zwraca `denied` podczas obsługi z priorytetem `observe` lub gdy danego zdarzenia nie można anulować, jak w niektórych przypadkach `block_break`. Zmiany wprowadzone przez funkcję obsługi są zatwierdzane w chwili jej zakończenia niezależnie od tego, czy zdarzenie ostatecznie zostanie anulowane. Sprzeciwu zgłoszonego w `player_break_check` lub `block_break_check` nie można wycofać. Próba wycofania zwraca `denied`.
+Anuluje bieżące zdarzenie lub cofa jego anulowanie. Anulowanie pozostaje w mocy, dopóki kolejna funkcja obsługi go nie cofnie. Zwraca `denied` podczas obsługi z priorytetem `observe` lub gdy danego zdarzenia nie można anulować, jak w niektórych przypadkach `block_break`. Zmiany wprowadzone przez funkcję obsługi są zatwierdzane w chwili jej zakończenia niezależnie od tego, czy zdarzenie ostatecznie zostanie anulowane. Sprzeciwu zgłoszonego w `player_break_check`, `block_break_check` lub `player_sign_command` nie można wycofać. Próba wycofania zwraca `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

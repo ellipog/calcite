@@ -409,13 +409,35 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Resultat: `bool`. Om den slipper gjennom.
 
+## entity_swing
+
+Legger en armbevegelse i kø når kallet lykkes. Figuren må være levende. Angrepsstyrken beholdes. Ingenting skjer i den første halvdelen av en tidligere bevegelse, eller hvis gjenstanden i spillerens hånd ikke kan svinges.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, skapning eller et rustningsstativ. |
+| `hand` | `u32` | 0 for hovedhånden, 1 for den andre hånden. |
+| `kind` | `u32` | 0 uten bevegelse, 1 for et slag, 2 for et stikk. |
+| `duration` | `i32` | Grunnvarighet i tikk, minst null. En bevegelse kan ikke avsluttes før tiden. |
+| `to_self` | `bool` | Send også bevegelsen til spilleren som svinger armen. |
+
+Returnerer 0 når kallet lykkes.
+
 ## entity_hurt_animation
 
 Når kallet lykkes, legges en treffanimasjon i kø. Entiteten tar ingen skade og blir ikke skjøvet tilbake. Bare spillere som følger entiteten ser animasjonen, samt spilleren som treffes hvis du velger denne spilleren som mottaker.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.73 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);

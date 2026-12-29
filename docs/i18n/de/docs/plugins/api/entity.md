@@ -409,13 +409,35 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Ergebnis: `bool`. Ob die Entität dem Filter entspricht.
 
+## entity_swing
+
+Merkt bei erfolgreichem Aufruf einen Armschwung vor. Nur für Lebewesen. Die Angriffsstärke bleibt erhalten. In der ersten Hälfte eines früheren Schwungs, oder wenn sich der Gegenstand in der Hand des Spielers nicht schwingen lässt, geschieht nichts.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, Mob oder Rüstungsständer. |
+| `hand` | `u32` | 0 für die Haupthand, 1 für die Nebenhand. |
+| `kind` | `u32` | 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. |
+| `duration` | `i32` | Grunddauer in Ticks, mindestens null. Ein Schwung lässt sich nicht vorzeitig beenden. |
+| `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## entity_hurt_animation
 
 Bei erfolgreichem Aufruf wird eine Trefferanimation vorgemerkt. Die Entität erleidet weder Schaden noch Rückstoß. Nur Spieler, die sie verfolgen, sehen die Animation. Der betroffene Spieler kann sie auch selbst sehen, wenn er ausdrücklich ausgewählt wird.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.73 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);

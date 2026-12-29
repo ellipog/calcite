@@ -409,13 +409,35 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 结果： `bool`. 是否通过。
 
+## entity_swing
+
+调用成功后安排生物挥臂，不重置攻击强度。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，不会有任何动作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、生物或盔甲架。 |
+| `hand` | `u32` | 主手为 0，副手为 1。 |
+| `kind` | `u32` | 0 表示无动作，1 表示挥击，2 表示刺击。 |
+| `duration` | `i32` | 基础时长，以游戏刻为单位，不能为负。挥臂无法提前结束。 |
+| `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
+
+成功时返回 0。
+
 ## entity_hurt_animation
 
 调用成功后将受伤动画加入队列，不造成伤害或击退。只有正在追踪该实体的玩家能看到动画，也可指定玩家查看自己的动画。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.73 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);

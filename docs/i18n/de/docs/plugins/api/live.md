@@ -2457,13 +2457,54 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
 
+## live_entity_swing_animation
+
+Bewegt den Arm eines Lebewesens sofort. Es gelten die Regeln von `live_entity_swing` mit frei wählbarer Animation und Grunddauer.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, Mob oder Rüstungsständer. |
+| `hand` | `u32` | 0 für die Haupthand, 1 für die Nebenhand. |
+| `kind` | `u32` | 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. |
+| `duration` | `i32` | Grunddauer in Ticks, mindestens null. |
+| `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_entity_get
+
+Liest einen der Zahlenwerte einer Entität, die `live_entity_set` setzt. Bisher ist das nur `fishing_max_distance`, jeder andere liefert `unsupported`. Liefert `bad_argument` für eine Entität ohne diesen Wert und für einen Wert, den es nicht gibt, und `stale_handle` für eine Entität, die nicht mehr da ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Die Auswahl. |
+
+Ergebnis: `f64`. Der Wert, bei Wahrheitswerten 0 oder 1.
+
 ## live_entity_hurt_animation
 
 Zeigt die Trefferanimation sofort an. Für Empfänger und Richtung gilt dasselbe wie bei `entity_hurt_animation`. Die Entität erleidet weder Schaden noch Rückstoß.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 458 | 1.73 | live | `live` | `live` | versionsunabhängig |
+| 467 | 1.79 | live | `live` | `live` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);

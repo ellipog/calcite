@@ -316,13 +316,28 @@ With `agent-tools=true`, AI agents such as Claude Code and Codex can use the ser
 The level is `look`, `play` or `full`. Each has the tools of those before it, and `play` has none of its own yet.
 
 - **`look`** shows how the server is doing and who's on, tick times, memory and what each plugin costs, the log and the settings, and the blocks, the entities and a map of an area. It changes nothing.
-- **`full`** runs commands as the console does, changes settings and runs ticks. Give it only to an agent you'd trust with the console. Operators are told what its commands do. It can't use `/agents`. As over RCON, it can update Calcite and change plugins only with `restart-into-from-rcon=true`.
+- **`full`** runs commands as the console does, changes settings and runs ticks. Give it only to an agent you'd trust with the console. Operators are told what its commands do. It can't use `/agents`. As over RCON, it can update Calcite and change plugins only with `restart-into-from-rcon=true`. It can also [save a moment](#moments) of the server and go back to it.
 
 - **Who can connect:** Only programs on this computer. For others, set `management-server-host` to an address they can reach and `management-server-tls-keystore` to your certificate. Without TLS, agents can't connect there.
 - **With the management server on:** Agents use its address and port. Set `management-server-port`, as 0 picks a new one at each start.
 - **Log:** What each agent does is in `logs/agents/<name>.log`.
 - **Secrets:** Agents never see passwords or keys. Text that players wrote is marked as theirs, so an agent can tell it from yours. They do see the rest of the log and the settings, such as players' IP addresses and the world's seed.
 - **Removing one:** `agents remove <name>`. Its key stops working at once.
+
+### Moments
+
+`/moment save <name>` keeps the whole server as it is now: every dimension, the players, and what plugins keep. `/moment back <name>` puts the server back there, with the players still connected. They see a loading screen. It's for trying something and undoing it, and needs permission level 4 or the console.
+
+- **After going back:** The game is frozen until `/tick unfreeze`. To let it run at once, use `/moment back <name> run`.
+- **What stays as it is now:** Calcite, plugins and their `config.toml`, the settings, operators, the whitelist, bans and agents.
+- **Undoing it:** The server from before is kept as the moment `before-going-back`. The next going back replaces it.
+- **What can't be undone:** What a plugin did over the network, and files that a native plugin keeps on its own. `save_moment` and `list_moments` tell an agent which plugins may have done that.
+- **What starts over:** What a mob was after, an open chest or a half-broken block, as after a restart.
+- **Space:** Moments are in the folder `moments`, at most 10, and `before-going-back` on top. Files that didn't change are shared between them where the disk can do that. 1 GB has to be left free.
+- **When it's refused:** A storage plugin keeps the server's world, inputs are being recorded, the disk is too full, or a folder it has to move has a link in it or is a disk of its own. Going back is also refused if the moment is from another world or Minecraft version, or a plugin that made its terrain is missing.
+- **On Windows, and with `hot-restart=false`:** The server stops and starts again to go back, so players have to join again. With `crash-guard=false` it can't.
+
+Moments aren't backups, as they're on the same disk as the world.
 
 ### The plugin directory
 
