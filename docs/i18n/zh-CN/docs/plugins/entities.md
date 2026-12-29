@@ -84,7 +84,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 }
 ```
 
-`VillagerGossip.from_nbt(tag)` 接受已读取的存档复合标签。缺少 `Gossips` 字段时返回 `none`。列表为空时，`by_target` 也是空映射。记录格式有误会返回 `bad_layout`。读取的数据超过 1 MiB 时，读取函数返回 `budget_exceeded`。
+`VillagerGossip.from_nbt(tag)` 接受已读取的存档复合标签。缺少 `Gossips` 字段时返回 `none`。列表为空时，`by_target` 也是空映射。记录格式有误会返回 `bad_layout`。SDK 不认识的流言类型会被跳过。读取的数据超过 1 MiB 时，读取函数返回 `budget_exceeded`。
 
 每个 `Reputation` 保留原始点数。`weighted()` 对 `major_negative`、`minor_negative`、`minor_positive`、`major_positive` 和 `trading` 分别按 −5、−1、1、5 和 1 加权求和，返回 `i64` 类型的分数。交易价格还受交易内容和其他效果影响。
 

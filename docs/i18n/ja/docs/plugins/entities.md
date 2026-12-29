@@ -84,7 +84,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 }
 ```
 
-`VillagerGossip.from_nbt(tag)` には読み取り済みの保存データの複合タグを渡せます。`Gossips` フィールドがない場合は `none`、空のリストの場合は `by_target` が空のマップになります。不正なレコードは `bad_layout`、1 MiB を超えるデータの読み取りは `budget_exceeded` を返します。
+`VillagerGossip.from_nbt(tag)` には読み取り済みの保存データの複合タグを渡せます。`Gossips` フィールドがない場合は `none`、空のリストの場合は `by_target` が空のマップになります。不正なレコードは `bad_layout`、1 MiB を超えるデータの読み取りは `budget_exceeded` を返します。SDK が知らない種類の噂は無視されます。
 
 `Reputation` は元の点数を保持します。`weighted()` は `major_negative` を −5 倍、`minor_negative` を −1 倍、`minor_positive` を 1 倍、`major_positive` を 5 倍、`trading` を 1 倍して合計し、`i64` で返します。取引価格は取引の内容やほかの効果にも左右されます。
 

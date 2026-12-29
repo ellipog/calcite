@@ -84,7 +84,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 }
 ```
 
-`VillagerGossip.from_nbt(tag)` verarbeitet ein bereits gelesenes Compound. Fehlt das Feld `Gossips`, ergibt das `none`. Eine leere Liste ergibt eine leere Zuordnung `by_target`. Fehlerhafte Einträge ergeben `bad_layout`. Bei mehr als 1 MiB liefern die Leseaufrufe `budget_exceeded`.
+`VillagerGossip.from_nbt(tag)` verarbeitet ein bereits gelesenes Compound. Fehlt das Feld `Gossips`, ergibt das `none`. Eine leere Liste ergibt eine leere Zuordnung `by_target`. Fehlerhafte Einträge ergeben `bad_layout`. Einträge mit einer Art von Klatsch, die dein SDK nicht kennt, werden übersprungen. Bei mehr als 1 MiB liefern die Leseaufrufe `budget_exceeded`.
 
 Eine `Reputation` enthält die ursprünglichen Punktzahlen. `weighted()` gewichtet `major_negative` mit −5, `minor_negative` mit −1, `minor_positive` mit 1, `major_positive` mit 5 und `trading` mit 1. Das Ergebnis ist eine Punktzahl vom Typ `i64`. Handelspreise hängen auch vom Angebot und von weiteren Effekten ab.
 

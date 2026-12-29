@@ -84,7 +84,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 }
 ```
 
-`VillagerGossip.from_nbt(tag)` tar imot en lagret NBT-struktur du allerede har lest. Mangler feltet `Gossips`, får du `none`. En tom liste gir en tom `by_target`-tabell. Ugyldige oppføringer gir `bad_layout`. Lesekallene gir `budget_exceeded` ved mer enn 1 MiB.
+`VillagerGossip.from_nbt(tag)` tar imot en lagret NBT-struktur du allerede har lest. Mangler feltet `Gossips`, får du `none`. En tom liste gir en tom `by_target`-tabell. Ugyldige oppføringer gir `bad_layout`. Sladdertyper som SDK-en din ikke kjenner, hoppes over. Lesekallene gir `budget_exceeded` ved mer enn 1 MiB.
 
 Hver `Reputation` inneholder de opprinnelige poengene. `weighted()` vekter `major_negative` med −5, `minor_negative` med −1, `minor_positive` med 1, `major_positive` med 5 og `trading` med 1. Summen er en `i64`. Prisene avhenger også av handelstilbudet og andre effekter.
 

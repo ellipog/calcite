@@ -84,7 +84,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 }
 ```
 
-`VillagerGossip.from_nbt(tag)` przyjmuje wcześniej odczytany znacznik złożony. Brak pola `Gossips` daje `none`. Pusta lista daje pustą mapę `by_target`. Błędne wpisy dają `bad_layout`. Powyżej 1 MiB funkcje odczytu zwracają `budget_exceeded`.
+`VillagerGossip.from_nbt(tag)` przyjmuje wcześniej odczytany znacznik złożony. Brak pola `Gossips` daje `none`. Pusta lista daje pustą mapę `by_target`. Błędne wpisy dają `bad_layout`. Rodzaje plotek, których twoje SDK nie zna, są pomijane. Powyżej 1 MiB funkcje odczytu zwracają `budget_exceeded`.
 
 Każda wartość `Reputation` zawiera surowe punkty. `weighted()` przypisuje wagę −5 polu `major_negative`, −1 polu `minor_negative`, 1 polu `minor_positive`, 5 polu `major_positive` i 1 polu `trading`. Wynik ma typ `i64`. Ceny zależą też od oferty i innych efektów.
 

@@ -84,7 +84,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 }
 ```
 
-`VillagerGossip.from_nbt(tag)` accepts a saved compound you already have. A missing `Gossips` field gives `none`. An empty list gives an empty `by_target` map. Malformed records give `bad_layout`. The read helpers reject more than 1 MiB with `budget_exceeded`.
+`VillagerGossip.from_nbt(tag)` accepts a saved compound you already have. A missing `Gossips` field gives `none`. An empty list gives an empty `by_target` map. Malformed records give `bad_layout`. A gossip type your SDK doesn't know is skipped. The read helpers reject more than 1 MiB with `budget_exceeded`.
 
 Each `Reputation` holds the raw points. `weighted()` counts `major_negative` at −5, `minor_negative` at −1, `minor_positive` at 1, `major_positive` at 5 and `trading` at 1. It returns an `i64` score. Trade prices also depend on the offer and other effects.
 
