@@ -4830,3 +4830,15 @@ Wybuch zranił i odepchnął wszystko w swoim zasięgu, a teraz ma zniszczyć bl
 | `uuid` | `str` | nie | UUID bytu, który wybuchł, niezależnie od tego, czy jeszcze istnieje, o ile serwer je zna. Opcjonalne. |
 | `actor` | `nbt` | nie | Kto go wywołał, jako złożony tag z `uuid` w postaci czterech wartości int, o ile serwer to wie. Opcjonalne. |
 | `gone` | `nbt` | nie | Byty wymienione w zdarzeniu, których już nie ma, na przykład śnieżka, która trafiła w cel, lub TNT, które wybuchło. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
+
+## log_lines
+
+Serwer zapisał coś w logu: własne wiersze, na przykład kto dołączył, co napisano na czacie i ostrzeżenia, oraz wiersze wtyczek. Wymaga uprawnienia `server_log`. Zdarzenie przychodzi po zakończeniu jednego przebiegu pętli serwera, ze wszystkimi wierszami, które wtedy zapisano, a więc nieco później niż to, o czym mówią. Wiersze, które powstały przez to zdarzenie, na przykład zapisane przez procedurę obsługi, nie są zgłaszane ponownie. Jeśli żadna wtyczka nie słucha, nic to nie kosztuje.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | nie | Wiersze, od najstarszego. Każdy to compound z polami `level`, czyli liczbą z `LogLevel`, `text`, `thread`, czyli nazwą wątku, i `time`, w milisekundach od 1970 roku. Wiersz wtyczki ma też `plugin`, czyli jej ID, i `name`, czyli to, co w logu stoi w nawiasach przed tekstem. Wtyczka otrzymuje także własne wiersze. Każde polecenie gracza to wiersz taki jak `Alex issued server command: /home`, którego w samym logu nie ma. Tekst dłuższy niż 32 000 bajtów jest obcinany. |

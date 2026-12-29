@@ -296,8 +296,9 @@ import server.play.{Dimension, asked_stem, DynamicDimensions, MobTypeSettings, W
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
-import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.post_effects.{PostEffects}
+import plugin.abi_v1.{EVENT_LOG_LINES, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN}
+import server.log.{Entry, Level as LogLevel, Log, Look, ToldLine}
 import server.pool_use.{POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks as pregen_blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, SpikeEntry, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
@@ -725,6 +726,11 @@ const REVEAL_LIVE: i32 = 8
 /// may take on one, in nanoseconds; and the columns a player's step may have the level read for
 /// its terrain on the tick thread a tick, where no packet's encoding read them (D2490).
 const RAY_THREADS: usize = 2
+
+// How many bytes of the log's lines plugins are told of in one call, and how many of one line. In NBT its
+// text is at most 65,535 bytes, and can be up to twice as long as here (CAL-2839).
+const TOLD_BYTES: usize = 262144
+const TOLD_LINE_BYTES: usize = 32000
 const RAY_BUDGET_NS: u64 = 300000
 const RAY_FILL: i32 = 2
 /// The most blocks hidden from a player sent them as their chunk's packet sent them a tick, in
@@ -17277,6 +17283,80 @@ impl Network {
         return changed
     }
 
+    /// Whether a plugin hears what the log says (CAL-2839).
+    pub fn hears_log(self) -> bool {
+        if not self.hooks.has(EVENT_LOG_LINES) or self.halted { return false }
+        return if let d = self.driver.value { d.host.is_heard(EVENT_LOG_LINES) } else { false }
+    }
+
+    /// Tells the plugins that hear it what the log says since they were last told, once the server's loop
+    /// has logged all a turn of it had to. `out` keeps it for them only while one does.
+    pub fn tell_plugins_log(mut self, out: mut Log) {
+        let on = self.hears_log()
+        let lines = if on { out.take_told() } else { [] }
+        out.tells_plugins(on)
+        if lines.is_empty() { return }
+        self.link.told(lines)
+        self.told(lines)
+    }
+
+    // Nobody's told in turn of what those that hear it log themselves, or have the server log: two that log
+    // each line they hear would never end.
+    fn told(mut self, lines: List<ToldLine>) {
+        let logged = self.logs.len()
+        let noticed = if let d = self.driver.value { d.host.notices_waiting() } else { 0usize }
+        var batch = List<Tag>()
+        var room = TOLD_BYTES
+        for l in lines {
+            let words = cut_line(l.text)
+            // What the rest of it takes, at most.
+            let takes = words.len() + 512
+            if takes > room {
+                self.tell_lines(batch.copy())
+                batch.clear()
+                room = TOLD_BYTES
+            }
+            room -= takes
+            let level = match l.level {
+                LogLevel.Info => LOG_LEVEL_INFO,
+                LogLevel.Warn => LOG_LEVEL_WARN,
+                LogLevel.Error => LOG_LEVEL_ERROR,
+            }
+            var line = JavaHashMap<String, Tag>()
+            line.insert(String("level"), Tag.Int(i32.wrap(level)))
+            line.insert(String("text"), Tag.Str(words))
+            line.insert(String("thread"), Tag.Str(l.thread.copy()))
+            line.insert(String("time"), Tag.Long(l.at.unix_ms))
+            if not l.plugin.is_empty() { line.insert(String("plugin"), Tag.Str(l.plugin.copy())) }
+            if not l.name.is_empty() { line.insert(String("name"), Tag.Str(l.name.copy())) }
+            batch.push(Tag.Compound(line))
+        }
+        self.tell_lines(batch)
+        // What they asked for is done at once, so that what the server logs of it is known for theirs.
+        self.apply_waiting_changes()
+        self.drain_between()
+        for i in logged..self.logs.len() { self.logs[i].untold = true }
+        if let d = mut self.driver.value { d.host.echoes_since(noticed) }
+    }
+
+    fn tell_lines(mut self, lines: own List<Tag>) {
+        if lines.is_empty() { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("lines"), Tag.List(lines))
+        _ = self.global_event(EVENT_LOG_LINES, fields)
+    }
+
+    // Tells the plugins that hear the log that a player runs a command. Paper's log has a line for each, before
+    // any plugin may change it, and the vanilla one has none, so it's not in the log itself (CAL-2839).
+    fn note_command(mut self, slot: usize, command: String) {
+        let who = if let held = self.connections[slot] {
+            if let con = held.value { player_name(con) } else { return }
+        } else { return }
+        var e = Entry.info("{who} issued server command: /{command}")
+        e.only_told = true
+        self.logs.push(e)
+    }
+
     // Effective locale for a connected player: personal `/language` override, else client
     // language when `language=auto`, else the server's configured locale.
     fn player_locale(self, con: Connection) -> Locale {
@@ -20986,8 +21066,8 @@ impl Network {
         var out = List<Entry>()
         var alerts = List<List<String>>()
         for e in self.logs {
-            self.link.logged(e)
-            out.push(Entry { level: e.level, message: e.message.copy(), thread: e.thread.copy(), look: e.look.copy(), contained: if self.link.replaying() { none } else { e.contained.copy() }, replay_check: e.replay_check })
+            if not e.only_told { self.link.logged(e) }
+            out.push(Entry { level: e.level, message: e.message.copy(), thread: e.thread.copy(), look: e.look.copy(), contained: if self.link.replaying() { none } else { e.contained.copy() }, replay_check: e.replay_check, untold: e.untold, only_told: e.only_told })
             if let Look.Store(line) = e.look {
                 if line.event.provider_load_failed() {
                     var words = List<String>()
@@ -21134,6 +21214,7 @@ impl Network {
             },
             Input.Rpc(_, client, runs) => self.rpc_replayed(client, runs),
             Input.Between(id) => self.between_turn(id, 0),
+            Input.Told(lines) => self.told(lines),
             Input.Region(d, region, lines, presence) => {
                 if d >= self.levels.len() or not self.levels[d].read_region(region, lines, presence) {
                     self.link.diverged("the IO thread said which chunks region {region.x}, {region.z} of dimension {d} has, which the server didn't ask")
@@ -152995,6 +153076,7 @@ impl Network {
                     self.death_event_client = client
                 }
                 self.task_begun()
+                if self.hears_log() { self.note_command(slot, text) }
                 if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
                     let before = self.permission_changes()
                     if let edited = self.preprocess_command(text.copy(), some(slot)) {
@@ -202970,6 +203052,19 @@ fn on_server_thread_play(p: PlayIn) -> bool {
         PlayIn.CookieResponse(_) => false,
         _ => true,
     }
+}
+
+// A line of the log as plugins are told of it, cut where it's longer than `TOLD_LINE_BYTES`.
+fn cut_line(text: String) -> String {
+    if text.len() <= TOLD_LINE_BYTES { return text.copy() }
+    var end = 0usize
+    for r in text.runes() {
+        let code = u32(r)
+        let size = if code < 0x80 { 1usize } else if code < 0x800 { 2usize } else if code < 0x10000 { 3usize } else { 4usize }
+        if end + size > TOLD_LINE_BYTES { break }
+        end += size
+    }
+    return "{text[..end]}..."
 }
 
 // A packet read, in `isolate_owned` (CAL-1046): the packet, or why it couldn't be, as the codec

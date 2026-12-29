@@ -4830,3 +4830,15 @@ Eine Explosion hat verletzt und weggestoßen, was sie erreicht hat, und zerstör
 | `uuid` | `str` | nein | Die UUID der explodierten Entität, verschwunden oder nicht, sofern der Server sie kennt. Optional. |
 | `actor` | `nbt` | nein | Wer sie ausgelöst hat, als Compound mit der `uuid` als vier Ints, sofern der Server es weiß. Optional. |
 | `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
+
+## log_lines
+
+Der Server hat etwas ins Log geschrieben: eigene Zeilen, etwa wer beigetreten ist, was im Chat steht und Warnungen, und die Zeilen von Plugins. Benötigt die Berechtigung `server_log`. Das Ereignis kommt, sobald ein Durchlauf der Serverschleife vorbei ist, mit allen Zeilen, die er geschrieben hat, also etwas später als das, wovon sie handeln. Zeilen, die durch dieses Ereignis entstehen, etwa weil ein Handler etwas ins Log schreibt, werden nicht wieder gemeldet. Hört kein Plugin zu, kostet es nichts.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | nein | Die Zeilen, die älteste zuerst. Jede ist ein Compound mit `level`, der Zahl eines `LogLevel`, `text`, `thread`, dem Namen des Threads, und `time`, in Millisekunden seit 1970. Die Zeile eines Plugins hat auch `plugin`, die ID des Plugins, und `name`, was im Log in Klammern vor dem Text steht. Ein Plugin bekommt auch seine eigenen Zeilen. Jeder Befehl eines Spielers ist eine Zeile wie `Alex issued server command: /home`, die im Log selbst nicht steht. Ein Text mit mehr als 32.000 Byte wird gekürzt. |

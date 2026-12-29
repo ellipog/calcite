@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie wtyczka otrzymuje uprawnienia, o które prosi, z wyjątkiem `ore_settings` i uprawnień wymienionych w sekcji `deny` w pliku `plugins/capabilities.toml`. Właściciel serwera musi jawnie przyznać `ore_settings` nawet zaufanej wtyczce. Dla tego uprawnienia `deny` ma pierwszeństwo przed `grant`.
 
-Po ustawieniu `require-trusted-plugins=true` w pliku `calcite.properties` wtyczka otrzymuje na żądanie tylko 9 z 37 uprawnień, w tym `files`. Pozostałe 28, takie jak `providers`, `console` czy `net_http`, operator musi dodatkowo przyznać w pliku `plugins/capabilities.toml`.
+Po ustawieniu `require-trusted-plugins=true` w pliku `calcite.properties` wtyczka otrzymuje na żądanie tylko 9 z 38 uprawnień, w tym `files`. Pozostałe 29, takie jak `providers`, `console` czy `net_http`, operator musi dodatkowo przyznać w pliku `plugins/capabilities.toml`.
 
 ```toml
 [plugins.notes]

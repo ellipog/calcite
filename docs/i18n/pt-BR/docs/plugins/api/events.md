@@ -4830,3 +4830,15 @@ Uma explosão feriu e empurrou o que alcançou e está prestes a quebrar blocos.
 | `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Opcional. |
 | `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Opcional. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
+
+## log_lines
+
+O servidor escreveu algo no log: linhas próprias, como quem entrou, o que se diz no chat e avisos, e as dos plugins. Precisa da capacidade `server_log`. Chega quando termina uma volta do loop do servidor, com todas as linhas que ela escreveu, portanto um pouco depois daquilo de que falam. As linhas que surgem deste evento, como a que um handler escreve, não são comunicadas de novo. Se nenhum plugin o escuta, não custa nada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | não | As linhas, da mais antiga para a mais recente. Cada uma é um compound com `level`, o número de um `LogLevel`, `text`, `thread`, o nome da thread, e `time`, em milissegundos desde 1970. A linha de um plugin também tem `plugin`, o ID dele, e `name`, o que aparece entre colchetes antes do texto no log. Um plugin também recebe as próprias linhas. Cada comando que um jogador executa é uma linha como `Alex issued server command: /home`, que não está no log em si. Um texto com mais de 32.000 bytes é cortado. |
