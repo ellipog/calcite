@@ -48,7 +48,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `world_create(name, settings)` | Creates a world in the plugin's namespace, or opens the one already saved under that name. Returns a handle that starts pending. | `denied` for another plugin's namespace. `bad_argument` for a name over 255 bytes or one that can't be a folder, or settings with a key missing or of the wrong type. `conflict` for a world that's loaded or on its way. `unsupported` for a `source` with another `storage`. `wrong_phase` during load, in a service call or in an event handler run during a [live call](live-instance.md). |
+| `world_create(name, settings)` | Creates a world in the plugin's namespace, or opens the one already saved under that name. Returns a handle that starts pending. | `denied` for another plugin's namespace. `bad_argument` for a name over 255 bytes or one that can't be a folder, settings that aren't one compound, settings with a key missing or of the wrong type, or `like` together with `dimension_type`, `generator` or `seed`. `bad_layout` for settings that aren't one NBT tag. `not_found` for a `like` that names no loaded world. `conflict` for a world that's loaded or on its way. `unsupported` for a `source` with another `storage`. `wrong_phase` during load, in a service call or in an event handler run during a [live call](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` or `WORLD_OPEN_STATE_FAILED`, as of the last tick boundary. A failure's reason is in the server log. A world that isn't ready can't be found by name. | `stale_handle` for a handle that isn't one of these or a world that's gone. |
 | `world_unload(world, save)` | Saves and unloads a world the plugin created. `save` must be true. It fails with `pending` until it's done: call it again on later ticks. | `conflict` while a player is in the world or it's still loading or saving chunks. Nobody is moved, so teleport them out and call it again. `bad_argument` when `save` is false. `denied` for another plugin's world. `io_error` when it couldn't be saved. |
 | `world_snapshot(world)` | Saves and unloads the world, then keeps a copy of it, in place of the last one. | As `world_unload`, and see below. |
@@ -242,6 +242,27 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_read(world, pos)` | A block entity's NBT, as `/data get block` shows it. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
+
+## Block data and faces
+
+`BlockFace.relative` counts grid steps and returns `none` on coordinate overflow. Only the six faces of a block have an `axis()` and an `id()`. This fills the oak stairs above a block with water, keeping their shape and facing.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+`BlockData.parse` lets the server fill in defaults. `matches` checks only the properties written in the pattern. `merge` applies just those properties and requires a parsed pattern for the same block. `text(true)` omits defaults you left out. A block that was read, edited, merged or transformed no longer counts as a pattern: it matches only its exact state, and `merge` refuses it. `transform` uses `blocks_transform` on one state. Only `place` writes to the world, with the same `world_write` requirement as `block_set`.
 
 ## What a block is like
 
@@ -863,9 +884,9 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, or a section above or below the world. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, a section above or below the world, or a block state or biome number that doesn't exist. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.

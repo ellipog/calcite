@@ -1517,3 +1517,37 @@ Der Schmiedetisch hat ein Ergebnis für die aktuellen Zutaten. Handler können d
 | `result` | `item` | ja | Das Ergebnis, falls vorhanden. Ein Handler kann es durch eine leere Bytefolge entfernen. Optional. |
 | `template_cost` | `i32` | ja | Verbrauchte Vorlagen, von null bis zur Anzahl im Feld. |
 | `addition_cost` | `i32` | ja | Verbrauchtes Zusatzmaterial, von null bis zur Anzahl im Feld. |
+
+## projectile_enter_liquid
+
+Ein Projektil ist in Wasser oder Lava eingetreten. Das Ereignis meldet jeden Eintritt entlang der Flugbahn, auch in Blöcke mit Wasser. Startet das Projektil in der Flüssigkeit oder bleibt es darin, zählt das nicht als Eintritt. Der Server prüft pro Bewegungsabschnitt bis zu 256 Blockpositionen. Das Ereignis lässt sich nicht abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil. Über dasselbe Projektil in `projectile_fired` findest du den Gegenstand, mit dem es abgeschossen wurde. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Projektils. |
+| `pos` | `block_pos` | nein | Der erste Block dieses zusammenhängenden Flüssigkeitsabschnitts. |
+| `fluid` | `str` | nein | `minecraft:water` oder `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nein | Die lebende Entität, der das Projektil gehört, sofern in dieser Welt verfügbar. Optional. |
+
+## jukebox_playlist_advance
+
+Eine Jukebox tauscht gleich eine Platte mit dem Behälter darüber. Ein Abbruch lässt beide Stapel an ihrem Platz. Der Zeiger bleibt im gewählten Fach. Eine vorgesehene Wiederholung der alten Platte findet statt. Eine leere Jukebox kann es im nächsten Tick erneut versuchen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Die Jukebox. |
+| `playlist` | `block_pos` | nein | Der Behälter darüber. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nein | Ein schreibgeschütztes Abbild der Wiedergabeliste, das nur in diesem Handler gilt. Bei einer Doppeltruhe nur die Hälfte über der Jukebox. |
+| `slot` | `i32` | nein | Das gewählte Fach der Wiedergabeliste, ab null gezählt. |
+| `next_disc` | `item` | nein | Die Platte in diesem Fach. |
+| `current_disc` | `item` | nein | Die Platte in der Jukebox, fehlt bei leerer Jukebox. Optional. |

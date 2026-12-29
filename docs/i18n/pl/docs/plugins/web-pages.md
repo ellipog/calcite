@@ -98,6 +98,7 @@ Jeśli właściciel serwera ustawił `plugin-web-url`, każdy adres zaczyna się
 
 | Błąd | Przyczyna |
 | --- | --- |
+| `bad_argument` | Ścieżka nie może być ścieżką strony: nie zaczyna się od `/`, zaczyna się od `//`, zawiera w ścieżce część `.` lub `..` (nawet zakodowaną), ma ponad 2048 bajtów albo zawiera znak sterujący, znak spoza ASCII lub zabroniony znak, np. spację lub ukośnik odwrotny |
 | `not_found` | Ścieżka nie leży pod żadną z tras wtyczki |
 | `denied` | Nie można ustalić adresu: serwer działa za przekazywaniem Velocity, klient wysłał host, który nie jest zwykłą nazwą ani adresem IP, lub adres z `plugin-web-bind` jest dostępny tylko z tego komputera. Właściciel musi ustawić `plugin-web-url` |
 

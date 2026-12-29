@@ -48,7 +48,7 @@ Każde wywołanie tylko dodaje zadanie do kolejki. Serwer wykonuje je poza ticki
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
-| `world_create(name, settings)` | Tworzy świat w przestrzeni nazw wtyczki lub otwiera świat zapisany wcześniej pod tą nazwą. Zwraca uchwyt, który początkowo ma stan oczekiwania. | `denied` dla przestrzeni nazw innej wtyczki. `bad_argument`, jeśli nazwa ma ponad 255 bajtów lub nie może być nazwą katalogu, a także gdy w ustawieniach brakuje klucza lub jego wartość ma niewłaściwy typ. `conflict`, jeśli świat jest już wczytany lub trwa jego wczytywanie. `unsupported`, jeśli wraz z `source` wybrano w `storage` format inny niż Anvil. `wrong_phase` podczas wczytywania wtyczki, w wywołaniu usługi lub w obsłudze zdarzenia podczas [wywołania live](live-instance.md). |
+| `world_create(name, settings)` | Tworzy świat w przestrzeni nazw wtyczki lub otwiera świat zapisany wcześniej pod tą nazwą. Zwraca uchwyt, który początkowo ma stan oczekiwania. | `denied` dla przestrzeni nazw innej wtyczki. `bad_argument`, jeśli nazwa ma ponad 255 bajtów lub nie może być nazwą katalogu, ustawienia nie są pojedynczym tagiem złożonym, w ustawieniach brakuje klucza lub jego wartość ma niewłaściwy typ, a także gdy `like` występuje razem z `dimension_type`, `generator` lub `seed`. `bad_layout`, jeśli ustawienia nie są pojedynczym tagiem NBT. `not_found`, jeśli `like` nie wskazuje żadnego wczytanego świata. `conflict`, jeśli świat jest już wczytany lub trwa jego wczytywanie. `unsupported`, jeśli wraz z `source` wybrano w `storage` format inny niż Anvil. `wrong_phase` podczas wczytywania wtyczki, w wywołaniu usługi lub w obsłudze zdarzenia podczas [wywołania live](live-instance.md). |
 | `world_open_state(world)` | Zwraca stan `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` lub `WORLD_OPEN_STATE_FAILED` z ostatniej bariery synchronizacji ticka. W razie niepowodzenia przyczynę znajdziesz w dzienniku serwera. Dopóki świat nie jest gotowy, nie można go znaleźć po nazwie. | `stale_handle`, jeśli uchwyt nie pochodzi z operacji otwarcia świata lub świat już nie istnieje. |
 | `world_unload(world, save)` | Zapisuje i wyładowuje świat utworzony przez wtyczkę. Parametr `save` musi mieć wartość „prawda”. Do zakończenia operacji funkcja zwraca `pending`. Ponawiaj wywołanie w kolejnych tickach. | `conflict`, jeśli w świecie są gracze lub nadal trwa wczytywanie albo zapisywanie chunków. Serwer nikogo nie przenosi, więc teleportuj graczy do innego świata i ponów wywołanie. `bad_argument`, gdy `save` ma wartość „fałsz”. `denied` dla świata innej wtyczki. `io_error`, jeśli nie udało się zapisać świata. |
 | `world_snapshot(world)` | Zapisuje i wyładowuje świat, po czym tworzy jego migawkę w miejsce poprzedniej. | Jak w `world_unload`. Szczegóły znajdziesz poniżej. |
@@ -242,6 +242,27 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_read(world, pos)` | Zwraca dane NBT bytu blokowego w takiej postaci, jaką pokazuje `/data get block`. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
+
+## Dane i ściany bloku {#block-data-and-faces}
+
+`BlockFace.relative` odlicza kroki na siatce bloków i zwraca `none`, gdy współrzędna wykracza poza zakres. Tylko sześć ścian bloku ma oś (`axis()`) i identyfikator (`id()`). Ten przykład zalewa wodą dębowe schody nad blokiem, zachowując ich kształt i kierunek.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+Przy `BlockData.parse` serwer uzupełnia wartości domyślne. `matches` sprawdza tylko właściwości podane we wzorcu. `merge` stosuje tylko te właściwości i wymaga wzorca odczytanego z tekstu dla tego samego typu bloku. `text(true)` pomija niepodane wartości domyślne. Blok odczytany ze świata, zmieniony, scalony lub przekształcony nie jest już wzorcem: pasuje tylko do dokładnie swojego stanu, a `merge` go odrzuca. `transform` wywołuje `blocks_transform` dla jednego stanu. Tylko `place` zmienia świat i podobnie jak `block_set` wymaga `world_write`.
 
 ## Właściwości bloku {#what-a-block-is-like}
 
@@ -863,9 +884,9 @@ Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_wr
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Zwraca stany bloków i biomy całej sekcji w postaci struktury `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Zastępuje całą sekcję, ponownie oblicza jej oświetlenie i wysyła ją do klientów. Wymaga uprawnienia `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | Zwraca uchwyt chunka na podstawie współrzędnych w siatce chunków. Pozwala on uzyskać dostęp do danych NBT, [rekordów](data-and-config.md#owners-and-lifetimes) i zadań chunka. | `out_of_region`, `not_found`. `budget_exceeded`, jeśli serwerowi zabrakło wolnych uchwytów chunków. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Zwraca stany bloków i biomy całej sekcji w postaci struktury `ChunkSection`. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727 albo sekcja leży nad światem lub pod nim. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Zastępuje całą sekcję, ponownie oblicza jej oświetlenie i wysyła ją do klientów. Wymaga uprawnienia `world_write`. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727, sekcja leży nad światem lub pod nim albo numer stanu bloku lub biomu nie istnieje. `bad_layout`, jeśli `states` lub `biomes` ma niewłaściwą długość albo `reserved` jest różne od 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | Zwraca uchwyt chunka na podstawie współrzędnych w siatce chunków. Pozwala on uzyskać dostęp do danych NBT, [rekordów](data-and-config.md#owners-and-lifetimes) i zadań chunka. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `out_of_region`, `not_found`. `budget_exceeded`, jeśli serwerowi zabrakło wolnych uchwytów chunków. |
 | `chunk_nbt_read(chunk)` | Umieszcza dane NBT chunka w formacie zapisu Anvil w buforze tymczasowym do odczytu przez `scratch_read`. | `out_of_region`, `not_found`. `stale_handle`, jeśli uchwyt chunka stracił ważność. `budget_exceeded`, jeśli jest za dużo buforów tymczasowych. |
 
 Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania regionalnego i w pełni wczytanego chunka w danym regionie. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. Odczyty zwracają zatwierdzone dane. Uchwyt zwrócony przez `chunk_at` możesz zachować między wywołaniami. Uchwyt przekazany w zdarzeniu dotyczącym chunka jest ważny tylko w trakcie obsługi tego zdarzenia. Przy każdym odczycie serwer sprawdza, czy chunk jest nadal w pełni wczytany w regionie wywołania. Odczytaj nieskompresowane dane NBT w formacie Anvil za pomocą `scratch_read`, a następnie zwolnij bufor za pomocą `scratch_free`.

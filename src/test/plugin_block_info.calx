@@ -49,7 +49,10 @@ const LONG_MS: i32 = 5000
 
 const GEOLOGIST: str = #"
 import calcite.{AbiError, BLOCK_FLAG_FALLS, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_SOLID, GlobalCtx, PROVIDER_MOB_AI_OP_SENSE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE}
+import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BlockPos, STATUS_MISSING_CAPABILITY}
 import calcite.attrs.{block, command, override, plugin}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{Axis, BlockFace}
 import calcite.blocks.{DOWN, EAST, ShapeBox, UP, breakable, burns, collision, has, outline, pushable, sturdy, top, waterlogged}
 import calcite.kit.{Greedy, Part, Source, Text, to_bytes}
 import std.nbt.{parse_snbt}
@@ -163,10 +166,104 @@ fn answered(ctx: GlobalCtx, line: String) -> String ! AbiError {
 @command("ask")
 pub fn ask(ctx: GlobalCtx, line: Greedy) -> Text { return Text.plain(match answered(ctx, line.text) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
+fn check_faces() {
+    let pos = BlockPos { x: -17, y: 8, z: 21 }
+    for id in 0u32..6 {
+        let face = BlockFace.from_id(id)!
+        assert(face.id() == some(id) and face.opposite().id() == some(id ^ 1))
+        assert(face.axis() == some(if id < 2 { Axis.Y } else if id < 4 { Axis.Z } else { Axis.X }))
+        let there = face.relative(pos, 4)!
+        let back = face.opposite().relative(there, 4)!
+        assert(back.x == pos.x and back.y == pos.y and back.z == pos.z)
+    }
+    assert(BlockFace.from_id(6) == none and BlockFace.Here.axis() == none)
+    assert(BlockFace.Here.relative(pos)!.z == pos.z and BlockFace.Here.direction().x == 0.0)
+    assert(BlockFace.Up.relative(BlockPos { y: i32.MAX }) == none)
+    assert(BlockFace.North.relative(BlockPos { z: i32.MIN }) == none)
+    assert(BlockFace.EastNorthEast.relative(pos, i32.MAX) == none)
+    let compass = [BlockFace.NorthEast, BlockFace.NorthWest, BlockFace.SouthEast, BlockFace.SouthWest, BlockFace.NorthNorthEast, BlockFace.EastNorthEast, BlockFace.EastSouthEast, BlockFace.SouthSouthEast, BlockFace.SouthSouthWest, BlockFace.WestSouthWest, BlockFace.WestNorthWest, BlockFace.NorthNorthWest]
+    for face in compass {
+        let d = face.direction()
+        assert(face.id() == none and face.axis() == none and face.opposite().opposite() == face)
+        assert((d.x * d.x + d.z * d.z - 1.0).abs() < 1.0e-12 and d.y == 0.0)
+        let other = face.opposite().step()
+        assert(face.step().x == -other.x and face.step().z == -other.z)
+    }
+    let steps = [
+        (BlockFace.Down, 0, -1, 0), (BlockFace.Up, 0, 1, 0), (BlockFace.North, 0, 0, -1), (BlockFace.South, 0, 0, 1), (BlockFace.West, -1, 0, 0), (BlockFace.East, 1, 0, 0),
+        (BlockFace.NorthEast, 1, 0, -1), (BlockFace.NorthWest, -1, 0, -1), (BlockFace.SouthEast, 1, 0, 1), (BlockFace.SouthWest, -1, 0, 1),
+        (BlockFace.NorthNorthEast, 1, 0, -2), (BlockFace.EastNorthEast, 2, 0, -1), (BlockFace.EastSouthEast, 2, 0, 1), (BlockFace.SouthSouthEast, 1, 0, 2),
+        (BlockFace.SouthSouthWest, -1, 0, 2), (BlockFace.WestSouthWest, -2, 0, 1), (BlockFace.WestNorthWest, -2, 0, -1), (BlockFace.NorthNorthWest, -1, 0, -2), (BlockFace.Here, 0, 0, 0),
+    ]
+    for (face, x, y, z) in steps {
+        let step = face.step()
+        assert(step.x == x and step.y == y and step.z == z)
+    }
+    let offset = BlockFace.NorthNorthEast.relative(pos, -3)!
+    assert(offset.x == -20 and offset.y == 8 and offset.z == 27)
+}
+
+fn data_checks(ctx: RegionCtx) -> String ! AbiError {
+    check_faces()
+    let chest = try BlockData.parse(ctx, "chest[type=left,waterlogged=true,facing=west]")
+    let wet = try BlockData.parse(ctx, "chest[waterlogged=true]")
+    let dry = try BlockData.parse(ctx, "chest[waterlogged=false]")
+    let any = try BlockData.parse(ctx, "chest[]")
+    assert(chest.matches(wet) and not wet.matches(chest) and not chest.matches(dry))
+    assert(chest.matches(any) and any.text(true) == "minecraft:chest")
+    assert(chest.get("facing")! == "west" and chest.get("color") == none)
+    let north = try BlockData.parse(ctx, "chest[ 'facing' = \"north\" ]")
+    assert(north.text(true) == "minecraft:chest[facing=north]")
+    let combined = try chest.merge(ctx, north)
+    assert(combined.text(true) == "minecraft:chest[facing=north,type=left,waterlogged=true]")
+    let changed = try chest.with_property(ctx, "facing", "north")
+    let read = try BlockData.read(ctx, changed.id())
+    assert(read.matches(changed) and combined.matches(read) and not chest.matches(read))
+    assert(chest.get("facing")! == "west" and read.properties().len() == 3)
+    let lamp = try BlockData.parse(ctx, "geologist:crystal[lit=true]")
+    assert(lamp.name() == "geologist:crystal" and not lamp.matches(any))
+    assert((try lamp.with_property(ctx, "lit", "false")).get("lit")! == "false")
+    let wire = try BlockData.parse(ctx, "redstone_wire[power=+01]")
+    assert(wire.text(true) == "minecraft:redstone_wire[power=1]")
+    for pattern in [changed, read, lamp] {
+        let err(e) = chest.merge(ctx, pattern) else panic("merged a changed, read or unrelated state")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    for (key, value) in [("facing", "up"), ("color", "red"), ("facing", "north,waterlogged=false")] {
+        let err(e) = chest.with_property(ctx, String(key), String(value)) else panic("accepted {key}={value}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(duplicate) = BlockData.parse(ctx, "chest[facing=north,facing=east]") else panic("duplicate facing")
+    assert(duplicate.code == STATUS_BAD_ARGUMENT)
+    return String("block data checked.")
+}
+
+fn transform_checks(ctx: RegionCtx) -> String ! AbiError {
+    let east = try BlockData.parse(ctx, "orange_glazed_terracotta[facing=east]")
+    let mirrored = try east.transform(ctx, mirror: BLOCK_MIRROR_FRONT_BACK)
+    let turned = try east.transform(ctx, rotation: BLOCK_ROTATION_CLOCKWISE_90)
+    let both = try east.transform(ctx, BLOCK_MIRROR_FRONT_BACK, BLOCK_ROTATION_CLOCKWISE_90)
+    assert(mirrored.get("facing")! == "west" and turned.get("facing")! == "south" and both.get("facing")! == "north")
+    let slab = try BlockData.parse(ctx, "oak_slab[type=top,waterlogged=true]")
+    let flipped = try slab.transform(ctx, BLOCK_MIRROR_UPSIDE_DOWN)
+    assert(flipped.get("type")! == "bottom" and flipped.get("waterlogged")! == "true")
+    let err(bad) = slab.transform(ctx, 3) else panic("invalid mirror")
+    assert(bad.code == STATUS_BAD_ARGUMENT)
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let pos = BlockPos { y: -60 }
+    let original = try BlockData.at(ctx, world, pos)
+    assert(original.id() == try ctx.block_get(world, pos))
+    let err(grant) = original.place(ctx, world, pos, BLOCK_UPDATE_CLIENTS) else panic("wrote without world_write")
+    assert(grant.code == STATUS_MISSING_CAPABILITY)
+    return String("transforms checked.")
+}
+
 // The same calls, from a player's region.
 @command("near")
 pub fn near(ctx: RegionCtx, src: Source, line: Greedy) -> Text {
     _ = src
+    if line.text == "data" { return Text.plain(match data_checks(ctx) { ok(s) => s, err(e) => "data failed {e.code}." }) }
+    if line.text == "turn" { return Text.plain(match transform_checks(ctx) { ok(s) => s, err(e) => "transform failed {e.code}." }) }
     return Text.plain(match answered(GlobalCtx { token: ctx.token }, line.text) { ok(s) => s, err(e) => "failed {e.code}." })
 }
 
@@ -770,6 +867,10 @@ fn scene(rig: mut Rig) -> List<String> {
     assert(i32.parse(count.copy())! >= 6, hopper.copy())
     trace.push(hopper)
 
+    let data = asked(mut rig, "near data")
+    assert(data.contains("block data checked."), data.copy())
+    trace.push(data)
+
     // A player's region gives what the console's call does.
     for line in ["about stone", "shape oak_fence[east=true,north=true]", "codes 4294967295 0"] {
         let (here, there) = (asked(mut rig, "near {line}"), answer(mut rig, "ask {line}"))
@@ -863,6 +964,8 @@ fn unrecorded(dir: String) {
     _ = says(mut rig, "ask about stone", "minecraft:stone ")
     set_budget(mut rig, LONG_MS)
     assert(tables_made(rig), "no tables kept")
+    let turned = asked(mut rig, "near turn")
+    assert(turned.contains("transforms checked."), turned.copy())
     no_faults(mut rig)
 
     rig.server.enable_live_actors()

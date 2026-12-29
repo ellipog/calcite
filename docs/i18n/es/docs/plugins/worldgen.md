@@ -75,6 +75,12 @@ Si el plugin tiene ajustes que cambian sus chunks, deja que el mundo los conserv
 
 Si alguien cambia después los ajustes del plugin, ese mundo sigue con los que tiene, para que los chunks nuevos encajen, y el registro lo indica en cada inicio. Al borrar la lista, como se explica arriba, toma los nuevos. El servidor compara los bytes, así que ofrece los mismos bytes para los mismos ajustes. Una versión nueva del plugin recibe la configuración que ofreció la antigua, así que nombra una versión en `continues` solo si puedes leer su configuración.
 
+Un árbol puede crecer hasta el chunk vecino y afectar a lo que crezca allí después. Para reproducir esos cambios en un orden fijo, usa `calcite.population` (API 1.46 o posterior). Ofrece `population_config(x, z, width, depth, origins)` con `worldgen_config_offer`. Los cuatro primeros números definen una cuadrícula periódica de ventanas, en chunks. Indica cada chunk que se va a poblar (un origen) una vez con respecto a las coordenadas X y Z mínimas de la ventana, incluidos los que necesites en el borde de un chunk a su alrededor.
+
+En cada llamada, obtén la ventana con `for_stage(ctx)` y llama a `window.run(terrain)` con un `Populator` nuevo que contenga tu terreno y tu generador de números aleatorios. Ejecuta `populate` para cada origen en el orden guardado, con coordenadas absolutas de chunk. Escribe solo el chunk solicitado cuando termine con éxito. Forma la semilla del generador a partir de `worldgen_raw_seed()` y de `x` y `z` de la ventana, porque `worldgen_seed()` cambia según el chunk. Solo con `worldgen_raw_seed()`, todas las ventanas salen iguales. Usa ventanas pequeñas porque cada petición vuelve a poblar la ventana entera. El orden es independiente del recorrido de los jugadores.
+
+Las ventanas no comparten cambios, así que lo que cruza el borde de una ventana puede quedar cortado allí. Para que un origen del borde haga lo mismo que en su propia ventana, forma la semilla de cada origen a partir de `worldgen_raw_seed()` y de sus propias coordenadas de chunk, y no dejes que dependa de lo que escribieron otros orígenes.
+
 [Mapas de mundos y generadores](../guide/maps.md) explica cómo dibujar sin un servidor lo que crea un generador y cómo comprobar que crea los mismos chunks cada vez.
 
 ## Caché del trabajador {#worker-cache}

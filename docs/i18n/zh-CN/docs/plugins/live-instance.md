@@ -343,6 +343,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` 接受与 `entity_swing` 相同的参数并立即生效。一次挥臂的前半段不能开始下一次挥臂。玩家手中的物品也可能禁止挥臂。`live_entity_swing` 仍使用持续 6 游戏刻的挥击。
+
 插件的实体类型在加载时[注册](registries.md#what-can-be-registered)。它的状态与方块实体的一样保存：内存中的结构体，以及用 `live_entity_keep` 保存需要长久保留的内容。到 `entity_unload` 时再保存就太晚了。要么在更改时保存，要么在 `entity_save` 中用要保存的 NBT 应答，该调用在实体即将保存或读取之前到来。
 
 ```calx

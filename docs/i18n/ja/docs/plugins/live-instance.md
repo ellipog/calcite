@@ -343,6 +343,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_watchers` | それが見えているプレイヤー。 |
 | `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
+
 プラグインのエンティティの種類は、読み込み時に[登録](registries.md#what-can-be-registered)します。状態の持ち方はブロックエンティティと同じで、メモリの構造体と、残したいもののための `live_entity_keep` です。`entity_unload` では、もう何も残せません。変わるたびに残すか、エンティティが保存や読み取りをされる直前に届く `entity_save` に、残す NBT で応答してください。
 
 ```calx
