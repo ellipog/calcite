@@ -476,6 +476,32 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 
 Read what you need at `start` and again at `reload`, not in every tick. Both can read files of the plugin's own that vanilla has no use for, such as recipes of its own machines. A name nothing has gives `not_found`, and it's easy to log that and never look, so have a test look up every tag, sound and advancement the code names.
 
+### Animal variants
+
+Use `calcite.variants` for cats, chickens, cows, frogs, pigs, wolves and zombie nautiluses. Frogs and zombie nautiluses have skins only. Wolves use `Assets.Wolf` with wild, tame and angry textures. Save the two JSON values below at `Animal.Pig.skin_path("farm:reed")` and `Animal.Pig.sound_path("farm:reed")` respectively. Supply the texture in the resource pack.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Add `SpawnRule` entries to `spawn_conditions` for natural spawning. A rule without a condition matches everywhere. Builders repeat adult values when a required baby set is omitted. An explicit empty baby sound set stays empty. Cows share one sound set. Use `SkinVariant.read` and `SoundVariant.read` for JSON, or their `live` methods for the highest-priority selected pack containing the file. Readers require both sets where the format does.
+
 ## The ordinary API
 
 In a live call, functions of the region and global scope that don't go by a region work too: `log`, `id_resolve`, `player_send`, `data_read` and `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` and so on. They work for any player, wherever they are, and need the same capabilities as elsewhere. What they change happens once the call has ended, and not at all if it fails.

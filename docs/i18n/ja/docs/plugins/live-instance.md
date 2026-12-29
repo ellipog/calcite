@@ -476,6 +476,32 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 必要なものは `start` で読み取り、`reload` で読み直してください。毎ティック読み取らないでください。最初の 2 つは、独自の機械のレシピのように、バニラが使わないプラグイン自身のファイルも読み取れます。存在しない名前は `not_found` になります。それをログに残すだけで見ないままにしやすいので、コードが使うタグ、音、進捗をすべて調べるテストを用意してください。
 
+### 動物のバリエーション {#animal-variants}
+
+`calcite.variants` はネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに対応します。カエルとゾンビオウムガイは外見のみ設定できます。オオカミには `Assets.Wolf` を使い、野生、手懐けた状態、敵対時のテクスチャを指定します。次の 2 つの JSON 値を順に `Animal.Pig.skin_path("farm:reed")` と `Animal.Pig.sound_path("farm:reed")` が返すパスに保存します。テクスチャはリソースパックに含めます。
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+自然スポーンの条件は `spawn_conditions` に `SpawnRule` として追加します。条件のないルールはすべての場所に適用されます。生成時に必須の子ども用セットを省略すると、大人用の値がコピーされます。子ども用のサウンドセットを明示的に空にすると空のままです。ウシは全年齢で同じサウンドセットを使います。JSON の読み取りには `SkinVariant.read` と `SoundVariant.read` を使います。それぞれの `live` メソッドは選択中のパックのうち、ファイルを含む最優先のパックから読み込みます。形式上 2 つのセットが必要な場合、読み込み時に両方が必要です。
+
 ## 通常の API {#the-ordinary-api}
 
 live 呼び出しの中では、リージョンとグローバルのスコープの関数のうち、リージョンに依存しないものも使えます。`log`、`id_resolve`、`player_send`、`data_read` と `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` などです。どこにいるプレイヤーにも使え、必要な権限はほかの場所と同じです。変更は呼び出しが終わってから行われ、呼び出しが失敗すると何も起きません。

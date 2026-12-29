@@ -287,6 +287,36 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 Um bloco personalizado indica o tipo de entidade de bloco em `block_entity`. Com `ticks: 1b` nesse tipo, o plugin que o registrou recebe uma chamada a cada tick em que a entidade pode ser atualizada, na ordem das entidades de bloco. O alvo é o identificador da entrada do tipo; a entrada é `BLOCK_CALLBACK_TICK` seguido de `BlockTickCall`, e a resposta deve estar vazia. Use `block_entity_nbt_read` e `block_entity_nbt_merge` para os dados salvos. Com `sync: 1b` (o padrão), as alterações e os dados iniciais do chunk são enviados aos clientes com um remapeamento ou uma visualização vanilla do tipo.
 
+## Arquétipos do cubo de enxofre {#sulfur-cube-archetypes}
+
+Use `calcite.sulfur` para descrever o efeito de um bloco quando um cubo de enxofre o engole. Grave o JSON de `cube_file` no caminho retornado dentro do pacote de dados. `Archetype.read` recebe JSON diretamente. `Archetype.live` usa `live` para ler o arquivo do pacote selecionado com a maior prioridade e retorna `not_found` se ele não existir.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` recebe o nome de uma tag sem o prefixo `#`. A tag de itens `#minecraft:sulfur_cube_swallowable` determina separadamente quais itens o cubo pode engolir. Vários arquétipos podem corresponder ao mesmo item.
+
+`ExplosionSettings.fuse` é um número positivo de ticks. `SoundSettings.push_sound_cooldown` é expresso em segundos. Use `DamageAmount` para dano de contato constante ou com distribuição uniforme, normal limitada ou trapezoidal. `location_based_effects` preserva o JSON de cada efeito e de sua condição opcional. O servidor verifica o conteúdo e as referências ao registro ao carregar o pacote.
+
 ## Clientes {#clients}
 
 Biomas, tipos de dimensão, encantamentos e tipos de dano são registros sincronizados: o servidor os envia a cada cliente durante a configuração, e as entradas personalizadas são acrescentadas ao que ele envia.
@@ -328,6 +358,44 @@ Um ejetor solta o item de um plugin, seja o que for que faça com a `base`, a me
 No modo criativo quem escreve `custom_data` é o cliente, como no vanilla, então um jogador no criativo pode criar uma pilha de qualquer item personalizado dando a marca a uma pilha da base dele. O servidor a transforma no item personalizado, sem os componentes do próprio plugin, que nunca são enviados ao cliente. Um item com `creative` em false (padrão true) não pode ser criado assim. O servidor ignora um slot do criativo que ele preencheria, e no criativo uma pilha que é ou contém um desses itens não pode ser movida nem removida: o cliente recebe o slot de novo.
 
 `"calcite:item"` em `custom_data` é do servidor: `registry_register` recusa uma definição de item cujos componentes o definem, e `item_make` recusa componentes que o definem.
+
+## Padrões e pinturas {#patterns-and-paintings}
+
+Use `calcite.artwork` para preparar entradas de um pacote de dados. Antes de empacotar, salve o JSON de `gallery_file` em `data/gallery/painting_variant/dawn.json`. Inclua a textura em um pacote de recursos. As pinturas têm de 1 a 16 blocos de largura e de altura. Tanto o título quanto o autor são opcionais.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| Pasta do pacote de dados | Criar JSON | Ler JSON | Ler com `live` |
+| --- | --- | --- | --- |
+| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
+| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+As chamadas em tempo real leem o arquivo do pacote selecionado de maior prioridade e retornam `not_found` se ele não existir. As descrições dos adornos de armadura, os títulos das pinturas e os nomes dos autores preservam a formatação do texto. Se `decal` for omitido, o valor será false.
+
+Em um `ItemEdit`, `ArmorTrim.set` e `ArmorTrim.read` aceitam entradas por nome ou definidas no próprio item, assim como `set_banner_layers` e `banner_layers`. As descrições de adornos incorporadas ao item usam `Tag`. Use `TrimMaterialRef.set` para um ingrediente de ferraria. `set_painting` e `set_pottery_pattern` recebem chaves de registro. Chame `build` para verificar as referências.
 
 ## Receitas {#recipes}
 
@@ -391,6 +459,33 @@ Uma receita de data pack com o mesmo nome prevalece. Por padrão, o plugin deve 
 Com `plugin-reload-registry-policy=reconfigure`, declare a lista completa em `on_load`. Mantenha o nome para alterar uma receita, use um nome novo para adicionar outra ou omita a receita para removê-la. Se a recarga for bem-sucedida, o servidor mantém a ordem dos plugins e atualiza os livros de receitas e as prévias de fabricação nas telas abertas. Se o servidor recusar a recarga, as receitas anteriores continuam valendo.
 
 A chamada falha com `bad_argument` para uma definição que não pode ser lida ou passa de 8192 bytes, ou um nome com mais de 256 bytes ou em outro namespace, `conflict` para um nome já usado, `budget_exceeded` acima de 256 receitas para o plugin ou 1024 para todos os plugins, e `wrong_phase` depois do carregamento.
+
+## Instrumentos e músicas da jukebox {#instruments-and-jukebox-songs}
+
+Use `calcite.sounds` para criar o JSON de um pacote de dados. Antes de empacotar, salve o resultado de `song_file()` em `data/bells/jukebox_song/chime.json`. Para um instrumento, passe um `Instrument<Json>` a `instrument_json` e use `data/bells/instrument/chime.json`. As durações são em segundos. Com `registries`, `register_sound` registra um evento sonoro durante o carregamento.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+Com `live`, `JukeboxSong.live` e `live_instrument` leem o arquivo do pacote selecionado de maior prioridade que o contém. Se o arquivo não existir, retornam `not_found`. Use `JukeboxSong.read` ou `read_instrument` se já tiver o JSON. Em um `ItemEdit`, `set_song` recebe a chave da música e `song_of` lê a chave em vigor. `InstrumentRef.set` e `InstrumentRef.read` também aceitam um `Instrument<Tag>` definido no próprio item. As referências são verificadas ao criar o item.
 
 ## Em um data pack {#in-a-data-pack}
 

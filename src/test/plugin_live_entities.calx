@@ -5,6 +5,8 @@
 module test.plugin_live_entities
 
 import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
 import test.support.hostile.{answer, stopped}
 import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
@@ -14,6 +16,11 @@ const ID: str = "probe"
 const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_PLACE_SET, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_SLOT_CHEST, LIVE_SLOT_HEAD, LIVE_SLOT_ITEM, LIVE_SLOT_MAIN_HAND, LiveEntity, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, Uuid, Vec3"
 
 const CODE: str = #"
+import calcite.pack_entries.{invalid}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant, SpawnRule, WolfAssets}
+import std.json.{parse}
+
 struct Probe {
     held: u64 = 0
     calls: i32 = 0
@@ -74,6 +81,74 @@ fn kind_name(ctx: LiveCtx, e: LiveEntity) -> String {
         ok(n) => n,
         err(x) => "{x.name()} {e.kind}",
     }
+}
+
+fn check_skins() ! AbiError {
+    let bad = invalid()
+    if (try Animal.Wolf.skin_path("probe:forest/ash")) != "data/probe/wolf_variant/forest/ash.json" { fail bad }
+    if let ok(_) = Animal.Cat.skin_path("probe:../ash") { fail bad }
+    let ok(biome) = parse("\{\"type\":\"minecraft:biome\",\"biomes\":\"\\u0023probe:wooded\"\}") else fail bad
+    let ok(moon) = parse("\{\"type\":\"moon_brightness\",\"range\":\{\"min\":0.5\}\}") else fail bad
+    let ok(tower) = parse("\{\"type\":\"minecraft:structure\",\"structures\":[\"minecraft:swamp_hut\"]\}") else fail bad
+    let rules: List<SpawnRule> = [SpawnRule { priority: -2 }, SpawnRule { priority: 1, condition: some(biome) }, SpawnRule { priority: 2, condition: some(moon) }, SpawnRule { priority: 3, condition: some(tower) }]
+    let skin = Assets.Skin("probe:entity/ash")
+    for (animal, model) in [(Animal.Cat, Model.Normal), (Animal.Chicken, Model.Cold), (Animal.Cow, Model.Warm), (Animal.Frog, Model.Normal), (Animal.Pig, Model.Cold), (Animal.ZombieNautilus, Model.Warm)] {
+        let v = SkinVariant { animal: animal, assets: skin.copy(), model: model, spawn_conditions: rules.copy() }
+        let ok(tree) = parse("{try v.json()}") else fail bad
+        let again = try SkinVariant.read(animal, tree)
+        if again.assets != skin or again.model != model or again.spawn_conditions != rules { fail bad }
+        if animal == Animal.Frog or animal == Animal.ZombieNautilus {
+            if again.baby != none { fail bad }
+        } else if again.baby != some(skin.copy()) {
+            fail bad
+        }
+    }
+    let mutt = Assets.Wolf(WolfAssets { wild: "probe:wild", tame: "probe:tame", angry: "probe:angry" })
+    let wolf = SkinVariant { animal: Animal.Wolf, assets: mutt.copy() }
+    let pup = try SkinVariant.read(Animal.Wolf, try wolf.json())
+    if pup.baby != some(mutt.copy()) or pup.assets != mutt { fail bad }
+    var wrong = SkinVariant { animal: Animal.Pig, assets: skin.copy(), model: Model.Warm }
+    if let ok(_) = wrong.json() { fail bad }
+    wrong.model = Model.Normal
+    wrong.animal = Animal.Wolf
+    if let ok(_) = wrong.json() { fail bad }
+    wrong.animal = Animal.Frog
+    wrong.baby = some(skin)
+    if let ok(_) = wrong.json() { fail bad }
+    for broken in [
+        "\{\"asset_id\":\"a\",\"spawn_conditions\":[]\}",
+        "\{\"asset_id\":\"a\",\"baby_asset_id\":\"b\"\}",
+        "\{\"asset_id\":\"a\",\"baby_asset_id\":\"b\",\"spawn_conditions\":[\{\"priority\":2147483648\}]\}",
+        "\{\"asset_id\":\"a\",\"baby_asset_id\":\"b\",\"spawn_conditions\":[\{\"priority\":1,\"condition\":\{\"type\":\"moon_brightness\",\"range\":\{\"min\":1,\"max\":0\}\}\}]\}",
+    ] {
+        let ok(tree) = parse(String(broken)) else fail bad
+        if let ok(_) = SkinVariant.read(Animal.Cat, tree) { fail bad }
+    }
+}
+
+fn check_voices() ! AbiError {
+    let bad = invalid()
+    if (try Animal.Pig.sound_path("probe:forest/ash")) != "data/probe/pig_sound_variant/forest/ash.json" { fail bad }
+    if let ok(_) = Animal.Frog.sound_path("probe:test") { fail bad }
+    let direct = SoundEvent.Inline("probe:short", some(4.0f32))
+    for (animal, cue) in [(Animal.Cat, Cue.Purreow), (Animal.Chicken, Cue.Step), (Animal.Cow, Cue.Ambient), (Animal.Pig, Cue.Eat), (Animal.Wolf, Cue.Whine)] {
+        let v = SoundVariant { animal: animal, adult: [(cue, direct.copy())] }
+        let ok(tree) = parse("{try v.json()}") else fail bad
+        let again = try SoundVariant.read(animal, tree)
+        if again.sound(cue) != some(direct.copy()) or again.sound(cue, true) != some(direct.copy()) or again.sound(Cue.Death) != none { fail bad }
+        if (tree.get("baby_sounds") == none) != (animal == Animal.Cow) { fail bad }
+    }
+    let silent: List<(Cue, SoundEvent)> = []
+    var cat = SoundVariant { animal: Animal.Cat, adult: [(Cue.Hiss, direct.copy())], baby: some(silent) }
+    let again = try SoundVariant.read(Animal.Cat, try cat.json())
+    if again.sound(Cue.Hiss) != some(direct.copy()) or again.sound(Cue.Hiss, true) != none { fail bad }
+    cat.adult.push((Cue.Hiss, direct.copy()))
+    if let ok(_) = cat.json() { fail bad }
+    let wrong = SoundVariant { animal: Animal.Chicken, adult: [(Cue.Growl, direct)] }
+    if let ok(_) = wrong.json() { fail bad }
+    let ok(incomplete) = parse("\{\"adult_sounds\":\{\}\}") else fail bad
+    if let ok(_) = SoundVariant.read(Animal.Pig, incomplete) { fail bad }
+    if let ok(_) = SoundVariant.read(Animal.Cow, incomplete) { fail bad }
 }
 
 impl Probe {
@@ -172,6 +247,15 @@ impl Probe {
             try ctx.live_container_set(world, 17, -60, 0, 0, stack(try item(ctx, "cake"), 1, ""))
             try ctx.live_container_set(world, 15, -60, 0, 1, stack(coal, 2, ""))
             say(ctx, slots(try ctx.live_container_read(world, 15, -60, 0)))
+        } else if n == 9 {
+            try check_skins()
+            try check_voices()
+            let wolf = try SkinVariant.live(ctx, Animal.Wolf, "probe:forest/ash")
+            let Assets.Wolf(pup) = wolf.baby else fail invalid()
+            let voices = try SoundVariant.live(ctx, Animal.Pig, "probe:forest/ash")
+            let SoundEvent.Named(id) = voices.sound(Cue.Ambient) else fail invalid()
+            say(ctx, "pup {pup.tame}, adult {id}, quiet baby {voices.sound(Cue.Ambient, true) == none}")
+            if let err(e) = SkinVariant.live(ctx, Animal.Cat, "probe:forest/ash") { say(ctx, "no cat: {e.name()}") }
         }
     }
 }
@@ -185,6 +269,14 @@ pub fn main() {
         return
     }
     let dir = variable("CALCITE_LIVE_ENTITIES")!
+    for (folder, file) in [
+        ("wolf_variant", #"{"assets":{"wild":"probe:wild","tame":"probe:tame","angry":"probe:angry"},"baby_assets":{"wild":"probe:pup/wild","tame":"probe:pup/tame","angry":"probe:pup/angry"},"spawn_conditions":[]}"#),
+        ("pig_sound_variant", #"{"adult_sounds":{"ambient_sound":"minecraft:entity.pig.ambient"},"baby_sounds":{}}"#),
+    ] {
+        let path = join(dir.copy(), "plugins/probe/data/probe/{folder}/forest")
+        make_dir_all(path.copy())!
+        write_text(join(path, String("ash.json")), String(file))!
+    }
     var rig = probe_server(dir, ID)
     var got = List<String>()
     _ = lines(mut rig)
@@ -203,6 +295,7 @@ pub fn main() {
         got.push("{n}: {step(mut rig, steve, n)}")
     }
     says(mut rig, steve, 8, [])
+    says(mut rig, steve, 9, ["pup probe:pup/tame, adult minecraft:entity.pig.ambient, quiet baby true", "no cat: not_found"])
     stopped(mut rig)
     went(got, [
         "given Test passed. Count: 2 Removed 2 item(s) from player Steve",

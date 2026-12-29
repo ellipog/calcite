@@ -287,6 +287,36 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 En egendefinert blokk angir typen blokkentitet i `block_entity`. Med `ticks: 1b` på denne typen får pluginen som registrerte den, en callback for hver tick der blokkentiteten kan kjøre, i blokkentitetsrekkefølge. Målet er handlet til oppføringen for blokkentitetstypen. Inndataene er `BLOCK_CALLBACK_TICK` etterfulgt av `BlockTickCall`, og svaret må være tomt. Bruk `block_entity_nbt_read` og `block_entity_nbt_merge` for lagrede data. Med `sync: 1b` (standard) sendes endrede data og opprinnelige chunkdata til klienter med en ID-tilordning eller en vanilla-visning av typen.
 
+## Arketyper for svovelkuber {#sulfur-cube-archetypes}
+
+Bruk `calcite.sulfur` til å beskrive hva som skjer når en svovelkube svelger en blokk. Skriv JSON fra `cube_file` til den returnerte stien i datapakken. `Archetype.read` tar imot JSON direkte. `Archetype.live` bruker `live` til å lese filen fra den valgte pakken med høyest prioritet og returnerer `not_found` hvis den mangler.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` tar navnet på en tagg uten `#` foran. Den separate gjenstandstaggen `#minecraft:sulfur_cube_swallowable` avgjør hvilke gjenstander kuben kan svelge. Flere arketyper kan gjelde for samme gjenstand.
+
+`ExplosionSettings.fuse` er et positivt antall ticks. `SoundSettings.push_sound_cooldown` angis i sekunder. Bruk `DamageAmount` for fast kontaktskade, jevn fordeling, avgrenset normalfordeling eller trapesfordeling. `location_based_effects` beholder JSON for hver effekt og det valgfrie vilkåret. Serveren kontrollerer innholdet og registerreferansene når pakken lastes.
+
 ## Klienter {#clients}
 
 Biomer, dimensjonstyper, enchantments og skadetyper har synkroniserte registre. Serveren sender dem til hver klient under konfigureringen og tar med egendefinerte oppføringer.
@@ -328,6 +358,44 @@ En dispenser slipper et item fra en plugin, uansett hva den gjør med `base`, me
 Klienten kan skrive til `custom_data` i creative som i vanilla. Dermed kan en spiller i creative lage en stabel av et egendefinert item ved å merke en stabel av basisitemet. Serveren gjør den om til det egendefinerte itemet uten pluginens egne komponenter, som aldri sendes til klienten. Et item med `creative` satt til false (standard true) kan ikke lages slik. Serveren ignorerer forsøk på å fylle en plass med det i creative. En stabel som er eller inneholder et slikt item, kan heller ikke flyttes eller fjernes i creative. Klienten får tilsendt plassen på nytt.
 
 Serveren styrer `"calcite:item"` i `custom_data`. `registry_register` avviser en itemdefinisjon med komponenter som setter denne verdien, og `item_make` avviser komponenter som setter den.
+
+## Mønstre og malerier {#patterns-and-paintings}
+
+Bruk `calcite.artwork` til å lage oppføringer i en datapakke. Skriv JSON fra `gallery_file` til `data/gallery/painting_variant/dawn.json` før du pakker filene. Legg teksturen i en ressurspakke. Malerier kan være 1 til 16 blokker brede og høye. Både tittel og kunstner er valgfrie.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| Mappe i datapakken | Lag JSON | Les JSON | Les med `live` |
+| --- | --- | --- | --- |
+| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
+| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+Live-kallene leser filen fra den valgte pakken med høyest prioritet og returnerer `not_found` hvis filen mangler. Beskrivelser av rustningsdekor, malerititler og kunstnernavn beholder tekstformateringen. Utelater du `decal`, blir verdien false.
+
+På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte og innebygde oppføringer. Det samme gjelder `set_banner_layers` og `banner_layers`. Innebygde beskrivelser av rustningsdekor bruker `Tag`. Bruk `TrimMaterialRef.set` for en smiingrediens. `set_painting` og `set_pottery_pattern` tar registernøkler. Kall `build` for å kontrollere referansene.
 
 ## Oppskrifter {#recipes}
 
@@ -391,6 +459,33 @@ En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen
 Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load`. Behold navnet for å endre en oppskrift, bruk et nytt navn for å legge til en oppskrift, eller utelat den for å fjerne den. Ved vellykket innlasting beholdes rekkefølgen på pluginene, og oppskriftsbøkene og forhåndsvisningene i åpne håndverksvinduer oppdateres. Hvis serveren avviser innlastingen, gjelder de gamle oppskriftene fortsatt.
 
 Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 192 byte, og for et navn som er over 256 byte eller ligger i et annet navnerom. Det gir `conflict` for et navn som allerede er i bruk, `budget_exceeded` ved mer enn 256 oppskrifter for pluginen eller 1 024 for alle plugins til sammen, og `wrong_phase` etter innlasting.
+
+## Instrumenter og jukebokssanger {#instruments-and-jukebox-songs}
+
+Bruk `calcite.sounds` til å lage JSON for en datapakke. Lagre resultatet av `song_file()` som `data/bells/jukebox_song/chime.json` før du pakker den. For et instrument sender du et `Instrument<Json>` til `instrument_json` og bruker `data/bells/instrument/chime.json`. Varighet oppgis i sekunder. Med `registries` registrerer `register_sound` en lydhendelse ved innlasting.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+Med `live` leser `JukeboxSong.live` og `live_instrument` filen fra den valgte pakken med høyest prioritet som inneholder den. Hvis filen mangler, får du `not_found`. Bruk `JukeboxSong.read` eller `read_instrument` for JSON du allerede har. På en `ItemEdit` angir `set_song` nøkkelen til sangen, og `song_of` leser nøkkelen som gjelder. `InstrumentRef.set` og `InstrumentRef.read` støtter også et `Instrument<Tag>` definert direkte i gjenstanden. Referansene sjekkes når du bygger gjenstanden.
 
 ## I en datapack {#in-a-data-pack}
 

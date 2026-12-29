@@ -476,6 +476,32 @@ Katalog `data/` wtyczki to [paczka danych](registries.md#in-a-data-pack) z jej r
 
 Odczytaj potrzebne dane przy `start`, a następnie ponownie przy `reload`. Nie rób tego w każdym ticku. W obu wywołaniach możesz czytać własne pliki wtyczki, których podstawowa wersja gry nie używa, na przykład receptury dla maszyn wtyczki. Jeśli pod daną nazwą nic nie ma, funkcja zwraca `not_found`. Taki błąd łatwo przeoczyć w dzienniku, więc napisz test, który wyszuka każdy tag, dźwięk i postęp wymieniony w kodzie.
 
+### Warianty zwierząt {#animal-variants}
+
+Użyj `calcite.variants` dla kotów, kur, krów, żab, świń, wilków i łodzików zombie. Żaby i łodziki zombie mają tylko warianty wyglądu. Dla wilków `Assets.Wolf` przechowuje tekstury dzikiego, oswojonego i rozgniewanego wilka. Zapisz pierwszy wynik JSON pod ścieżką `Animal.Pig.skin_path("farm:reed")`, a drugi pod `Animal.Pig.sound_path("farm:reed")`. Umieść teksturę w paczce zasobów.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Aby określić naturalne pojawianie się zwierząt, dodaj wpisy `SpawnRule` do `spawn_conditions`. Reguła bez warunku obowiązuje wszędzie. Przy tworzeniu JSON pominięty wymagany zestaw dla młodych jest kopiowany od dorosłych. Jawnie pusty zestaw dźwięków dla młodych pozostaje pusty. Krowy korzystają z jednego zestawu dźwięków. `SkinVariant.read` i `SoundVariant.read` odczytują JSON. Ich metody `live` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Przy odczycie oba zestawy muszą być obecne, jeśli wymaga tego format.
+
 ## Zwykłe API {#the-ordinary-api}
 
 Podczas wywołania live działają też funkcje zakresu regionalnego i globalnego, które nie zależą od konkretnego regionu. Są to między innymi `log`, `id_resolve`, `player_send`, `data_read` i `data_write`, `task_schedule`, `message_send`, `async_file` oraz `custom_payload_send`. Można ich użyć dla dowolnego gracza niezależnie od jego położenia. Wymagają tych samych uprawnień co w innych zakresach. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. W razie błędu serwer je odrzuca.

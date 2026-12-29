@@ -476,6 +476,32 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 在 `start` 时读取需要的内容，在 `reload` 时再读一次，不要每刻都读。前两个函数可以读取插件自己的、原版用不到的文件，例如自己机器的配方。不存在的名称会返回 `not_found`，而人们很容易只把它记入日志却从不查看，因此请写一个测试，查找代码中提到的每个标签、声音和进度。
 
+### 动物变种 {#animal-variants}
+
+`calcite.variants` 支持猫、鸡、牛、青蛙、猪、狼和僵尸鹦鹉螺。青蛙和僵尸鹦鹉螺只有外观变种。狼使用 `Assets.Wolf` 指定野生、驯服和愤怒状态的纹理。将下面返回的两个 JSON 值分别保存到 `Animal.Pig.skin_path("farm:reed")` 和 `Animal.Pig.sound_path("farm:reed")` 指定的路径。请将纹理放入资源包。
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+在 `spawn_conditions` 中添加 `SpawnRule` 来设置自然生成规则。没有条件的规则适用于所有地点。生成 JSON 时，如果省略了必需的幼年组，就会复制成年组的值。显式指定为空的幼年声音组会保持为空。牛的两个年龄段共用一个声音组。`SkinVariant.read` 和 `SoundVariant.read` 用于读取 JSON。它们的 `live` 方法从包含该文件的已选数据包中读取优先级最高的版本。如果格式要求提供两组数据，读取时必须同时包含这两组。
+
 ## 普通 API {#the-ordinary-api}
 
 在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。

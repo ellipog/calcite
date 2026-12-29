@@ -196,6 +196,26 @@ The calls that change them run in the global instance on any loaded world, need 
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
 | `world_set_weather(world, weather, ticks)` | 0 clear, 1 rain or 2 thunder, for that long. Fires `"weather_change"`. | `bad_argument` for another number or a duration below 1. `unsupported` for a world without weather. |
 
+### Clocks and timelines
+
+Use `calcite.clocks` to prepare data-pack files. Save the first JSON value below as `data/market/world_clock/bell.json` and the second as `data/market/timeline/day.json`. A clock file is an empty object. Its running time stays on the server. The last argument of `add_marker` makes `market:open` appear in command suggestions.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` and `Timeline.live` read the selected pack files. Use `Timeline.read` for JSON you already have. Keep marker keys unique per clock. Markers must fall before the period ends, while the last keyframe of a track can land on the boundary. Set `period_ticks` to `none` for one-time markers. Pass the driving clock’s ticks to `occurs_at` and `resolve_to`. Use `WorldState.time` only for the world’s default clock. At a repeating marker, `resolve_to` advances a full period.
+
 ## Looking at a place before a teleport
 
 `block_get` sees only the calling region. These see any loaded world, from a region or the global instance, so a plugin can find a safe spot before it teleports someone:

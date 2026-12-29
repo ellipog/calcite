@@ -196,6 +196,26 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |
 | `world_set_weather(world, weather, ticks)` | Ustawia pogodę na podaną liczbę ticków. 0 oznacza bezchmurne niebo, 1 deszcz, a 2 burzę. Wywołuje zdarzenie `"weather_change"`. | `bad_argument` dla innej liczby lub czasu trwania krótszego niż 1 tick. `unsupported` dla świata bez pogody. |
 
+### Zegary i osie czasu {#clocks-and-timelines}
+
+Za pomocą `calcite.clocks` przygotujesz pliki paczki danych. Zapisz pierwszą wartość JSON w `data/market/world_clock/bell.json`, a drugą w `data/market/timeline/day.json`. Plik zegara zawiera pusty obiekt. Upływ czasu śledzi serwer. Ostatni argument `add_marker` sprawia, że `market:open` pojawia się w podpowiedziach poleceń.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` i `Timeline.live` odczytują pliki wybranych paczek. Do gotowego JSON użyj `Timeline.read`. Klucze znaczników muszą być unikalne w obrębie zegara. Znaczniki muszą wypadać przed końcem okresu, a ostatnia klatka kluczowa ścieżki może wypadać dokładnie na jego końcu. Dla jednorazowych znaczników ustaw `period_ticks` na `none`. Do `occurs_at` i `resolve_to` przekaż liczbę ticków zegara sterującego osią czasu. Używaj `WorldState.time` tylko dla domyślnego zegara świata. Gdy zegar wskazuje powtarzający się znacznik, `resolve_to` zwraca czas o cały okres późniejszy.
+
 ## Sprawdzanie miejsca docelowego przed teleportacją {#looking-at-a-place-before-a-teleport}
 
 Funkcja `block_get` widzi tylko region wywołania. Poniższe funkcje pozwalają z regionu lub z instancji globalnej sprawdzić teren w dowolnym wczytanym świecie. Dzięki temu wtyczka może znaleźć bezpieczne miejsce przed teleportacją gracza.

@@ -1,0 +1,372 @@
+/// The skin and sound files an animal uses from a data pack. Pack builders
+/// provide assets and selectors. The server resolves keys when loading the pack.
+module variants
+
+import calcite.{AbiError, LiveCtx}
+import pack_entries.{field, invalid, key, pack_path, pack_value}
+import sounds.{SoundEvent, read_sound}
+import std.json.{Json}
+
+pub enum Animal {
+    Cat
+    Chicken
+    Cow
+    Frog
+    Pig
+    Wolf
+    ZombieNautilus
+}
+
+impl Animal {
+    fn skin_folder(self) -> str {
+        return match self {
+            Animal.Cat => "cat_variant",
+            Animal.Chicken => "chicken_variant",
+            Animal.Cow => "cow_variant",
+            Animal.Frog => "frog_variant",
+            Animal.Pig => "pig_variant",
+            Animal.Wolf => "wolf_variant",
+            Animal.ZombieNautilus => "zombie_nautilus_variant",
+        }
+    }
+
+    fn sound_folder(self) -> str ! AbiError {
+        return match self {
+            Animal.Cat => "cat_sound_variant",
+            Animal.Chicken => "chicken_sound_variant",
+            Animal.Cow => "cow_sound_variant",
+            Animal.Pig => "pig_sound_variant",
+            Animal.Wolf => "wolf_sound_variant",
+            _ => fail invalid(),
+        }
+    }
+
+    /// Relative to the plugin root, including data/ and the .json suffix.
+    pub fn skin_path(self, id: String) -> String ! AbiError {
+        return try pack_path(self.skin_folder(), id)
+    }
+
+    pub fn sound_path(self, id: String) -> String ! AbiError {
+        return try pack_path(try self.sound_folder(), id)
+    }
+
+    fn has_baby(self) -> bool { return self != Animal.Frog and self != Animal.ZombieNautilus }
+
+    fn has_model(self) -> bool {
+        return self == Animal.Chicken or self == Animal.Cow or self == Animal.Pig or self == Animal.ZombieNautilus
+    }
+}
+
+pub enum Model {
+    Normal
+    Cold
+    Warm
+}
+
+fn check_model(animal: Animal, model: Model) ! AbiError {
+    if model == Model.Cold and animal != Animal.Chicken and animal != Animal.Cow and animal != Animal.Pig { fail invalid() }
+    if model == Model.Warm and animal != Animal.Cow and animal != Animal.ZombieNautilus { fail invalid() }
+}
+
+pub struct WolfAssets {
+    pub wild: String
+    pub tame: String
+    pub angry: String
+}
+
+pub enum Assets {
+    Skin(String)
+    Wolf(WolfAssets)
+}
+
+fn read_id(value: Json, name: String) -> String ! AbiError {
+    let id = (try field(value, name)).as_str() else fail invalid()
+    return try key(id)
+}
+
+fn read_assets(animal: Animal, value: Json, baby: bool) -> Assets ! AbiError {
+    if animal != Animal.Wolf {
+        return Assets.Skin(try read_id(value, if baby { String("baby_asset_id") } else { String("asset_id") }))
+    }
+    let part = try field(value, if baby { String("baby_assets") } else { String("assets") })
+    return Assets.Wolf(WolfAssets { wild: try read_id(part, "wild"), tame: try read_id(part, "tame"), angry: try read_id(part, "angry") })
+}
+
+fn put_assets(m: mut LinkedMap<String, Json>, animal: Animal, assets: Assets, baby: bool) ! AbiError {
+    match assets {
+        Assets.Skin(id) => {
+            if animal == Animal.Wolf { fail invalid() }
+            m.insert(if baby { String("baby_asset_id") } else { String("asset_id") }, Json.Str(try key(id)))
+        },
+        Assets.Wolf(wolf) => {
+            if animal != Animal.Wolf { fail invalid() }
+            var group = LinkedMap<String, Json>()
+            group.insert("wild", Json.Str(try key(wolf.wild)))
+            group.insert("tame", Json.Str(try key(wolf.tame)))
+            group.insert("angry", Json.Str(try key(wolf.angry)))
+            m.insert(if baby { String("baby_assets") } else { String("assets") }, Json.Object(group))
+        },
+    }
+}
+
+/// A selector with no condition matches everywhere. Keep the original biome
+/// or structure set, including tag references, and moon brightness bounds.
+pub struct SpawnRule {
+    pub priority: i32
+    pub condition: Json? = none
+}
+
+fn check_set(value: Json) ! AbiError {
+    match value {
+        Json.Str(name) => { _ = try key(if name.starts_with("#") { name[1..].copy() } else { name.copy() }) },
+        Json.Array(names) => {
+            for name in names {
+                let id = name.as_str() else fail invalid()
+                _ = try key(id)
+            }
+        },
+        _ => fail invalid(),
+    }
+}
+
+fn finite(value: Json) -> f64 ! AbiError {
+    let n = value.as_f64() else fail invalid()
+    if not n.is_finite() { fail invalid() }
+    return n
+}
+
+fn check_condition(value: Json) ! AbiError {
+    let kind = try read_id(value, "type")
+    if kind == "minecraft:biome" {
+        try check_set(try field(value, "biomes"))
+    } else if kind == "minecraft:structure" {
+        try check_set(try field(value, "structures"))
+    } else if kind == "minecraft:moon_brightness" {
+        let bounds = try field(value, "range")
+        if let Json.Object(_) = bounds {
+            let lower = if let v = bounds.get("min") { try finite(v) } else { -f64.MAX }
+            let upper = if let v = bounds.get("max") { try finite(v) } else { f64.MAX }
+            if lower > upper { fail invalid() }
+        } else {
+            _ = try finite(bounds)
+        }
+    } else {
+        fail invalid()
+    }
+}
+
+fn read_rules(value: Json) -> List<SpawnRule> ! AbiError {
+    let Json.Array(rows) = try field(value, "spawn_conditions") else fail invalid()
+    var rules = List<SpawnRule>()
+    for row in rows {
+        let n = (try field(row, "priority")).as_i64() else fail invalid()
+        if n < i64(i32.MIN) or n > i64(i32.MAX) { fail invalid() }
+        let condition = row.get("condition")
+        if let check = condition { try check_condition(check) }
+        rules.push(SpawnRule { priority: i32.wrap(n), condition: condition })
+    }
+    return rules
+}
+
+pub struct SkinVariant {
+    pub animal: Animal
+    pub assets: Assets
+    /// Omit on a builder to repeat the adult assets where the file needs both.
+    pub baby: Assets? = none
+    pub model: Model = Model.Normal
+    pub spawn_conditions: List<SpawnRule> = []
+}
+
+impl SkinVariant {
+    pub fn json(self) -> Json ! AbiError {
+        try check_model(self.animal, self.model)
+        var m = LinkedMap<String, Json>()
+        if self.model == Model.Warm { m.insert("model", Json.Str("warm")) }
+        if self.model == Model.Cold { m.insert("model", Json.Str("cold")) }
+        try put_assets(mut m, self.animal, self.assets, false)
+        if self.animal.has_baby() {
+            if let child = self.baby {
+                try put_assets(mut m, self.animal, child, true)
+            } else {
+                try put_assets(mut m, self.animal, self.assets, true)
+            }
+        } else if self.baby != none {
+            fail invalid()
+        }
+        var rows = List<Json>()
+        for rule in self.spawn_conditions {
+            var row = LinkedMap<String, Json>()
+            row.insert("priority", Json.Int(i64(rule.priority)))
+            if let condition = rule.condition {
+                try check_condition(condition)
+                row.insert("condition", condition.copy())
+            }
+            rows.push(Json.Object(row))
+        }
+        m.insert("spawn_conditions", Json.Array(rows))
+        return Json.Object(m)
+    }
+
+    pub fn read(animal: Animal, value: Json) -> SkinVariant ! AbiError {
+        var model = Model.Normal
+        if let raw = value.get("model") {
+            if not animal.has_model() { fail invalid() }
+            let name = raw.as_str() else fail invalid()
+            model = match name {
+                "normal" => Model.Normal,
+                "cold" => Model.Cold,
+                "warm" => Model.Warm,
+                _ => fail invalid(),
+            }
+            try check_model(animal, model)
+        }
+        if animal == Animal.Wolf {
+            if value.get("asset_id") != none or value.get("baby_asset_id") != none { fail invalid() }
+        } else if value.get("assets") != none or value.get("baby_assets") != none {
+            fail invalid()
+        }
+        let assets = try read_assets(animal, value, false)
+        var child: Assets? = none
+        if animal.has_baby() {
+            child = some(try read_assets(animal, value, true))
+        } else if value.get("baby_asset_id") != none {
+            fail invalid()
+        }
+        return SkinVariant { animal: animal, assets: assets, baby: child, model: model, spawn_conditions: try read_rules(value) }
+    }
+
+    pub fn live(ctx: LiveCtx, animal: Animal, id: String) -> SkinVariant ! AbiError {
+        return try SkinVariant.read(animal, try pack_value(ctx, animal.skin_folder(), id))
+    }
+}
+
+/// Which action an optional sound belongs to.
+pub enum Cue {
+    Ambient
+    Hurt
+    Death
+    Step
+    Eat
+    Growl
+    Pant
+    Whine
+    StrayAmbient
+    Hiss
+    BegForFood
+    Purr
+    Purreow
+}
+
+fn cues() -> [(Cue, str); 13] {
+    return [
+        (Cue.Ambient, "ambient_sound"),
+        (Cue.Hurt, "hurt_sound"),
+        (Cue.Death, "death_sound"),
+        (Cue.Step, "step_sound"),
+        (Cue.Eat, "eat_sound"),
+        (Cue.Growl, "growl_sound"),
+        (Cue.Pant, "pant_sound"),
+        (Cue.Whine, "whine_sound"),
+        (Cue.StrayAmbient, "stray_ambient_sound"),
+        (Cue.Hiss, "hiss_sound"),
+        (Cue.BegForFood, "beg_for_food_sound"),
+        (Cue.Purr, "purr_sound"),
+        (Cue.Purreow, "purreow_sound"),
+    ]
+}
+
+fn accepts(animal: Animal, cue: Cue) -> bool {
+    if cue == Cue.Ambient or cue == Cue.Hurt or cue == Cue.Death { return true }
+    if cue == Cue.Step { return animal != Animal.Cat }
+    if cue == Cue.Eat { return animal == Animal.Pig or animal == Animal.Cat }
+    if cue == Cue.Growl or cue == Cue.Pant or cue == Cue.Whine { return animal == Animal.Wolf }
+    return animal == Animal.Cat
+}
+
+fn cue_name(animal: Animal, cue: Cue) -> String ! AbiError {
+    if not accepts(animal, cue) { fail invalid() }
+    for (kind, name) in cues() {
+        if kind == cue { return String(name) }
+    }
+    fail invalid()
+}
+
+fn cue_of(animal: Animal, name: String) -> Cue ! AbiError {
+    for (kind, field_name) in cues() {
+        if field_name == name and accepts(animal, kind) { return kind }
+    }
+    fail invalid()
+}
+
+fn sound_set(animal: Animal, entries: List<(Cue, SoundEvent)>) -> Json ! AbiError {
+    var m = LinkedMap<String, Json>()
+    for (cue, event) in entries {
+        let name = try cue_name(animal, cue)
+        if m.contains(name) { fail invalid() }
+        m.insert(name, try event.json())
+    }
+    return Json.Object(m)
+}
+
+fn read_set(animal: Animal, value: Json) -> List<(Cue, SoundEvent)> ! AbiError {
+    let Json.Object(m) = value else fail invalid()
+    var entries = List<(Cue, SoundEvent)>()
+    for (name, event) in m {
+        entries.push((try cue_of(animal, name), try read_sound(event)))
+    }
+    return entries
+}
+
+/// Absent cues are silent. For cows one set covers both ages. For the
+/// other animals a builder can omit baby to reuse the entire adult set.
+/// An explicit empty baby set stays empty.
+pub struct SoundVariant {
+    pub animal: Animal
+    pub adult: List<(Cue, SoundEvent)> = []
+    pub baby: List<(Cue, SoundEvent)>? = none
+}
+
+impl SoundVariant {
+    pub fn sound(self, cue: Cue, young: bool = false) -> SoundEvent? {
+        if young {
+            if let child = self.baby {
+                for (kind, event) in child {
+                    if cue == kind { return some(event.copy()) }
+                }
+                return none
+            }
+        }
+        for (kind, event) in self.adult {
+            if cue == kind { return some(event.copy()) }
+        }
+        return none
+    }
+
+    pub fn json(self) -> Json ! AbiError {
+        _ = try self.animal.sound_folder()
+        let adult = try sound_set(self.animal, self.adult)
+        if self.animal == Animal.Cow {
+            if self.baby != none { fail invalid() }
+            return adult
+        }
+        let baby = if let child = self.baby { try sound_set(self.animal, child) } else { adult.copy() }
+        var m = LinkedMap<String, Json>()
+        m.insert("adult_sounds", adult)
+        m.insert("baby_sounds", baby)
+        return Json.Object(m)
+    }
+
+    pub fn read(animal: Animal, value: Json) -> SoundVariant ! AbiError {
+        _ = try animal.sound_folder()
+        if animal == Animal.Cow {
+            return SoundVariant { animal: animal, adult: try read_set(animal, value) }
+        }
+        let adult = try read_set(animal, try field(value, "adult_sounds"))
+        let child = try read_set(animal, try field(value, "baby_sounds"))
+        return SoundVariant { animal: animal, adult: adult, baby: some(child) }
+    }
+
+    pub fn live(ctx: LiveCtx, animal: Animal, id: String) -> SoundVariant ! AbiError {
+        return try SoundVariant.read(animal, try pack_value(ctx, try animal.sound_folder(), id))
+    }
+}
