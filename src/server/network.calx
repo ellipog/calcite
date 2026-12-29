@@ -339,7 +339,7 @@ import std.bytes.{from_hex, hex as bytes_hex, i64_le, put_f32_le, put_f64_le, pu
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
-import std.pool.{Pool, workers}
+import std.pool.{Pool, set_workers, workers}
 import std.env.{arch, args as program_args, os, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
@@ -11648,7 +11648,6 @@ impl XrayStats {
 /// Every connection the server accepted, on a `Net` that may hold other connections too, such
 /// as a test's client, through a link that may record what comes in or replay it.
 pub struct FastSend {
-    slot_idx: usize = 0
     entity_id: i32 = -1
     conn: Conn? = none
     joined: u64 = 0
@@ -11660,6 +11659,30 @@ pub struct FastSend {
     threshold: i32 = -1
     last_pid: i32 = -1
     raw_buf: List<u8> = List<u8>()
+}
+
+impl FastSend {
+    // A change of viewers only breaks the run for a player who misses a frame.
+    // Everything between two such gaps is contiguous in the shared wire buffer.
+    fn append_entity_batch(mut self, wire: List<u8>, recs: List<(usize, usize, i32, u64, u64)>, slot: usize) {
+        let bit = 1u64 << u64(slot % 64usize)
+        var start = 0usize
+        var size = 0usize
+        for (off, len, pid, lo, hi) in recs {
+            let mask = if slot < 64usize { lo } else { hi }
+            if (mask & bit) != 0u64 {
+                if size == 0usize { start = off }
+                size += len
+                self.last_pid = pid
+            } else if size > 0usize {
+                append_fast_raw_slice(mut self.raw_buf, self.gated, wire, start, size)
+                size = 0usize
+            }
+        }
+        if size > 0usize {
+            append_fast_raw_slice(mut self.raw_buf, self.gated, wire, start, size)
+        }
+    }
 }
 
 pub struct PlayerHot {
@@ -36451,8 +36474,7 @@ impl Network {
 
     fn ensure_fast_send(mut self, slot: usize) {
         while self.fast_send.len() <= slot {
-            let idx = self.fast_send.len()
-            self.fast_send.push(FastSend { slot_idx: idx })
+            self.fast_send.push(FastSend())
         }
     }
 
@@ -36488,36 +36510,16 @@ impl Network {
         let b1 = all_b1
         all_b0 = 0u64
         all_b1 = 0u64
-        let parallel_copy = n_recs >= 32usize and self.fast_send.len() >= 16usize and self.ensure_tick_pool() > 1usize
+        // Each viewer scans all the records. Small batches cost less than waking the pool.
+        let viewers = usize.wrap(b0.count_ones() + b1.count_ones())
+        let parallel_copy = viewers >= 8usize and n_recs * viewers >= 16384usize and unsafe { workers() } > 1usize
         if parallel_copy {
-            if let pool = self.tick_pool.take() {
-                parallel(pool) for fs in mut self.fast_send {
-                    let si = fs.slot_idx
-                    if si < 64usize {
-                        let bit = 1u64 << u64(si)
-                        if (b0 & bit) != 0u64 {
-                            for ri in 0..n_recs {
-                                let (off, len, lpid, rb0, _) = self.ent_batch_recs[ri]
-                                if (rb0 & bit) != 0u64 {
-                                    fs.last_pid = lpid
-                                    append_fast_raw_slice(mut fs.raw_buf, fs.gated, self.ent_batch_wire, off, len)
-                                }
-                            }
-                        }
-                    } else if si < 128usize {
-                        let bit = 1u64 << u64(si - 64usize)
-                        if (b1 & bit) != 0u64 {
-                            for ri in 0..n_recs {
-                                let (off, len, lpid, _, rb1) = self.ent_batch_recs[ri]
-                                if (rb1 & bit) != 0u64 {
-                                    fs.last_pid = lpid
-                                    append_fast_raw_slice(mut fs.raw_buf, fs.gated, self.ent_batch_wire, off, len)
-                                }
-                            }
-                        }
-                    }
+            // Only slots in the two viewer masks can have work, even on a larger server.
+            parallel for si in 0usize..self.fast_send.len().min(128usize) {
+                let mask = if si < 64usize { b0 } else { b1 }
+                if (mask & (1u64 << u64(si % 64usize))) != 0u64 {
+                    self.fast_send[si].append_entity_batch(self.ent_batch_wire, self.ent_batch_recs, si)
                 }
-                self.tick_pool = some(pool)
             }
         }
         // Both paths list connections in slot order, including when a higher slot was queued first.
@@ -36529,14 +36531,7 @@ impl Network {
                 if si >= self.fast_send.len() { break }
                 mask &= mask - 1u64
                 if not parallel_copy {
-                    let flag = 1u64 << u64(bit)
-                    for (off, len, lpid, rb0, rb1) in self.ent_batch_recs {
-                        let viewers = if word == 0usize { rb0 } else { rb1 }
-                        if (viewers & flag) != 0u64 {
-                            self.fast_send[si].last_pid = lpid
-                            append_fast_raw_slice(mut self.fast_send[si].raw_buf, self.fast_send[si].gated, self.ent_batch_wire, off, len)
-                        }
-                    }
+                    self.fast_send[si].append_entity_batch(self.ent_batch_wire, self.ent_batch_recs, si)
                 }
                 if not self.fast_send[si].listed {
                     self.fast_send[si].listed = true
@@ -180490,8 +180485,8 @@ fn entity_batch_viewers_check_every_uncached_slot() {
     tr.add_viewer(21, 64)
     let high = 1u64 << 63
     server.ensure_fast_send(64)
-    server.fast_send[63] = FastSend { slot_idx: 63, entity_id: 20, fast_play: true, threshold: 256, no_fakes: true }
-    server.fast_send[64] = FastSend { slot_idx: 64, entity_id: 21, fast_play: true, threshold: 256, no_fakes: true }
+    server.fast_send[63] = FastSend { entity_id: 20, fast_play: true, threshold: 256, no_fakes: true }
+    server.fast_send[64] = FastSend { entity_id: 21, fast_play: true, threshold: 256, no_fakes: true }
     assert(server.entity_batch_viewers(tr, 256, high, 1) == some((high, 1u64)))
     assert(server.entity_batch_viewers(tr, 256, 0, 0) == some((high, 1u64)))
     server.fast_send[64].entity_id = 27
@@ -180507,10 +180502,10 @@ fn entity_batch_viewers_check_every_uncached_slot() {
     tr.add_viewer(22, 127)
     assert(server.entity_batch_viewers(tr, 256, 0, 0) == none)
     server.ensure_fast_send(128)
-    server.fast_send[127] = FastSend { slot_idx: 127, entity_id: 22, fast_play: true, threshold: 256, no_fakes: true }
+    server.fast_send[127] = FastSend { entity_id: 22, fast_play: true, threshold: 256, no_fakes: true }
     assert(server.entity_batch_viewers(tr, 256, 0, 0) == some((high, high | 1u64)))
     tr.add_viewer(23, 128)
-    server.fast_send[128] = FastSend { slot_idx: 128, entity_id: 23, fast_play: true, threshold: 256, no_fakes: true }
+    server.fast_send[128] = FastSend { entity_id: 23, fast_play: true, threshold: 256, no_fakes: true }
     assert(server.entity_batch_viewers(tr, 256, high, high | 1u64) == none)
     tr.seen_slots.clear()
     assert(server.entity_batch_viewers(tr, 256, high, high | 1u64) == none)
@@ -180558,6 +180553,47 @@ fn entity_batches_keep_frames_and_flush_in_slot_order() {
     for c in server.to_flush { slots.push(c.slot()) }
     assert(slots == [64usize, 0usize, 63usize, 127usize])
     end_server(server)
+}
+
+// Each player sees the other 127 players move, so each viewer skips a different
+// frame and receives the rest in order, including across the two masks.
+@test
+fn large_entity_batches_preserve_each_viewers_frames() {
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let net = Net.new()!
+        var server = network_for_test(Link.live(net))
+        server.ensure_fast_send(200usize)
+        var lo = 0u64
+        var hi = 0u64
+        for i in 0usize..128usize {
+            server.fast_send[i].conn = some(Conn.from_id(u32.wrap(i)))
+            server.fast_send[i].gated = i % 2 == 1
+            let others = ~(1u64 << u64(i % 64usize))
+            let b0 = if i < 64usize { others } else { u64.MAX }
+            let b1 = if i < 64usize { u64.MAX } else { others }
+            server.queue_fast_ent([1, u8.wrap(i)], i32.wrap(i), b0, b1, mut lo, mut hi)
+        }
+        server.flush_fast_ent_batch(mut lo, mut hi)
+        assert(server.to_flush.len() == 128usize)
+        for i in 0usize..128usize {
+            var expected = List<u8>()
+            if i % 2 == 1 { expected = [0, 0, 0, 0, DATA] }
+            for j in 0usize..128usize {
+                if i != j {
+                    expected.push(1u8)
+                    expected.push(u8.wrap(j))
+                }
+            }
+            assert(server.to_flush[i].slot() == i)
+            assert(server.fast_send[i].raw_buf == expected)
+            assert(server.fast_send[i].last_pid == if i == 127usize { 126 } else { 127 })
+        }
+        assert(server.fast_send[128].raw_buf.is_empty() and not server.fast_send[200].listed)
+        end_server(server)
+    }
+    set_workers(original)
 }
 
 // A gated, unencrypted connection's small packets that change the client's state go through
@@ -187960,8 +187996,8 @@ fn waypoint_batches_preserve_frames_and_order() {
     var con = server.take_conn(0)!
     con.player.entity_id = 100
     server.ensure_fast_send(128)
-    server.fast_send[128] = FastSend { slot_idx: 128, entity_id: 20, conn: some(Conn.from_id(128)), fast_play: true, threshold: 256, no_fakes: true, gated: true }
-    server.fast_send[63] = FastSend { slot_idx: 63, entity_id: 21, conn: some(Conn.from_id(63)), fast_play: true, threshold: 256, no_fakes: true }
+    server.fast_send[128] = FastSend { entity_id: 20, conn: some(Conn.from_id(128)), fast_play: true, threshold: 256, no_fakes: true, gated: true }
+    server.fast_send[63] = FastSend { entity_id: 21, conn: some(Conn.from_id(63)), fast_play: true, threshold: 256, no_fakes: true }
     server.set_entity_slot(20, 128)
     server.set_entity_slot(21, 63)
     var batches = List<ToldBatch>()
