@@ -29,6 +29,8 @@ const READ_MS: u32 = 30000
 const DOCUMENT_MS: u32 = 120000
 // A bundle may be up to 64 MiB, so its whole download gets longer.
 const BLOB_MS: u32 = 1800000
+// How often a bundle's download is told how far it is, at least, in milliseconds.
+const TOLD_MS: u32 = 1000
 // The longest wait a busy directory may ask for that's told as one, in seconds.
 const RETRY_MAX: i64 = 3600
 // A directory behind a CDN may redirect once or twice; more is a loop.
@@ -38,6 +40,10 @@ const REDIRECTS: u32 = 3
 /// `blobs/<sha256>.calcite` under one base URL.
 pub struct Source {
     url: String
+    /// How long a bundle's download may bring nothing before it fails, in milliseconds, and how long
+    /// it has until the first of the bundle comes.
+    pub quiet_ms: u32 = READ_MS
+    pub first_ms: u32 = DOCUMENT_MS
 }
 
 impl Source {
@@ -259,7 +265,9 @@ pub fn fetch_release(source: Source, index: Index, release: own Release) -> Veri
 }
 
 /// Streams a release into a new file in the caller's staging directory, then verifies it.
-pub fn stage_release(source: Source, index: Index, release: own Release, path: own String) -> VerifiedFile ! FetchProblem {
+/// `go_on` is given how many bytes are in the file as some come, and about once a second while none
+/// does. The download ends where it says false.
+pub fn stage_release(source: Source, index: Index, release: own Release, path: own String, go_on: FnMut(u64) -> bool) -> VerifiedFile ! FetchProblem {
     let file = "blobs/{release.sha256}.calcite"
     if not index.contains_release(release) {
         fail FetchProblem.BadBlob(file, String("it isn't one of the checked index's releases"))
@@ -269,7 +277,7 @@ pub fn stage_release(source: Source, index: Index, release: own Release, path: o
         ok(f) => f,
         err(e) => fail FetchProblem.Unreachable(file, "{path}: {e}"),
     }
-    if let err(e) = stream_bundle(source, file.copy(), limit, part) {
+    if let err(e) = stream_bundle(source, file.copy(), limit, part, go_on) {
         if let err(_) = part.close() {}
         fail e
     }
@@ -282,29 +290,57 @@ pub fn stage_release(source: Source, index: Index, release: own Release, path: o
     }
 }
 
-fn stream_bundle(source: Source, file: String, limit: u64, part: File) ! FetchProblem {
+fn stream_bundle(source: Source, file: String, limit: u64, part: File, go_on: FnMut(u64) -> bool) ! FetchProblem {
     let start = unsafe { Instant.now() }
-    var stream = http.stream_get("{source.url}{file}", [], BLOB_MS, READ_MS, Version.Http1, REDIRECTS, CONNECT_MS)
-    let head = match stream.head() {
-        ok(h) => h,
-        err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
-    }
-    if head.status != 200 {
-        fail refused(file, head.status, head.header(String("Retry-After")))
-    }
-    if let length = u64.parse(head.header(String("Content-Length")) ?? String()) {
-        if length > limit {
-            fail FetchProblem.TooLong(file.copy(), limit)
-        }
-    }
+    // The headers and the first bytes have as long as a whole document, since a store may read the
+    // bundle first. The headers are looked at once a read is done, as only `read` waits for a limited
+    // time, so a store that stops right after them has as long.
+    var stream = http.stream_get("{source.url}{file}", [], source.first_ms, TOLD_MS, Version.Http1, REDIRECTS, CONNECT_MS)
     var at: u64 = 0
+    var came = start
+    var answered = false
     loop {
+        let asked = unsafe { Instant.now() }
+        var waited = false
         let chunk = match stream.read() {
             ok(b) => b,
+            err(http.Error.Timeout) => {
+                waited = true
+                none
+            },
             err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
         }
-        if unsafe { Instant.now() }.nanos_since(start) >= u64(BLOB_MS) * 1000000 {
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(start) >= u64(BLOB_MS) * 1000000 {
             fail FetchProblem.Unreachable(file.copy(), "{http.Error.Timeout}")
+        }
+        if waited {
+            if not go_on(at) {
+                fail FetchProblem.Unreachable(file.copy(), String("stopped"))
+            }
+            // A read that waited its second can be tried again. One that failed at once is the
+            // connection's or the headers' own time being up.
+            let quiet = if answered { source.quiet_ms } else { source.first_ms }
+            if now.nanos_since(asked) >= u64(TOLD_MS) * 500000 and now.nanos_since(came) < u64(quiet) * 1000000 {
+                continue
+            }
+            fail FetchProblem.Unreachable(file.copy(), "{http.Error.Timeout}")
+        }
+        came = now
+        if not answered {
+            answered = true
+            let head = match stream.head() {
+                ok(h) => h,
+                err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
+            }
+            if head.status != 200 {
+                fail refused(file, head.status, head.header(String("Retry-After")))
+            }
+            if let length = u64.parse(head.header(String("Content-Length")) ?? String()) {
+                if length > limit {
+                    fail FetchProblem.TooLong(file.copy(), limit)
+                }
+            }
         }
         let bytes = chunk else break
         let size = u64(bytes.len())
@@ -315,5 +351,8 @@ fn stream_bundle(source: Source, file: String, limit: u64, part: File) ! FetchPr
             fail FetchProblem.Unreachable(file.copy(), "{part.path()}: {e}")
         }
         at += size
+        if not go_on(at) {
+            fail FetchProblem.Unreachable(file.copy(), String("stopped"))
+        }
     }
 }
