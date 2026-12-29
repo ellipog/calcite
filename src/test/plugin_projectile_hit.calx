@@ -8,8 +8,10 @@
 module test.plugin_projectile_hit
 
 import java.uuid.{Uuid}
+import plugin.abi_v1.{EVENT_PROJECTILE_ENTER_LIQUID}
 import plugin.async_io.{IoTape}
 import plugin.bundle.{native_ext}
+import plugin.hooks.{ActiveHooks}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{LiveInputs}
@@ -54,7 +56,7 @@ fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
     return (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
 }
 
-@entity_filter(types: "snowball, arrow")
+@entity_filter(types: "snowball, arrow, trident, firework_rocket, fishing_bobber")
 pub struct Shots {}
 
 @on("projectile_enter_liquid", filter: "Shots")
@@ -426,6 +428,71 @@ fn liquid_shots(rig: mut Rig, trace: mut List<String>, steve: usize) {
     clear(mut rig, mut trace)
 }
 
+// Shots through water into a mob or the wall in one movement, and a hook that floats, with a plugin
+// that hears of the liquid only, or of nothing: all else is the same, each packet too.
+fn alone(dir: String, listens: bool) {
+    set_workers(1)
+    var tape = LiveInputs {}
+    let name = if listens { "liquid" } else { "deaf" }
+    let (vanilla, host) = load_vanilla_data_for(butts_host(dir, join(dir.copy(), "alone-{name}"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "alone-world-{name}"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    steve_to(mut rig, steve, "0.5 -60 0.5")
+    rig.tick_n(20)
+    walled(mut rig, 0)
+    {
+        let d = mut rig.server.driver.value else panic("no plugins")
+        var hooks = ActiveHooks()
+        if listens { assert(hooks.add(EVENT_PROJECTILE_ENTER_LIQUID)) }
+        d.host.hooks = hooks
+    }
+    rig.server.reseed_levels(0, 2763)
+    rig.tick()
+    rig.clients[steve].play_bytes = some([])
+    _ = heard(mut rig)
+    var seen = List<String>()
+    var trace = List<String>()
+    let rocket = #",LifeTime:60,ShotAtAngle:1b,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{explosions:[{shape:"small_ball"}]}}}"#
+    for (kind, mob, nbt) in [("snowball", "blaze", ""), ("arrow", "pig", ",damage:0.5d"), ("arrow", "pig", ",PierceLevel:2b,damage:0.5d"), ("trident", "pig", ""), ("firework_rocket", "pig", rocket), ("snowball", "", ""), ("arrow", "", "")] {
+        rig.console("setblock 4 -50 9 minecraft:water")
+        if mob != "" { stands(mut rig, mob, 6.5, 9) }
+        // A rocket bursts where its movement ends, which is to be within 5 of the pig.
+        fire(mut rig, kind, 9, String(nbt), if kind == "firework_rocket" { "6.0" } else { "9.9" }, 2)
+        let got = heard(mut rig)
+        check(got.join(", ") == (if listens { "{kind} minecraft:water 4 -" } else { String() }), "{name}: the {kind}{nbt} at {mob}: {got}")
+        seen.extend(got)
+        if mob != "" {
+            let left = answer(mut rig, "data get entity @e[type={mob},limit=1] Health")
+            check(not left.ends_with(": {if mob == "pig" { 10 } else { 20 }}.0f"), "{name}: the {kind} missed the {mob}: {left}")
+            trace.push(left)
+        }
+        trace.push(answer(mut rig, "execute if entity @e[type={kind}]"))
+        rig.console("fill 2 -61 7 8 -49 11 minecraft:air replace minecraft:water")
+        clear(mut rig, mut trace)
+    }
+    // One entry as it lands in the pool, however long it bobs there.
+    rig.console("fill 2 -62 -3 9 -61 3 minecraft:water")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod")
+    rig.tick()
+    rig.send(steve, use_item(1, -90.0f32, 15.0f32))
+    rig.tick_n(200)
+    passes(mut rig, "if entity @e[type=fishing_bobber]")
+    let bobbed = heard(mut rig)
+    check(bobbed.len() == (if listens { 1usize } else { 0 }), "{name}: a floating hook's entries: {bobbed}")
+    if let sent = rig.clients[steve].play_bytes {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        for (id, body) in sent { trace.push("{names[usize.wrap(id)]} {sha256(body)}") }
+    }
+    let (a, b) = rig.server.peek_level_random_for_test(0)
+    trace.push("level random {a} {b}")
+    write_text(join(dir.copy(), "alone-{name}.txt"), trace.join("\n"))!
+    stopped(mut rig)
+}
+
 fn walled(rig: mut Rig, x: i32) {
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_drops false", "gamerule random_tick_speed 0"] {
         rig.console(String(c))
@@ -600,6 +667,8 @@ fn split(dir: String) {
             rig.console("summon arrow {mid(x + 2)} -49.5 {mid(z)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
             rig.console("summon snowball {mid(x + 2)} -49.5 {mid(z * 2)} \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
         }
+        rig.console("setblock {x + 4} -50 11 minecraft:water")
+        rig.console("summon snowball {mid(x + 2)} -49.5 11.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
         // Whatever hits here in a moment is of the other owner, as it's moved between two ticks.
         for z in ACROSS {
             rig.console("summon arrow {mid(x + 8)} -40 {mid(z)} \{NoGravity:1b,PierceLevel:{if z == 22 or z == 28 { 1 } else { 0 }}b,damage:0.5d,Tags:[\"over{x}_{z}\"]\}")
@@ -616,6 +685,7 @@ fn split(dir: String) {
     }
     let met = trace.join("\n")
     for x in [0, APART] {
+        check(met.split("snowball minecraft:water {x + 4} -").len() == 2, "{threads} workers: the snowball into the water at {x + 4}: {met}")
         for (z, want) in [(3, "7.0"), (-3, "10.0")] {
             let got = answer(mut rig, "data get entity @e[tag=p{x}_{z},limit=1] Health")
             check(got.ends_with(": {want}f"), "{threads} workers: the pig at {x}, lane {z}, not {want}: {got}\n{met}")
@@ -683,6 +753,12 @@ pub fn main() {
             return
         }
     }
+    for (key, listens) in [("CALCITE_HITS_LIQUID", true), ("CALCITE_HITS_DEAF", false)] {
+        if let dir = variable(key) {
+            alone(dir, listens)
+            return
+        }
+    }
     if let dir = variable("CALCITE_HITS_SPLIT") {
         split(dir)
         return
@@ -704,6 +780,11 @@ pub fn main() {
             for key in ["CALCITE_HITS_REPLAY_1", "CALCITE_HITS_REPLAY_4"] { run_child_on("plugin_projectile_hit", key, dir.copy(), threads, true) }
             run_child_on("plugin_projectile_hit", "CALCITE_HITS_SPLIT", dir.copy(), threads, true)
         }
+        for key in ["CALCITE_HITS_LIQUID", "CALCITE_HITS_DEAF"] { run_child_on("plugin_projectile_hit", key, dir.copy(), 1, true) }
+        let liquid = text_of(dir, "alone-liquid.txt").split("\n")
+        let deaf = text_of(dir, "alone-deaf.txt").split("\n")
+        for i in 0..liquid.len().min(deaf.len()) { check(liquid[i] == deaf[i], "{runtime}: with the liquid heard of and not, line {i + 1}: {liquid[i]} / {deaf[i]}") }
+        check(liquid.len() == deaf.len(), "{runtime}: {liquid.len()} lines with the liquid heard of and {deaf.len()} without")
         let one = text_of(dir, "split-1.txt").split("\n")
         let four = text_of(dir, "split-4.txt").split("\n")
         for i in 0..one.len().min(four.len()) { check(one[i] == four[i], "{runtime}: split, line {i + 1}: {one[i]} / {four[i]}") }
