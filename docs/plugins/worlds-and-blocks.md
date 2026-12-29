@@ -315,6 +315,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Campfires
+
+`Campfire.read` reads a regular or soul campfire once in the current region, or on the server with `whole_world`. It checks each stack with the item codec. Use `slots` to inspect all four positions, or `slot(index)` for a checked index from 0 to 3. An empty position has `item == none` and can still have `elapsed` and `total` ticks. Editing an `ItemEdit` in the snapshot leaves the block alone.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` accepts one saved `minecraft:campfire` compound up to 1 MiB. `Items` can be absent or sparse. Each stack needs a distinct byte `Slot` from 0 to 3. Missing `CookingTimes` or `CookingTotalTimes` entries start at zero and only the first four integers in each array count. A different block entity gives `bad_argument`. Malformed slots or timers give `bad_layout`. Block and item errors pass through.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.

@@ -315,6 +315,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## 营火 {#campfires}
+
+`Campfire.read` 在当前区域内一次读取普通营火或灵魂营火的数据。通过服务器上下文读取时需要 `whole_world`。物品编解码器会检查每个物品堆。用 `slots` 查看全部四个位置，或用 `slot(index)` 检查索引是否在 0 到 3 之间。空位的 `item == none`，但 `elapsed` 和 `total` 仍可能保留游戏刻数。编辑快照中的 `ItemEdit` 不会改变方块。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` 接受单个已保存的 `minecraft:campfire` 复合标签，大小上限为 1 MiB。`Items` 可以省略，也可以只列出有物品的位置。每个物品堆的 `Slot` 必须是 0 到 3 之间互不重复的字节值。`CookingTimes` 和 `CookingTotalTimes` 中缺失的值按零计算，每个数组只取前四个整数。其他类型的方块实体会返回 `bad_argument`，位置或时间格式错误会返回 `bad_layout`。方块和物品的错误会原样返回。
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。

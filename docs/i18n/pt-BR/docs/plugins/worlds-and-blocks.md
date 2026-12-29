@@ -315,6 +315,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Fogueiras {#campfires}
+
+`Campfire.read` lê uma única vez uma fogueira comum ou das almas na região atual ou no servidor com `whole_world`. O codec de itens verifica cada pilha. Use `slots` para ver as quatro posições ou `slot(index)` para validar um índice de 0 a 3. Uma posição vazia tem `item == none` e pode conservar os ticks de `elapsed` e `total`. Editar um `ItemEdit` da cópia mantém o bloco intacto.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` aceita um único composto salvo do tipo `minecraft:campfire` de até 1 MiB. `Items` pode estar ausente ou conter só as posições ocupadas. Cada pilha precisa de um `Slot` distinto do tipo byte de 0 a 3. Os valores ausentes em `CookingTimes` e `CookingTotalTimes` começam em zero. Só contam os quatro primeiros inteiros de cada vetor. Outro tipo de entidade de bloco resulta em `bad_argument`. Posições ou tempos malformados resultam em `bad_layout`. Os erros do bloco e dos itens são propagados.
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
