@@ -43,7 +43,7 @@ W razie powodzenia zwraca 0.
 
 ## ore_setting
 
-Zleca zmianę jednego ustawienia przy obsłudze polecenia. Gdy polecenie zakończy się pomyślnie i nie zwróci błędu, serwer zapisze zmiany razem poza tickiem. Stare i nowe wartości lub błąd zapisu znajdziesz w dzienniku. Zwraca `wrong_phase` poza poleceniem lub w poleceniu `live`, `denied` przy wyłączonym zapisie lub podczas nagrywania albo odtwarzania wejścia, `conflict` dla powtórzonego klucza lub trwającego zapisu, `bad_argument` dla błędnego klucza lub wartości i `not_found` dla nieznanego bloku.
+Zleca zmianę jednego ustawienia przy obsłudze polecenia. Gdy polecenie zakończy się pomyślnie i nie zwróci błędu, serwer zapisze zmiany razem poza tickiem. Stare i nowe wartości lub błąd zapisu znajdziesz w dzienniku. Zwraca `wrong_phase` poza poleceniem lub w poleceniu `live`, `denied` przy wyłączonym zapisie, podczas nagrywania albo odtwarzania wejścia lub gdy serwer się wyłącza albo restartuje, `conflict` dla powtórzonego klucza lub trwającego zapisu, `bad_argument` dla błędnego klucza lub wartości i `not_found` dla nieznanego bloku.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

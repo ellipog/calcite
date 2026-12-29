@@ -100,7 +100,7 @@ Uma chamada falha quando:
 - fica sem combustível ou estoura o orçamento,
 - o `on_call` dela retorna um status negativo, exceto o de um serviço ou o de um handler de um evento de outro plugin, cujo status volta para quem chamou.
 
-Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla.
+Todas, menos um status negativo, gravam `crash-reports/plugin-<time>-<id>.txt`, no formato dos crash reports do vanilla.
 
 Uma falha custa ao plugin só aquela chamada, e a próxima roda normalmente. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, um plugin WebAssembly recebe uma instância nova para a próxima:
 

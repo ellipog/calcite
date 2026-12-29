@@ -43,7 +43,7 @@ int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, s
 
 ## ore_setting
 
-从命令处理程序提交一项设置。命令成功且未回复失败消息后，服务器会在游戏刻处理之外一并保存修改。请查看服务器日志中的新旧值或写入错误。命令外或在 `live` 命令中返回 `wrong_phase`，禁用写入或正在录制、回放输入时返回 `denied`，键重复或写入未完成时返回 `conflict`，键或值无效时返回 `bad_argument`，方块未知时返回 `not_found`。
+从命令处理程序提交一项设置。命令成功且未回复失败消息后，服务器会在游戏刻处理之外一并保存修改。请查看服务器日志中的新旧值或写入错误。命令外或在 `live` 命令中返回 `wrong_phase`，禁用写入、正在录制或回放输入，或服务器正在关闭或重启时返回 `denied`，键重复或写入未完成时返回 `conflict`，键或值无效时返回 `bad_argument`，方块未知时返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

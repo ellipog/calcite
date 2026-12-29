@@ -43,7 +43,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## ore_setting
 
-Merkt eine Einstellung in einem Befehl vor. Endet der Befehl erfolgreich ohne Fehlermeldung, speichert der Server alle Änderungen zusammen außerhalb des Ticks. Alte und neue Werte oder Schreibfehler stehen im Serverprotokoll. Der Aufruf liefert `wrong_phase` außerhalb eines Befehls oder in einem `live`-Befehl, `denied` bei deaktivierten Schreibzugriffen oder beim Aufzeichnen oder Wiedergeben von Eingaben, `conflict` bei doppeltem Schlüssel oder laufendem Schreibvorgang, `bad_argument` bei ungültigem Schlüssel oder Wert und `not_found` bei unbekanntem Block.
+Merkt eine Einstellung in einem Befehl vor. Endet der Befehl erfolgreich ohne Fehlermeldung, speichert der Server alle Änderungen zusammen außerhalb des Ticks. Alte und neue Werte oder Schreibfehler stehen im Serverprotokoll. Der Aufruf liefert `wrong_phase` außerhalb eines Befehls oder in einem `live`-Befehl, `denied` bei deaktivierten Schreibzugriffen, beim Aufzeichnen oder Wiedergeben von Eingaben oder während der Server herunterfährt oder neu startet, `conflict` bei doppeltem Schlüssel oder laufendem Schreibvorgang, `bad_argument` bei ungültigem Schlüssel oder Wert und `not_found` bei unbekanntem Block.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

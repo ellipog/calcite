@@ -43,7 +43,7 @@ Returns 0 on success.
 
 ## ore_setting
 
-Queues one setting from a command handler. A successful command with no failure reply saves its changes together off the tick. Check the server log for the old and new values or a write failure. Returns `wrong_phase` outside a command or in a `live` one, `denied` when writes are off or inputs are being recorded or replayed, `conflict` for a repeated key or a pending write, `bad_argument` for an invalid key or value and `not_found` for an unknown block.
+Queues one setting from a command handler. A successful command with no failure reply saves its changes together off the tick. Check the server log for the old and new values or a write failure. Returns `wrong_phase` outside a command or in a `live` one, `denied` when writes are off, inputs are being recorded or replayed, or the server is shutting down or restarting, `conflict` for a repeated key or a pending write, `bad_argument` for an invalid key or value and `not_found` for an unknown block.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
