@@ -29,6 +29,7 @@ const SCRATCH_FLOOR_INIT: usize = 512
 const BELOW_OPEN_MASK: u32 = (1u32 << u32(PATH_OPEN)) | (1u32 << u32(PATH_WATER)) | (1u32 << u32(PATH_LAVA)) | (1u32 << u32(PATH_WALKABLE))
 const BELOW_SELF_MASK: u32 = (1u32 << u32(PATH_FIRE)) | (1u32 << u32(PATH_DAMAGING)) | (1u32 << u32(PATH_STICKY)) | (1u32 << u32(PATH_DAMAGE_CAUTIOUS))
 const AROUND_SPECIAL_MASK: u32 = (1u32 << u32(PATH_DAMAGING)) | (1u32 << u32(PATH_FIRE)) | (1u32 << u32(PATH_LAVA)) | (1u32 << u32(PATH_WATER)) | (1u32 << u32(PATH_DAMAGE_CAUTIOUS))
+const FLAG_AROUND_SPECIAL: u8 = 1u8
 
 pub struct HashSlot {
     pub key: i32 = 0
@@ -195,6 +196,15 @@ impl PathSearchScratch {
     }
 
     pub fn reset(mut self) {
+        if self.hash_slots.len() > SCRATCH_HASH_INIT * 4 and self.hash_len * 8 < self.hash_slots.len() {
+            self.hash_slots = [HashSlot(); SCRATCH_HASH_INIT]
+        }
+        if self.type_slots.len() > SCRATCH_TYPE_INIT * 4 and self.type_len * 8 < self.type_slots.len() {
+            self.type_slots = [TypeSlot(); SCRATCH_TYPE_INIT]
+        }
+        if self.floor_slots.len() > SCRATCH_FLOOR_INIT * 4 and self.floor_len * 8 < self.floor_slots.len() {
+            self.floor_slots = [FloorSlot(); SCRATCH_FLOOR_INIT]
+        }
         self.gen = self.gen.wrapping_add(1)
         if self.gen == 0 {
             for i in 0..self.hash_slots.len() {
@@ -234,6 +244,8 @@ pub struct PathTypeCache {
     aside: Box<CacheAside> = Box(CacheAside())
     // Whether `aside` has a `noted` or a `held`.
     notes: bool = false
+    // Whether `hold_for_test` injected a stale entry in `AROUND_SPECIAL_MASK`.
+    has_held_special: bool = false
     /// How many times one mob's searches kept what they found to the end, how many times they were
     /// undone, and how often a read between them went by what searches made apart would have left its slot
     /// to, for tests, which may have none keep it (CAL-2756).
@@ -269,6 +281,10 @@ struct PathSection {
     source: Shared<Section>? = none
     uniform: i32 = -2
     states: List<u32> = List<u32>()
+    // 1 bit per 4x4x4 sub-cell: bit ((cy << 4) | (cz << 2) | cx) set if any block in that
+    // sub-cell has `FLAG_AROUND_SPECIAL` under `danger_for`.
+    danger_cells: u64 = u64.MAX
+    danger_for: Shared<PathStatesData>? = none
 }
 
 impl PathSection {
@@ -291,6 +307,55 @@ impl PathSection {
             self.uniform = -2
         }
         self.source = section
+        self.danger_for = none
+        self.danger_cells = u64.MAX
+    }
+
+    @inline
+    fn danger_mask(mut self, p: PathStates) -> u64 {
+        if let df = self.danger_for {
+            if unsafe { addr_of(df.value) == addr_of(p.data.value) } {
+                return self.danger_cells
+            }
+        }
+        return self.compute_danger(p)
+    }
+
+    @noinline
+    fn compute_danger(mut self, p: PathStates) -> u64 {
+        self.danger_for = some(p.data.copy())
+        if self.uniform == -2 {
+            self.danger_cells = u64.MAX
+            return u64.MAX
+        }
+        if self.uniform >= 0 {
+            let m = if p.data.value.flags[usize.wrap(self.uniform)] & FLAG_AROUND_SPECIAL != 0u8 { u64.MAX } else { 0u64 }
+            self.danger_cells = m
+            return m
+        }
+        let palette_safe = if let src = self.source {
+            src.value.palette_has(p.data.value.flags, FLAG_AROUND_SPECIAL) == some(false)
+        } else {
+            false
+        }
+        if palette_safe {
+            self.danger_cells = 0u64
+            return 0u64
+        }
+        var mask = 0u64
+        unsafe {
+            let sp = self.states.as_ptr()
+            let fp = p.data.value.flags.as_ptr()
+            for i in 0usize..4096 {
+                let st = sp.add(i).read()
+                if fp.add(usize(st)).read() & FLAG_AROUND_SPECIAL != 0u8 {
+                    let bit = ((i >> 10) << 4) | (((i >> 6) & 3usize) << 2) | ((i >> 2) & 3usize)
+                    mask = mask | (1u64 << u64(bit))
+                }
+            }
+        }
+        self.danger_cells = mask
+        return mask
     }
 }
 
@@ -375,6 +440,40 @@ impl PathSections {
         }
         return (true, st, below)
     }
+
+    @noinline
+    fn around_safe_boundary<B: CollisionBlocks>(mut self, blocks: B, p: PathStates, x: i32, y: i32, z: i32) -> bool {
+        let sx0 = (x - 1) >> 4
+        let sx1 = (x + 1) >> 4
+        let sy0 = (y - 1) >> 4
+        let sy1 = (y + 1) >> 4
+        let sz0 = (z - 1) >> 4
+        let sz1 = (z + 1) >> 4
+        for sx in sx0..=sx1 {
+            let rx0 = if sx == sx0 { (x - 1) & 15 } else { 0 }
+            let rx1 = if sx == sx1 { (x + 1) & 15 } else { 15 }
+            let xm = (1u64 << u64.wrap(rx0 >> 2)) | (1u64 << u64.wrap(rx1 >> 2))
+            for sy in sy0..=sy1 {
+                let ry0 = if sy == sy0 { (y - 1) & 15 } else { 0 }
+                let ry1 = if sy == sy1 { (y + 1) & 15 } else { 15 }
+                let y0 = u64.wrap(ry0 >> 2) << 4
+                let y1 = u64.wrap(ry1 >> 2) << 4
+                for sz in sz0..=sz1 {
+                    let i = self.resolve_slot(blocks, sx << 4, sy << 4, sz << 4)
+                    if self.slots[i].uniform == -2 { return false }
+                    let dm = self.slots[i].danger_mask(p)
+                    if dm != 0u64 {
+                        let rz0 = if sz == sz0 { (z - 1) & 15 } else { 0 }
+                        let rz1 = if sz == sz1 { (z + 1) & 15 } else { 15 }
+                        let xzm = (xm << (u64.wrap(rz0 >> 2) << 2)) | (xm << (u64.wrap(rz1 >> 2) << 2))
+                        let sub = (xzm << y0) | (xzm << y1)
+                        if (dm & sub) != 0u64 { return false }
+                    }
+                }
+            }
+        }
+        return true
+    }
 }
 
 // What's read of a cache while one mob's searches keep what they find (CAL-2756). They read each place's
@@ -423,25 +522,36 @@ struct Noted {
     search: u32 = 0
 }
 
+@inline
+fn empty_key(i: usize) -> i64 {
+    return if i == 0 { 1i64 } else { 0i64 }
+}
+
+fn empty_positions() -> List<i64> {
+    var p: List<i64> = [0i64; CACHE_SLOTS]
+    p[0] = 1i64
+    return p
+}
+
 impl PathTypeCache {
     /// Empty, every slot's position 0, 0, 0 with no type, as vanilla's arrays start. One made as
     /// `PathTypeCache()` makes its slots as it first keeps a type.
     pub fn new() -> PathTypeCache {
-        return PathTypeCache { positions: [0i64; CACHE_SLOTS], types: [NO_TYPE; CACHE_SLOTS] }
+        return PathTypeCache { positions: empty_positions(), types: [NO_TYPE; CACHE_SLOTS] }
     }
 
     /// A lane's cache, for searches ahead of their mobs' turns (`world.path_ahead`, CAL-2060) to
     /// read one after another, each from `begin` to `end`, as the level's cache was when it was
     /// frozen into it, `freeze`, noting what each reads.
     pub fn lane() -> PathTypeCache {
-        return PathTypeCache { positions: [0i64; CACHE_SLOTS], types: [NO_TYPE; CACHE_SLOTS], aside: Box(CacheAside { noted: some(Noted { seen: [0u32; CACHE_SLOTS] }) }), notes: true }
+        return PathTypeCache { positions: empty_positions(), types: [NO_TYPE; CACHE_SLOTS], aside: Box(CacheAside { noted: some(Noted { seen: [0u32; CACHE_SLOTS] }) }), notes: true }
     }
 
     /// Sets each of a lane's slots to hold what `frozen`'s does, as a pass begins (CAL-2060).
     pub fn freeze(mut self, frozen: PathTypeCache) {
         if frozen.positions.is_empty() {
             for i in 0..CACHE_SLOTS {
-                self.positions[i] = 0
+                self.positions[i] = empty_key(i)
                 self.types[i] = NO_TYPE
             }
             return
@@ -482,7 +592,7 @@ impl PathTypeCache {
         for (key, _, _) in firsts {
             let i = slot(key)
             if frozen.positions.is_empty() {
-                self.positions[i] = 0
+                self.positions[i] = empty_key(i)
                 self.types[i] = NO_TYPE
             } else {
                 self.positions[i] = frozen.positions[i]
@@ -526,12 +636,12 @@ impl PathTypeCache {
             return
         }
         if self.positions.is_empty() {
-            self.positions = [0i64; CACHE_SLOTS]
+            self.positions = empty_positions()
             self.types = [NO_TYPE; CACHE_SLOTS]
         }
         for (key, t) in worked {
             let i = slot(key)
-            self.positions[i] = key
+            self.positions[i] = if t == NO_TYPE { empty_key(i) } else { key }
             self.types[i] = t
         }
         self.gen += 1u64
@@ -550,6 +660,7 @@ impl PathTypeCache {
         let key = pack(x, y, z)
         let i = slot(key)
         if self.positions[i] == key {
+            self.positions[i] = empty_key(i)
             self.types[i] = NO_TYPE
             self.gen += 1u64
         }
@@ -730,6 +841,7 @@ impl PathTypeCache {
         self.aside.value.noted = none
         self.aside.value.held = none
         self.notes = false
+        self.has_held_special = false
         self.kept_runs = 0
         self.kept_undone = 0
         self.kept_told = 0
@@ -768,7 +880,7 @@ impl PathTypeCache {
 
     fn ensure_init(mut self) {
         if self.positions.is_empty() {
-            self.positions = [0i64; CACHE_SLOTS]
+            self.positions = empty_positions()
             self.types = [NO_TYPE; CACHE_SLOTS]
         }
     }
@@ -882,8 +994,12 @@ impl PathTypeCache {
     pub fn hold_for_test(mut self, x: i32, y: i32, z: i32, t: u8) {
         self.ensure_init()
         let key = pack(x, y, z)
-        self.positions[slot(key)] = key
-        self.types[slot(key)] = t
+        let i = slot(key)
+        self.positions[i] = if t == NO_TYPE { empty_key(i) } else { key }
+        self.types[i] = t
+        if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 {
+            self.has_held_special = true
+        }
         self.gen += 1u64
     }
 
@@ -972,6 +1088,7 @@ fn slot(key: i64) -> usize {
 /// `#lava`, so a mob in that fluid is in a floatable one, `isInFloatableFluid` (CAL-1352).
 struct PathStatesData {
     types: List<u8>
+    flags: List<u8>
     computations: List<u8>
     frog_prefer_jump: BlockSet
     water_block: u32
@@ -1121,10 +1238,15 @@ impl PathStates {
             computations[usize(state)] = u8.wrap(able)
             types[usize(state)] = from_state(f, r, state, bits, water or f.own_waters() & fluid != 0, lava_mask & fluid != 0, open)
         }
+        var flags = List<u8>()
+        flags.reserve(types.len())
+        for t in types {
+            flags.push(if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 { FLAG_AROUND_SPECIAL } else { 0u8 })
+        }
         let floatable = fluid_mask(f, "minecraft:entity_floatable")
         let frog_prefer_jump = f.tag_or_empty(String("minecraft:frog_prefer_jump_to"))
         let water_block = named(f, "minecraft:water")
-        return PathStates { data: Shared(PathStatesData { types: types, computations: computations, frog_prefer_jump: frog_prefer_jump, water_block: water_block }), floatable: floatable, floats_water: floatable & water_mask != 0, floats_lava: floatable & lava_mask != 0 }
+        return PathStates { data: Shared(PathStatesData { types: types, flags: flags, computations: computations, frog_prefer_jump: frog_prefer_jump, water_block: water_block }), floatable: floatable, floats_water: floatable & water_mask != 0, floats_lava: floatable & lava_mask != 0 }
     }
 
     /// These with each state of `blocks` given the path type beside it in place of its own, the
@@ -1136,12 +1258,14 @@ impl PathStates {
             return PathStates { data: base, floatable: self.floatable, floats_water: self.floats_water, floats_lava: self.floats_lava }
         }
         var types = base.value.types.copy()
+        var flags = base.value.flags.copy()
         for (state, t) in blocks {
             if usize(state) < types.len() {
                 types[usize(state)] = t
+                flags[usize(state)] = if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 { FLAG_AROUND_SPECIAL } else { 0u8 }
             }
         }
-        let data = Shared(PathStatesData { types: types, computations: base.value.computations.copy(), frog_prefer_jump: base.value.frog_prefer_jump.copy(), water_block: base.value.water_block })
+        let data = Shared(PathStatesData { types: types, flags: flags, computations: base.value.computations.copy(), frog_prefer_jump: base.value.frog_prefer_jump.copy(), water_block: base.value.water_block })
         return PathStates { data: data, floatable: self.floatable, floats_water: self.floats_water, floats_lava: self.floats_lava, vanilla: some(base) }
     }
 
@@ -1248,6 +1372,11 @@ impl PathStates {
     }
 
     @noinline
+    fn state_miss<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
+        return self.data.value.types[usize(cache.search_state(blocks, x, y, z))]
+    }
+
+    @noinline
     fn probe_miss<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, i: usize, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
         let t = self.data.value.types[usize(cache.search_state(blocks, x, y, z))]
         unsafe {
@@ -1262,13 +1391,13 @@ impl PathStates {
     fn probe_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
         // Hot hit path stays tiny so LLVM inlines it into `probe_neighbours` and hoists the
         // buffer pointers; cold misses branch to `@noinline probe_miss`.
+        // Invariant: `positions[i] == key` implies `types[i] != NO_TYPE`.
         let h = u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64)
         let a = h ^ (h >> 32)
         let i = usize.wrap(a ^ (a >> 16)) & (CACHE_SLOTS - 1)
         unsafe {
             if cache.positions.as_ptr().add(i).read() == key {
-                let cached = cache.types.as_ptr().add(i).read()
-                if cached != NO_TYPE { return cached }
+                return cache.types.as_ptr().add(i).read()
             }
         }
         return self.probe_miss(blocks, mut cache, key, i, x, y, z, mut dirty)
@@ -1283,7 +1412,156 @@ impl PathStates {
         return out
     }
 
+    fn probe_neighbours_safe_interior(self, cache: mut PathTypeCache, sec_i: usize, x: i32, y: i32, z: i32, lx: i32, ly: i32, lz: i32, dirty: mut bool) {
+        let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
+        let z1 = (i64(z) & 0x3FFFFFF) << 12
+        let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
+        let u = cache.aside.value.sections.slots[sec_i].uniform
+        unsafe {
+            let pos_p = cache.positions.as_mut_ptr()
+            let typ_p = cache.types.as_mut_ptr()
+            if u >= 0 {
+                let ut = self.data.value.types[usize.wrap(u)]
+                for dx in -1..2 {
+                    let px = (i64(x + dx) & 0x3FFFFFF) << 38
+                    for dy in -1..2 {
+                        let pxy = px | (i64(y + dy) & 0xFFF)
+                        fill_safe_slot(pos_p, typ_p, pxy | z0, ut, mut dirty)
+                        if dx != 0 {
+                            fill_safe_slot(pos_p, typ_p, pxy | z1, ut, mut dirty)
+                        }
+                        fill_safe_slot(pos_p, typ_p, pxy | z2, ut, mut dirty)
+                    }
+                }
+                return
+            }
+            let sec_sp = cache.aside.value.sections.slots[sec_i].states.as_ptr()
+            let tp = self.data.value.types.as_ptr()
+            for dx in -1..2 {
+                let px = (i64(x + dx) & 0x3FFFFFF) << 38
+                let blx = lx + dx
+                for dy in -1..2 {
+                    let pxy = px | (i64(y + dy) & 0xFFF)
+                    let base_idx = ((ly + dy) << 8) | blx
+                    let k0 = pxy | z0
+                    let h0 = u64.wrap(k0).wrapping_mul(0x9E3779B97F4A7C15u64)
+                    let a0 = h0 ^ (h0 >> 32)
+                    let i0 = usize.wrap(a0 ^ (a0 >> 16)) & (CACHE_SLOTS - 1)
+                    if pos_p.add(i0).read() != k0 {
+                        let t0 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | ((lz - 1) << 4))).read())).read()
+                        pos_p.add(i0).write(k0)
+                        typ_p.add(i0).write(t0)
+                        dirty = true
+                    }
+                    if dx != 0 {
+                        let k1 = pxy | z1
+                        let h1 = u64.wrap(k1).wrapping_mul(0x9E3779B97F4A7C15u64)
+                        let a1 = h1 ^ (h1 >> 32)
+                        let i1 = usize.wrap(a1 ^ (a1 >> 16)) & (CACHE_SLOTS - 1)
+                        if pos_p.add(i1).read() != k1 {
+                            let t1 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | (lz << 4))).read())).read()
+                            pos_p.add(i1).write(k1)
+                            typ_p.add(i1).write(t1)
+                            dirty = true
+                        }
+                    }
+                    let k2 = pxy | z2
+                    let h2 = u64.wrap(k2).wrapping_mul(0x9E3779B97F4A7C15u64)
+                    let a2 = h2 ^ (h2 >> 32)
+                    let i2 = usize.wrap(a2 ^ (a2 >> 16)) & (CACHE_SLOTS - 1)
+                    if pos_p.add(i2).read() != k2 {
+                        let t2 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | ((lz + 1) << 4))).read())).read()
+                        pos_p.add(i2).write(k2)
+                        typ_p.add(i2).write(t2)
+                        dirty = true
+                    }
+                }
+            }
+        }
+    }
+
+    fn probe_neighbours_safe_boundary<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, dirty: mut bool) {
+        let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
+        let z1 = (i64(z) & 0x3FFFFFF) << 12
+        let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
+        unsafe {
+            let pos_p = cache.positions.as_mut_ptr()
+            let typ_p = cache.types.as_mut_ptr()
+            for dx in -1..2 {
+                let bx = x + dx
+                let px = (i64(bx) & 0x3FFFFFF) << 38
+                for dy in -1..2 {
+                    let by = y + dy
+                    let pxy = px | (i64(by) & 0xFFF)
+                    let k0 = pxy | z0
+                    let h0 = u64.wrap(k0).wrapping_mul(0x9E3779B97F4A7C15u64)
+                    let a0 = h0 ^ (h0 >> 32)
+                    let i0 = usize.wrap(a0 ^ (a0 >> 16)) & (CACHE_SLOTS - 1)
+                    if pos_p.add(i0).read() != k0 {
+                        let t0 = self.state_miss(blocks, mut cache, bx, by, z - 1)
+                        pos_p.add(i0).write(k0)
+                        typ_p.add(i0).write(t0)
+                        dirty = true
+                    }
+                    if dx != 0 {
+                        let k1 = pxy | z1
+                        let h1 = u64.wrap(k1).wrapping_mul(0x9E3779B97F4A7C15u64)
+                        let a1 = h1 ^ (h1 >> 32)
+                        let i1 = usize.wrap(a1 ^ (a1 >> 16)) & (CACHE_SLOTS - 1)
+                        if pos_p.add(i1).read() != k1 {
+                            let t1 = self.state_miss(blocks, mut cache, bx, by, z)
+                            pos_p.add(i1).write(k1)
+                            typ_p.add(i1).write(t1)
+                            dirty = true
+                        }
+                    }
+                    let k2 = pxy | z2
+                    let h2 = u64.wrap(k2).wrapping_mul(0x9E3779B97F4A7C15u64)
+                    let a2 = h2 ^ (h2 >> 32)
+                    let i2 = usize.wrap(a2 ^ (a2 >> 16)) & (CACHE_SLOTS - 1)
+                    if pos_p.add(i2).read() != k2 {
+                        let t2 = self.state_miss(blocks, mut cache, bx, by, z + 1)
+                        pos_p.add(i2).write(k2)
+                        typ_p.add(i2).write(t2)
+                        dirty = true
+                    }
+                }
+            }
+        }
+    }
+
     fn probe_neighbours<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8, dirty: mut bool) -> u8 {
+        if cache.aside.value.sections.active and not cache.has_held_special {
+            let lx = x & 15
+            let ly = y & 15
+            let lz = z & 15
+            if lx >= 1 and lx <= 14 and ly >= 1 and ly <= 14 and lz >= 1 and lz <= 14 {
+                let sec_i = cache.aside.value.sections.resolve_slot(blocks, x, y, z)
+                if cache.aside.value.sections.slots[sec_i].uniform != -2 {
+                    let dm = cache.aside.value.sections.slots[sec_i].danger_mask(self)
+                    var safe = dm == 0u64
+                    if not safe {
+                        let x0 = u64.wrap((lx - 1) >> 2)
+                        let x1 = u64.wrap((lx + 1) >> 2)
+                        let y0 = u64.wrap((ly - 1) >> 2)
+                        let y1 = u64.wrap((ly + 1) >> 2)
+                        let z0 = u64.wrap((lz - 1) >> 2)
+                        let z1 = u64.wrap((lz + 1) >> 2)
+                        let xm = (1u64 << x0) | (1u64 << x1)
+                        let xzm = (xm << (z0 << 2)) | (xm << (z1 << 2))
+                        let sub = (xzm << (y0 << 4)) | (xzm << (y1 << 4))
+                        safe = (dm & sub) == 0u64
+                    }
+                    if safe {
+                        self.probe_neighbours_safe_interior(mut cache, sec_i, x, y, z, lx, ly, lz, mut dirty)
+                        return otherwise
+                    }
+                }
+            } else if cache.aside.value.sections.around_safe_boundary(blocks, self, x, y, z) {
+                self.probe_neighbours_safe_boundary(blocks, mut cache, x, y, z, mut dirty)
+                return otherwise
+            }
+        }
         let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
         let z1 = (i64(z) & 0x3FFFFFF) << 12
         let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
@@ -1328,6 +1606,20 @@ impl PathStates {
             }
         }
         return otherwise
+    }
+}
+
+@inline
+unsafe fn fill_safe_slot(pos_p: *i64, typ_p: *u8, key: i64, t: u8, dirty: mut bool) {
+    let h = u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64)
+    let a = h ^ (h >> 32)
+    let i = usize.wrap(a ^ (a >> 16)) & (CACHE_SLOTS - 1)
+    unsafe {
+        if pos_p.add(i).read() != key {
+            pos_p.add(i).write(key)
+            typ_p.add(i).write(t)
+            dirty = true
+        }
     }
 }
 
