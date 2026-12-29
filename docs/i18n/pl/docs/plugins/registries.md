@@ -101,6 +101,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+W instancji live natywnej wtyczki `set.snapshot(ctx)` rozwija tag w kolejności pakietów lub sprawdza jawną listę w kolejności dodawania wpisów. Wynikowy `RegistrySnapshot` zawiera każdą nazwę tylko raz. Pusty tag jest prawidłowy. Brak tagu daje `not_found`, a tabele łupów i wymiary zwracają `unsupported`. Dla jawnych list `set.explicit_snapshot(ctx)` działa w każdym zakresie, również w WebAssembly.
+
+Odczytaj liczbę wpisów za pomocą `len()`, przejdź po `names()` lub sprawdź zapisaną nazwę przez `contains_name`. Użyj `contains(ctx, entry)`, aby sprawdzić bieżący uchwyt, i `entries(ctx)`, aby ponownie odszukać wszystkie nazwy. Jeśli choć jednej nie da się znaleźć, nie otrzymasz częściowej listy. Po przeładowaniu utwórz nową migawkę pierwotnego zbioru, aby zobaczyć nowe wpisy.
+
+`intersection` i `difference` zachowują kolejność z lewej strony. `union` dopisuje nowe nazwy w kolejności ich występowania po prawej stronie. Łączenie różnych rejestrów daje `bad_argument` nawet przy pustych migawkach.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Zdarzenia gry {#game-events}
 
 W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")`, aby uzyskać uchwyt zdarzenia kroku. Przekaż go do `ctx.game_event_info`, aby odczytać zasięg (`range`) 16 bloków i częstotliwość (`frequency`) 1. Odczyt nie wymaga dodatkowych uprawnień. Wtyczka z instancją live może wysłać zdarzenie przez `live_game_event`.
@@ -130,6 +148,34 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` i `TagFile.json` zachowują kolejność i powtórzenia odwołań w jednym pliku. Domyślna przestrzeń nazw to `minecraft`. Serwer łączy paczki po kolei, rozwija zagnieżdżone tagi i zachowuje pierwsze wystąpienie każdego wpisu. Użyj `replace: true`, aby odrzucić wpisy z wcześniejszych paczek, a `live_tag`, aby odczytać aktualną zawartość tagu.
+
+## Listy okien dialogowych {#dialog-lists}
+
+Użyj `calcite.dialog_lists`, aby utworzyć menu w paczce danych. Zapisz zwrócony JSON w `data/garden/dialog/guide.json`, a tag zdefiniuj w `data/garden/tags/dialog/trails.json`. Jeśli odpowiedź ma trafić do wtyczki, zobacz [wirtualne okna dialogowe](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` przyjmuje identyfikator tagu dla całej listy bez znaku `#`. `Dialogs.Entries` zachowuje kolejność i powtórzenia okien wskazanych nazwą oraz zdefiniowanych bezpośrednio na liście. `DialogList.read` akceptuje też pustą listę lub pojedynczy cel. `json` zapisuje pojedynczy cel bez otaczającej go listy. Nazwy i tagi bez przestrzeni nazw otrzymują `minecraft`.
+
+`columns` ma domyślną wartość 2 i musi być dodatnie. `button_width` ma domyślną wartość 150 i przyjmuje wartości od 1 do 1024. Aby ustawić `after_action` na `none`, ustaw `pause` na false. `DialogList.live` odczytuje wybrany plik paczki według identyfikatora. Podczas ładowania paczek serwer wyszukuje identyfikatory i tagi oraz sprawdza formatowany tekst, akcje, elementy treści i pola wejściowe.
 
 ## Co można zarejestrować {#what-can-be-registered}
 

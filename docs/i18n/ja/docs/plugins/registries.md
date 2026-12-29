@@ -101,6 +101,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+ネイティブプラグインのライブインスタンスでは、`set.snapshot(ctx)` がタグをパックの順序で展開し、明示的なリストは追加順に検証します。得られた `RegistrySnapshot` には各名前が一度だけ入ります。空のタグは読み取れます。存在しないタグは `not_found`、ルートテーブルとディメンションは `unsupported` を返します。明示的なリストには WebAssembly を含むすべてのスコープで `set.explicit_snapshot(ctx)` を使えます。
+
+`len()` で件数を取得し、`names()` で名前を順にたどれます。保存した名前は `contains_name`、現在のハンドルは `contains(ctx, entry)` で確認します。`entries(ctx)` はすべての名前を解決し直します。一つでも失敗すると途中までのリストは返しません。再読み込み後のメンバーを確認するには元の集合からスナップショットを取り直してください。
+
+`intersection` と `difference` は左側の順序を保ちます。`union` は右側で初めて現れる名前をその順に追加します。異なるレジストリを組み合わせると、空のスナップショットでも `bad_argument` になります。
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## ゲームイベント {#game-events}
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
@@ -130,6 +148,34 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
+
+## ダイアログの一覧 {#dialog-lists}
+
+`calcite.dialog_lists` でデータパックのメニューを作れます。返された JSON を `data/garden/dialog/guide.json` に保存し、タグを `data/garden/tags/dialog/trails.json` に定義します。回答をプラグインで受け取るには[仮想ダイアログ](virtual-objects.md#dialogs)を参照してください。
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` には一覧全体を表すタグ ID を `#` なしで渡します。`Dialogs.Entries` は名前で参照したダイアログとインラインのダイアログの順序や重複を保ちます。`DialogList.read` は空の一覧や単独の項目も受け付けます。項目が一つだけなら `json` はその項目を直接書き出します。名前とタグで名前空間を省略すると `minecraft` になります。
+
+`columns` の既定値は 2 で、正の値が必要です。`button_width` の既定値は 150 で、範囲は 1～1024 です。`after_action` を `none` にするには `pause` を false にします。`DialogList.live` は ID で選択されたパックのファイルを読みます。サーバーはパックの読み込み時に ID とタグを解決し、リッチテキスト、アクション、本文の要素、入力欄を検証します。
 
 ## 登録できるもの {#what-can-be-registered}
 

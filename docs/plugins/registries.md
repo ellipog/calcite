@@ -101,6 +101,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+In a native live instance, `set.snapshot(ctx)` expands a tag in pack order or checks an explicit list in insertion order. The resulting `RegistrySnapshot` keeps each name once. An empty tag succeeds, a missing tag gives `not_found`, and loot tables and dimensions give `unsupported`. For explicit lists, `set.explicit_snapshot(ctx)` works in any scope, including WebAssembly.
+
+Use `len()` to count the names, iterate over `names()` or test a saved name with `contains_name`. Use `contains(ctx, entry)` to check a current handle and `entries(ctx)` to resolve every name again. If one fails, you get no partial list. Take a fresh snapshot of the original set after a reload to see new members.
+
+`intersection` and `difference` keep the left side's order. `union` appends new names in the order they appear on the right. Mixing registries gives `bad_argument`, even for empty snapshots.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Game events
 
 In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
@@ -130,6 +148,34 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` and `TagFile.json` preserve the order and repeated references in one file. A missing namespace becomes `minecraft`. The server combines the packs in order, expands nested tags and keeps the first occurrence of each entry. Use `replace: true` to discard earlier layers. Read the current members with `live_tag`.
+
+## Dialog lists
+
+Use `calcite.dialog_lists` to write a data pack menu. Save the returned JSON at `data/garden/dialog/guide.json` and define the tag at `data/garden/tags/dialog/trails.json`. For a prompt whose answer goes back to your plugin, see [virtual dialogs](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` takes the whole list's tag ID without `#`. `Dialogs.Entries` keeps the order and repeats of named and inline dialogs. `DialogList.read` accepts an empty list or a single destination too. `json` writes a single destination on its own. Omitted namespaces on names and tags become `minecraft`.
+
+`columns` defaults to 2 and must be positive. `button_width` defaults to 150 and ranges from 1 to 1024. To use `after_action` set to `none`, set `pause` to false. `DialogList.live` reads the selected pack file by ID. The server resolves IDs and tags and checks rich text, actions, body elements and inputs when it loads the packs.
 
 ## What can be registered
 

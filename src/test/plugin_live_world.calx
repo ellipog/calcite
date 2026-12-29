@@ -28,6 +28,7 @@ const IMPORTS: str = "AbiError, BlockBox, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_AN
 
 const CODE: str = #"
 import calcite.pack_entries.{bad_entry, json_field, pack_files, pack_keys, pack_value}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
 import std.json.{Json}
 import calcite.sounds.{BlockSoundSet, Instrument, JukeboxSong, SoundEvent, register_sound}
 import std.bytes.{u64_le}
@@ -36,9 +37,12 @@ import calcite.artwork.{BannerPattern, DecoratedPotPattern, PaintingVariant, Tri
 import calcite.sulfur.{Archetype, DamageAmount, Items}
 import calcite.damage_types.{DamageEffect, DamageScaling, DamageType, DeathMessageType}
 import calcite.maps.{Canvas, filled_map, map_id}
+import calcite.{REGISTRY_BIOME, REGISTRY_DIMENSION, REGISTRY_LOOT_TABLE, REGISTRY_STRUCTURE, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import calcite.registry_sets.{RegistrySet, RegistrySnapshot}
 
 struct Probe {
     calls: i32 = 0
+    saved: RegistrySnapshot? = none
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
@@ -48,6 +52,19 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ITEM, "wrench", nbt("\{max_stack:1\}"))
     _ = try register_sound(ctx, "clank")
     _ = try ctx.registry_register(REGISTRY_PARTICLE_TYPE, "steam", nbt("\{\}"))
+}
+
+fn pack_dialog_lists(ctx: LiveCtx) ! AbiError {
+    let actions = try DialogList.live(ctx, "quick_actions")
+    if actions.dialogs != Dialogs.Tag("minecraft:quick_actions") or actions.columns != 1 or actions.button_width != 310 { fail bad_entry() }
+    let guide = try DialogList.live(ctx, "probe:routes")
+    if (try guide.json()) != (try pack_value(ctx, "dialog", "probe:routes")) { fail bad_entry() }
+    let Dialogs.Entries(links) = guide.dialogs else fail bad_entry()
+    if links.len() != 3 or links[0] != DialogRef.Named("minecraft:server_links") or links[2] != links[0] { fail bad_entry() }
+    let DialogRef.Inline(value) = links[1] else fail bad_entry()
+    let child = try DialogList.read(value)
+    if child.dialogs != Dialogs.Tag("probe:places") or child.columns != 2 or child.button_width != 150 { fail bad_entry() }
+    if let ok(_) = DialogList.live(ctx, "server_links") { fail bad_entry() }
 }
 
 fn damage_types(ctx: LiveCtx, world: World) ! AbiError {
@@ -110,6 +127,51 @@ fn damage_types(ctx: LiveCtx, world: World) ! AbiError {
     let hurt = try ctx.live_entity_hurt(pig, key, 2.0f32, none, none)
     say(ctx, "frost {hurt} health {(try ctx.live_entity(pig)).health}")
     try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
+}
+
+fn registry_sets(ctx: LiveCtx) ! AbiError {
+    let tools = try RegistrySet.tag(REGISTRY_ITEM, "probe:all_tools")
+    let items = try tools.snapshot(ctx)
+    if tools.names() != none or tools.tag_name() != some(String("probe:all_tools")) { fail bad_entry() }
+    if items.registry() != REGISTRY_ITEM or items.len() != 3 { fail bad_entry() }
+    if items.names() != ["minecraft:dirt", "probe:wrench", "minecraft:stone"] { fail bad_entry() }
+    let wrench = try ctx.id_resolve(REGISTRY_ITEM, "probe:wrench")
+    let stone = try ctx.id_resolve(REGISTRY_ITEM, "stone")
+    let handles = try items.entries(ctx)
+    if handles[1].raw != wrench.raw or handles[2].raw != stone.raw { fail bad_entry() }
+    if not (try items.contains(ctx, wrench)) or not (try items.contains_name("stone")) { fail bad_entry() }
+    let block = try ctx.id_resolve(REGISTRY_BLOCK, "stone")
+    let err(mixed) = items.contains(ctx, block) else fail bad_entry()
+    if mixed.code != STATUS_BAD_ARGUMENT { fail bad_entry() }
+    var selected = RegistrySet.empty(REGISTRY_ITEM)
+    _ = try selected.add_entry(ctx, stone)
+    _ = try selected.add(ctx, "stick")
+    let current = try selected.snapshot(ctx)
+    if (try items.intersection(current)).names() != ["minecraft:stone"] { fail bad_entry() }
+    if (try current.difference(items)).names() != ["minecraft:stick"] { fail bad_entry() }
+    if (try current.union(items)).names() != ["minecraft:stone", "minecraft:stick", "minecraft:dirt", "probe:wrench"] { fail bad_entry() }
+
+    let empty = try RegistrySet.tag(REGISTRY_ITEM, "probe:empty")
+    let vacant = try empty.snapshot(ctx)
+    if not vacant.is_empty() or not (try vacant.entries(ctx)).is_empty() { fail bad_entry() }
+    let blocks = try RegistrySet.tag(REGISTRY_BLOCK, "probe:all_tools")
+    let err(missing) = blocks.snapshot(ctx) else fail bad_entry()
+    if missing.code != STATUS_NOT_FOUND { fail bad_entry() }
+    for kind in [REGISTRY_LOOT_TABLE, REGISTRY_DIMENSION] {
+        let unnumbered = try RegistrySet.tag(kind, "probe:empty")
+        let err(e) = unnumbered.snapshot(ctx) else fail bad_entry()
+        if e.code != STATUS_UNSUPPORTED { fail bad_entry() }
+    }
+    let unknown = try RegistrySet.tag(u32.MAX, "probe:empty")
+    let err(bad) = unknown.snapshot(ctx) else fail bad_entry()
+    if bad.code != STATUS_BAD_ARGUMENT { fail bad_entry() }
+
+    // The same tag ID, in a synchronized registry and a world registry.
+    let biomes = try RegistrySet.tag(REGISTRY_BIOME, "probe:places")
+    let structures = try RegistrySet.tag(REGISTRY_STRUCTURE, "probe:places")
+    if (try biomes.snapshot(ctx)).names() != ["minecraft:plains"] { fail bad_entry() }
+    if (try structures.snapshot(ctx)).names() != ["minecraft:stronghold"] { fail bad_entry() }
+    say(ctx, "tools {items.names()}")
 }
 
 fn ids(bytes: List<u8>) -> List<u32> {
@@ -217,6 +279,17 @@ impl Probe {
             let entities = ids(try ctx.live_tag("entity_type", "probe:things"))
             say(ctx, "tags {blocks.contains(cog)} {blocks.len() > 100} {items == [wrench, 1]} {entities == [crate_]}")
             if let err(e) = ctx.live_tag("minecraft:item", "probe:nothing") { say(ctx, "no tag: {e.name()}") }
+        } else if n == 20 {
+            try registry_sets(ctx)
+        } else if n == 21 {
+            let things = try RegistrySet.tag(REGISTRY_ENTITY_TYPE, "probe:things")
+            let now = try things.snapshot(ctx)
+            if self.saved == none { self.saved = some(now.copy()) }
+            let saved = self.saved else fail bad_entry()
+            let prior = try saved.entries(ctx)
+            if prior.len() != 1 or (try ctx.id_name(prior[0])) != "probe:crate" { fail bad_entry() }
+            if (try things.contains(ctx, prior[0])) != (try now.contains(ctx, prior[0])) { fail bad_entry() }
+            say(ctx, "saved {saved.names()} current {now.names()}")
         } else if n == 4 {
             let files = String.from_utf8(try ctx.live_resources("recipe")) ?? "?"
             let names = files.split("\0")
@@ -225,6 +298,7 @@ impl Probe {
             say(ctx, "{(try ctx.live_resources("recipe/turning")).len()}")
             if let err(e) = ctx.live_resource("probe:recipe/none.json") { say(ctx, "no file: {e.name()}") }
         } else if n == 16 {
+            try pack_dialog_lists(ctx)
             let folder = String("pigment/tones")
             let files = try pack_files(ctx, folder)
             let keys = try pack_keys(ctx, folder)
@@ -446,6 +520,8 @@ pub fn main() {
         ("probe/pigment/tones/label.txt", "label"),
         ("probe/pigment/tones/label.txt.mcmeta", #"{}"#),
         ("probe/pigment/tones/night.json", #"{"from":"plugin"}"#),
+        ("probe/tags/dialog/places.json", #"{"values":["minecraft:server_links"]}"#),
+        ("probe/dialog/routes.json", ##"{"type":"minecraft:dialog_list","title":{"text":"Routes"},"dialogs":["minecraft:server_links",{"type":"minecraft:dialog_list","title":"More","dialogs":"#probe:places"},"minecraft:server_links"],"external_title":"Travel","can_close_with_escape":false,"pause":false,"after_action":"none","body":{"type":"minecraft:plain_message","contents":"Pick a route"},"inputs":[{"type":"minecraft:boolean","key":"compact","label":"Compact"}],"exit_action":{"label":"Back","action":{"type":"minecraft:show_dialog","dialog":"minecraft:server_links"}},"columns":1,"button_width":310}"##),
         ("probe/trim_pattern/styles/dusk.json", #"{"asset_id":"probe:trim","description":{"translate":"probe.dusk"},"decal":true}"#),
         ("probe/trim_material/styles/dusk.json", #"{"palette_id":"probe:trim/dusk","description":"Dusk"}"#),
         ("probe/banner_pattern/styles/dusk.json", #"{"asset_id":"probe:banner","translation_key":"block.probe.dusk"}"#),
@@ -453,6 +529,10 @@ pub fn main() {
         ("probe/painting_variant/styles/dusk.json", #"{"asset_id":"probe:sky","width":3,"height":2,"title":{"text":"Dusk"}}"#),
         ("minecraft/tags/block/mineable/pickaxe.json", #"{"values":["probe:cog"]}"#),
         ("probe/tags/item/tools.json", #"{"values":["probe:wrench","minecraft:stone"]}"#),
+        ("probe/tags/item/all_tools.json", "\{\"values\":[\"minecraft:dirt\",\"#probe:tools\",\"minecraft:stone\"]\}"),
+        ("probe/tags/item/empty.json", #"{"values":[]}"#),
+        ("probe/tags/worldgen/biome/places.json", #"{"values":["minecraft:plains"]}"#),
+        ("probe/tags/worldgen/structure/places.json", #"{"values":["minecraft:stronghold"]}"#),
         ("probe/sulfur_cube_archetype/styles/tide.json", #"{"items":"minecraft:blue_wool","attribute_modifiers":[],"buoyant":true,"knockback_modifiers":{"horizontal_power":0.4,"vertical_power":0.2},"sound_settings":{"push_sound_impulse_threshold":0.2,"push_sound_cooldown":0.5},"contact_damage":{"damage_type":"minecraft:generic","amount":{"type":"minecraft:uniform","min_inclusive":1,"max_exclusive":2},"attribute_to_source":false}}"#),
         ("probe/tags/entity_type/things.json", #"{"values":["probe:crate"]}"#),
         ("minecraft/block_sound_set/amethyst_block.json", #"{"volume":0.75,"pitch":1.5,"break_sound":"minecraft:block.stone.break","step_sound":"minecraft:block.stone.step","place_sound":{"sound_id":"probe:clank","range":12.5},"hit_sound":"minecraft:block.stone.hit","fall_sound":{"sound_id":"probe:ring"}}"#),
@@ -499,13 +579,17 @@ pub fn main() {
     remove_file(join(data.copy(), "probe/pigment/tones/dusk.json.json"))!
     let tag = join(data, "probe/tags/entity_type/things.json")
     assert(crate_matches(rig), "a plugin type in its own tag")
+    says(mut rig, steve, 20, ["tools [minecraft:dirt, probe:wrench, minecraft:stone]"])
+    says(mut rig, steve, 21, ["saved [probe:crate] current [probe:crate]"])
     write_text(tag.copy(), String(#"{"values":["minecraft:pig"]}"#))!
     rig.console("reload")
     assert(not crate_matches(rig), "the old membership survived reload")
+    says(mut rig, steve, 21, ["saved [probe:crate] current [minecraft:pig]"])
     write_text(tag.copy(), String(#"{"values":["probe:crate"]}"#))!
     rig.console("reload")
     assert(crate_matches(rig), "the restored tag didn't match")
     got.push("{lines(mut rig)}")
+    says(mut rig, steve, 21, ["saved [probe:crate] current [probe:crate]"])
     says(mut rig, steve, 16, [
         "4 label [probe:ink.json/drop, probe:night, zinc:light] world",
         "nested true empty true", "folder: bad_argument",

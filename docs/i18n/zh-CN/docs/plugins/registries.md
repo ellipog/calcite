@@ -101,6 +101,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+在原生插件的 live 实例中，`set.snapshot(ctx)` 按数据包顺序展开标签，或按添加顺序检查显式列表。得到的 `RegistrySnapshot` 只保留每个名称第一次出现的位置。空标签可以正常读取，缺少标签时返回 `not_found`，战利品表和维度则返回 `unsupported`。对于显式列表，`set.explicit_snapshot(ctx)` 可在任何作用域中使用，也支持 WebAssembly。
+
+用 `len()` 获取数量，遍历 `names()`，或用 `contains_name` 检查已保存的名称。用 `contains(ctx, entry)` 检查当前句柄，用 `entries(ctx)` 重新解析所有名称。只要有一个名称解析失败，就不会返回部分列表。重新加载后，请再次对原集合取快照以查看新成员。
+
+`intersection` 和 `difference` 保留左侧的顺序。`union` 按新名称在右侧出现的顺序追加它们。混用不同注册表会返回 `bad_argument`，即使快照为空也是如此。
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## 游戏事件 {#game-events}
 
 在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
@@ -130,6 +148,34 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` 和 `TagFile.json` 会保留单个文件中的顺序和重复引用。省略命名空间时使用 `minecraft`。服务器会依次合并数据包，展开嵌套标签，并且只保留每个条目第一次出现的位置。设置 `replace: true` 可丢弃先前数据包提供的条目。使用 `live_tag` 可读取当前成员。
+
+## 对话框列表 {#dialog-lists}
+
+用 `calcite.dialog_lists` 编写数据包菜单。将返回的 JSON 保存在 `data/garden/dialog/guide.json`，并在 `data/garden/tags/dialog/trails.json` 中定义标签。若要让插件接收玩家的回答，请参阅[虚拟对话框](virtual-objects.md#dialogs)。
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` 接受整个列表的标签 ID，无需加 `#`。`Dialogs.Entries` 保留具名对话框和内联对话框的顺序及重复项。`DialogList.read` 也接受空列表或单个目标。只有一个目标时，`json` 会直接写出该目标。名称和标签省略命名空间时使用 `minecraft`。
+
+`columns` 默认为 2，必须为正数。`button_width` 默认为 150，取值范围为 1 到 1024。把 `after_action` 设为 `none` 时，必须将 `pause` 设为 false。`DialogList.live` 按 ID 读取选中的数据包文件。服务器加载数据包时会解析 ID 和标签，并检查富文本、操作、正文元素和输入控件。
 
 ## 可以注册的内容 {#what-can-be-registered}
 
