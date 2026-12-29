@@ -171,6 +171,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
 
+Skadetyper från insticksprogram kommer efter typerna från de valda paketen. Ett paket kan ta med `frost:chill` i `data/minecraft/tags/damage_type/is_freezing.json`. Taggen och den registrerade definitionen används från första träffen. Ett paket och ett insticksprogram kan inte definiera samma typ.
+
 Ett block vars definition har `container` är också bara nåbart av en annan plugins live-instans när definitionen har `container_shared: 1b`; utan den ger anropen `not_found` och blockets instans tillfrågas inte, medan trattar, utmatare och tillverkare fortfarande når det.
 
 Ett block vars definition har `storage: 1b` låter andra plugins instanser nå dess resurslager med `live_storage_read` och `live_storage_move` och en `StorageKind`: föremål, vätska eller energi. Dess instans svarar på `storage_read` och `storage_move`, och svarar ingenting för typer den inte stöder. Utan `storage` ger sådana anrop `not_found`, och blockets instans tillfrågas inte. Det platsbaserade gränssnittet `container` är fortfarande separat, för trattar och inventarier. Ett plugin på anroparens sida kan använda de typade lagren i [`calcite.transfer`](live-instance.md#containers-and-stacks).

@@ -10,6 +10,31 @@ export interface StoreDict {
 	meta: { title: string; description: string; ports: string };
 	tabs: { plugins: string; ports: string; label: string };
 	creators: { empty: string; noProjects: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string; verified: string; verify: string; unverify: string };
+	credits: {
+		publisher: string;
+		heading: string;
+		intro: string;
+		login: string;
+		invite: string;
+		pending: string;
+		accepted: string;
+		cancel: string;
+		remove: string;
+		inbox: string;
+		consent: string;
+		invitedBy: string;
+		accept: string;
+		decline: string;
+		leave: string;
+		sent: string;
+		saved: string;
+		unknown: string;
+		conflict: string;
+		limit: string;
+		self: string;
+		loadError: string;
+		credited: string;
+	};
 	search: { label: string; plugins: string; ports: string; pluginsOf: string; portsOf: string; one: string; many: string };
 	featured: { plugins: string; ports: string };
 	event: { browse: string; browseOne: string };
@@ -398,6 +423,31 @@ export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.', ports: 'Minecraft mods remade to run on Calcite servers, with the original mod and its authors named on each page.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod ports', label: 'Directory sections' },
 	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
+	credits: {
+		publisher: 'Publisher',
+		heading: 'Co-creators',
+		intro: 'Only you can edit and publish.',
+		login: 'GitHub username',
+		invite: 'Invite',
+		pending: 'Pending',
+		accepted: 'Accepted',
+		cancel: 'Cancel invitation',
+		remove: 'Remove credit',
+		inbox: 'Co-creator invitations',
+		consent: 'If you accept, your profile will be public and your name on the plugin page will link to it. Only the publisher can edit and publish.',
+		invitedBy: 'Invited by {name}',
+		accept: 'Accept',
+		decline: 'Decline',
+		leave: 'Remove my credit',
+		sent: 'Invitation sent.',
+		saved: 'Credit updated.',
+		unknown: 'Check the GitHub username and ask the creator to sign in to Studio first.',
+		conflict: 'This invitation is no longer available or the creator is already listed.',
+		limit: 'This plugin or creator has reached the invitation limit.',
+		self: 'You are already the publisher.',
+		loadError: 'Could not load co-creator credits.',
+		credited: 'Your credits',
+	},
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', pluginsOf: 'Search {n} plugins', portsOf: 'Search {n} mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',

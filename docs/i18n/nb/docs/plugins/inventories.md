@@ -436,6 +436,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 Planen endrer ingenting i inventaret. Uten endringer returnerer `transaction()` verdien `none`. Bygg ellers forespørselen og send den med `player_item_transaction` for samme spiller. Bare endrede plasser sammenlignes med øyeblikksbildet. Hvert øyeblikksbilde kan være på opptil 262144 byte. Grensen ovenfor gjelder fortsatt hele forespørselen.
 
+### Sjekk en byttehandel {#checking-a-trade}
+
+Bruk `stock` på den gjeldende planen. For tre passende stabler med 5, 2 og 5 smaragder viser `slots` plassnumre og antall i valgt rekkefølge. Med fem i prøvestabelen inneholder `exact` numrene på den første og tredje plassen. `units` er 12.
+
+Byttet koster sju smaragder og ett eple. `quote` prøver inntil 36 kostnader i rekkefølge før den prøver å plassere inntil 36 belønninger. Hvert par angir et antall. Null hopper over linjen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` viser hvor mye som mangler for hver kostnad i rekkefølge, og hopper over belønningene. `StorageQuote.Overflow` viser hvor mye som ikke fikk plass, i samme rekkefølge som belønningene. Begge beholder nuller. `StorageQuote.Fits` inkluderer tidligere endringer og inneholder `none` hvis det ikke er noen nettoendring.
+
+Beregningen lar planen stå uendret og reserverer ingenting. Kall `build` for å sjekke størrelsen på forespørselen. Send den for samme spiller og kontroller `player_item_sequence` senere. Byttet kan fortsatt mislykkes hvis innholdet på en plass har endret seg eller en belønning er bundet til en annen spiller.
+
 ## Menyer over hva som helst {#menus-over-anything}
 
 Et kall i [servervirkeområdet](calling-the-host.md) kan åpne en meny over alt som har plasser: inventaret eller enderkisten til en spiller, en kiste i verdenen, eller plasser pluginen finner på selv. Det er en vanlig meny, så klikk flytter items, spillere som åpner den samme, deler den, og en `"container_open"`-behandler kan stoppe den. `/bin` åpner en kiste som alle legger ting i:

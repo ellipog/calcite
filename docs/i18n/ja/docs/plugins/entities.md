@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
 
+## 範囲効果の雲 {#area-effect-clouds}
+
+リージョン内の既存の `minecraft:area_effect_cloud` を `CloudState.read` で読み取ります。`whole_world` でも利用できます。エンティティの NBT 全体を読む処理です。ここでは所有者の UUID は読み取り専用です。保存された効果の持続時間は倍率を適用する前の値です。`custom_color` には明示的に指定した色だけが入ります。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` は待機終了後のティック数です。`-1` にすると時間経過では消えません。変更しても雲の経過時間はそのままです。半径は 0 以上 32 以下の有限値にします。待機時間と再適用までの時間に負の値は指定できません。組み込みのポーションと効果のみ使用してください。縮小中の雲の半径が `0.5` 未満なら、次のアクティブなティックで消えます。
+
+`put_custom` は既存の種類を既定でスキップします。`replace: true` では最初の一致を置き換え、`remove_custom` は一致するものをすべて削除します。`CloudEdit.apply` は `world_write` によるマージを 1 件キューに入れます。省略したフィールドは変わりません。`custom_effects` はリスト全体を置き換えるため、変更をまとめて適用してください。空のリストで消去できます。後のコールバックで読み直して結果を確認します。
+
+`CloudEdit` で `base` や `custom_color` に `none` を指定すると現在の値が残ります。どちらもこの方法では削除できません。2 つのプラグインが同じ効果リストを読み取って別々に編集すると、両方の呼び出しが成功しても、後のリストが先のリストを置き換えます。
+
 ## 村人の噂 {#villager-gossip}
 
 リージョン内または `whole_world` で村人や村人ゾンビのデータを読み取ります。ライブインスタンスでは `VillagerGossip.live(ctx, entity)` を使えます。どちらもエンティティの NBT 複合タグ全体を一度読み取ります。複数の UUID を調べる際は結果を再利用してください。
@@ -505,6 +530,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 モブは、次に思考するときに命令へ一度だけ従います。モブ自身のゴールや Brain は動き続け、そのあとで経路やターゲットを変えることがあるため、続けさせるには命令を出し直します。種類ごとに最後の命令だけが有効です。[`"mob_ai"` プロバイダー](providers.md#mob-ai)がその種類を置き換えるかラップしている場合は、`act` の命令が、ここで出した同じ種類の命令より優先されます。
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
+
+## モブの装備 {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+基本ドロップ率が `0` なら通常の装備ドロップ抽選を行いません。`1` 以下ではプレイヤーによる討伐として扱われる必要があり、アイテムがさらに損傷することがあります。`1` を超えると討伐者を問わず、元の損傷値が保たれます。エンチャントや消滅の呪い、モブ固有の戦利品ルールもドロップに影響します。この確率は、モブがより良いアイテムを拾ったときに元のアイテムをドロップするかどうかにも使われます。`0` では元のアイテムが消滅します。
+
+ドロップ率には有限の非負値を指定します。`set_drop_chance(slot)` は既定値の `0.085` に戻します。同じスロットでは最後の編集が有効です。`apply(ctx)` は編集した確率だけを一度の `world_write` マージとしてキューに入れます。結果は後のコールバックで読み直します。ライブインスタンスでは `MobEquipment.live(ctx, mob)` と `apply_live(ctx)` で即時に変更できます。
+
+どちらの呼び出しもモブの状態を読み直します。編集対象のスロットでアイテムの種類、個数、コンポーネントのいずれかが変わっていれば、編集全体が `STATUS_CONFLICT` で失敗します。リージョンでは、この確認からキュー内のマージが実行されるまでに装備が変わることがあります。
 
 ## 防具立て {#armor-stands}
 

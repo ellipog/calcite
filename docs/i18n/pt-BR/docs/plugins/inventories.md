@@ -436,6 +436,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 O plano não altera o inventário. Se nada mudou, `transaction()` devolve `none`. Caso contrário, monte a solicitação e envie-a com `player_item_transaction` para o mesmo jogador. Só os espaços alterados são comparados com o estado inicial. Cada cópia do inventário selecionado admite até 262144 bytes. A solicitação completa continua sujeita ao limite acima.
 
+### Conferir uma troca {#checking-a-trade}
+
+Consulte o plano atual com `stock`. Para três pilhas correspondentes de 5, 2 e 5 esmeraldas, `slots` lista os números dos slots e as quantidades na ordem escolhida. Com uma amostra de cinco, `exact` traz os números do primeiro e do terceiro slot. `units` vale 12.
+
+A troca custa sete esmeraldas e uma maçã. `quote` simula até 36 cobranças em ordem antes de tentar acomodar até 36 recompensas. Cada par indica a quantidade. Zero pula a entrada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` informa quanto falta para cada cobrança, na ordem, e pula as recompensas. `StorageQuote.Overflow` informa quanto sobrou de cada recompensa, na ordem. Ambos mantêm os zeros. `StorageQuote.Fits` inclui as alterações anteriores e contém `none` se não houver mudança líquida.
+
+A consulta mantém o plano intacto e não reserva nada. Chame `build` para verificar o tamanho da solicitação. Envie para o mesmo jogador e confira `player_item_sequence` depois. A troca ainda pode falhar se um slot tiver mudado ou se uma recompensa estiver vinculada a outra pessoa.
+
 ## Menus sobre qualquer coisa {#menus-over-anything}
 
 Uma chamada no [escopo do servidor](calling-the-host.md) pode abrir um menu sobre qualquer coisa com slots: o inventário ou o baú do Ender de um jogador, um baú no mundo, ou slots que o plugin inventar. É um menu comum, então cliques movem itens, jogadores que abrem o mesmo o compartilham, e um tratador de `"container_open"` pode impedi-lo. `/bin` abre um baú em que todos colocam coisas:
