@@ -1,0 +1,121 @@
+/// Team Reborn Energy-style helpers over `calcite.transfer.EnergyStorage`. A plugin looks up a
+/// live energy storage with `find`, sums its views with `read`/`get_amount`/`get_capacity`, and
+/// moves energy between optional storages with `move_sim`/`move`. Inserting and extracting stay
+/// the merged `EnergyStorage.insert`/`extract` calls with their `simulate` flag; there is no
+/// cross-plugin transaction, so a move that fails partway can still leave energy out of both ends
+/// (D3012, D3016, D3017).
+module energy
+
+import calcite.{AbiError, LiveCtx, STATUS_NOT_FOUND, World}
+import transfer.{EnergyStorage, EnergyView, SIDE_NONE}
+
+fn saturating_add(a: i64, b: i64) -> i64 {
+    if b > 0 and a > i64.MAX - b { return i64.MAX }
+    return a + b
+}
+
+fn sum_views(views: List<EnergyView>) -> EnergyView {
+    var amount: i64 = 0
+    var capacity: i64 = 0
+    for view in views {
+        amount = saturating_add(amount, view.amount)
+        capacity = saturating_add(capacity, view.capacity)
+    }
+    return EnergyView { amount: amount, capacity: capacity }
+}
+
+/// Team Reborn's `EnergyStorage.SIDED.find`: the energy storage at a position and side, or none
+/// where there is none of that kind. `not_found` from the live call becomes none, which also covers
+/// an owner that doesn't answer and a spent per-tick storage budget; other errors, such as
+/// `bad_argument` for a side past 6, pass through.
+pub fn find(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> EnergyStorage? ! AbiError {
+    let storage = EnergyStorage.at(world, x, y, z, side)
+    return match storage.views(ctx) {
+        ok(_) => some(storage),
+        err(e) => {
+            if e.code != STATUS_NOT_FOUND { fail e }
+            none
+        },
+    }
+}
+
+/// Every view summed into one Team Reborn-shaped amount and capacity pair.
+pub fn read(ctx: LiveCtx, storage: EnergyStorage) -> EnergyView ! AbiError {
+    return sum_views(try storage.views(ctx))
+}
+
+/// Team Reborn's `getAmount`: the current energy, summed over every view.
+pub fn get_amount(ctx: LiveCtx, storage: EnergyStorage) -> i64 ! AbiError {
+    let view = try read(ctx, storage)
+    return view.amount
+}
+
+/// Team Reborn's `getCapacity`: the maximum energy, summed over every view.
+pub fn get_capacity(ctx: LiveCtx, storage: EnergyStorage) -> i64 ! AbiError {
+    let view = try read(ctx, storage)
+    return view.capacity
+}
+
+/// How much energy `move` would move, as Team Reborn's simulated `EnergyStorageUtil.move` does.
+/// Either end being none gives 0. Changes nothing.
+pub fn move_sim(ctx: LiveCtx, from: EnergyStorage?, to: EnergyStorage?, max_amount: i64) -> i64 ! AbiError {
+    let source = from else return 0
+    let target = to else return 0
+    let available = try source.extract(ctx, max_amount, true)
+    if available == 0 { return 0 }
+    return try target.insert(ctx, available, true)
+}
+
+/// Moves up to `max_amount` energy from `from` to `to`, Team Reborn's `EnergyStorageUtil.move`.
+/// Either end being none gives 0. Simulates both ends first, then extracts from `from` and inserts
+/// into `to` with `simulate` false. There is no cross-plugin transaction: a failed owner or one
+/// that changes between the calls can still leave energy lost or duplicated, while a shortfall or
+/// failed insertion is returned to `from` only best-effort. Use `move_sim` to check first
+/// (D3012, D3017).
+pub fn move(ctx: LiveCtx, from: EnergyStorage?, to: EnergyStorage?, max_amount: i64) -> i64 ! AbiError {
+    let source = from else return 0
+    let target = to else return 0
+    let available = try source.extract(ctx, max_amount, true)
+    if available == 0 { return 0 }
+    let accepted = try target.insert(ctx, available, true)
+    if accepted == 0 { return 0 }
+    let taken = try source.extract(ctx, accepted, false)
+    if taken == 0 { return 0 }
+    let put = match target.insert(ctx, taken, false) {
+        ok(n) => n,
+        err(e) => {
+            match source.insert(ctx, taken, false) {
+                ok(_) => {},
+                err(_) => {},
+            }
+            fail e
+        },
+    }
+    if put < taken {
+        match source.insert(ctx, taken - put, false) {
+            ok(_) => {},
+            err(_) => {},
+        }
+    }
+    return put
+}
+
+@test
+fn views_sum_and_saturate() {
+    let empty = sum_views([])
+    assert(empty.amount == 0 and empty.capacity == 0)
+
+    let views: List<EnergyView> = [
+        EnergyView { amount: 15, capacity: 40 },
+        EnergyView { amount: 5, capacity: 20 },
+    ]
+    let total = sum_views(views)
+    assert(total.amount == 20 and total.capacity == 60)
+
+    let huge: List<EnergyView> = [
+        EnergyView { amount: i64.MAX, capacity: i64.MAX },
+        EnergyView { amount: 1, capacity: 1 },
+    ]
+    let capped = sum_views(huge)
+    assert(capped.amount == i64.MAX and capped.capacity == i64.MAX)
+}
