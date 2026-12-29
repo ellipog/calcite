@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Escolha de variantes de animais {#choosing-animal-variants}
+
+Após o carregamento do plugin, `ctx.synced_entry_name("cat_variant", "black")` retorna `minecraft:black` se a entrada estiver ativa. A busca usa o registro sincronizado vinculado à chamada. A presença de um arquivo no disco não basta para ativar a entrada. Um nome ausente ou um registro fora desse conjunto resulta em `not_found`.
+
+Use `calcite.variants` em uma região ou com `whole_world` para escolher [variantes registradas](live-instance.md#animal-variants) de um gato, galinha, vaca, sapo, porco, lobo ou náutilo-zumbi já presente no mundo. `AnimalVariants.read` lê todo o NBT da entidade. `VariantEdit` verifica os valores de `skin` e `sound` informados para a espécie antes de colocar uma única alteração na fila com `world_write`. Sapos e náutilos-zumbis só aceitam mudanças de aparência.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Os campos omitidos mantêm seus valores. Se a chamada tiver êxito, a alteração entra na fila. Leia o animal em um callback posterior para confirmar o resultado. Um animal gerado antes na mesma chamada ainda não pode ser lido nem alterado e resulta em `stale_handle`. Nesse caso, informe a `variant` no NBT de `entity_spawn`.
+
 ## Eventos de jogo {#game-events}
 
 Em qualquer escopo, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obter o identificador de um passo. Passe esse identificador para `ctx.game_event_info` para ler o alcance (`range`) de 16 blocos e a frequência (`frequency`) de 1. A leitura dispensa permissões adicionais. Um plugin com instância ao vivo pode enviar o evento com `live_game_event`.

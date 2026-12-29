@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## 选择动物变种 {#choosing-animal-variants}
+
+插件加载后，如果条目已生效，`ctx.synced_entry_name("cat_variant", "black")` 会返回 `minecraft:black`。查询使用当前调用绑定的同步注册表。仅在磁盘上存在文件并不会使条目生效。名称不存在或注册表不在此范围内时返回 `not_found`。
+
+在区域内或使用 `whole_world` 时，可通过 `calcite.variants` 为已有的猫、鸡、牛、青蛙、猪、狼或僵尸鹦鹉螺选择[已注册的变种](live-instance.md#animal-variants)。`AnimalVariants.read` 会读取实体的完整 NBT。`VariantEdit` 根据物种检查传入的 `skin` 和 `sound`，再用 `world_write` 将一次合并操作加入队列。青蛙和僵尸鹦鹉螺只能更改外观。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+省略的字段保留原值。调用成功表示修改已加入队列。请在后续回调中再次读取动物以确认结果。同一次调用中刚生成的动物还不能读取或修改，会返回 `stale_handle`。请改为在 `entity_spawn` 的 NBT 中指定 `variant`。
+
 ## 游戏事件 {#game-events}
 
 在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
