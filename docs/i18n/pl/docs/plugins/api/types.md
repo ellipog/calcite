@@ -1086,6 +1086,19 @@ Stan najazdu, w którym bierze udział najeźdźca.
 | `loss` | 3 | Wygrali najeźdźcy. |
 | `stopped` | 4 | Przerwany. |
 
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zapisać pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład braku aktywności. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

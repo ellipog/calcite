@@ -241,7 +241,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | --- | --- | --- |
 | `"player_join"` | nej | `player`, `message`*? |
 | `"hot_restart_adopt"` | nej | `player`, `how` |
-| `"player_quit"` | nej | `player`, `message`*? |
+| `"player_quit"` | nej | `player`, `message`*?, `cause` |
 | `"player_kick"` | ja | `player`, `reason`* |
 | `"player_transfer"` | ja | `player`, `host`*, `port`* |
 | `"player_move"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -275,6 +275,8 @@ Varje hanterare för `"player_join"`, `"player_kick"`, `"player_quit"`, `"player
 `"player_kick"` utlöses före frånkopplingen en gång för varje inloggad spelare som `/kick` riktas mot. Händelsen utlöses också innan en plugin kopplar från en spelare med `player_kick`. Om du avbryter händelsen förblir spelaren inloggad och räknas inte med i resultatet av `/kick`. Om en plugin har lagt en begäran om frånkoppling i kö stryks den. Ett ändrat värde på `reason` visas både på frånkopplingsskärmen och i kommandosvaret. Avstängningar, protokollfel, frånkopplingar via administrationsgränssnittet och förlorade anslutningar utlöser inte händelsen.
 
 `"player_quit"` utlöses när en spelare lämnar servern. Ändringar som en hanterare gör på den spelaren, till exempel i inventariet eller hälsan, kanske sparas och kanske inte, så räkna inte med dem. Spara det som måste finnas kvar i pluginens egna data.
+
+Sedan 1.92 innehåller det skrivskyddade fältet `cause` ett värde av typen `QuitCause`. Läs det med `let cause: u32? = e.get("cause")`. När den andra änden stänger anslutningen eller orsaken är okänd är värdet `disconnected`. En utsparkning eller avstängning ger `kicked`, en passerad tidsgräns `timed_out`, ett paketfel `fault` och andra beslut från servern `server`. Bara när porten släpper vidare spelaren blir värdet `transferred`. Att begära en överföring, avbryta en utsparkning eller påbörja en ny konfiguration utlöser i sig inget avsked. `cause` är oförändrat även om du ändrar eller utelämnar `message`.
 
 `"player_transfer"` utlöses innan `/transfer` eller en plugins `player_transfer`-anrop skickar en spelare till en annan server. Att avbryta den håller kvar spelaren här, och `/transfer` räknar inte hen. En hanterare kan ändra `host` och `port`; en tom värd, eller en port utanför 1 till 65535, behåller den föregående. En hot restarts egna överföringar utlöser den inte.
 

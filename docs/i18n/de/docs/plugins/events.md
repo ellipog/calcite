@@ -241,7 +241,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | --- | --- | --- |
 | `"player_join"` | Nein | `player`, `message`*? |
 | `"hot_restart_adopt"` | Nein | `player`, `how` |
-| `"player_quit"` | Nein | `player`, `message`*? |
+| `"player_quit"` | Nein | `player`, `message`*?, `cause` |
 | `"player_kick"` | Ja | `player`, `reason`* |
 | `"player_transfer"` | Ja | `player`, `host`*, `port`* |
 | `"player_move"` | Ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -277,6 +277,8 @@ Jeder Handler für `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_t
 Im Bereich `net` merkt `player_kick` die Trennung vor. Der Server löst das Ereignis aus, sobald der Callback zurückgekehrt ist und die Verbindung wieder an ihrem Platz ist. Ein Handler für `"player_kick"` kann den Rauswurf abbrechen und den Spieler mit `player_transfer` auf einen anderen Server schicken. In den Handlern für `"player_kick"` und `"player_transfer"` liefert `player_kick` den Fehler `denied`. `player_transfer` liefert ihn nur im Handler für `"player_transfer"`.
 
 `"player_quit"` tritt auf, wenn ein Spieler den Server verlässt. Ob Änderungen des Handlers etwa am Inventar oder an der Gesundheit dieses Spielers gespeichert werden, ist ungewiss. Speichere dauerhafte Daten im Plugin selbst.
+
+Seit 1.92 enthält das schreibgeschützte Feld `cause` einen `QuitCause`. Lies ihn mit `let cause: u32? = e.get("cause")`. Schließt die Gegenseite die Verbindung oder ist der Grund unbekannt, lautet der Wert `disconnected`. Ein Rauswurf oder eine Sperre ergibt `kicked`, eine Fristüberschreitung `timed_out`, ein Paketfehler `fault` und eine andere Entscheidung des Servers `server`. Nur die Freigabe durch das Gateway ergibt `transferred`. Eine Wechselanfrage, ein abgebrochener Rauswurf und der Beginn einer Neukonfiguration lösen für sich allein keinen Abschied aus. `cause` bleibt erhalten, auch wenn du `message` änderst oder entfernst.
 
 `"player_transfer"` tritt auf, bevor `/transfer` oder der Plugin-Aufruf `player_transfer` einen Spieler auf einen anderen Server schickt. Bei einem Abbruch bleibt der Spieler hier und `/transfer` zählt ihn nicht mit. Ein Handler kann `host` und `port` ändern. Bei leerem Hostnamen oder einem Port außerhalb von 1 bis 65535 bleibt der jeweilige alte Wert erhalten. Transfers im Rahmen eines Hot-Restarts lösen das Ereignis nicht aus.
 

@@ -83,6 +83,7 @@ Un jugador salió.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `message` | `text` | sí | El mensaje de salida. Si se omite, no se envía ninguno. Opcional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | no | Por qué terminó esta sesión. Desde 1.92. |
 
 ## player_kick
 

@@ -1086,6 +1086,19 @@ Hur det står till med en angripares räd.
 | `loss` | 3 | Angriparna vann. |
 | `stopped` | 4 | Avbruten. |
 
+### QuitCause
+
+Varför en spelare lämnade servern.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andra änden stängde anslutningen eller den exakta orsaken är okänd. |
+| `kicked` | 1 | Spelaren blev utsparkad, avstängd eller borttagen från listan över tillåtna spelare. |
+| `timed_out` | 2 | Tidsgränsen för läsning eller svar på ett keep-alive-meddelande gick ut. |
+| `fault` | 3 | Det gick inte att läsa, hantera eller skriva ett paket. |
+| `server` | 4 | Servern avslutade sessionen av något annat skäl, till exempel inaktivitet. |
+| `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

@@ -1086,6 +1086,19 @@ En qué ha quedado la incursión de un asaltante.
 | `loss` | 3 | Ganaron los asaltantes. |
 | `stopped` | 4 | Se canceló. |
 
+### QuitCause
+
+Por qué se fue un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | El otro extremo cerró la conexión o se desconoce la causa exacta. |
+| `kicked` | 1 | Una expulsión, un bloqueo o la exclusión de la lista de admitidos puso fin a la sesión. |
+| `timed_out` | 2 | Se agotó el tiempo de espera de lectura o de respuesta a un keep-alive. |
+| `fault` | 3 | Falló la lectura, el procesamiento o la escritura de un paquete. |
+| `server` | 4 | El servidor terminó la sesión por otro motivo, como la inactividad. |
+| `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

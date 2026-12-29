@@ -241,7 +241,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | --- | --- | --- |
 | `"player_join"` | não | `player`, `message`*? |
 | `"hot_restart_adopt"` | não | `player`, `how` |
-| `"player_quit"` | não | `player`, `message`*? |
+| `"player_quit"` | não | `player`, `message`*?, `cause` |
 | `"player_kick"` | sim | `player`, `reason`* |
 | `"player_transfer"` | sim | `player`, `host`*, `port`* |
 | `"player_move"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -275,6 +275,8 @@ Cada handler de `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_tran
 `"player_kick"` é disparado antes da desconexão, uma vez para cada jogador online que é alvo de `/kick`. O evento também é disparado antes que um plugin desconecte um jogador com `player_kick`. Se você cancelar o evento, o jogador permanece conectado e fica fora do resultado de `/kick`. Se um plugin colocou a solicitação de expulsão na fila, o cancelamento descarta essa solicitação. O valor alterado de `reason` aparece tanto na tela de desconexão quanto na resposta do comando. Banimentos, erros de protocolo, desconexões pela interface de gerenciamento e perdas de conexão não disparam esse evento.
 
 `"player_quit"` dispara quando um jogador sai. As mudanças que um handler faz nesse jogador, como no inventário ou na vida, podem ser salvas ou não, então não conte com elas. Guarde o que precisa durar nos dados do próprio plugin.
+
+Desde a versão 1.92, o campo `cause` é somente leitura e contém um `QuitCause`. Leia o valor com `let cause: u32? = e.get("cause")`. Se a outra ponta fechar a conexão ou a causa for desconhecida, o valor será `disconnected`. Uma expulsão ou um banimento resulta em `kicked`, um prazo vencido em `timed_out`, uma falha de pacote em `fault` e outra decisão do servidor em `server`. O valor só será `transferred` quando o gateway liberar o jogador. Solicitar uma transferência, cancelar uma expulsão ou iniciar uma reconfiguração não dispara por si só o evento de saída. Alterar ou omitir `message` mantém `cause` intacto.
 
 `"player_transfer"` dispara antes que `/transfer` ou uma chamada `player_transfer` de um plugin envie um jogador para outro servidor. Cancelar mantém o jogador aqui, e `/transfer` não o conta. Um handler pode mudar `host` e `port`; um host vazio, ou uma porta fora de 1 a 65535, mantém o anterior. As transferências do próprio hot restart não o disparam.
 

@@ -83,6 +83,7 @@ Ein Spieler hat den Server verlassen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nein | Warum diese Sitzung endete. Seit 1.92. |
 
 ## player_kick
 

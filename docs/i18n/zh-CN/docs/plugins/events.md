@@ -241,7 +241,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `"player_join"` | 否 | `player`、`message`*? |
 | `"hot_restart_adopt"` | 否 | `player`、`how` |
-| `"player_quit"` | 否 | `player`、`message`*? |
+| `"player_quit"` | 否 | `player`、`message`*?、`cause` |
 | `"player_kick"` | 是 | `player`、`reason`* |
 | `"player_transfer"` | 是 | `player`、`host`*、`port`* |
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
@@ -275,6 +275,8 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 `/kick` 会在断开连接前为每个在线目标玩家触发一次 `"player_kick"`。插件通过 `player_kick` 断开玩家连接前也会触发该事件。取消事件后，玩家会保持在线，`/kick` 的命令结果也不会计入该玩家。如果是插件将踢出请求加入队列，取消事件就会丢弃该请求。修改后的 `reason` 会同时显示在断开连接界面和命令反馈中。封禁、协议错误、通过管理接口断开连接和连接丢失都不会触发此事件。
 
 `"player_quit"` 在玩家离开时触发。处理程序对该玩家所做的更改（例如物品栏或生命值）可能会保存，也可能不会，因此不要依赖这些更改。需要保留的内容请存入插件自己的数据。
+
+自 1.92 起，只读字段 `cause` 的值类型为 `QuitCause`。可用 `let cause: u32? = e.get("cause")` 读取。对端关闭连接或原因未知时为 `disconnected`，踢出或封禁时为 `kicked`，超时为 `timed_out`，数据包处理失败为 `fault`，服务器因其他原因结束会话时为 `server`。只有网关放行玩家时才会得到 `transferred`。仅请求转服、取消踢出或开始重新配置都不会触发退出事件。修改或省略 `message` 不会改变 `cause`。
 
 `"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
 

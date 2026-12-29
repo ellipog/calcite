@@ -1086,6 +1086,19 @@ What has become of a raider's raid.
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
 
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or writing a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as inactivity. |
+| `transferred` | 5 | The gate released the player to another server. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
