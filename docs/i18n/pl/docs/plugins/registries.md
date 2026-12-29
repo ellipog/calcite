@@ -109,7 +109,7 @@ Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zach
 
 Blok, którego definicja ma `container`, jest też osiągalny dla instancji live innej wtyczki tylko wtedy, gdy definicja ma `container_shared: 1b`; bez tego te wywołania zwracają `not_found`, a instancja bloku nie jest pytana, choć leje, podajniki i wytwarzacze nadal do niego docierają.
 
-Blok, którego definicja ma `storage: 1b`, pozwala instancjom innych wtyczek korzystać z jego magazynu zasobów przez `live_storage_read` i `live_storage_move` z podanym `StorageKind`: przedmiot, płyn lub energia. Jego instancja odpowiada na `storage_read` i `storage_move`, a dla nieobsługiwanych rodzajów nie zwraca niczego. Bez `storage` takie wywołania dają `not_found`, a instancja bloku nie jest pytana. Interfejs `container` oparty na slotach pozostaje osobny, dla lejów i ekwipunków.
+Blok, którego definicja ma `storage: 1b`, pozwala instancjom innych wtyczek korzystać z jego magazynu zasobów przez `live_storage_read` i `live_storage_move` z podanym `StorageKind`: przedmiot, płyn lub energia. Jego instancja odpowiada na `storage_read` i `storage_move`, a dla nieobsługiwanych rodzajów nie zwraca niczego. Bez `storage` takie wywołania dają `not_found`, a instancja bloku nie jest pytana. Interfejs `container` oparty na slotach pozostaje osobny, dla lejów i ekwipunków. Wtyczka po stronie wywołującej może użyć magazynów z typami z [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 

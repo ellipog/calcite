@@ -403,6 +403,23 @@ För att en annan plugins instans ska nå pluginens resurslager har blockets def
 
 Andra plugins instanser når lagret med `live_storage_read` och `live_storage_move`, med 6 som sida när de inte anger någon och en `StorageKind`. En verklig flytt (`simulate` falskt) på ett skyddat block ger `conflict` innan ägaren tillfrågas. Läsning och simulering gör inte det. Medan instansen svarar kan den inte titta i en tredje plugins lager: det ger `not_found`, och det gör även pluginens egna lager. `not_found` kan också betyda att tiden i ticken för andra plugins lager är slut, så försök igen i en senare tick. Ägare bör kontrollera först och skriva sist: en anropare kan inte ta `not_found` från `live_storage_move` som bevis på att inget flyttades, eftersom en ägare kan flytta och sedan misslyckas, och ingen transaktion ångrar det. Att nå en annan plugins lager går från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045` (1.69).
 
+Ett plugin som använder ett annat plugins lager kan använda `calcite.transfer` i stället för bytena. `ItemStorage`, `FluidStorage` och `EnergyStorage` anger ett block och en sida, och `views`, `insert` och `extract` använder typade värden. Jämför varianter med `same`, eftersom deras komponenter kommer i valfri ordning. För att flytta en vätska från en tank till en annan simulerar du båda ändarna först:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Om den sista `insert` tar emot mindre än vad som togs ut, eller misslyckas, får pluginen lägga tillbaka resten eller behålla den.
+
 ## Menyer {#menus}
 
 `live_menu_open(player, menu, title)` öppnar en meny och ger dess fönsternummer. `menu` är vilken menytyp som helst: vanillas, som `generic_9x1` från `REGISTRY_MENU`, fungerar för varje klient. En egen typ från pluginen kräver en klient med modden, och är `unsupported` för andra. Med en tom titel skickar servern ingenting, för en plugin som öppnar skärmen med en egen payload.

@@ -403,6 +403,23 @@ Para que a instância de outro plugin acesse o armazenamento de recursos do plug
 
 As instâncias de outros plugins acessam o armazenamento com `live_storage_read` e `live_storage_move`, com 6 como lado quando não indicam nenhum e com um `StorageKind`. Um movimento real (`simulate` falso) em um bloco protegido dá `conflict` antes de o dono ser consultado; leituras e simulações não. Enquanto responde, a instância não pode olhar o armazenamento de um terceiro plugin: isso dá `not_found`, assim como um armazenamento do próprio plugin. `not_found` também pode significar que o tempo do tick para armazenamentos de outros plugins acabou, então tente de novo em um tick posterior. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar um `not_found` de `live_storage_move` como prova de que nada foi movido, porque um dono pode mover e falhar depois, e não há transação para desfazer isso. O acesso ao armazenamento de outro plugin existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045` (1.69).
 
+Um plugin que acessa o armazenamento de outro pode usar `calcite.transfer` em vez dos bytes. `ItemStorage`, `FluidStorage` e `EnergyStorage` indicam um bloco e um lado, e `views`, `insert` e `extract` trabalham com valores tipados. Compare as variantes com `same`, pois os componentes vêm em qualquer ordem. Para mover um fluido de um tanque para outro, simule primeiro as duas pontas:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Se o último `insert` colocar menos do que foi retirado, ou falhar, cabe ao plugin devolver o resto ou guardá-lo.
+
 ## Menus {#menus}
 
 `live_menu_open(player, menu, title)` abre um menu e dá o número da janela. `menu` é qualquer tipo de menu: os do vanilla, como `generic_9x1` de `REGISTRY_MENU`, funcionam para todo cliente. Um tipo do próprio plugin precisa de um cliente com o mod, e é `unsupported` para os outros. Com um título vazio o servidor não envia nada, para um plugin que abre a tela com um payload próprio.
