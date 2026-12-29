@@ -1440,3 +1440,24 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | The player in this region. |
 
 Result: `bytes`. All values are little-endian: the header's size as a `u32` (now 32), the view distance as an `i32`, the world handle as a `u64`, then the center X, the center Z and the width as `i32` values and 4 zero bytes. After the header comes one bit per chunk, the lowest bit of each byte first, padded to 8 bytes: rows by X and within a row by Z, each from the center minus half the width, rounded down. A set bit is a sent chunk. A width of 0 means there is no view yet. A later version may make the header longer, so skip as many bytes as it says. `SentChunks.read` reads this.
+
+## player_spin_attack
+
+Starts a player's spin attack after a successful call. A trident's push, lift and sound are separate.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A living player in this region. |
+| `ticks` | `i32` | Duration in ticks, greater than zero. |
+| `damage` | `f32` | Finite, nonnegative base damage before cooldown and other modifiers. |
+| `item` | `bytes` | An NBT stack to use as a separate weapon, or empty bytes for an unarmed spin. |
+
+Returns 0 on success.

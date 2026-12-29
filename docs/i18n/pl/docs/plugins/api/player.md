@@ -1440,3 +1440,24 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
 
 Wynik: `bytes`. Wszystkie wartości w kolejności little-endian: rozmiar nagłówka jako `u32` (obecnie 32), zasięg widzenia jako `i32`, uchwyt świata jako `u64`, następnie środek X, środek Z i szerokość jako `i32` oraz 4 bajty zerowe. Po nagłówku następuje jeden bit na chunk, od najniższego bitu każdego bajtu, z dopełnieniem do 8 bajtów: wiersze według X, a w wierszu według Z, od środka minus połowa szerokości zaokrąglona w dół. Ustawiony bit oznacza wysłany chunk. Szerokość 0 oznacza, że widoku jeszcze nie ma. Późniejsza wersja może wydłużyć nagłówek, więc pomiń tyle bajtów, ile podaje. Odczytuje to `SentChunks.read`.
+
+## player_spin_attack
+
+Rozpoczyna atak obrotowy gracza po udanym wywołaniu. Pchnięcie, uniesienie i dźwięk trójzębu są oddzielne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Żywy gracz w tym regionie. |
+| `ticks` | `i32` | Czas trwania w tickach, większy od zera. |
+| `damage` | `f32` | Skończone, nieujemne obrażenia podstawowe przed uwzględnieniem odnowienia i innych modyfikatorów. |
+| `item` | `bytes` | Stos NBT jako oddzielna broń lub pusty ciąg bajtów dla ataku bez broni. |
+
+W razie powodzenia zwraca 0.

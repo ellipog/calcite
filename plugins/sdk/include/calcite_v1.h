@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 78u
-#define CALCITE_V1_ABI_VERSION 0x1004eu
-#define CALCITE_V1_FN_COUNT 466u
+#define CALCITE_V1_ABI_MINOR 79u
+#define CALCITE_V1_ABI_VERSION 0x1004fu
+#define CALCITE_V1_FN_COUNT 467u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2458,6 +2458,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_chunk_sent)(void* host, uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
     int32_t (*player_sent_chunks)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_get)(void* host, uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+    int32_t (*player_spin_attack)(void* host, uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4760,6 +4761,10 @@ CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(ui
  * entity that's gone. (ID 465)
  */
 CALCITE_V1_IMPORT("live_entity_get") int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+/* Starts a player's spin attack after a successful call. A trident's push, lift and sound are
+ * separate. (ID 466)
+ */
+CALCITE_V1_IMPORT("player_spin_attack") int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
