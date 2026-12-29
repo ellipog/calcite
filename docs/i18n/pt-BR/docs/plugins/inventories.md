@@ -173,6 +173,26 @@ Outros módulos ajudam com o resto:
 | `calcite.item_instances` | Itens únicos. Cada um recebe um número de série e uma revisão em componentes privados e um registro salvo, e uma cópia de uma revisão antiga é recusada. Chame-o só da instância global. O cabeçalho do módulo explica como entregar um item com segurança. |
 | `calcite.item_models` | Para uma ferramenta de build: gera as definições de itens, os modelos, as texturas e os arquivos de equipamento de um pacote de recursos (`ModelPack`), que vão na pasta do plugin antes de ele ser empacotado. |
 
+### Confira as imagens antes de montar o pacote {#check-image-files-before-packing}
+
+`TextureAsset.new` associa um ID ao seu PNG. `identifier()` retorna o ID, `texture_path()` a chave do recurso e `file()` o caminho relativo à raiz do plugin. `TextureAsset.from_file` deduz o ID usual. Uma segunda chave explícita descreve onde o cliente já procura a imagem. Ela não muda esse local.
+
+Um caminho explícito deve indicar um PNG em `textures/`, como `smith:textures/entity/ash.png`. Use `none` como animação nas aparências dos animais e nos equipamentos vestidos. Os metadados de animação se aplicam aos sprites de um atlas, como as texturas de blocos e itens.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` lista cada imagem uma única vez, começando pelos adultos. `EquipmentLayers.textures()` mantém a ordem de desenho. Partes do corpo diferentes podem usar o mesmo ID com arquivos distintos. `missing_textures` lista uma vez cada arquivo ausente neste espaço de nomes. Defina `include_external` como `true` para incluir os outros espaços. A verificação só considera os arquivos adicionados a esta compilação.
+
 ### Conjuntos de equipamento e atributos {#equipment-sets-and-stats}
 
 `calcite.equipment` lê o que um jogador veste em um handler de `"player_equipment_changed"`. `set_count(e, pieces)` conta quantas peças de um conjunto ele está usando, e `Bonuses` reúne até oito efeitos e os envia com [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` soma um número próprio do plugin, como a chance de crítico, em tudo o que o jogador veste. O plugin decide o que esse número faz.

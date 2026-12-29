@@ -173,6 +173,26 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 | `calcite.item_instances` | 一点物のアイテム。それぞれが、非公開コンポーネントと保存されるレコードにシリアル番号とリビジョンを持ち、古いリビジョンのコピーは拒否されます。グローバルインスタンスからのみ呼び出してください。アイテムを安全に渡す方法は、モジュールの冒頭のコメントで説明しています。 |
 | `calcite.item_models` | ビルドツール向け：リソースパックのアイテム定義、モデル、テクスチャ、装備のファイルを作ります（`ModelPack`）。これらはパッケージ化する前にプラグインのフォルダーに入れます。 |
 
+### パックを作る前に画像を確認する {#check-image-files-before-packing}
+
+`TextureAsset.new` は ID と PNG を対応付けます。`identifier()` は ID、`texture_path()` はリソースキー、`file()` はプラグインのルートからの相対パスを返します。`TextureAsset.from_file` は通常のパスから ID を推定します。第 2 引数で指定するキーはクライアントが画像を探す場所を表し、参照先は変更できません。
+
+パスを指定する場合は `smith:textures/entity/ash.png` のように `textures/` 配下の PNG を指定します。動物のスキンや着用中の装備のアニメーションには `none` を渡します。アニメーションのメタデータは、ブロックやアイテムのテクスチャなど、アトラス内のスプライトに適用されます。
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` は成体の画像から順に重複を除いて列挙します。`EquipmentLayers.textures()` は描画順を保ちます。同じ ID でも部位によってファイルが異なることがあります。`missing_textures` はこの名前空間で不足するファイルを 1 回ずつ列挙します。`include_external` を `true` にすると他の名前空間も含めます。確認できるのはこのビルドに追加したファイルだけです。
+
 ### 装備セットとステータス {#equipment-sets-and-stats}
 
 `calcite.equipment` は、`"player_equipment_changed"` のハンドラーでプレイヤーが身に着けているものを読み取ります。`set_count(e, pieces)` はセットの装備をいくつ身に着けているかを数え、`Bonuses` は最大 8 個の効果を集めて [`player_equipment_effects`](players.md#gear-bonuses) で送ります。`calcite.item_stats` は、クリティカル率のようなプラグイン独自の数値を、プレイヤーが身に着けているものについて合計します。その数値が何をするかはプラグインが決めます。
