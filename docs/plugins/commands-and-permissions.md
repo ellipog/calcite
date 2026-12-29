@@ -61,6 +61,7 @@ The plugin requests the `commands` capability in `plugin.toml`, which is granted
 - An optional `src: Source` next says who ran it: `Source.Player(p)`, `Source.Console` or `Source.Rcon`. `src.player()` gives the player, if a player ran it.
 - The rest are the command's arguments, in order. An argument whose type is optional (`Player?`) or that has a default may be left out, and every argument after it must be optional too.
 - `requires: "node"` names the permission node it needs, and `aliases: "a, b"` registers the same command under other names.
+- A name or alias can contain up to eight words. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registers three paths. Each runs the same handler, with the same arguments, completions and permission. `/help trip show` displays the text only if the sender can run that command.
 
 The function returns nothing or a `Text`, which the sender sees as the reply. It fails with a `Text`, which the sender sees in red. A failed host call inside it, passed on with `try`, shows as "the server refused it" with the status's name.
 
@@ -97,13 +98,13 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 | `need(value, name)` | The value, or the failure "missing argument" for a required one that's absent. |
 | `reply(ctx, text, failure)` | Sends `text` to the sender, in red when `failure` is true. |
 | `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Builds the spec `command_register` takes. `replace` is optional; when true, takes `/<name>` from vanilla, like the spec's `replace` key below. `arg_spec` builds each argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Builds the spec `command_register` takes. `replace` is optional; when true, takes `/<name>` from vanilla, like the spec's `replace` key below. `arg_spec` builds each argument. |
 
 The `arg_` helpers return `none` for an argument that wasn't given, and fail with a `Text` for one that doesn't read as the type.
 
 ### The spec
 
-A spec gives commands more than `@command` can, such as a path of several words or a number with limits. It's an NBT compound:
+Use an NBT compound to give a command more precise argument rules, such as numeric limits.
 
 | Key | Holds |
 | --- | --- |
@@ -113,6 +114,7 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `permission` | The node it needs, or an empty string. |
 | `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
 | `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
+| `help` | Optional plain text for `/help`, up to eight lines and 2048 bytes. Only a line feed may separate lines. |
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
 

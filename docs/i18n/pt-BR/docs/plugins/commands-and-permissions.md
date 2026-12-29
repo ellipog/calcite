@@ -61,6 +61,7 @@ O plugin solicita a capacidade `commands` em `plugin.toml`, que é concedida med
 - Um `src: Source` opcional em seguida diz quem a executou: `Source.Player(p)`, `Source.Console` ou `Source.Rcon`. `src.player()` dá o jogador, se foi um jogador que a executou.
 - Os demais são os argumentos do comando, em ordem. Um argumento de tipo opcional (`Player?`) ou com valor padrão pode ser omitido, e todo argumento depois dele também precisa ser opcional.
 - `requires: "node"` nomeia o nó de permissão de que ela precisa, e `aliases: "a, b"` registra o mesmo comando com outros nomes.
+- O nome e cada alias podem ter até oito palavras. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registra três caminhos com o mesmo tratador, argumentos, sugestões e permissão. `/help trip show` só mostra o texto se o remetente puder executar o comando.
 
 A função não retorna nada ou retorna um `Text`, que quem enviou o comando vê como resposta. Ela falha com um `Text`, que quem enviou vê em vermelho. Uma chamada ao host que falha dentro dela, repassada com `try`, aparece como "the server refused it" com o nome do status.
 
@@ -97,13 +98,13 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 | `need(value, name)` | O valor, ou a falha "missing argument" para um argumento obrigatório que falta. |
 | `reply(ctx, text, failure)` | Envia `text` a quem enviou o comando, em vermelho quando `failure` é true. |
 | `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Monta a especificação que `command_register` recebe; `replace` é opcional e, quando true, toma `/<name>` da vanilla, como a chave da especificação abaixo. `arg_spec` monta cada argumento. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Monta a especificação que `command_register` recebe; `replace` é opcional e, quando true, toma `/<name>` da vanilla, como a chave da especificação abaixo. `arg_spec` monta cada argumento. |
 
 As funções `arg_` retornam `none` para um argumento que não foi dado e falham com um `Text` para um que não pode ser lido como o tipo.
 
 ### A especificação {#the-spec}
 
-Uma especificação dá aos comandos mais do que `@command` consegue, como um caminho de várias palavras ou um número com limites. É um composto NBT:
+Use um composto NBT para definir regras mais precisas para os argumentos, como limites numéricos.
 
 | Chave | Contém |
 | --- | --- |
@@ -113,6 +114,7 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
 | `scope` | `"region"` só para jogadores, na região deles, `"global"` para a instância global, também com o console e o RCON, ou `"live"` para o mesmo na [instância live](live-instance.md#the-calls-it-gets) do plugin. |
 | `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. Os nomes do próprio Calcite não podem ser tomados. |
+| `help` | Texto simples opcional para `/help`, com até oito linhas e 2048 bytes. Separe as linhas apenas com LF. |
 
 Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 

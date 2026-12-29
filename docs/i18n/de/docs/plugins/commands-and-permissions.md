@@ -61,6 +61,7 @@ Mit `@command("name")` kennzeichnest du eine Funktion, die beim Laden des Plugin
 - Danach kannst du mit `src: Source` abfragen, wer den Befehl ausgeführt hat. Mögliche Werte sind `Source.Player(p)`, `Source.Console` und `Source.Rcon`. Kam der Befehl von einem Spieler, liefert `src.player()` diesen Spieler.
 - Die übrigen Parameter entsprechen der Reihe nach den Befehlsargumenten. Ein Argument mit optionalem Typ (`Player?`) oder einem Standardwert kannst du weglassen. Alle nachfolgenden Argumente müssen dann ebenfalls optional sein.
 - Mit `requires: "node"` gibst du den erforderlichen Berechtigungsknoten an. Mit `aliases: "a, b"` registrierst du denselben Befehl unter weiteren Namen.
+- Ein Name oder Alias darf aus bis zu acht Wörtern bestehen. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registriert drei Pfade mit derselben Funktion, denselben Argumenten, Vorschlägen und Berechtigungen. `/help trip show` zeigt den Text nur an, wenn der Absender den Befehl ausführen darf.
 
 Die Funktion gibt entweder nichts zurück oder einen `Text`, den der Absender als Antwort erhält. Schlägt die Funktion fehl, erscheint der zurückgegebene `Text` beim Absender in Rot. Reichst du einen fehlgeschlagenen Host-Aufruf mit `try` weiter, erscheint die Meldung „the server refused it“ mit dem Namen des Status.
 
@@ -97,13 +98,13 @@ Für einen eigenen Argumenttyp implementierst du `Argument`. Mit `READS` legst d
 | `need(value, name)` | Liefert den Wert oder meldet den Fehler „missing argument“, wenn ein Pflichtargument fehlt. |
 | `reply(ctx, text, failure)` | Sendet `text` an den Absender. Ist `failure` wahr, erscheint der Text in Rot. |
 | `suggest(ctx, options)` | Beantwortet eine Anfrage zur Vervollständigung. Der Server sendet die ersten 256 Vorschläge. Jeder ersetzt das gesamte Argument. Um bei einem `greedy`-Argument erst ab einem späteren Wort zu ergänzen, gib ein Compound mit `options` und `from` aus. Letzteres gibt die Anzahl der UTF-16-Codeeinheiten vor diesem Wort an. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
 
 Die `arg_`-Funktionen geben `none` zurück, wenn ein Argument fehlt. Passt die Eingabe nicht zum Typ, liefern sie einen Fehler vom Typ `Text`.
 
 ### Befehlsspezifikation {#the-spec}
 
-Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen mehrteiligen Befehlspfad oder einen Zahlenbereich. Die Spezifikation ist ein NBT-Compound mit den folgenden Schlüsseln.
+Verwende einen NBT-Verbund für genauere Regeln für Argumente, etwa Zahlenbereiche.
 
 | Schlüssel | Inhalt |
 | --- | --- |
@@ -113,6 +114,7 @@ Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen 
 | `permission` | Erforderlicher Berechtigungsknoten oder eine leere Zeichenkette |
 | `scope` | Mit `"region"` läuft der Befehl nur für Spieler in ihrer jeweiligen Region. Mit `"global"` läuft er in der globalen Instanz und ist auch über Konsole und RCON verfügbar. Für `"live"` gilt dasselbe in der [Live-Instanz](live-instance.md#the-calls-it-gets) des Plugins. |
 | `replace` | Boolescher Wert. Hat dein Plugin die Berechtigung `whole_world`, kann es wie ein Bukkit-Plugin den Namen `/<name>` eines Vanilla-Befehls übernehmen. Der Vanilla-Befehl ist dann unter `/minecraft:<name>` erreichbar. In Funktionen bleibt er wie bisher verfügbar. Befehlsnamen von Calcite kannst du nicht übernehmen. |
+| `help` | Optionaler Klartext für `/help` mit bis zu acht Zeilen und 2048 Bytes. Trenne die Zeilen nur mit LF. |
 
 Gibt ein Befehlsaufruf `COMMAND_ANSWER_UNKNOWN` zurück, gilt der Befehl für den Absender als unbekannt. Er erhält die übliche Servermeldung für unbekannte Befehle.
 
