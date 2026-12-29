@@ -34,7 +34,7 @@ A call's changes take effect when it returns, and the players are sent them at t
 | Kind | Is |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Blocks](#fake-blocks) shown in place of the real ones. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | An [entity](#fake-entities-and-holograms), display entities included. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | An [entity](#fake-entities-and-holograms), display entities and [fake players](#fake-players) included. |
 | `VIRTUAL_KIND_HOLOGRAM` | [Lines of text](#fake-entities-and-holograms) floating at a position. |
 | `VIRTUAL_KIND_BOSS_BAR` | A [boss bar](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | A [sidebar, a team, or scores](#virtual-hud) in the tab list or below names. |
@@ -186,7 +186,7 @@ Only the client sees a fake block. The server goes on using the real one for eve
 
 ## Fake entities and holograms
 
-A fake entity object is one entity of any type a client can be sent, except a player or an ender dragon. A hologram is a text display that faces whoever looks at it, its text made from lines.
+A fake entity object is one entity of any type a client can be sent, except an ender dragon. A hologram is a text display that faces whoever looks at it, its text made from lines.
 
 | Field | Type | Is |
 | --- | --- | --- |
@@ -198,12 +198,18 @@ A fake entity object is one entity of any type a client can be sent, except a pl
 | `data` | Int | Fake entity only. The spawn packet's data, such as a falling block's state ID, which each client is sent as it numbers that state, as for a real falling block. 0 if not given. |
 | `invisible` | Byte | Fake entity only. 1 for invisible, 0 if not. |
 | `pose` | String | Fake entity only. Its pose, by its name in lowercase, such as `"crouching"` or `"sleeping"`. |
+| `name` | String | [Fake player](#fake-players) only. Its name, 1 to 16 characters. A fake player must have one. |
+| `skin` | Compound | [Fake player](#fake-players) only. Its skin, as `player_skin` gives it. An empty one is the default skin, as is none given. |
+| `equipment` | Compound | Fake entity only, of a living type. The stacks it holds and wears, as `item_make` gives them, by slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` and `saddle`. An empty compound empties its slot. Needs API 1.65. |
+| `look_range` | Int | Fake entity only, of a living type. How many blocks off a player may be for it to look at them, 0 to 64. Each player sees it look at themselves, and players further off see it face its `rotation`. 0 if not given, which is never. Needs API 1.65. |
 | `lines` | List | Hologram only. Each line a string or a text component, at most 256. |
 | `nbt` | Compound | Values as the entity's save data has them, from the list below. |
 
 `nbt` may give `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` and `TicksFrozen` for any type. A block, item or text display may also give its display fields (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), and its own: `block_state`; `item` and `item_display`; or `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` and `alignment`. An interaction may give `width`, `height` and `response`. A value is read as the entity's own load reads it, so one it can't read is left at its default. A hologram's text comes from its `lines`, not `nbt`.
 
-An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have, so a fake player's `name` and `skin` go too, and so do `equipment` and `look_range`. An update's `equipment` changes only the slots it gives. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. An update that gives only `pos`, `rotation` or both counts as one, and one more for each player it's shown to, so leave the other fields out when you move an entity. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+
+An update may also give `animation`, which a fake entity of a living type does once: `swing_main_hand`, `swing_off_hand` or `hurt`. A hand swings as the item in it does, and `hurt` makes no sound. Only players who have the entity in range at that moment see it, and nothing of it is kept. Give it alone or with `pos` and `rotation`, which together count no more than a move. Needs API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +229,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-A player is sent a fake entity they're shown once it's in a chunk their client has, and no further away across than its range or their view distance, whichever is less, as for a real entity. It's removed when it goes out of that, and sent again when it comes back. A move or a change to its values is sent as that, and a change of type or world removes it and sends it again.
+A player is sent a fake entity they're shown once it's in a chunk their client has, and no further away across than its range or their view distance, whichever is less, as for a real entity. It's removed when it goes out of that, and sent again when it comes back. A move or a change to its values is sent as that, and a change of type, world, name or skin removes it and sends it again.
 
 Only the client sees a fake entity. It doesn't move, fall or make sounds by itself. Its network ID is negative, so it never takes or shares one with a real entity. If a plugin's raw packet spawns a real entity with a fake entity's ID on a client, the fake one is moved to another ID on that client.
 
 Subscribe to `virtual_interact` to receive attacks and uses on your own spawned fake entities. The event gives the player, the virtual object handle, and the action. A use also includes the hand, the hit position relative to the entity, and whether the player held sneak. These three values come from the client. No vanilla action runs, and clicks on a fake entity removed by a plugin reload are ignored.
+
+## Fake players
+
+A fake entity of type `player` is a fake player, such as a shopkeeper. It needs API 1.65: an older server fails with `bad_argument`.
+
+`calcite.kit.FakeEntity` builds the spec. For an update, start with an empty one and give it only what changes.
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+It works like any other fake entity, clicks included. It isn't in the tab list, and the server doesn't count it as a player. The client still suggests its name while typing in chat.
+
+The text above its head is its `name`, not `CustomName`. To color or hide that text, or add to it, create a [team](#virtual-hud) with the name in `members` and show it to the same players. A fake player with the same name as a real one shares their team, so a prefix or color given to one shows on both.
+
+Clients only show a skin that Mojang has signed, so give its `signature` too. Without it they show the default skin.
 
 ## Reloads and restarts
 

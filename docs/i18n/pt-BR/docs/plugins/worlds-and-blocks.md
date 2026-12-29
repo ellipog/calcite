@@ -861,7 +861,7 @@ As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de 
 
 ## Mais sobre blocos, chunks e mundos {#more-about-blocks-chunks-and-worlds}
 
-Desde a API 1.21. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
+Desde a API 1.90. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
 
 | Chamada | Faz |
 | --- | --- |

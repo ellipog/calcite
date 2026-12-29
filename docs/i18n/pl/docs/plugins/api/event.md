@@ -196,7 +196,7 @@ Określa, na których z sześciu poziomów `EventLevel` wtyczka otrzymuje subskr
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.60 | region, global, net, server, live | `events` | `core` | odporne na zmiany wersji |
+| 657 | 1.90 | region, global, net, server, live | `events` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

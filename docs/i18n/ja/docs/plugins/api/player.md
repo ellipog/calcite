@@ -1291,13 +1291,50 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 
 成功時は 0 を返します。
 
+## player_enchantment_seed
+
+エンチャントテーブルがプレイヤーへの候補を作るときに使うシードを読み取ります。エンチャントするたびに変わります。保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `i32`. シード。
+
+## player_set_enchantment_seed
+
+呼び出しに成功すると、エンチャントテーブルがプレイヤーへの候補を作るときに使うシードを設定します。開いているテーブルは、次のティックで候補を作り直します。アイテム、シード、本棚が同じなら候補は常に同じです。すでに同じシードなら何も変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `seed` | `i32` | シード。0 で保存されたプレイヤーには、次に参加したときランダムなシードが割り当てられます。 |
+
+成功時は 0 を返します。
+
 ## players_known
 
 オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 514 | 1.90 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1311,7 +1348,7 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 520 | 1.90 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1330,7 +1367,7 @@ int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 521 | 1.90 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1351,7 +1388,7 @@ int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, cons
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 534 | 1.90 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1370,7 +1407,7 @@ int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slo
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 535 | 1.90 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1389,7 +1426,7 @@ int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 536 | 1.90 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1409,7 +1446,7 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 546 | 1.90 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1427,7 +1464,7 @@ int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 547 | 1.90 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1447,7 +1484,7 @@ int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 666 | 1.90 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

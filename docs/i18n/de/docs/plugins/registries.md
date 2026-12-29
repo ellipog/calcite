@@ -107,6 +107,8 @@ Das Compound `properties` enthält unter `properties` die Wertelisten aller Eige
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
 
+Ein Block, dessen Definition `container` hat, ist für die Live-Instanz eines anderen Plugins nur erreichbar, wenn die Definition auch `container_shared: 1b` hat; ohne diesen Schlüssel ergeben jene Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt, während Trichter, Spender und Werker ihn weiterhin erreichen.
+
 ### Blöcke drehen und spiegeln {#blocks-that-turn}
 
 Beim gedrehten oder gespiegelten Platzieren einer Struktur über `/place`, einen Konstruktionsblock, einen Verbundblock oder die Weltgenerierung passen sich die Zustände der Vanilla-Blöcke an. Das gilt auch für `blocks_transform`. Eigene Blöcke bleiben unverändert, solange du in ihrer Definition keine Zielzustände festlegst.

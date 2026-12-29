@@ -51,7 +51,7 @@ Kilka poleceń działa w Calcite inaczej.
 - **`test`** uruchamia oba rodzaje testów z wersji Vanilla, czyli testy funkcji i testy oparte na blokach. Inne testy kończą się błędem z informacją, że Calcite jeszcze ich nie obsługuje.
 - **`version`** wyświetla na końcu dodatkowy wiersz z numerem wydania Calcite lub informacją o wersji rozwojowej oraz identyfikatorem commitu i nazwą platformy.
 
-Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do użycia `gmc` i pozostałych skrótów do zmiany trybu gry oraz `flyspeed`, `dimension`, `language`, `tps`, `mspt` i `health` potrzebujesz uprawnień poziomu 2. Polecenie `profile` wymaga poziomu 3, a `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` i `plugin` wymagają poziomu 4.
+Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do użycia `gmc` i pozostałych skrótów do zmiany trybu gry oraz `flyspeed`, `dimension`, `language`, `tps`, `mspt` i `health` potrzebujesz uprawnień poziomu 2. Polecenie `profile` wymaga poziomu 3, a `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` i `plugin` wymagają poziomu 4.
 
 | Polecenie | Działanie |
 | --- | --- |
@@ -67,6 +67,7 @@ Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do
 | `update channel [release\|nightly]` | Pokazuje, czy serwer korzysta z nocnych, czy ze stabilnych wydań, lub to zmienia |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Przechodzi na nowszą wersję Minecrafta lub wyświetla listę nowszych wersji ([Aktualizacje Calcite i Minecrafta](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Wyświetla listę elementów odizolowanych od świata po tym, jak spowodowały awarię serwera, lub przywraca jeden z nich ([Kwarantanna](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Wyświetla listę agentów AI, którzy mogą korzystać z serwera, nadaje agentowi klucz lub go odbiera ([Agenci AI](configuration.md#ai-agents)) |
 | `plugin ...` | Wyszukuje, instaluje, aktualizuje, usuwa i ponownie wczytuje wtyczki ([Instalowanie wtyczek](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Pozwala na potrzeby testów ustawić prędkość lotu gracza jako wielokrotność prędkości z wersji Vanilla. Maksymalny mnożnik to 1000. Limit odległości, jaką gracz może pokonać w jednym ruchu podczas lotu, rośnie proporcjonalnie, dzięki czemu serwer nie cofa gracza przy szybkim locie |
 | `dimension <dimension> [<player>]` | Przenosi gracza do innego wymiaru na potrzeby testów |

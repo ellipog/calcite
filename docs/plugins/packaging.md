@@ -108,7 +108,7 @@ A plugin in the store installs with `/plugin install` ([Installing plugins](../g
 
 Start the server. By default, an unlisted bundle runs `plugin.wasm` if present, or its native library otherwise. With `require-trusted-plugins=true`, add its manifest ID to `trusted-plugins` to allow the native library, or select its WASM build with `wasm-plugins`. `trusted-source-plugins` only authorizes local `--safe-only` source builds. See [calcite.properties](../guide/configuration.md#plugins).
 
-Native code runs without a sandbox and can run as soon as the library opens. By default every plugin gets the capabilities it requests, listed or not. With `require-trusted-plugins=true`, `trusted-plugins` grants every requested capability except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player`, and `protect_mining`. It trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
+Native code runs without a sandbox and can run as soon as the library opens. By default every plugin gets the capabilities it requests, listed or not. With `require-trusted-plugins=true`, `trusted-plugins` grants every requested capability except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player`, and `protect_mining`. It trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
 
 ## Player ranks
 
@@ -119,6 +119,8 @@ Native and WASM plugins can use `player_join` or global `tick_start`. Changes fr
 - Request `session_op` for `player_set_op_level`. `player_admin` is not enough. With `require-trusted-plugins=true`, a plugin named `ranks` also needs `grant = ["session_op"]` under `[plugins.ranks]` in `plugins/capabilities.toml`. `player_set_op_level(player, 0)` suppresses operator access. Levels 1 to 4 grant real command authority, including commands that can make persistent changes. `player_clear_op_level(player)`, disconnect or unload restores the current level from `ops.json`. The override itself is never saved.
 
 ## Publish through MCP
+
+[Plugin store API](store-api.md) shows how to connect an agent, publish from GitHub Actions and read the store.
 
 Issue a creator key from a signed-in directory account. HTTP clients send it as a bearer token to `POST /mcp`. For stdio, build the agent with `calx build src/directory/agent.calx -o build/directory-agent`. Give it the full MCP URL, an absolute key-file path and an absolute path to a dedicated, trusted bundle directory. Use HTTPS except on local loopback.
 

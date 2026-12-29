@@ -62,6 +62,16 @@ fn finds(es: Entities, id: i32, hot: bool, x: i32, when: str) {
     check(es.reads_hot_for_test(id) == hot, "{when}: a read of {id} goes by its hot row {not hot}, want {hot}")
     let (at, _, _, _) = es.track_state(id) ?? panic("{when}: no {id}")
     check(at == x, "{when}: {id} is in section {at}, want {x}")
+    // A stale index may refer to another entity or lie outside the list after a compaction.
+    let place = es.track_place(id) ?? panic("{when}: no position for {id}")
+    for stale in [1usize, 999usize] {
+        var hint = stale
+        let first = es.track_place_hint(id, mut hint)
+        let next = es.track_place_hint(id, mut hint)
+        check(first == some(place) and next == first, "{when}: hint {stale} changed the position of {id}")
+        let still = es.track_still_at(id, hint, place.0, place.1)
+        check(still == (hot and not es.cut_open() and not place.2), "{when}: wrong snapshot result for {id}")
+    }
 }
 
 fn move_to(es: mut Entities, id: i32, x: f64) {
@@ -70,7 +80,53 @@ fn move_to(es: mut Entities, id: i32, x: f64) {
     es.give_back_mob(m)
 }
 
+// A cold hint does not replace the ID lookup or promote the row. Resolve again
+// when the ID moves, and leave the caller's hint alone when the ID is missing.
+fn cold_places(v: Vanilla) {
+    var es = made(v, 1)
+    var hint = 999usize
+    let here = es.track_place(101)
+    check(es.track_place_hint(101, mut hint) == here, "first position")
+    let first = hint
+    _ = es.hot_rows(some(false))
+    for _ in 0..3 {
+        check(es.track_place_hint(101, mut hint) == here and hint == first, "repeated cold row")
+        check(not es.reads_hot_for_test(101), "cold position changed another read")
+    }
+    let missing = es.track_place_hint(9999, mut hint)
+    check(missing == none and hint == first, "absent entity changed the hint")
+    let there = es.track_place(201)
+    check(es.track_place_hint(201, mut hint) == there and hint != first, "stale cold hint")
+    _ = es.hot_rows(some(true))
+    check(es.track_place_hint(101, mut hint) == here and hint == first, "stale hot hint")
+}
+
+fn still_at(v: Vanilla) {
+    var es = made(v, 1)
+    move_to(mut es, 101, 0.0)
+    move_to(mut es, 201, 0.0)
+    _ = es.hot_rows(some(true))
+    var hint = 999usize
+    check(es.track_place_hint(101, mut hint) == some((0.0, 2.5, false)), "settled pig")
+    check(es.track_still_at(101, hint, 0.0, 2.5), "current position")
+    check(not es.track_still_at(201, hint, 0.0, 2.5), "different pig at the same position")
+    check(not es.track_still_at(101, 999usize, 0.0, 2.5), "stale index")
+    check(not es.track_still_at(101, hint, -0.0, 2.5), "sign of zero")
+    check(not es.track_still_at(101, hint, 0.0, 2.625), "different Z in the same section")
+    es.debug_no_hot_reads = true
+    check(not es.track_still_at(101, hint, 0.0, 2.5), "hot reads disabled")
+    es.debug_no_hot_reads = false
+    var pig = es.lend_mob(101)!
+    check(not es.track_still_at(101, hint, 0.0, 2.5), "lent pig")
+    pig.living.body.x = 0.125
+    es.give_back_mob(pig)
+    check(not es.track_still_at(101, hint, 0.0, 2.5), "moved in the same section")
+    check(es.track_still_at(101, hint, 0.125, 2.5), "new snapshot")
+}
+
 fn reads(v: Vanilla) {
+    still_at(v)
+    cold_places(v)
     var es = made(v, 3)
     es.set_portal_cooldown(101, 5)
     finds(es, 101, false, 0, "changed since its hot row was made")
@@ -113,6 +169,36 @@ fn reads(v: Vanilla) {
     finds(es, 101, true, 3, "as the next tick began")
     finds(es, 201, true, 64, "as the next tick began")
     es.end_tick()
+}
+
+// A chunk ticking again puts its entities after those already on the list.
+// Moving the cutoff alone must leave both that order and another owner's cut intact.
+fn reentered(v: Vanilla) {
+    var es = made(v, 1)
+    es.set_entered(102, 7u64)
+    es.tick_again(101, 11u64)
+    es.tick_again(999, 0u64)
+    es.begin_tick()
+    check(es.next_up(7u64) == none and es.next_up(8u64) == some(102), "TNT ahead of re-entered pig")
+    check(es.mob(101).living.body.entered == 11u64, "pig entry time")
+    es.end_tick()
+
+    var split = made(v, 3)
+    split.set_entered(101, 7u64)
+    split.begin_tick()
+    split.begin_owner(1)
+    split.read_cut(1)
+    split.set_entered(101, 11u64)
+    check(not split.reads_hot_for_test(101) and split.next_up(11u64) == none and split.next_up(12u64) == some(101), "new entry time in place")
+    split.close_cut()
+    split.end_owner()
+    split.begin_owner(2)
+    split.read_cut(2)
+    check(split.mob(101).living.body.entered == 7u64, "old entry time at the cut")
+    split.close_cut()
+    split.end_owner()
+    split.end_tick()
+    check(split.mob(101).living.body.entered == 11u64, "new entry time after the cut")
 }
 
 // An entity pushed in place is to be sent, `Entity.push` setting `needsSync`, though its chunk
@@ -287,6 +373,7 @@ pub fn main() {
     crystal_updates()
     let v = load_vanilla_data()
     reads(v)
+    reentered(v)
     pushed(v, 1)
     pushed(v, 3)
     let rsa = RsaKey.generate(1024)

@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Standardmäßig erhält das Plugin alle angeforderten Berechtigungen, die der Betreiber nicht unter `deny` in `plugins/capabilities.toml` aufgeführt hat.
 
-Ist `require-trusted-plugins=true` in `calcite.properties` gesetzt, erhält ein Plugin nur 9 der 35 Berechtigungen auf Anfrage, darunter `files`. Die übrigen 26, etwa `providers`, `console` oder `net_http`, muss der Betreiber zusätzlich in `plugins/capabilities.toml` erteilen.
+Ist `require-trusted-plugins=true` in `calcite.properties` gesetzt, erhält ein Plugin nur 9 der 36 Berechtigungen auf Anfrage, darunter `files`. Die übrigen 27, etwa `providers`, `console` oder `net_http`, muss der Betreiber zusätzlich in `plugins/capabilities.toml` erteilen.
 
 ```toml
 [plugins.notes]
@@ -98,13 +98,13 @@ In diesem Modus erhalten Plugins, deren ID in `trusted-plugins` steht, diese Ber
 
 ## Versionen {#versions}
 
-Die aktuelle ABI-Version ist 1.60. Ein für `calcite_v1` kompiliertes Plugin lässt sich mit jeder Calcite-Version laden, die ABI-Hauptversion 1 verwendet. Der Server prüft nur die Hauptversion von `api_version`. Der Plugin-Store lehnt ein WASM-Plugin jedoch ab, wenn es Funktionen aufruft, die neuer sind als die angegebene `api_version`. Gib daher die Version an, in der die neueste von dir verwendete Funktion hinzugekommen ist. Nebenversionen ergänzen lediglich Funktionen, Ereignisse und Provider. In der Referenz steht jeweils, ab welcher Version sie verfügbar sind. Auf älteren Servern geben neuere Funktionen `unsupported` zurück. Prüfe daher mit `has_feature` oder `abi_version`, ob du dich auf eine Funktion verlassen kannst. IDs werden beim Laden anhand des Namens aufgelöst und nie fest einkompiliert. So funktionieren Plugins auch nach Minecraft-Updates weiter.
+Die aktuelle ABI-Version ist 1.90. Ein für `calcite_v1` kompiliertes Plugin lässt sich mit jeder Calcite-Version laden, die ABI-Hauptversion 1 verwendet. Der Server prüft nur die Hauptversion von `api_version`. Der Plugin-Store lehnt ein WASM-Plugin jedoch ab, wenn es Funktionen aufruft, die neuer sind als die angegebene `api_version`. Gib daher die Version an, in der die neueste von dir verwendete Funktion hinzugekommen ist. Nebenversionen ergänzen lediglich Funktionen, Ereignisse und Provider. In der Referenz steht jeweils, ab welcher Version sie verfügbar sind. Auf älteren Servern geben neuere Funktionen `unsupported` zurück. Prüfe daher mit `has_feature` oder `abi_version`, ob du dich auf eine Funktion verlassen kannst. IDs werden beim Laden anhand des Namens aufgelöst und nie fest einkompiliert. So funktionieren Plugins auch nach Minecraft-Updates weiter.
 
 Ab Calcite 1.0 wird die Plugin-API nur noch ergänzt. Ein für 1.0 erstelltes Plugin funktioniert daher in jedem Calcite 1.x weiter. Legt ein Plugin mit `mc_version` eine Minecraft-Version oder mit `protocol` Protokollnummern fest, braucht es weiterhin einen passenden Server.
 
 ## Status {#status}
 
-Diese Seiten beschreiben die ABI 1.60. Der Host implementiert noch nicht alle Funktionen und löst noch nicht alle Ereignisse aus. Eine noch nicht implementierte Funktion gibt `unsupported` zurück. Auf jeder Seite fasst eine Zeile zusammen, welche Aufrufe, Ereignisse und Provider noch nicht funktionieren.
+Diese Seiten beschreiben die ABI 1.90. Der Host implementiert noch nicht alle Funktionen und löst noch nicht alle Ereignisse aus. Eine noch nicht implementierte Funktion gibt `unsupported` zurück. Auf jeder Seite fasst eine Zeile zusammen, welche Aufrufe, Ereignisse und Provider noch nicht funktionieren.
 
 ## Anleitungen {#pages}
 
@@ -133,3 +133,4 @@ Diese Seiten beschreiben die ABI 1.60. Der Host implementiert noch nicht alle Fu
 23. [Plugins neu laden](../../docs/plugins/reloading.md)
 24. [Berechtigungen und Budgets](../../docs/plugins/capabilities-and-budgets.md)
 25. [Plugins testen](../../docs/plugins/testing.md)
+26. [API des Plugin-Stores](../../docs/plugins/store-api.md)

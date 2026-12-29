@@ -861,7 +861,7 @@ Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt i
 
 ## Mer om blokker, chunker og verdener {#more-about-blocks-chunks-and-worlds}
 
-Siden API 1.21. Referansen til hvert kall sier hva det tar, hva det gir og hva det feiler med.
+Siden API 1.90. Referansen til hvert kall sier hva det tar, hva det gir og hva det feiler med.
 
 | Kall | Virkning |
 | --- | --- |

@@ -52,7 +52,7 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
 
-De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`.
+De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`. Ögonblicksbilderna för `reserved_loot` är skrivskyddade.
 
 ## Egna föremål {#custom-items}
 
@@ -267,7 +267,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället.
+Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället. I en reserverad meny som bara tillåter uttag kan flera skiftklick som tas emot under samma tick nå olika platser som ännu är oförändrade. Varje klick måste godkännas för sig.
 
 För att spelare ska kunna lägga föremål i en sådan skärm anropar du `inventory_set_virtual_interactive` efter `inventory_track_virtual`. För de två första raderna i en kista är både `put` och `take` `(1u64 << 18) - 1`, och alla andra platser förblir knappar. Föremål flyttas där som i en kista, och `"virtual_menu"` kommer efter varje klick med platserna som klicket lämnade dem. Föremålen i de platserna är pluginens, så spara dem vid varje klick. När skärmen stängs får spelarna bara tillbaka det markören håller, och `closed` har platserna en gång till.
 

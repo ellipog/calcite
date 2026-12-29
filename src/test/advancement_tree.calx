@@ -43,6 +43,9 @@ pub fn main() {
     var a = Advancements.of(r, mut lines)
     check("{a.nodes.len()} {lines.len()} {lines[0].message} {lines[0].thread.copy() ?? String()}", "1919 1 Loaded 1919 advancements Worker-Main-1")
 
+    visibility_rules(a)
+    progress_changes(r)
+
     // Across, each at its depth, as vanilla's adventure tab has them.
     var across = String()
     for name in ["adventure/root", "adventure/kill_a_mob", "adventure/kill_all_mobs", "adventure/sniper_duel", "adventure/bullseye", "adventure/avoid_vibration"] {
@@ -82,12 +85,26 @@ pub fn main() {
     q.settle(a, table, String("unlock_right_away"), true)
     _ = q.award(a, table, String("has_the_recipe"), 2000)
     check("{q.is_done(a, table)} {q.needs_flush(a.all.len())} {q.listening(String("minecraft:tick")).len()}", "true true 0")
+    // What's awarded while plugins have their say doesn't finish it a second time, and it stays done by that once
+    // what they were asked of is taken back.
+    var within = PlayerAdvancements.fresh(a)
+    let outer = within.propose(a, table, String("unlock_right_away"), 1000)
+    let inner = within.award(a, table, String("has_the_recipe"), 1000)
+    check("{outer.finished} {inner.granted} {inner.finished}", "true true false")
+    within.withdraw(a, table, String("unlock_right_away"))
+    check("{within.is_done(a, table)}", "true")
+    // Taken back with nothing else, a later one finishes it as if there had been none.
+    var after = PlayerAdvancements.fresh(a)
+    _ = after.propose(a, table, String("unlock_right_away"), 1000)
+    after.withdraw(a, table, String("unlock_right_away"))
+    check("{after.award(a, table, String("has_the_recipe"), 2000).finished}", "true")
 
     // The first update: reset, the advancement and its root added, its progress.
     let sent = p.flush(a, true, Streams.new(), r) else panic("nothing sent")
     var w = Writer.new()
     sent.write(mut w)
-    var rd = Reader.new(w.into_bytes())
+    let first_bytes = w.into_bytes()
+    var rd = Reader.new(first_bytes.copy())
     let reset = rd.bool()!
     let added = rd.varint()!
     var ids = String()
@@ -112,6 +129,7 @@ pub fn main() {
     }
     check("{reset}{ids}", "true minecraft:recipes/decorations/crafting_table minecraft:recipes/root")
     check("{rd.varint()!}", "0")
+    let before_progress = first_bytes.len() - rd.left()
     // Both added ones' progress, the root's too, as it was started as the player's were loaded,
     // each's criteria in the order of its `HashMap`.
     let progress = rd.varint()!
@@ -137,6 +155,34 @@ pub fn main() {
     let later = p.flush(a, true, Streams.new(), r)
     check("{later == none}", "true")
     saved(a, p, table)
+
+    // Loading the same completion shows the same advancements. The progress that follows
+    // can name criteria in a different order because its table was sized on read (CAL-755).
+    let saved_progress = Json.Object(p.to_json(a, TimeOffsets.Fixed(0)))
+    var loaded = PlayerAdvancements.loaded(a, some(saved_progress), "advancements.json", mut logs)
+    var replay = Writer.new()
+    loaded.flush(a, true, Streams.new(), r)!.write(mut replay)
+    let from_disk = replay.into_bytes()
+    assert(from_disk[..before_progress] == first_bytes[..before_progress])
+
+    // Another recipe under the same root adds only itself. Taking it back must leave
+    // the root shown for the crafting table and send no progress for either of them.
+    let other = a.find("minecraft:recipes/decorations/chest")!
+    assert(p.award(a, other, "has_the_recipe", 3000).finished)
+    var add = Writer.new()
+    p.flush(a, true, Streams.new(), r)!.write(mut add)
+    var added_one = Reader.new(add.into_bytes())
+    assert(not added_one.bool()! and added_one.varint()! == 1)
+    check(added_one.string(32767)!, a.all[other].id)
+    assert(p.revoke(a, other, "has_the_recipe"))
+    var remove = Writer.new()
+    p.flush(a, true, Streams.new(), r)!.write(mut remove)
+    var removed_one = Reader.new(remove.into_bytes())
+    assert(not removed_one.bool()! and removed_one.varint()! == 0 and removed_one.varint()! == 1)
+    check(removed_one.string(32767)!, a.all[other].id)
+    assert(removed_one.varint()! == 0 and removed_one.bool()! and removed_one.left() == 0)
+    assert(not p.needs_flush(a.all.len()))
+
     // New 26.4 advancement under adventure/kill_a_mob is loaded and laid out at depth 2.0.
     let wga = a.find(String("minecraft:adventure/what_goes_around_comes_around")) else panic("no adventure/what_goes_around_comes_around")
     check("{a.x[wga]}", "2.0")
@@ -146,6 +192,65 @@ pub fn main() {
     laid_out_as(mut a, AGENT_RUN)
     laid_out_as(mut a, PLAIN_RUN)
     println("ok")
+}
+
+// The same completion can survive an additional grant and a revoke, or disappear before
+// the tick's flush. A missing parent keeps the advancement out of the tree, not out of the
+// player's progress. Listeners only include criteria that the requirements name.
+fn progress_changes(r: Registries) {
+    var logs = List<Entry>()
+    let root = Advancement { id: "rig:root" }
+    let leaf = Advancement { id: "rig:leaf", parent: some(String("rig:root")), criteria: [criterion("a"), criterion("b"), criterion("c"), criterion("unused")], requirements: [[String("a"), String("b")], [String("c")]] }
+    let lost = Advancement { id: "rig:lost", parent: some(String("rig:missing")), criteria: [criterion("x")], requirements: [[String("x")]] }
+    let a = Advancements.made([root, leaf, lost], mut logs)
+    let streams = Streams.new()
+    var p = PlayerAdvancements.fresh(a)
+    assert(not p.is_done(a, 0) and p.listening("minecraft:impossible").len() == 4)
+    assert(not p.award(a, 1, "unused", 1000).granted)
+    assert(not p.award(a, 1, "a", 1000).finished)
+    assert(p.flush(a, true, streams, r) == none)
+    assert(p.award(a, 1, "c", 2000).finished)
+    assert(p.flush(a, true, streams, r) != none)
+    let both = p.award(a, 1, "b", 3000)
+    assert(both.granted and not both.finished)
+    assert(p.revoke(a, 1, "a") and p.is_done(a, 1))
+    assert(p.listening("minecraft:impossible").len() == 1)
+    var w = Writer.new()
+    p.flush(a, true, streams, r)!.write(mut w)
+    var rd = Reader.new(w.into_bytes())
+    assert(not rd.bool()! and rd.varint()! == 0 and rd.varint()! == 0 and rd.varint()! == 1)
+    check(rd.string(32767)!, "rig:leaf")
+    assert(not p.award(a, 1, "b", 4000).granted and not p.revoke(a, 1, "a"))
+    assert(not p.needs_flush(a.all.len()))
+    assert(p.revoke(a, 1, "b") and not p.is_done(a, 1))
+    assert(p.flush(a, true, streams, r) != none)
+    assert(p.award(a, 1, "a", 5000).finished and p.revoke(a, 1, "a"))
+    assert(p.flush(a, true, streams, r) == none)
+    assert(p.award(a, 2, "x", 6000).finished and p.completed_now(a).value.contains(2))
+    assert(p.flush(a, true, streams, r) == none)
+}
+
+// A completed root shows children and grandchildren, but not great-grandchildren.
+// A hidden child blocks that rule, and a completed descendant still reveals its ancestors.
+fn visibility_rules(vanilla: Advancements) {
+    var logs = List<Entry>()
+    var all = List<Advancement>()
+    let display = vanilla.all[vanilla.find("minecraft:story/mine_stone")!].display.copy()!
+    for i in 0..6 {
+        var d = display.copy()
+        d.hidden = i == 4
+        let parent: String? = if i == 0 { none } else if i == 4 { some(String("rig:0")) } else { some("rig:{i - 1}") }
+        all.push(Advancement { id: "rig:{i}", parent: parent, display: some(d) })
+    }
+    // With no children of its own, the unfinished child still inherits the root's visibility.
+    let pair = Advancements.made([all[0].copy(), all[1].copy()], mut logs)
+    assert(pair.visibility(0, [true, false]) == [(1, true), (0, true)])
+
+    let tree = Advancements.made(all, mut logs)
+    let root: List<(usize, bool)> = [(3, false), (2, true), (1, true), (5, false), (4, false), (0, true)]
+    assert(tree.visibility(0, [true, false, false, false, false, false]) == root)
+    let leaf: List<(usize, bool)> = [(3, false), (2, false), (1, false), (5, true), (4, true), (0, true)]
+    assert(tree.visibility(0, [false, false, false, false, false, true]) == leaf)
 }
 
 // Each tab laid out again, each one's children in the order `run` has them, as one of vanilla's

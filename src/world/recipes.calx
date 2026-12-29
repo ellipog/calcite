@@ -97,39 +97,94 @@ pub struct Recipes {
 struct Book {
     // Each display, by its number.
     entries: List<List<u8>> = List<List<u8>>()
-    // The numbers of each recipe's displays, by its place in `Recipes.all`.
-    of: List<List<usize>> = List<List<usize>>()
+    // Each recipe's displays, by its place in `Recipes.all`.
+    of: List<RecipeDisplays> = List<RecipeDisplays>()
     // Each display's recipe, by its place in `Recipes.all`, and the display alone, as
     // `RecipeDisplay.STREAM_CODEC` writes it, by its number (CAL-339).
     recipe_of: List<usize> = List<usize>()
     shown: List<List<u8>> = List<List<u8>>()
-    // Whether each recipe tells the player as it's added, `showNotification`.
-    notify: List<bool> = List<bool>()
     // Why they couldn't be written, an item, a category or a display the registries don't have,
     // which only a broken build gives.
     problem: String? = none
+}
+
+// `book_of` writes one recipe's displays together, so their IDs are exactly first..end.
+// The same range gives their count, the entries to send and the IDs to remove.
+struct RecipeDisplays {
+    first: usize
+    end: usize
+    notify: bool
+}
+
+// One of the book's two lists, saved in insertion order. Linked sets let `recipe take`
+// and seen displays unlink one recipe without copying the rest. Vanilla's sets are hashed
+// by identity, so their order changes from run to run.
+struct BookEntries {
+    present: LinkedSet<usize> = LinkedSet<usize>()
+    // A reload leaves vanilla's keys alone. Keep missing recipes by ID until another
+    // reload brings them back (CAL-712), including those a result slot held (CAL-1317).
+    gone: LinkedSet<String> = LinkedSet<String>()
+}
+
+impl BookEntries {
+    fn read(book: Recipes, saved: List<Tag>, lines: mut List<Entry>, keeping: bool) -> BookEntries {
+        var out = BookEntries()
+        // ListCodec keeps the entries that decode even if others aren't IDs (CAL-1165).
+        for t in saved {
+            let Tag.Str(s) = t else continue
+            let key = parsed(s) else continue
+            let id = key.to_string()
+            if let i = book.find(id) {
+                out.present.insert(i)
+            } else if keeping {
+                out.gone.insert(id)
+            } else {
+                lines.push(Entry.error("Tried to load unrecognized recipe: ResourceKey[minecraft:recipe / {id}] removed now."))
+            }
+        }
+        return out
+    }
+
+    fn pack(self, book: Recipes) -> Tag {
+        var ids = List<Tag>()
+        ids.reserve(self.present.len() + self.gone.len())
+        for i in self.present {
+            ids.push(Tag.Str(book.all[i].id.to_string()))
+        }
+        for id in self.gone {
+            ids.push(Tag.Str(id.copy()))
+        }
+        return Tag.List(ids)
+    }
+
+    fn remove(mut self, i: usize) -> bool {
+        let before = self.present.len()
+        if before == 0 {
+            return false
+        }
+        self.present.remove(i)
+        // The last acknowledgement or removal can release the whole table, including
+        // its order links. Missing IDs survive independently until the next reload.
+        if self.present.is_empty() {
+            self.present = LinkedSet<usize>()
+        }
+        return self.present.len() != before
+    }
+
+    fn is_empty(self) -> bool {
+        return self.present.is_empty() and self.gone.is_empty()
+    }
 }
 
 /// A player's recipe book, as vanilla's `ServerRecipeBook` keeps it (CAL-164): the recipes they
 /// know, `known`, and those they're yet to look at, `highlight`, by their places in
 /// `Recipes.all`.
 pub struct RecipeBook {
-    known: Set<usize> = Set<usize>()
-    highlight: Set<usize> = Set<usize>()
-    // What's known and what's highlighted, in the order they came, as they're saved and sent.
-    // Vanilla's are sets hashed by identity, whose order changes from run to run.
-    known_order: List<usize> = List<usize>()
-    highlight_order: List<usize> = List<usize>()
+    known: BookEntries = BookEntries()
+    highlight: BookEntries = BookEntries()
     // Each tab's, `RecipeBookType`'s order, open and filtering, `RecipeBookSettings` (CAL-446).
     open: List<bool> = [false, false, false, false]
     filtering: List<bool> = [false, false, false, false]
-    // The IDs known and highlighted that there's no recipe of since a `/reload` took theirs
-    // away, in the order they came. Vanilla's book keeps recipes by their keys, which a reload
-    // leaves as they are, so it still saves them, and knows them again where a later reload
-    // brings their recipes back (CAL-712). A crafting result's recipe, which its slot holds
-    // after a reload took it away, is learnt by its key too (CAL-1317).
-    gone_known: List<String> = List<String>()
-    gone_highlight: List<String> = List<String>()
 }
 
 impl RecipeBook {
@@ -154,7 +209,7 @@ impl RecipeBook {
     /// The whole IDs of those it knows, in the order they came.
     pub fn ids(self, book: Recipes) -> List<String> {
         var out = List<String>()
-        for i in self.known_order {
+        for i in self.known.present {
             if i < book.all.len() { out.push(book.all[i].id.to_string()) }
         }
         return out
@@ -163,66 +218,21 @@ impl RecipeBook {
     /// Whether they know the recipe `id`, `ServerRecipeBook.contains`, as a player predicate's
     /// `recipes` asks it: one of `book`'s, or one a `/reload` took away (CAL-712).
     pub fn knows_id(self, book: Recipes, id: String) -> bool {
-        return match book.find(id.copy()) {
-            some(i) => self.known.contains(i),
-            none => self.gone_known.contains(id),
+        return match book.find(id) {
+            some(i) => self.knows(i),
+            none => self.known.gone.contains(id),
         }
     }
 
     // `loaded`, or with `keeping`, a reload's: an ID there's no recipe of kept, not logged.
     fn read(book: Recipes, saved: Tag, lines: mut List<Entry>, keeping: bool) -> RecipeBook {
         var out = RecipeBook()
-        let Tag.List(known) = field(saved, "recipes") else return out
-        let Tag.List(highlight) = field(saved, "toBeDisplayed") else return out
-        // An entry that isn't an ID, not a string or not a valid one, is left out and the rest
-        // read, as `ListCodec` keeps what decodes as its partial value, which `TagValueInput.read`
-        // gives `loadUntrusted` (CAL-1165).
-        var known_ids = List<String>()
-        var highlight_ids = List<String>()
-        for t in known {
-            let Tag.Str(s) = t else continue
-            let id = parsed(s.copy()) else continue
-            known_ids.push(id.to_string())
-        }
-        for t in highlight {
-            let Tag.Str(s) = t else continue
-            let id = parsed(s.copy()) else continue
-            highlight_ids.push(id.to_string())
-        }
-        for id in known_ids {
-            match book.find(id.copy()) {
-                some(i) => {
-                    if not out.known.contains(i) {
-                        out.known.insert(i)
-                        out.known_order.push(i)
-                    }
-                },
-                none => if keeping {
-                    if not out.gone_known.contains(id) {
-                        out.gone_known.push(id.copy())
-                    }
-                } else {
-                    lines.push(Entry.error("Tried to load unrecognized recipe: ResourceKey[minecraft:recipe / {id}] removed now."))
-                },
-            }
-        }
-        for id in highlight_ids {
-            match book.find(id.copy()) {
-                some(i) => {
-                    if not out.highlight.contains(i) {
-                        out.highlight.insert(i)
-                        out.highlight_order.push(i)
-                    }
-                },
-                none => if keeping {
-                    if not out.gone_highlight.contains(id) {
-                        out.gone_highlight.push(id.copy())
-                    }
-                } else {
-                    lines.push(Entry.error("Tried to load unrecognized recipe: ResourceKey[minecraft:recipe / {id}] removed now."))
-                },
-            }
-        }
+        // Validate both lists before logging anything, then resolve known IDs first.
+        let Tag.Compound(fields) = saved else return out
+        let Tag.List(known) = fields.find("recipes") else return out
+        let Tag.List(highlight) = fields.find("toBeDisplayed") else return out
+        out.known = BookEntries.read(book, known, mut lines, keeping)
+        out.highlight = BookEntries.read(book, highlight, mut lines, keeping)
         for t in 0..4usize {
             let (open, filtering) = tab_keys(t)
             out.open[t] = flag(saved, open)
@@ -233,26 +243,22 @@ impl RecipeBook {
 
     /// Whether they know the recipe `i`.
     pub fn knows(self, i: usize) -> bool {
-        return self.known.contains(i)
+        return self.known.present.contains(i)
     }
 
     /// Whether `learn` of the recipe `i` would add it.
     pub fn is_new(self, recipes: Recipes, i: usize) -> bool {
-        return i < recipes.all.len() and not self.known.contains(i) and not special(recipes.all[i].kind)
+        return i < recipes.all.len() and not self.knows(i) and not special(recipes.all[i].kind)
     }
 
     /// `addRecipes`' part for the recipe `i` of `recipes`: where they didn't know it and it isn't
     /// special, known and highlighted. Whether it was.
     pub fn learn(mut self, recipes: Recipes, i: usize) -> bool {
-        if i >= recipes.all.len() or self.known.contains(i) or special(recipes.all[i].kind) {
+        if i >= recipes.all.len() or self.knows(i) or special(recipes.all[i].kind) {
             return false
         }
-        self.known.insert(i)
-        self.known_order.push(i)
-        if not self.highlight.contains(i) {
-            self.highlight.insert(i)
-            self.highlight_order.push(i)
-        }
+        self.known.present.insert(i)
+        self.highlight.present.insert(i)
         return true
     }
 
@@ -261,34 +267,27 @@ impl RecipeBook {
     /// it away (CAL-1317): where they didn't know it, known and highlighted by its ID, saved with
     /// those a reload took away. Whether it was.
     pub fn learn_gone(mut self, id: String) -> bool {
-        if self.gone_known.contains(id) {
+        if self.known.gone.contains(id) {
             return false
         }
-        self.gone_known.push(id.copy())
-        if not self.gone_highlight.contains(id) {
-            self.gone_highlight.push(id.copy())
-        }
+        self.known.gone.insert(id.copy())
+        self.highlight.gone.insert(id.copy())
         return true
     }
 
     /// `removeRecipes`' part for the recipe `i` (CAL-165): where they knew it, neither known nor
     /// highlighted any more, `ServerRecipeBook.remove`. Whether they knew it.
     pub fn unlearn(mut self, i: usize) -> bool {
-        if not self.known.contains(i) {
+        if not self.known.remove(i) {
             return false
         }
-        self.known.remove(i)
-        self.known_order = without(self.known_order, i)
-        if self.highlight.contains(i) {
-            self.highlight.remove(i)
-            self.highlight_order = without(self.highlight_order, i)
-        }
+        self.seen(i)
         return true
     }
 
     /// Whether no recipes or highlights are recorded and all tab settings are false.
     pub fn is_empty_book(self) -> bool {
-        return self.known_order.is_empty() and self.gone_known.is_empty() and self.highlight_order.is_empty() and self.gone_highlight.is_empty() and not self.open[0] and not self.open[1] and not self.open[2] and not self.open[3] and not self.filtering[0] and not self.filtering[1] and not self.filtering[2] and not self.filtering[3]
+        return self.known.is_empty() and self.highlight.is_empty() and not self.open[0] and not self.open[1] and not self.open[2] and not self.open[3] and not self.filtering[0] and not self.filtering[1] and not self.filtering[2] and not self.filtering[3]
     }
 
     /// `ServerRecipeBook.Packed.CODEC` of it, as a player's data saves it, `recipeBook`: the
@@ -296,23 +295,9 @@ impl RecipeBook {
     /// `recipes`, and those highlighted, `toBeDisplayed`, by their IDs in `book`, then those a
     /// `/reload` took away (CAL-712).
     pub fn pack(self, book: Recipes) -> Tag {
-        var known = List<Tag>()
-        for i in self.known_order {
-            known.push(Tag.Str(book.all[i].id.to_string()))
-        }
-        for id in self.gone_known {
-            known.push(Tag.Str(id.copy()))
-        }
-        var highlight = List<Tag>()
-        for i in self.highlight_order {
-            highlight.push(Tag.Str(book.all[i].id.to_string()))
-        }
-        for id in self.gone_highlight {
-            highlight.push(Tag.Str(id.copy()))
-        }
         var m = JavaHashMap<String, Tag>()
-        m.insert(String("recipes"), Tag.List(known))
-        m.insert(String("toBeDisplayed"), Tag.List(highlight))
+        m.insert(String("recipes"), self.known.pack(book))
+        m.insert(String("toBeDisplayed"), self.highlight.pack(book))
         for t in 0..4usize {
             let (open, filtering) = tab_keys(t)
             if self.open[t] {
@@ -343,19 +328,16 @@ impl RecipeBook {
 
     /// `removeHighlight` (CAL-446): the recipe `i` no longer highlighted.
     pub fn seen(mut self, i: usize) {
-        if self.highlight.contains(i) {
-            self.highlight.remove(i)
-            self.highlight_order = without(self.highlight_order, i)
-        }
+        _ = self.highlight.remove(i)
     }
 
     /// `sendInitialRecipeBook`'s entries, as `recipe_book_add` sends them: each known recipe's
     /// displays in `book`, not telling them, highlighted where it is. How many there are.
     pub fn write_known(self, book: Recipes, w: mut Writer) -> usize {
         var count: usize = 0
-        for i in self.known_order {
+        for i in self.known.present {
             count += book.displays(i)
-            book.write_entries(i, false, self.highlight.contains(i), mut w)
+            book.write_entries(i, false, self.highlight.present.contains(i), mut w)
         }
         return count
     }
@@ -807,19 +789,24 @@ impl Recipes {
         if i >= self.book.of.len() {
             return 0
         }
-        return self.book.of[i].len()
+        return self.book.of[i].end - self.book.of[i].first
     }
 
     /// The numbers of the recipe `i`'s displays in the recipe book, `RecipeDisplayId`s, as
     /// `recipe_book_remove` sends them (CAL-165).
     pub fn display_ids(self, i: usize) -> List<i32> {
         var out = List<i32>()
+        self.append_display_ids(i, mut out)
+        return out
+    }
+
+    /// Append to a single removal packet without allocating a list per recipe.
+    pub fn append_display_ids(self, i: usize, out: mut List<i32>) {
         if i < self.book.of.len() {
-            for n in self.book.of[i] {
+            for n in self.book.of[i].first..self.book.of[i].end {
                 out.push(i32.wrap(n))
             }
         }
-        return out
     }
 
     /// The recipe the recipe book's display `n` is of, `getRecipeFromDisplay`'s parent, by its
@@ -853,13 +840,13 @@ impl Recipes {
             return
         }
         var flags: i8 = 0
-        if notify and self.book.notify[i] {
+        if notify and self.book.of[i].notify {
             flags = 1
         }
         if highlight {
             flags = flags | 2
         }
-        for n in self.book.of[i] {
+        for n in self.book.of[i].first..self.book.of[i].end {
             w.raw(self.book.entries[n])
             w.i8(flags)
         }
@@ -1199,6 +1186,7 @@ fn placing_of(recipe: Recipe, given: List<Tag>?, items: Registry, lookup: Recipe
 // has one, `grouped` (CAL-1354).
 fn book_of(all: List<Recipe>, placements: List<List<Tag>?>, items: Registry, lookup: RecipeLookup, streams: Streams, r: Registries) -> Book {
     var out = Book()
+    out.of.reserve(all.len())
     var groups = JavaHashMap<String, i32>()
     var k: usize = 0
     for recipe in all {
@@ -1216,8 +1204,8 @@ fn book_of(all: List<Recipe>, placements: List<List<Tag>?>, items: Registry, loo
                 },
             }
         }
-        out.notify.push(not special(recipe.kind) and field(recipe.value, "show_notification") != Tag.Byte(0i8))
-        var numbers = List<usize>()
+        let notify = not special(recipe.kind) and field(recipe.value, "show_notification") != Tag.Byte(0i8)
+        let first = out.entries.len()
         var problems = List<String>()
         let shown = recipe_displays(recipe, items, lookup, streams, r, mut problems)
         if not problems.is_empty() and out.problem == none {
@@ -1254,10 +1242,9 @@ fn book_of(all: List<Recipe>, placements: List<List<Tag>?>, items: Registry, loo
                 out.entries.push(w.into_bytes())
                 out.recipe_of.push(at)
                 out.shown.push(display.copy())
-                numbers.push(n)
             }
         }
-        out.of.push(numbers)
+        out.of.push(RecipeDisplays { first: first, end: out.entries.len(), notify: notify })
     }
     return out
 }
@@ -2015,17 +2002,6 @@ fn text(t: Tag) -> String {
         Tag.Str(s) => s.copy(),
         _ => String(),
     }
-}
-
-// `list` without `i`, in the order it had.
-fn without(list: List<usize>, i: usize) -> List<usize> {
-    var out = List<usize>()
-    for n in list {
-        if n != i {
-            out.push(n)
-        }
-    }
-    return out
 }
 
 // The keys of the tab `t`'s settings in a saved recipe book, `TypeSettings`' map codecs.

@@ -861,7 +861,7 @@ Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnli
 
 ## Mehr zu Blöcken, Chunks und Welten {#more-about-blocks-chunks-and-worlds}
 
-Seit API 1.21. In der Referenz zu jedem Aufruf steht, was er annimmt, was er liefert und welche Fehler es gibt.
+Seit API 1.90. In der Referenz zu jedem Aufruf steht, was er annimmt, was er liefert und welche Fehler es gibt.
 
 | Aufruf | Funktion |
 | --- | --- |

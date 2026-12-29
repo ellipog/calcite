@@ -52,7 +52,7 @@ Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu
 | `inventory_get(inventory, slot)` | Stos ze wskazanego slotu w formacie NBT lub pusty ciąg bajtów, jeśli slot jest pusty. | `bad_argument` dla numeru slotu powyżej 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
 
-Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`.
+Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`. Migawki `reserved_loot` służą tylko do odczytu.
 
 ## Własne przedmioty {#custom-items}
 
@@ -267,7 +267,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu.
+Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu. W zarezerwowanym menu, z którego można tylko wyjmować przedmioty, seria kliknięć z klawiszem Shift odebranych w tym samym ticku może dotyczyć różnych, jeszcze niezmienionych pól. Każde kliknięcie wymaga osobnej zgody.
 
 Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_virtual_interactive` po `inventory_track_virtual`. Jeśli chcesz udostępnić dwa pierwsze rzędy skrzyni, ustaw zarówno `put`, jak i `take` na `(1u64 << 18) - 1`. Pozostałe sloty nadal będą działać jak przyciski. W udostępnionych slotach gracz przenosi przedmioty tak jak w skrzyni. Po każdym kliknięciu wtyczka otrzymuje zdarzenie `"virtual_menu"` z aktualną zawartością slotów. Za te przedmioty odpowiada wtyczka, więc zapisuj je po każdym kliknięciu. Po zamknięciu ekranu gracz odzyskuje tylko to, co trzymał pod kursorem. W fazie `closed` wtyczka ponownie otrzymuje zawartość slotów.
 

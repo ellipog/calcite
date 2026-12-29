@@ -71,6 +71,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`、`GAME_MODE_CREATIVE`、`GAME_MODE_ADVENTURE`、`GAME_MODE_SPECTATOR` のいずれか。 | `out_of_region`、`stale_handle`。 |
 | `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | コールバック開始時に確定していたレベル `level`、経験値バーの割合 `progress`、保存済みの合計値 `total`（`XpTotal`）を含む `ExperienceStatus`。`player_give_experience` による保留中の変更は含みません。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `player_enchantment_seed(player)` | エンチャントテーブルがこのプレイヤーへの候補を作るときに使うシード。コールバック開始時の値です。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | `minecraft:story/root` などの進捗をプレイヤーが達成したかどうか。存在する進捗が未達成の場合のみ `false` を返します。 | ID の形式が不正なら `bad_argument`、進捗が存在しない場合は `not_found`。スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `advancement_list()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
 | `advancement_load(id, json, keep)`、`advancement_remove(id)` | サーバーの実行中に進捗を追加し、ワールドに残したものを取り除きます。追加した進捗はすぐに使えるので、1 回の呼び出しで追加し、達成させ、取り除くこともでき、プレイヤーには通知が出ます。`keep` でワールドに残さない限り、`/reload` か再起動で消えます。`whole_world` と `world_write` を持つサーバースコープで使えます。 | ID が使われている場合は `conflict`、進捗でない場合は `bad_argument`、ほかのスコープでは `wrong_phase`。 |
@@ -95,6 +96,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_give_levels(player, levels)` | 呼び出しに成功すると、`/xp add <player> <levels> levels` と同じくレベルを与えます。バーの割合は変わりません。負の `levels` はレベルを減らし、下限はレベル 0 と空のバーです。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_set_experience(player, experience)` | レベル、バー、保存済みの合計値を置き換えます。以前に読んだ `ExperienceStatus` を渡すと、ミニゲームの後などにそのまま元へ戻せます。レベルアップの音は鳴りません。`world_write` が必要です。 | レベルが 0 から 238609311 の範囲外、進行度が 0 以上 1 未満でない、または合計が負なら `bad_argument`。 |
 | `player_show_experience(player, level, progress)` | カウントダウンなど、別のレベルとバーをそのプレイヤーのクライアントだけに表示します。経験値は変わりません。実際の経験値が次に送られるまで残ります。元に戻すには `player_experience` で読んだ値を表示します。 | レベルが負、または進行度が 0 から 1 の範囲外なら `bad_argument`。 |
+| `player_set_enchantment_seed(player, seed)` | 呼び出しに成功すると、そのシードを設定します。開いているテーブルは、次のティックで候補を作り直します。アイテム、シード、本棚が同じなら候補は常に同じです。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. 村人の将来の取引を確保し、同じ村人のメニューが開いていてクライアントがチャンネルを通知済みならプレビューを送ります。取引がなければ 0、あれば 1 の後にバニラ形式の取引データが続きます。確保した取引は保存され、レベルアップで解放されます。 `plugin.toml` に `protocol` がないと `unsupported` を返します。取引はプレビュー時の村人の位置で生成され、価格には評判や村の英雄の効果が反映されません。バニラの探検家の地図は取引レベルが解放されるまでリセットで再抽選できます。解放時に村人の現在地からバックグラウンドで目的地を探し、地図が完成すると取引が表示されます。目的地が見つからない場合は同じ取引セットから未使用の候補を試します。検索を遅らせるのはバニラと同じく探検家の地図の変更処理に破棄フィルターが続く場合だけです。別の形式のデータパックではティック中に検索することがあります。作成済みの地図を含む組はリセットしても変わりません。大きすぎるペイロードはエラーなしで省略されます。リセット後やレベルアップ後は再度要求してください。 | 取引画面が閉じているかチャンネルが未登録なら `not_found`、行商人なら `bad_argument`、チャンネルを使用できなければ `denied`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
@@ -237,7 +239,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
 
-API 1.60 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+API 1.90 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
 
 | 呼び出し | 内容 | 失敗する場合 |
 | --- | --- | --- |

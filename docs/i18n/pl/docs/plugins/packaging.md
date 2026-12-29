@@ -108,7 +108,7 @@ Wtyczkę ze sklepu zainstalujesz poleceniem `/plugin install` (zobacz [Instalowa
 
 Uruchom serwer. Jeśli pakietu nie ma na liście zaufanych wtyczek, serwer domyślnie uruchamia `plugin.wasm`, a gdy tego pliku brakuje, korzysta z biblioteki natywnej. Przy ustawieniu `require-trusted-plugins=true` dodaj identyfikator z manifestu do `trusted-plugins`, aby zezwolić na uruchomienie biblioteki natywnej, lub wybierz wersję WASM za pomocą `wasm-plugins`. Ustawienie `trusted-source-plugins` zezwala wyłącznie na lokalną kompilację kodu źródłowego z opcją `--safe-only`. Zobacz [calcite.properties](../guide/configuration.md#plugins).
 
-Kod natywny działa bez izolacji i może się uruchomić już w chwili otwarcia biblioteki. Domyślnie każda wtyczka otrzymuje wszystkie uprawnienia, o które prosi, niezależnie od tego, czy jest na liście zaufanych wtyczek. Przy ustawieniu `require-trusted-plugins=true` wpis na liście `trusted-plugins` zapewnia wszystkie żądane uprawnienia z wyjątkiem `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` i `protect_mining`. Zaufanie obejmuje wszystkie pliki z danym identyfikatorem wtyczki. Przed instalacją sprawdź każdy natywny plik binarny, również przy wymianie pliku na nowy.
+Kod natywny działa bez izolacji i może się uruchomić już w chwili otwarcia biblioteki. Domyślnie każda wtyczka otrzymuje wszystkie uprawnienia, o które prosi, niezależnie od tego, czy jest na liście zaufanych wtyczek. Przy ustawieniu `require-trusted-plugins=true` wpis na liście `trusted-plugins` zapewnia wszystkie żądane uprawnienia z wyjątkiem `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` i `protect_mining`. Zaufanie obejmuje wszystkie pliki z danym identyfikatorem wtyczki. Przed instalacją sprawdź każdy natywny plik binarny, również przy wymianie pliku na nowy.
 
 ## Rangi graczy {#player-ranks}
 
@@ -119,6 +119,8 @@ Wtyczki natywne i WASM mogą korzystać ze zdarzenia `player_join` lub globalneg
 - Poproś o uprawnienie `session_op`, aby użyć `player_set_op_level`. Samo `player_admin` nie wystarczy. Przy ustawieniu `require-trusted-plugins=true` wtyczka o nazwie `ranks` potrzebuje też wpisu `grant = ["session_op"]` w sekcji `[plugins.ranks]` pliku `plugins/capabilities.toml`. Wywołanie `player_set_op_level(player, 0)` tymczasowo odbiera uprawnienia operatora. Poziomy od 1 do 4 pozwalają graczowi wykonywać polecenia, również takie, które wprowadzają trwałe zmiany. Po wywołaniu `player_clear_op_level(player)`, rozłączeniu gracza lub usunięciu wtyczki z pamięci serwer przywraca bieżący poziom z pliku `ops.json`. Tymczasowego poziomu nigdy nie zapisuje.
 
 ## Publikowanie przez MCP {#publish-through-mcp}
+
+[API sklepu z wtyczkami](store-api.md) pokazuje, jak podłączyć agenta, publikować z GitHub Actions i odczytywać sklep.
 
 Zaloguj się na swoje konto w katalogu wtyczek i wygeneruj klucz twórcy. Klient HTTP przesyła go jako token typu Bearer w żądaniu `POST /mcp`. Jeśli korzystasz ze standardowego wejścia i wyjścia (stdio), skompiluj agenta poleceniem `calx build src/directory/agent.calx -o build/directory-agent`. Podaj agentowi pełny adres URL usługi MCP oraz bezwzględne ścieżki do pliku z kluczem i do osobnego, zaufanego katalogu z pakietami. Używaj HTTPS do wszystkich połączeń poza połączeniami przez lokalny interfejs zwrotny.
 

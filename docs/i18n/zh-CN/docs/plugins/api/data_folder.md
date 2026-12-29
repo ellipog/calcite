@@ -162,7 +162,7 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 611 | 1.90 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 612 | 1.90 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 658 | 1.60 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
+| 658 | 1.90 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
@@ -217,7 +217,7 @@ int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 659 | 1.60 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
+| 659 | 1.90 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
@@ -238,7 +238,7 @@ int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 662 | 1.60 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
+| 662 | 1.90 | region, global, net, server, live | `world_files` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
@@ -256,7 +256,7 @@ int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 680 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 680 | 1.90 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -274,7 +274,7 @@ int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 681 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 681 | 1.90 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -292,7 +292,7 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 706 | 1.60 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 706 | 1.90 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);

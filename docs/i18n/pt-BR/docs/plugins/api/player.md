@@ -1291,13 +1291,50 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 
 Retorna 0 se a operação for bem-sucedida.
 
+## player_enchantment_seed
+
+Lê a semente com que uma mesa de encantamentos cria as ofertas de um jogador. Ela muda a cada vez que ele encanta. Exclui as alterações pendentes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: `i32`. A semente.
+
+## player_set_enchantment_seed
+
+Após uma chamada bem-sucedida, define a semente com que uma mesa de encantamentos cria as ofertas de um jogador. Uma mesa que ele tenha aberta cria as ofertas de novo no próximo tick. O mesmo item, a mesma semente e as mesmas estantes dão sempre as mesmas ofertas. A semente que ele já tinha não muda nada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `seed` | `i32` | A semente. Um jogador salvo com 0 recebe uma aleatória na próxima vez que entrar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## players_known
 
 Todos que têm dados salvos neste servidor, conectados ou não. Ela lê os nomes dos arquivos, então serve para uma lista que alguém pediu e não para cada tick. Um jogador que está aqui pela primeira vez não aparece até ser salvo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 514 | 1.90 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1311,7 +1348,7 @@ Até onde um jogador chegou em um progresso, contando o que esta chamada concede
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 520 | 1.90 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1330,7 +1367,7 @@ Concede a um jogador um critério de um progresso, ou o retira. O último que um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 521 | 1.90 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1351,7 +1388,7 @@ Faz um jogador segurar outro espaço da barra rápida.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 534 | 1.90 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1370,7 +1407,7 @@ Quanto um jogador precisa esperar para usar um grupo de itens de novo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 535 | 1.90 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1389,7 +1426,7 @@ Define quanto um jogador precisa esperar para usar um grupo de itens de novo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 536 | 1.90 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1409,7 +1446,7 @@ As receitas no livro de receitas de um jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.60 | server | nenhuma | `core` | independente da versão do protocolo |
+| 546 | 1.90 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1427,7 +1464,7 @@ Coloca receitas no livro de receitas de um jogador, ou as tira dele. IDs que nã
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 547 | 1.90 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1447,7 +1484,7 @@ Cria um jogador sem cliente: na lista de jogadores e no mundo como qualquer outr
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 666 | 1.90 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

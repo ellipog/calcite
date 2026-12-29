@@ -108,7 +108,7 @@ En plugin i butikken installeres med `/plugin install` ([Installere plugins](../
 
 Start serveren. En pakke som ikke står på listen, kjører som standard `plugin.wasm` hvis den finnes, ellers native-biblioteket. Med `require-trusted-plugins=true` må du legge manifest-ID-en i `trusted-plugins` for å tillate native-biblioteket eller velge WASM-utgaven med `wasm-plugins`. `trusted-source-plugins` gir bare tillatelse til å bygge lokalt fra kildekode med `--safe-only`. Se [calcite.properties](../guide/configuration.md#plugins).
 
-Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. Som standard får alle plugins rettighetene de ber om, enten de står på listen eller ikke. Med `require-trusted-plugins=true` gir `trusted-plugins` alle rettigheter pluginen ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
+Native-kode kjører uten sandbox og kan begynne å kjøre straks biblioteket åpnes. Som standard får alle plugins rettighetene de ber om, enten de står på listen eller ikke. Med `require-trusted-plugins=true` gir `trusted-plugins` alle rettigheter pluginen ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` og `protect_mining`. Klareringen gjelder ID-en, ikke en bestemt fil. Kontroller alle native-programfiler før installasjon, også når du erstatter en tidligere versjon.
 
 ## Ranger for spillere {#player-ranks}
 
@@ -119,6 +119,8 @@ Native plugins og WASM-plugins kan bruke `player_join` eller den globale `tick_s
 - Be om `session_op` for `player_set_op_level`. `player_admin` er ikke nok. Med `require-trusted-plugins=true` trenger en plugin som heter `ranks`, også `grant = ["session_op"]` under `[plugins.ranks]` i `plugins/capabilities.toml`. `player_set_op_level(player, 0)` tar bort operatørtilgangen. Nivå 1 til 4 gir ekte kommandomyndighet, også til kommandoer som kan gjøre varige endringer. Når du kaller `player_clear_op_level(player)`, eller når spilleren kobler fra eller pluginen lastes ut, hentes det gjeldende nivået tilbake fra `ops.json`. Selve overstyringen blir aldri lagret.
 
 ## Publiser via MCP {#publish-through-mcp}
+
+[API for pluginbutikken](store-api.md) viser hvordan du kobler til en agent, publiserer fra GitHub Actions og leser butikken.
 
 Logg inn i katalogen og opprett en utviklernøkkel. HTTP-klienter sender den som et bearer-token til `POST /mcp`. For stdio bygger du agenten med `calx build src/directory/agent.calx -o build/directory-agent`. Oppgi hele MCP-adressen, den absolutte stien til nøkkelfilen og den absolutte stien til en egen klarert mappe for pakker. Bruk HTTPS med mindre du kobler til via lokal loopback.
 

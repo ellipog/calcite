@@ -207,7 +207,7 @@ Jeder Handler braucht `events`. Für die folgenden Ereignisse ist jeweils eine w
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Standardmäßig gewährt der Server die im Manifest angeforderten Berechtigungen, sofern der Betreiber sie nicht verweigert. Bei `require-trusted-plugins=true` brauchen `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` und `mine_from_origin` jeweils einen ausdrücklichen `grant`-Eintrag in `plugins/capabilities.toml`. Das gilt auch für Plugins in `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
+Standardmäßig gewährt der Server die im Manifest angeforderten Berechtigungen, sofern der Betreiber sie nicht verweigert. Bei `require-trusted-plugins=true` brauchen `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` und `mine_from_origin` jeweils einen ausdrücklichen `grant`-Eintrag in `plugins/capabilities.toml`. Das gilt auch für Plugins in `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
 
 ## Ereignisse {#events}
 
@@ -231,7 +231,7 @@ Diese Ereignisse laufen im Netzwerkbereich mit `NetCtx`. Eine Ausnahme ist `"res
 | `"configuration_click"` | Nein | `connection`, `player`, `id`, `payload`? |
 | `"cookie_answer"` | Nein | `connection`, `player`, `key`, `value`? |
 
-Bei `"status_ping"` enthält `protocol` anfangs die vom Client angegebene Protokollversion. Änderst du den Wert, ändert sich die Versionsnummer in der Antwort. Anhand dieser Nummer zeigt der Client an, ob der Server kompatibel ist. Abbrechen kann das Ereignis nur ein Plugin mit `api_version` 1.60 oder neuer oder eines, das aus einem Java-Plugin entstanden ist. Andere erhalten `denied`.
+Bei `"status_ping"` enthält `protocol` anfangs die vom Client angegebene Protokollversion. Änderst du den Wert, ändert sich die Versionsnummer in der Antwort. Anhand dieser Nummer zeigt der Client an, ob der Server kompatibel ist. Abbrechen kann das Ereignis nur ein Plugin mit `api_version` 1.90 oder neuer oder eines, das aus einem Java-Plugin entstanden ist. Andere erhalten `denied`.
 
 `"resource_pack_status"` meldet, wie der Client nach eigenen Angaben mit einem Ressourcenpaket umgegangen ist. `pack` enthält die UUID des Pakets und `action` den Status. Während der Konfiguration enthält das Ereignis `connection` und läuft im Netzwerkbereich. Im Spiel enthält es `player` und läuft in der Region des Spielers. Ein Handler mit `NetCtx` erhält nur die erste Variante, einer mit `RegionCtx` nur die zweite. Mit `u64` erhältst du beide und prüfst, welches Feld vorhanden ist. Wie der Server mit einem Pflichtpaket umgeht, bleibt unverändert.
 
@@ -403,7 +403,7 @@ Mit `handled` allein bleibt der Gegenstand in der Hand des Spielers. Wie du ihn 
 
 `"player_death"` tritt auf, während ein Spieler stirbt, bevor es jemand erfährt und bevor etwas zu Boden fällt, und zwar in der Region, in der er ist. `source` bezeichnet die Schadensart. `attacker` ist der verbundene Spieler, der den tödlichen Schaden verursacht hat. `killer` ist der Spieler, dem der Server den Tod zuschreibt. Das kann jemand anderes sein. Wer in Lava gestoßen wird, hat beispielsweise einen Bezwinger, aber keinen direkten Angreifer. `weapon` ist eine Momentaufnahme der Waffe des Bezwingers zum Todeszeitpunkt. `direct` gibt an, ob der Verursacher den Schaden selbst zugefügt hat. Bei einem Pfeil ist der Wert also false. Alle fünf Felder können fehlen.
 
-Bei einem Abbruch bleibt der Spieler mit `revive` Lebenspunkten am Leben oder mit allen, wenn das Feld fehlt, und nichts sonst von seinem Tod geschieht. Andernfalls ist `message` das, was alle erfahren und was der Todesbildschirm zeigt, sofern `screen_message` nicht gesetzt ist. `keep_inventory` und `keep_level` beginnen so, wie die Spielregel `keepInventory` sie vorgibt, und ändern `drops` und `xp` nicht. Damit ein Spieler alles behält, setze also beide, leere `drops` und setze `xp` auf 0. Damit er einzelne Gegenstände behält, verschiebe sie von `drops` nach `keep_items`. Andere hören `sound`, und zwar nichts, wenn du das Ereignis abbrichst oder das Feld weglässt. Was er am Mauszeiger oder im Handwerksfeld hatte, steht nicht in `drops`: Es fällt, wenn er respawnt oder geht, und `"item_spill"` fragt zu jedem Stapel, wie auch zu einem Stapel, den du zu `drops` hinzugefügt hast. Während ein Handler läuft, ist das Inventar des Spielers schon ohne das, was fällt, und was du hineinlegst, ist beim Respawn weg. Ein Plugin, das aus einem Java-Plugin entstanden ist, findet dort noch alles. Abbrechen kann das Ereignis nur ein Plugin mit `api_version` 1.60 oder neuer oder eines, das aus einem Java-Plugin entstanden ist. Andere erhalten `denied`.
+Bei einem Abbruch bleibt der Spieler mit `revive` Lebenspunkten am Leben oder mit allen, wenn das Feld fehlt, und nichts sonst von seinem Tod geschieht. Andernfalls ist `message` das, was alle erfahren und was der Todesbildschirm zeigt, sofern `screen_message` nicht gesetzt ist. `keep_inventory` und `keep_level` beginnen so, wie die Spielregel `keepInventory` sie vorgibt, und ändern `drops` und `xp` nicht. Damit ein Spieler alles behält, setze also beide, leere `drops` und setze `xp` auf 0. Damit er einzelne Gegenstände behält, verschiebe sie von `drops` nach `keep_items`. Andere hören `sound`, und zwar nichts, wenn du das Ereignis abbrichst oder das Feld weglässt. Was er am Mauszeiger oder im Handwerksfeld hatte, steht nicht in `drops`: Es fällt, wenn er respawnt oder geht, und `"item_spill"` fragt zu jedem Stapel, wie auch zu einem Stapel, den du zu `drops` hinzugefügt hast. Während ein Handler läuft, ist das Inventar des Spielers schon ohne das, was fällt, und was du hineinlegst, ist beim Respawn weg. Ein Plugin, das aus einem Java-Plugin entstanden ist, findet dort noch alles. Abbrechen kann das Ereignis nur ein Plugin mit `api_version` 1.90 oder neuer oder eines, das aus einem Java-Plugin entstanden ist. Andere erhalten `denied`.
 
 Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits verschwunden, aber noch nichts ist zu Boden gefallen. `drops` enthält die zum Fallenlassen vorgesehenen Inventar- und Ausrüstungsstapel in Slotreihenfolge, `xp` die entsprechende Erfahrung. Bei aktiviertem `keepInventory` und bei Zuschauern ist `drops` leer und `xp` gleich 0. Ersetzt du `drops`, bestimmst du, was auf dem Boden landet. Bei einer leeren Liste fällt nichts zu Boden. Ein Grabstein-Plugin kann so die Gegenstände vorher sichern. Gegenstände aus separaten Beutetabellen fehlen in `drops`. Der Tod lässt sich nicht abbrechen. Die Todesnachricht des Servers kann vor oder nach dem Ereignis erscheinen. Verlass dich auf keine feste Reihenfolge.
 
@@ -424,22 +424,28 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"item_pickup_committed"` | Nein | `player`, `record` |
 | `"world_restore_result"` | Nein | `request`, `world`, `record` |
 | `"item_consumed"` | Ja | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | Ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`?, `info`? |
+| `"inventory_click"` | Ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`?, `info`? |
 | `"recipe_book_place"` | Ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | Nein | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | Ja | `player`, `pos`?, `inventory`, `info`?, `title`*? |
+| `"container_open"` | Ja | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`?, `info`?, `title`*? |
 | `"container_closing"` | Nein | `player`, `info`, `reason` |
 | `"container_close"` | Nein | `player`, `inventory`, `info`?, `reason`? |
 | `"craft_item"` | Ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | Nein | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | Ja | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | Ja | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | Ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
+| `"anvil_prepare"` | Ja | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | Ja | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | Ja | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
+| `"enchanting_prepare"` | Ja | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | Ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | Nein | `player`, `changes` |
 | `"menu_drag"` | Ja | `player`, `menu`, `kind`, `slots`, `carried`?, `left`*? |
 | `"creative_slot"` | Ja | `player`, `slot`, `item`*? |
 | `"inventory_close"` | Nein | `player` |
 | `"swap_hands"` | Ja | `player`, `main`*?, `off`*? |
-| `"item_damage"` | Ja | `player`, `item`, `slot`, `amount`*, `asked` |
 | `"item_break"` | Nein | `player`, `item`, `slot` |
-| `"item_mend"` | Ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`* |
 | `"menu_result"` | Nein | `player`, `info`, `slot`, `result`*?, `recipe`? |
 | `"enchant_offers"` | Ja | `player`, `info`, `item`, `offers`*, `shelves` |
 | `"enchant_item"` | Ja | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
@@ -453,6 +459,68 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"item_spill"` | Ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` und `"player_mined"` enthalten `input_flags`, sobald der Client seine Bewegungseingaben gemeldet hat. Es gelten die zuletzt gemeldeten Eingaben im Tick des Abbaus, auch bei Folgeblöcken. Die Bitwerte sind 1 für vorwärts, 2 für rückwärts, 4 für links, 8 für rechts, 16 für Springen, 32 für Schleichen und 64 für Sprinten. Undefinierte höhere Bits setzt der Server auf null.
+
+`"item_damage"` wird unmittelbar vor dem Verlust von Haltbarkeit an einem Gegenstand eines Spielers ausgelöst, `"mob_item_damage"` bei einem Wesen. `asked` gibt die ursprünglichen Kosten an, `amount` den Verlust nach Verzauberungen. Im Kreativmodus, bei einem unzerstörbaren Gegenstand oder bei Kosten von null entfällt das Ereignis. Ein Abbruch oder `amount` gleich null schont den Gegenstand. Die Aktion findet trotzdem statt. Bei Mehrfachschuss kostet jedes Geschoss einzeln Haltbarkeit. Ein geworfener Dreizack behält selbst bei höheren Kosten durch ein Plugin mindestens einen Punkt.
+
+Werfer und die Waffenkopie eines Geschosses lösen diese Ereignisse nicht aus. Während eines Live-Aufrufs eines Plugins treten weder die beiden Verschleißereignisse noch `item_mend` auf. Auch mit `whole_world` kann ein Handler bei diesen drei Ereignissen keinen fehlenden Chunk laden.
+
+`slot` folgt der Nummerierung von `inventory_get` (0–40) und ist für den Gegenstand am Mauszeiger und alles außerhalb des Inventars -1. `equipment` nennt den Ausrüstungsplatz. Was `inventory_set` bei `item_damage` und `item_mend` ins Inventar des Spielers legt, liegt dort, bevor der Gegenstand abgenutzt oder repariert wird. Ein Stapel im Slot dieses Gegenstands bleibt so, wie du ihn hineingelegt hast. Während der Spieler etwas zu Ende isst oder trinkt, liefert der Aufruf `STATUS_CONFLICT`. Nutze dann die Ereignisfelder. Dieses Beispiel schützt den letzten Punkt eines Stapels, wenn `heirloom:keep` in `minecraft:custom_data` den ganzzahligen Wert 1 hat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` wird bei jeder mit Erfahrung bezahlten Reparatur ausgelöst. Bei Erfahrung aus dem Blockabbau fehlt `orb`. Ein Abbruch gibt dem Spieler die übrigen `points`. Setze `target` auf einen anderen Inventarplatz, um dort einen beschädigten Gegenstand zu reparieren. Ist der Platz leer oder der Gegenstand unbeschädigt, erhält der Spieler alle Punkte. Der Server begrenzt `amount` auf den Schaden am Ziel. Mit `left` von null bis `points` änderst du die üblichen Kosten. Übrige Erfahrung kann weitere Gegenstände reparieren. Eine kostenlose Änderung oder das 64. Ereignis beendet die Folge.
+
+`send_to` ändert das Ziel. Bis du einen Betrag angibst, zeigt `Mend.amount()` weiter die Reparatur des ursprünglichen Gegenstands an. Der Server verwendet für das neue Ziel normalerweise den gesamten `worth`, höchstens aber dessen Schaden. Ein festgelegter Wert für `amount` kann mehr reparieren, als die Erfahrung bezahlt. Die Kosten werden abgerundet. Unter einem Punkt ist die Reparatur kostenlos.
+
+Dieses Plugin erstattet die Hälfte der Kosten, abgerundet, wenn `tinker:discount` im Stapel den ganzzahligen Wert 1 hat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+Gibt es einen Handler für eines dieser drei Ereignisse, darf das gesamte Ereignis einschließlich Stapel und aller übrigen Felder höchstens 1 MiB (1.048.576 Byte) groß sein. Beim Einlesen des NBT gelten 2 MiB als Speichergrenze. Kann der Server das Ereignis nicht schreiben oder wieder einlesen, erhält der Handler nichts und die Änderung gilt als abgebrochen. Die Aktion findet trotzdem statt, der Gegenstand bleibt unverändert und der Spieler erhält die übrige Erfahrung. Ohne Handler für das Ereignis gelten die üblichen Kosten.
 
 `"player_item_wear"` meldet, welche Gegenstände eines Spielers in einem Tick Haltbarkeit verloren haben. Das Ereignis folgt im nächsten Spieltick des Spielers und berücksichtigt Verzauberungen und Reparaturen im selben Tick, etwa durch die Verzauberung „Reparatur“. Slots ohne Nettoverlust fehlen. `changes` enthält pro Slot ein Compound mit `slot` (0 bis 45 im Spielermenü, 46 für den Mauszeiger), `item` (Stapel vor der ersten Änderung im Tick), `max` (maximale Haltbarkeit) und `left` (verbleibende Haltbarkeit, bei Bruch 0). Dieses Plugin warnt kurz bevor ein Werkzeug zerbricht.
 
@@ -560,6 +628,81 @@ Rufe ab dem nächsten Tick regional oder global `poll_breaks(ctx, ticket, offset
 
 `"player_level_change"` meldet an der nächsten Plugin-Barriere jede Änderung der Erfahrungsstufe unabhängig von der Ursache. Mehrere Änderungen fasst der Server zu einem Übergang von `old_level` nach `new_level` zusammen. Dabei können Stufen übersprungen werden. Verliert ein Spieler beim Tod Stufen, folgt das Ereignis beim Respawn. Beim Beitritt bleibt es aus.
 
+`"anvil_prepare"` wird ausgelöst, wenn sich eine Eingabe am Amboss ändert und das erste Feld einen Gegenstand enthält. Der Client sendet den Namen bei jedem Tastendruck. Ein Handler kann `result` ändern oder auch für sonst ungültige Eingaben setzen. Er kann den Preis in Stufen (`cost`), die verbrauchte Menge des zweiten Stapels (`materials`) und die Kostengrenze (`limit`) ändern. Der erste Stapel wird vollständig verbraucht. Ohne normales Ergebnis umfasst `materials` zunächst den ganzen zweiten Stapel. Bei `cost` 0 ist die Arbeit kostenlos. Ein Abbruch lässt das Ergebnisfeld leer.
+
+Begrenzt das Spiel eine Verzauberung, enthalten `uncapped` und `uncapped_cost` den alternativen Gegenstand und seinen Preis. `uncapped_cost` kann über 32767 liegen. Die Methode `lift_caps` von `AnvilWork` in `calcite.enchanting` übernimmt den Gegenstand und begrenzt `cost` auf 32767. Dieses Beispiel verdoppelt den Preis und lässt höchstens 60 Stufen zu.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+Außer im Kreativmodus zeigt der Client ab 40 Stufen „Zu teuer!“ an. Er erlaubt die Entnahme dennoch, wenn der Server sie zulässt. Der Preis steht dann in einer grauen Zeile im Hinweistext der Vorschau. Beim Entnehmen verschwindet die Zeile.
+
+`"grindstone_prepare"` wird ausgelöst, wenn sich eine Eingabe am Schleifstein ändert und mindestens ein Feld belegt ist. Mit `GrindstoneWork` aus `calcite.enchanting` kann ein Handler das Ergebnis und den Erfahrungsbereich festlegen. Bei der Entnahme wählt der Server einen Betrag zwischen `xp_min` und `xp_max` und verbraucht beide Stapel. Gleiche Werte geben einen festen Betrag, zweimal 0 gibt keine Erfahrung. Beide Eingabefelder nehmen wie im Grundspiel nur Gegenstände an, die sich abnutzen können oder verzaubert sind.
+
+Der Client berechnet zunächst das normale Ergebnis. Ein Klick vor Erhalt eines geänderten Ergebnisses entnimmt nichts. Passt bei einem Umschaltklick nur ein Teil des Stapels ins Inventar, lässt der Spieler den Rest nur dann fallen, wenn ein Plugin den Gegenstand oder seine Anzahl geändert hat. Eine reine Preisänderung behält das Verhalten des Grundspiels bei. Fehlgeschlagene Handler verlieren ihre Änderungen. Fehlt die Zeit für einen Handler, bietet das Menü erst in einem späteren Tick ein Ergebnis an. Neu geladene oder deaktivierte Plugins aktualisieren offene Menüs. Virtuelle Menüs lösen diese Ereignisse nicht aus.
+
+`"smithing_prepare"` wird derzeit nur ausgelöst, wenn ein passendes Schmiederezept einen Gegenstand ergibt. `recipe` und `result` sind optional. Mit `SmithingWork` aus `calcite.enchanting` kann ein Handler das Ergebnis ersetzen oder mit `clear_result(ctx)` entfernen. `template_cost` und `addition_cost` können zwischen null und der jeweiligen Stapelgröße liegen. Jede Entnahme verbraucht einen Basisgegenstand und die vereinbarten Mengen. Mit einem Listener entnimmt ein Umschaltklick ein Ergebnis. Das nächste erfordert eine neue Entscheidung. Der Client zeigt abweichende Materialkosten nicht gesondert an.
+
+Bei Amboss, Schleifstein und Schmiedetisch kann derselbe große Stapel im Ereignis zur Vorbereitung mehrfach vorkommen. Für diese Kopien haben die drei Ereignisse mehr Platz. Ist das Ereignis trotzdem zu groß, überspringt der Server die Handler, protokolliert eine Warnung und verwendet Ergebnis und Kosten des Grundspiels. Der Server protokolliert die Warnung einmal je Ereignistyp.
+
+`"enchanting_prepare"` wird ausgelöst, wenn sich der Gegenstand oder der Lapislazuli am Zaubertisch ändert und das Gegenstandsfeld belegt ist. Die drei Einträge in `offers` enthalten die erforderliche Stufe (`required_level`), alle gewährten Verzauberungen (`enchantments`) und den sichtbaren Hinweis (`clue` und `clue_level`). Die Angebote des letzten Handlers bestimmen Anzeige und Wirkung der Schaltflächen. Handler können auch für Gegenstände mit `enchantable` gleich false Angebote erstellen. Ein Abbruch löscht alle Angebote. Der Client sendet die Nummer der Schaltfläche. Ändern sich die Angebote, während der Tastendruck unterwegs ist, verwendet der Server das neue Angebot an dieser Stelle.
+
+Ändert ein Handler nur die Verzauberungen, wählt der Server einen Hinweis aus dem neuen Angebot. Ein Handler kann auch einen anderen Hinweis setzen oder mit einem leeren `clue` den Hinweistext ausblenden. Der Client verlangt je nach Schaltfläche 1, 2 oder 3 Stufen und ebenso viel Lapislazuli.
+
+`"enchanting_apply"` wird ausgelöst, wenn der Spieler ein bezahlbares Angebot auswählt. `required_level` gibt die nötige Stufe an, `clue` und `clue_level` die angezeigte Verzauberung, falls vorhanden. Ein Handler kann den Gegenstand, `enchantments`, die tatsächlich abgezogenen Stufen `levels` und den verbrauchten Lapislazuli `lapis` ändern. Der Server prüft Spieler, offenes Menü und Kosten vor dem Abbuchen erneut. Bei Abbruch oder fehlgeschlagener Prüfung entfällt die Verzauberung. `TableOffers` und `TableEnchant` aus `calcite.enchanting` lesen diese Ereignisse. Dieses Plugin ergänzt das letzte Angebot bei mindestens 30 wirksamen Bücherregalen um Reparatur und berechnet 5 Stufen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+Der Startwert des Spielers ändert sich nach jeder Verzauberung. `player_enchantment_seed` liest ihn und `player_set_enchantment_seed` setzt ihn. Ein geöffneter Tisch aktualisiert die Angebote im nächsten Tick. Ein in `"enchanting_apply"` gesetzter Wert bleibt erhalten. Fehlgeschlagene Handler verlieren ihre Änderungen. Muss ein Handler warten, bleiben die Angebote leer oder ein Tastendruck bleibt ohne Wirkung. Neu geladene oder deaktivierte Plugins aktualisieren offene Tische.
+
 `"player_advancement_awarded"` tritt auf, wenn ein Kriterium einen Fortschritt abschließt, und zwar vor Belohnungen und Bekanntgaben, die sich verzögern können. `advancement` ist die Register-ID, `criterion` nennt das letzte Kriterium. Wird der Fortschritt entzogen und erneut abgeschlossen, tritt das Ereignis wieder auf. Doppelte Vergaben und Abschlüsse während Live-Aufrufen eines Plugins, auch durch `live_player_grant`, lösen es nicht aus.
 
 Es gelten die üblichen Client-Budgets. Ist ein Budget aufgebraucht, kann einem Handler die Meldung entgehen. Während dieses Ereignisses liefert `inventory_set` für das Inventar des betroffenen Spielers `STATUS_CONFLICT`. Plane Änderungen am Inventar für die Zeit nach der Aktion ein.
@@ -576,7 +719,33 @@ Schließe das Menü mit `inventory_close_virtual(player, view)`. Verwirf die Ans
 
 `"item_drop"` läuft, bevor ein Spieler einen Stapel aus der Hand, einem Bündel, vom Mauszeiger oder aus einem Menüslot wegwirft, auch im Kreativmodus. Bei Klicks muss zuvor `"inventory_click"` den Klick zulassen. Bei einem Abbruch bleibt die Quelle unverändert und der Server sendet das Menü erneut. Im Kreativmodus entsteht der Gegenstand erst beim Abwurf. Ein Abbruch fügt also nichts zum Inventar hinzu. Mit `item` änderst du, was auf dem Boden landet. Die Quelle verliert weiterhin die ursprüngliche Menge. Beute beim Tod und beim Schließen eines Menüs zurückgegebene Gegenstände werden separat verarbeitet. Überschreibt ein Handler den Quellslot auch nur mit einem identischen Gegenstand, verwirft der Server den veralteten Abwurf. Bei einem Menüklick gilt das für alle Spielerslots, in die der Klick schreiben würde.
 
-`"container_open"` tritt nach der Auswertung einer etwaigen Beutetabelle und vor dem Öffnen des Menüs auf. Bei Behältern ohne Block, etwa einer Güterlore, fehlt `pos`. Das Handle `inventory` gilt nur während des Handlers. Lies das Inventar mit `inventory_size` und `inventory_get` aus. Bei Blockbehältern, Endertruhen und Fahrzeugen mit Inventar dürfen Handler außerhalb der Beobachterphase auch `inventory_set` verwenden, sofern der Spieler kein Zuschauer ist. Spätere Handler sehen die vorgemerkten Änderungen. Wirksam werden sie erst beim erfolgreichen Öffnen. Ein Abbruch verhindert das Öffnen und synchronisiert das Spielerinventar erneut. Bereits erzeugte Beute bleibt erhalten.
+Bei gewöhnlichen Behältern tritt `"container_open"` nach der Auswertung einer etwaigen Beutetabelle und vor dem Öffnen des Menüs auf. Bei Behältern ohne Block, etwa einer Güterlore, fehlt `pos`. Das Handle `inventory` gilt nur während des Handlers. Lies das Inventar mit `inventory_size` und `inventory_get` aus. Bei Blockbehältern, Endertruhen und Fahrzeugen mit Inventar dürfen Handler außerhalb der Beobachterphase auch `inventory_set` verwenden, sofern der Spieler kein Zuschauer ist. Spätere Handler sehen die vorgemerkten Änderungen. Wirksam werden sie erst beim erfolgreichen Öffnen. Ein Abbruch verhindert das Öffnen und synchronisiert das Spielerinventar erneut. Bereits erzeugte Beute bleibt erhalten.
+
+**Beute reservieren (API 1.62).** Fordere auf der obersten Ebene der `plugin.toml` die Berechtigung `reserved_loot` an und gib 1 bis 32 Regeln an. Jede Regel ordnet einer Blockentitäts-ID ein Beutetabellenverzeichnis mit abschließendem `/` zu.
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+Die Reservierung gilt für passende Truhen und Fässer, in denen noch keine Gegenstände liegen. Trichter und Trichterloren können dort weder Gegenstände einlagern noch entnehmen. Sind beide Hälften einer Doppeltruhe geladen und passt nur eine davon, bleibt die Truhe gemeinsam nutzbar. Calcite warnt beim Laden, wenn sich die reservierten Beutetabellenverzeichnisse zweier Plugins für denselben Blocktyp überschneiden oder das zuständige Plugin keinen Handler für `"container_open"` hat, der das Öffnen genehmigen kann. Ein Handler mit der Priorität `Observe` kann nur zusehen. In beiden Fällen bleiben die betroffenen Behälter geschlossen.
+
+**Schütze den Block.** Wird eine reservierte Truhe oder ein reserviertes Fass abgebaut oder gesprengt, fällt keine Beute heraus und die Beutetabelle des Blocks geht für alle verloren. Brich `"block_break"` ab, wenn es möglich ist. Mit `"player_break_check"` und `protect_mining` kannst du den Abbau vorab verhindern. Entferne bei `"explosion"` den Block aus `blocks`, ohne `power` zu ändern.
+
+Seit API 1.62 enthält `"container_open"` bei einem reservierten Block die Position `pos` und in `reserved_by` die ID des zuständigen Plugins. Alle Handler sehen ein leeres, schreibgeschütztes Inventar. Nur das zuständige Plugin darf `loot_action` setzen. Wähle `LOOT_ACTION_RESUME` (1), um eine gespeicherte Ansicht wiederzuverwenden, oder `LOOT_ACTION_ROLL` (2), um die Beute für diesen Spieler auszuwürfeln. Mit `LOOT_ACTION_NONE` (0) ziehst du die Anfrage zurück.
+
+Nur das zuständige Plugin erhält einen zweiten Aufruf. Für `loot_action` und `loot_result` gilt dieselbe Aufzählung `LootAction`. Beim zweiten Aufruf steht die genehmigte Aktion in `loot_result`. Das schreibgeschützte Inventar ist bei einer gespeicherten Ansicht leer, andernfalls enthält es die neue Beute. Der Block behält seine Tabelle. Öffne ein verfolgtes virtuelles Menü in einer Aufgabe für den Spieler. Das zuständige Plugin erhält für sein eigenes reserviertes Menü nie ein `"container_open"`. Warte auf `"virtual_menu"` mit dem Wert `opened` im Feld `phase`, um sicherzugehen, dass sich das Menü geöffnet hat. Andere Plugins können das Öffnen über `"container_open"` weiterhin verhindern. Bei diesem Aufruf fehlt `pos` und es ist kein `loot_action` nötig.
+
+Standardmäßig gilt die Prüfung für alle verfolgten virtuellen Menüs des zuständigen Plugins, die nur Entnahmen zulassen (`take` ungleich null, `put` gleich null). Um sie auf bestimmte Schlüssel zu beschränken, die du an `inventory_track_virtual` übergibst, setze auf der obersten Ebene der `plugin.toml` etwa `reserved_loot_view = 7` oder `reserved_loot_view = [7, 9]`. Zulässig sind 1 bis 32 ganzzahlige Schlüssel ab null.
+
+Prüfe für diese Menüs bei `"inventory_click"` die Felder `reserved_by` und `reserved_view` (ab API 1.62). Nur das zuständige Plugin darf `loot_approve = true` setzen und muss dies bei beiden Aufrufen tun. Sobald die anderen Prüfungen bestanden sind, erhält nur dieses Plugin einen zweiten Aufruf mit `loot_prepare = true`. Vermerke die ausstehende Entnahme vor der Bestätigung. In beiden Aufrufen kannst du die Zustimmung vor der Rückkehr mit `loot_approve = false` zurückziehen. Speichere den tatsächlichen Inhalt der Slots aus der zugehörigen `"virtual_menu"`-Benachrichtigung, bevor du eine weitere Entnahme zulässt.
+
+Sowohl beim Öffnen eines reservierten Behälters als auch beim Klick verhindern ein Veto, eine fehlende Zustimmung oder ein Fehler in einem Handler mit Vetorecht die Aktion.
+
+Bei hoher Last kann Calcite das Öffnen reservierter Behälter, Klicks in den zugehörigen Menüs und einmalige Spieleraufgaben des zuständigen Plugins verschieben. Die Reihenfolge der wartenden Aktionen bleibt pro Verbindung erhalten.
+
+Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `container_open`, `inventory_click` und `virtual_menu` mit dem handelnden Spieler allein in der Spielerliste auskommen. Bei einer Übertragung an mehrere Plugins müssen nur die aktivierten Plugins zustimmen, die das jeweilige Ereignis abonniert haben.
 
 `"container_close"` tritt einmal auf, wenn ein geöffnetes Menü geschlossen oder ersetzt wird, auch bei virtuellen Menüs. Bei einem Verbindungsabbruch läuft es vor `"player_quit"`. Die schreibgeschützte Momentaufnahme `inventory` enthält nur die Behälterslots zum Zeitpunkt des Schließens. Sie verfällt bei der Rückkehr des Handlers. In diesem Handler kannst du weder das Schließen verhindern noch ein virtuelles Menü öffnen. Ein abgelehnter Öffnungsversuch und das Schließen des eigenen Spielerinventars lösen das Ereignis nicht aus.
 
@@ -728,7 +897,7 @@ Manches davon fragen Mobs immer wieder, etwa einen starrenden Blick, einen Zaube
 
 `"entity_damage"` tritt auf, unmittelbar bevor ein Spieler oder Mob Schaden nimmt. Das Ziel ist gegen den Treffer nicht immun. Schild, Rüstung und Schadensabklingzeit haben noch nicht eingegriffen. Ein Abbruch verhindert Schaden, Rückstoß, Geräusch und Abklingzeit. `amount` ist der Schaden vor Berücksichtigung von Schild und Rüstung. `knockback` ist der normale Rückstoß von 0,4 oder 0 ohne zusätzlichen Schub durch Sprinten, Verzauberungen oder Explosionen. Beide Werte darfst du auf endliche Zahlen ab 0 setzen. `guards` ist, was Schild, Rüstung, Effekte und Verzauberungen des Ziels von `amount` abziehen werden. Setze `final`, damit stattdessen genau so viel abgezogen wird. Treffer, die wegen der Abklingzeit wirkungslos bleiben, lösen das Ereignis nicht aus. Deshalb tritt es beim Stehen in Lava nicht in jedem Tick auf. Bei einem stärkeren Treffer während der Abklingzeit enthält `amount` nur die Differenz zum letzten Treffer. Für spätere Vergleiche zählt die ursprüngliche Stärke vor Änderungen durch Handler. Auch Schaden durch den Plugin-Aufruf `entity_damage` und durch eine [Live-Instanz](live-instance.md) löst das Ereignis aus. Im zweiten Fall erhält das Plugin der Live-Instanz selbst keine Meldung. Auch `/kill` und die Leere lösen das Ereignis aus. Wer jeden Treffer abbricht, verhindert also auch diesen Schaden. `attacker` bezeichnet die verursachende Entität, etwa den Schützen eines Pfeils. Handler können sie auslesen. Ein Pfeil ohne Schützen ist sein eigener `attacker`. Fehlt der Verursacher oder existiert er nicht mehr, entfällt das Feld. Übernimmt ein Plugin `invulnerability`, lösen Treffer gegen Spieler das Ereignis auch während der Abklingzeit aus, da das Plugin erst später entscheidet. Rüstungsständer, Boote, Loren, hängende Entitäten, Enderkristalle, Gegenstände und benutzerdefinierte Entitäten lösen es nicht aus. Benutzerdefinierte Entitäten haben einen eigenen [`hurt`-Callback](registries.md). Für Änderungen an Rüstung, Schilden oder Abklingzeit übernimm den [Provider `"combat"`](providers.md#combat).
 
-`"entity_death"` tritt auf, während ein Mob stirbt. `killer` bezeichnet den Spieler, der ihm in den letzten 100 Ticks Schaden zugefügt hat, `weapon` den Gegenstand in dessen Hand zum Todeszeitpunkt. `source`, `attacker` und `direct` haben dieselbe Bedeutung wie bei `"player_death"`. Mit `drops` und `xp` änderst du, was zu Boden fällt. Die Todesnachricht des Servers, etwa an den Besitzer eines Haustiers, kann vor oder nach dem Ereignis erscheinen. Verlass dich auf keine feste Reihenfolge. Beim Tod eines Spielers tritt stattdessen `"player_death"` auf. Bei einem Abbruch bleibt der Mob mit `revive` Lebenspunkten am Leben, und nichts fällt zu Boden. Der Tod ist seinem Bezwinger aber schon angerechnet, und ein Räuber hat seinen Überfall verlassen. `sound` ist, was vom Tod zu hören ist, bei einem Abbruch nichts. Vor einem Tod fragt `"player_totem"` oder `"mob_totem"`, ob ein Totem der Unsterblichkeit rettet. Setze `saves` auf true, um auch ohne eines zu retten. Abbrechen kann das Ereignis nur ein Plugin mit `api_version` 1.60 oder neuer oder eines, das aus einem Java-Plugin entstanden ist. Andere erhalten `denied`.
+`"entity_death"` tritt auf, während ein Mob stirbt. `killer` bezeichnet den Spieler, der ihm in den letzten 100 Ticks Schaden zugefügt hat, `weapon` den Gegenstand in dessen Hand zum Todeszeitpunkt. `source`, `attacker` und `direct` haben dieselbe Bedeutung wie bei `"player_death"`. Mit `drops` und `xp` änderst du, was zu Boden fällt. Die Todesnachricht des Servers, etwa an den Besitzer eines Haustiers, kann vor oder nach dem Ereignis erscheinen. Verlass dich auf keine feste Reihenfolge. Beim Tod eines Spielers tritt stattdessen `"player_death"` auf. Bei einem Abbruch bleibt der Mob mit `revive` Lebenspunkten am Leben, und nichts fällt zu Boden. Der Tod ist seinem Bezwinger aber schon angerechnet, und ein Räuber hat seinen Überfall verlassen. `sound` ist, was vom Tod zu hören ist, bei einem Abbruch nichts. Vor einem Tod fragt `"player_totem"` oder `"mob_totem"`, ob ein Totem der Unsterblichkeit rettet. Setze `saves` auf true, um auch ohne eines zu retten. Abbrechen kann das Ereignis nur ein Plugin mit `api_version` 1.90 oder neuer oder eines, das aus einem Java-Plugin entstanden ist. Andere erhalten `denied`.
 
 Zwei Ereignispaare melden, was kommt und geht:
 
@@ -774,7 +943,7 @@ Alle Geschosse einer Salve tragen dieselbe positive Nummer `shot` für die aktue
 
 Beide Ereignisse liefern die verwendete `hand` und den vollständigen Stapel `item` vor der Benutzung, einschließlich eigener Daten und der gesamten Armbrustladung. Bei einem Wurf ist das der Gegenstand in der Hand. Falls vorhanden, ist `ammo` der ausgewählte Stapel vor der Entnahme, das erste geladene Geschoss vor dem Abfeuern einer Armbrust oder der tatsächlich abgefeuerte Pfeil bzw. die Rakete. Verwende `Filter.Weapon` für den gehaltenen Gegenstand und `Filter.Stack` für die separate Munition. In beiden Rückrufen liefert `inventory_set` für den Spieler `STATUS_CONFLICT`. Das gilt auch für Dienste und eigene Ereignisse, die einer der beiden Handler aufruft.
 
-`"projectile_launch"` tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, eine Enderperle, einen Schneeball, eine Eiskugel, ein Ei, ein Erfahrungsfläschchen, eine Windkugel oder einen Angelhaken abschießt oder wirft. Du kannst jeden Schuss einzeln abbrechen. Dann spawnt das Projektil nicht, und Verzauberungen, die beim Spawnen wirken, entfallen. Der Gegenstand gilt trotzdem als benutzt, samt Verbrauch und Abnutzung der Waffe.
+`"projectile_launch"` tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, eine Enderperle, einen Schneeball, eine Eiskugel, ein Ei, ein Erfahrungsfläschchen, eine Windkugel oder einen Angelhaken abschießt oder wirft. Du kannst jeden Schuss einzeln abbrechen. Dann spawnt das Projektil nicht, und Verzauberungen, die beim Spawnen wirken, entfallen. Der Gegenstand gilt trotzdem als benutzt, samt Verbrauch und Abnutzung der Waffe. Bei Bogen und Armbrust kommt `"entity_shoot"` zuerst. Brichst du dieses Ereignis ab, fliegt das Projektil nicht und die Waffe nutzt sich nicht ab. Danach folgen weder `"projectile_launch"` noch `"projectile_fired"`.
 
 `shooter` ist das Entitäts-Handle des Spielers. Für das Handle `projectile` gibt es keine Momentaufnahme, bis die Entität in die Welt kommt. Bei einem Angelhaken fehlt `item`. Ändern lässt sich nur `velocity`, in Blöcken pro Tick und mit Komponenten von -10 bis 10. Geworfene Dreizacke, Enderaugen, Schüsse von Mobs, Werfer, von Hand gezündete Raketen, Beschwörungen, Übertragungen und das Laden lösen das Ereignis nicht aus.
 
@@ -936,7 +1105,7 @@ Mit `whole_world` kann ein Plugin in beiden Ereignissen auf Blöcke und Entität
 
 Seit API 1.23 melden `"world_state_change"` und `"game_rule_change"` bereits erfolgte Änderungen. `"world_state_change"` tritt auf, wenn sich die Zeit einer Welt verschiebt, ihre Uhr startet oder anhält oder sich Wetter, Schwierigkeit, PvP oder das Spawnen von Mobs ändern. Die Ursache spielt keine Rolle. `what` ist eine Konstante mit dem Präfix `WORLD_STATE_FIELD_` und legt fest, wie du `before` und `after` ausliest. `cause` ist eine Konstante mit dem Präfix `STATE_CAUSE_`. Sie kennzeichnet einen Befehl, Schlaf, den Wetterzyklus, ein Plugin, ein Betreibermenü, den Verwaltungsserver oder einen Spieltest als Ursache. Betrifft ein Befehl mehrere Welten, erhältst du pro Welt ein Ereignis.
 
-Beide Ereignisse laufen an der nächsten Plugin-Barriere in der globalen Instanz in der Reihenfolge der Änderungen. Hat ein Plugin sein Tickbudget verbraucht, erhält es die Meldung in einem späteren Tick. Mehrere Änderungen desselben Werts fasst der Server zu einem Ereignis zusammen. Gilt am Ende wieder der ursprüngliche Wert, entfällt die Meldung. Normaler Zeitablauf, das Setzen einer Regel auf ihren bisherigen Wert sowie das Laden und Entladen einer Welt lösen keine Ereignisse aus. `/gamerule pvp false` löst `"game_rule_change"` für die Regel und `"world_state_change"` für jede Welt ohne eigene PvP-Einstellung aus. Setzt ein Handler einen Wert zurück, folgt einen Tick später ein weiteres Ereignis. Eine von einem Plugin erstellte Welt hat eigene Werte für `pvp` und `spawn_mobs`, die dort mit `/gamerule` gesetzt werden. Ab API 1.60 enthält das Ereignis dann diese Welt als `world`. Das Feld fehlt, wenn die Regel die des Servers ist. Ein Plugin, das `world` nicht liest, hält eine solche Änderung für eine des Servers, obwohl die übrigen Welten ihren Wert behalten: `world_game_rule` sagt, was jede Welt hat.
+Beide Ereignisse laufen an der nächsten Plugin-Barriere in der globalen Instanz in der Reihenfolge der Änderungen. Hat ein Plugin sein Tickbudget verbraucht, erhält es die Meldung in einem späteren Tick. Mehrere Änderungen desselben Werts fasst der Server zu einem Ereignis zusammen. Gilt am Ende wieder der ursprüngliche Wert, entfällt die Meldung. Normaler Zeitablauf, das Setzen einer Regel auf ihren bisherigen Wert sowie das Laden und Entladen einer Welt lösen keine Ereignisse aus. `/gamerule pvp false` löst `"game_rule_change"` für die Regel und `"world_state_change"` für jede Welt ohne eigene PvP-Einstellung aus. Setzt ein Handler einen Wert zurück, folgt einen Tick später ein weiteres Ereignis. Eine von einem Plugin erstellte Welt hat eigene Werte für `pvp` und `spawn_mobs`, die dort mit `/gamerule` gesetzt werden. Ab API 1.90 enthält das Ereignis dann diese Welt als `world`. Das Feld fehlt, wenn die Regel die des Servers ist. Ein Plugin, das `world` nicht liest, hält eine solche Änderung für eine des Servers, obwohl die übrigen Welten ihren Wert behalten: `world_game_rule` sagt, was jede Welt hat.
 
 `"piston_move"` läuft in der Region des Kolbens, bevor er aus- oder einfährt. `blocks` enthält die Ausgangspositionen aller Blöcke, die der Kolben schieben oder ziehen würde. Blöcke, die dabei zerbrechen würden, stehen seit API 1.5 separat in `destroyed`. Ebenfalls seit API 1.5 enthält `affected` jede betroffene Position genau einmal. Dazu gehören Kolben und Kolbenkopf, Start und Ziel jedes bewegten Blocks sowie jeder zerstörte Block. Fährt ein klebriger Kolben ein, während er selbst oder ein anderer Kolben den Block zwei Positionen vor ihm noch in derselben Richtung hinausschiebt, enthält `affected` auch diese Position, an der der Block stehen bleibt. Ändert sich zwischen Ereignis und Bewegung, was der Kolben ziehen würde, und wäre dadurch eine in `affected` fehlende Position betroffen, fährt nur der Kopf ein. Spätere Änderungen durch Blockaktualisierungen fehlen in der Liste, etwa wenn eine Fackel ihren Halt verliert. Prüfe in einem Schutz-Plugin `affected`, damit ein Kolben außerhalb eines geschützten Gebiets keinen Block hineinschieben kann. Ein Abbruch verhindert die Bewegung.
 
@@ -976,4 +1145,4 @@ Ein Plugin erhält `"plugin_enabled"` für andere Plugins, die nach ihm fertig g
 
 Nach erfolgreichem Neuladen folgt auf `"plugin_disabled"` mit `reason` gleich `reload` ein `"plugin_enabled"`. Lehnt der Server das Laden oder Ersetzen ab, gibt es keine Aktivierungs- oder Neulademeldung. Deaktiviert er ein Plugin wegen eines Fehlers, erhalten Beobachter bei einem Zeit- oder Fuel-Limit `budget` und bei einer Panic oder einem Fehlerstatus `faults`. Der Host stellt diese Meldungen außerhalb des fehlgeschlagenen Aufrufs im nächsten Tick oder vor dem Neuladen oder Herunterfahren zu. Fehler eines Listeners meldet er erst nach Abschluss der laufenden Benachrichtigung. Beim endgültigen Herunterfahren entlädt der Server die Plugins in umgekehrter Reihenfolge und meldet `unload` nur noch laufenden Listenern. Während einer umkehrbaren Übergabe verschickt er keine Entlademeldungen.
 
-Derzeit ausgelöst: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"armor_stand_death"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_act"`, `"block_break"`, `"block_break_block"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_can_build"`, `"block_command"`, `"block_cook"`, `"block_crack"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_fall"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"code_of_conduct"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_click"`, `"configuration_start"`, `"connection_configured"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"cookie_answer"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"dispenser_shear"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_coming"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_left"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"game_rule_change"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_target"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_arriving"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_end"`, `"player_effect_expire"`, `"player_effect_give"`, `"player_effect_removed"`, `"player_entering"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_loaded"`, `"player_login"`, `"player_lunge"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_op_change"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_respawned"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"query"`, `"raid_change"`, `"recipe_book_place"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"spawn_change"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"whitelist_change"`, `"whitelist_toggled"`, `"world_load"`, `"world_restore_result"`, `"world_state_change"`, `"world_unload"`, `"xp_bottle"`. Weitere Ereignisse löst der Server noch nicht aus.
+Derzeit ausgelöst: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"anvil_prepare"`, `"armor_stand_death"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_act"`, `"block_break"`, `"block_break_block"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_can_build"`, `"block_command"`, `"block_cook"`, `"block_crack"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_fall"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"code_of_conduct"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_click"`, `"configuration_start"`, `"connection_configured"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"cookie_answer"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"dispenser_shear"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_coming"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_left"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_item_damage"`, `"mob_move"`, `"mob_target"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_arriving"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_end"`, `"player_effect_expire"`, `"player_effect_give"`, `"player_effect_removed"`, `"player_entering"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_loaded"`, `"player_login"`, `"player_lunge"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_op_change"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_respawned"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"query"`, `"raid_change"`, `"recipe_book_place"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"smithing_prepare"`, `"spawn_change"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"whitelist_change"`, `"whitelist_toggled"`, `"world_load"`, `"world_restore_result"`, `"world_state_change"`, `"world_unload"`, `"xp_bottle"`. Weitere Ereignisse löst der Server noch nicht aus.

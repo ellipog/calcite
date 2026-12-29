@@ -8,7 +8,7 @@
 module test.redstone
 
 import registry.builtin.{builtin_entries, builtin_names}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
@@ -16,9 +16,10 @@ import server.level.{Level, SPAWN_RADIUS}
 import storage.chunk.{ChunkFormat}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
-import world.level_writer.{UPDATE_ALL}
+import world.level_writer.{UPDATE_ALL, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_ON_PLACE}
+import world.loot.{Loot}
 import world.pos.{ChunkPos}
-import worldgen.facts.{Facts}
+import worldgen.facts.{EAST, Facts}
 import worldgen.providers.{GenContext}
 import worldgen.survive.{Env}
 
@@ -182,6 +183,91 @@ fn wire() {
     println("ok wire")
 }
 
+// The same four wires one step down, under air and beside a support.
+// A wire climbs the east side only with room above, and a torch beneath
+// a conducting floor can still power it directly.
+fn wire_steps() {
+    let f = facts()
+    var level = flat_level(f)
+    let stone = named(f, "stone")
+    let glass = named(f, "glass")
+    let dust = named(f, "redstone_wire")
+    let flags = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+    let pos = ChunkPos { x: 0, z: 0 }
+    for (y, floor, step, cover, lit_below, want) in [
+        (-59, stone, false, false, false, 12),
+        (0, glass, false, false, false, 12),
+        (15, stone, true, false, false, 14),
+        (32, stone, true, true, false, 9),
+        (65, stone, false, false, true, 15),
+    ] {
+        _ = level.set_block(8, y - 1, 8, floor, flags)
+        _ = level.set_block(8, y, 8, dust, flags)
+        for (x, z, strength) in [(8, 7, 5), (8, 9, 7), (7, 8, 10), (9, 8, 13)] {
+            _ = level.set_block(x, y - 1, z, f.wire_with_power(dust, strength), flags)
+        }
+        if step {
+            _ = level.set_block(9, y, 8, stone, flags)
+            _ = level.set_block(9, y + 1, 8, f.wire_with_power(dust, 15), flags)
+        }
+        if cover { _ = level.set_block(8, y + 1, 8, stone, flags) }
+        if lit_below { _ = level.set_block(8, y - 2, 8, named(f, "redstone_torch"), flags) }
+        level.cache_chunk_for_reads(pos.pack())
+        level.clear_reads()
+        level.clear_pending_chunk_tickets()
+        check(level.fast_wire_target(f, 8, y, 8) == none, "wire target skipped a missing ticket")
+        _ = level.collision_state(8, y, 8)
+        let before = level.asked_chunks_snapshot()
+        let got = level.fast_wire_target(f, 8, y, 8)
+        assert(got == some(want), "wire at {y} got {got}, wanted {want}")
+        check(level.asked_chunks_snapshot() == before, "wire target touched a chunk ticket")
+        check(level.fast_wire_target(f, 15, y, 8) == none, "wire target crossed a chunk edge")
+    }
+    quiet(mut level, "the wire steps")
+}
+
+// The west wire is visited before the east lamp. Once the wire's
+// power is known, the same walk must still tell the lamp unless skipped.
+fn wire_neighbours() {
+    let f = facts()
+    var level = flat_level(f)
+    level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    let dust = named(f, "redstone_wire")
+    let block = named(f, "redstone_block")
+    let source = f.block(named(f, "stone"))
+    let flags = UPDATE_KNOWN_SHAPE | UPDATE_SKIP_ON_PLACE
+    check(level.set_block(9, -60, 8, named(f, "redstone_lamp"), flags), "missing lamp")
+    check(level.set_block(10, -60, 8, block, flags), "missing lamp supply")
+    check(level.set_block(7, -60, 8, dust, flags), "missing wire")
+    level.cache_chunk_for_reads(ChunkPos { x: 0, z: 0 }.pack())
+    level.update_neighbours_except(8, -60, 8, source, EAST, none)
+    check(level.wire_stable_hit(7, -60, 8), "wire power wasn't settled")
+    level.clear_reads()
+    level.clear_pending_chunk_tickets()
+    _ = level.collision_state(7, -60, 8)
+    let held = level.asked_chunks_snapshot()
+    level.clear_reads()
+    level.clear_pending_chunk_tickets()
+    level.update_neighbours_except(8, -60, 8, source, EAST, none)
+    check(level.asked_chunks_snapshot() == held, "missing read for the wire")
+    level.update_neighbours_except(8, -60, 8, source, EAST, none)
+    check(not flag(f, level, 9, -60, 8, "lit"), "the skipped lamp was told")
+    level.update_neighbours_with(8, -60, 8, source, none)
+    check(flag(f, level, 9, -60, 8, "lit"), "the wire hid the lamp")
+    check(level.asked_chunks_snapshot() == held, "another read for a held chunk")
+    set(mut level, 6, -60, 8, block, "missing wire supply")
+    check(power(f, level, 7, -60, 8) == 15, "the wire missed its supply")
+    set(mut level, 7, -61, 8, AIR_STATE, "the support wasn't removed")
+    check(level.spawn_state(7, -60, 8) == AIR_STATE, "powered wire stayed without support")
+
+    // onPlace can settle power on a floating wire before the updates
+    // from above and below check whether the wire can stay there.
+    check(level.set_block(4, -56, 8, dust, UPDATE_KNOWN_SHAPE), "missing floating wire")
+    check(level.spawn_state(4, -56, 8) == AIR_STATE, "settled wire floated")
+    quiet(mut level, "wire neighbours")
+    println("ok wire_neighbours")
+}
+
 // A torch on stone: the stone swapped for a redstone block puts it out 2 ticks on, and back
 // to stone lights it again 2 ticks on. Put out 8 times in 60 ticks, it burns out, with its
 // event, and stays out until it tries again 160 ticks on.
@@ -275,6 +361,8 @@ fn observer() {
 pub fn main() {
     lamp()
     wire()
+    wire_steps()
+    wire_neighbours()
     torch()
     repeater()
     observer()

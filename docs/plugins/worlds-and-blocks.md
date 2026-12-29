@@ -861,7 +861,7 @@ Block entity and chunk data calls require an ordinary region call and a full chu
 
 ## More about blocks, chunks and worlds
 
-Since API 1.21. Each call's reference has what it takes, what it gives and what it fails with.
+Since API 1.90. Each call's reference has what it takes, what it gives and what it fails with.
 
 | Call | Does |
 | --- | --- |

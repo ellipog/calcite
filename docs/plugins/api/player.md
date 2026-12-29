@@ -1291,13 +1291,50 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 
 Returns 0 on success.
 
+## player_enchantment_seed
+
+Reads the seed an enchanting table makes a player's offers from. It changes each time they enchant. Pending changes are excluded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: `i32`. The seed.
+
+## player_set_enchantment_seed
+
+Sets the seed an enchanting table makes a player's offers from, after a successful call. A table they have open makes its offers again on the next tick. The same item, seed and bookshelves always give the same offers. The seed they had already changes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `seed` | `i32` | The seed. A player saved with 0 gets a random one when they next join. |
+
+Returns 0 on success.
+
 ## players_known
 
 Everybody with saved data on this server, online or not. It reads the names of the files, so it's for a list somebody asked for and not for every tick. A player who's here for the first time isn't in it until they're saved.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.60 | server | none | `core` | version-resilient |
+| 514 | 1.90 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1311,7 +1348,7 @@ How far a player is with an advancement, after what this call has granted and re
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.60 | server | none | `core` | version-resilient |
+| 520 | 1.90 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1330,7 +1367,7 @@ Grants a player one criterion of an advancement, or takes it back. The last one 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 521 | 1.90 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1351,7 +1388,7 @@ Has a player hold another slot of their hotbar.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 534 | 1.90 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1370,7 +1407,7 @@ How long a player must wait to use a group of items again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.60 | server | none | `core` | version-resilient |
+| 535 | 1.90 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1389,7 +1426,7 @@ Sets how long a player must wait to use a group of items again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 536 | 1.90 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1409,7 +1446,7 @@ The recipes in a player's recipe book.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.60 | server | none | `core` | version-resilient |
+| 546 | 1.90 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1427,7 +1464,7 @@ Puts recipes in a player's recipe book, or takes them out of it. IDs of no recip
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 547 | 1.90 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1447,7 +1484,7 @@ Makes a player without a client: in the player list and in the world as any othe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 666 | 1.90 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

@@ -861,7 +861,7 @@ Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en f
 
 ## Mer om block, chunkar och världar {#more-about-blocks-chunks-and-worlds}
 
-Sedan API 1.21. Varje anrops referens säger vad det tar, vad det ger och vad det misslyckas med.
+Sedan API 1.90. Varje anrops referens säger vad det tar, vad det ger och vad det misslyckas med.
 
 | Anrop | Gör |
 | --- | --- |

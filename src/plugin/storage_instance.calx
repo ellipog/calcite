@@ -22,7 +22,7 @@ import std.time.{Instant}
 import storage.rescue.{RecoveryStores, StoreFor, dimension_of, stop_came}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Known}
-import storage.section_delta.{read_section_state, wire_section_revision}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, read_section_state, wire_section_revision}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, JournalReplay, JournalWrite, RecordKind, RevisionRead, RevisionWrite, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.unsynced.{Unsynced}
 import storage.world.{join}
@@ -299,26 +299,29 @@ impl ProviderInstance {
         return result
     }
 
-    // Validates `mutation` and returns its wire entry size (without copying payload bytes).
+    // Estimate the space to reserve without copying payload bytes. An entry over the batch
+    // budget goes out on its own, so check it against the single request's limit.
     fn batch_item_size(self, mutation: JournalWrite) -> usize ! String {
         if mutation.provider == none { fail String("the provider requires a synced revision") }
         if let raw = mutation.section_bytes {
             if not self.sections { fail String("the provider did not negotiate section saves") }
             if mutation.section_zstd and not self.zstd_sections { fail String("the provider did not negotiate compressed section saves") }
-            if raw.len() > MAX_BYTES - 72 { fail String("section mutation is too large") }
+            if raw.len() > MAX_SECTION_PAYLOAD { fail String("section mutation is too large") }
             return 64 + raw.len()
         }
         if let entry = mutation.sections {
             if not self.sections { fail String("the provider did not negotiate section saves") }
             let sz = entry.encoded_size()
-            if sz > MAX_BYTES - 72 { fail String("section mutation is too large") }
+            if sz > MAX_SECTION_PAYLOAD { fail String("section mutation is too large") }
             return 64 + sz
         }
         if self.sections and mutation.kind == RecordKind.Chunk {
             fail String("the provider requires section saves")
         }
         if let bytes = mutation.nbt {
-            if bytes.len() > MAX_BYTES - 72 { fail String("provider mutation is too large") }
+            // Operation 3 has a 46-byte header and an optional 16-byte base revision.
+            let header = if mutation.provider!.base == none { 46usize } else { 62usize }
+            if bytes.len() > MAX_BYTES - header { fail String("provider mutation is too large") }
             return 64 + bytes.len()
         }
         return 64usize
@@ -777,7 +780,7 @@ impl StorageInstance for ProviderInstance {
         let request = if let raw = mutation.section_bytes {
             if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
             if mutation.section_zstd and not self.zstd_sections { return RevisionWrite.Failed(String("the provider did not negotiate compressed section saves")) }
-            if raw.len() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
+            if raw.len() > MAX_SECTION_PAYLOAD { return RevisionWrite.Failed(String("section mutation is too large")) }
             if mutation.section_zstd {
                 StorageRequest.SaveSectionsZstd(mutation.pos, seq, revision.base, revision.next, raw.copy())
             } else {
@@ -786,7 +789,7 @@ impl StorageInstance for ProviderInstance {
             }
         } else if let entry = mutation.sections {
             if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
-            if entry.encoded_size() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
+            if entry.encoded_size() > MAX_SECTION_PAYLOAD { return RevisionWrite.Failed(String("section mutation is too large")) }
             let payload = match entry.encode() {
                 ok(bytes) => bytes,
                 err(why) => return RevisionWrite.Failed(why),

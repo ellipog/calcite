@@ -207,7 +207,7 @@ Alle håndterere krever `events`. Hendelsene nedenfor krever én rettighet til, 
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Som standard gir serveren pluginen det manifestet ber om, med mindre operatøren nekter det. Med `require-trusted-plugins=true` må `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` og `mine_from_origin` hver ha en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
+Som standard gir serveren pluginen det manifestet ber om, med mindre operatøren nekter det. Med `require-trusted-plugins=true` må `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` og `mine_from_origin` hver ha en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
 
 ## Hendelser {#events}
 
@@ -231,7 +231,7 @@ Disse kjører i nettverkets virkeområde med en `NetCtx`, unntatt `"resource_pac
 | `"configuration_click"` | nei | `connection`, `player`, `id`, `payload`? |
 | `"cookie_answer"` | nei | `connection`, `player`, `key`, `value`? |
 
-I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker. Endrer du feltet, endres tallet i svaret. Det tallet avgjør om klienten viser serveren som kompatibel. Bare en plugin med `api_version` 1.60 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
+I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker. Endrer du feltet, endres tallet i svaret. Det tallet avgjør om klienten viser serveren som kompatibel. Bare en plugin med `api_version` 1.90 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
 
 `"resource_pack_status"` melder hva klienten sier at den gjorde med en resource pack. `pack` er UUID-en til pakken, og `action` er statusen. Under konfigureringen har hendelsen `connection` og kjører i nettverkets virkeområde. Under spill har den `player` og kjører i spillerens region. En håndterer med `NetCtx` får bare det første tilfellet, og en med `RegionCtx` bare det andre. En med `u64` får begge og ser etter hvilket av feltene som finnes. Hendelsen endrer ikke hva serveren gjør med en påkrevd resource pack.
 
@@ -403,7 +403,7 @@ Med `handled` alene blir gjenstanden i hånden til spilleren. Se [gjenstandstran
 
 `"player_death"` utløses når en spiller er i ferd med å dø, før noen får vite det og før noe slippes, i regionen der spilleren er. `source` er skadetypen. `attacker` er den påloggede spilleren som forårsaket den dødelige skaden, og `killer` er spilleren serveren gir æren for drapet. Det kan være to forskjellige: En spiller som blir dyttet ut i lava, har en `killer`, men ingen `attacker`. `weapon` er et øyeblikksbilde av våpenet `killer` hadde da det skjedde. `direct` forteller om den som forårsaket skaden, også påførte den selv, så verdien er usann for en pil. Alle fem kan mangle.
 
-Avbryter du hendelsen, lever spilleren videre med `revive` i helse, eller full helse hvis feltet mangler, og resten av døden skjer ikke. Ellers er `message` det alle får vite og det dødsskjermen viser, med mindre `screen_message` er satt. `keep_inventory` og `keep_level` begynner slik spillregelen `keepInventory` har dem, og de endrer ikke `drops` og `xp`. Skal en spiller beholde alt, slår du på begge, tømmer `drops` og setter `xp` til 0. Skal de beholde noen items, flytter du dem fra `drops` til `keep_items`. Andre hører `sound`, og ingenting hvis du avbryter hendelsen eller fjerner feltet. Det spilleren hadde på pekeren eller i et arbeidsrutenett, er ikke i `drops`: det faller når spilleren kommer tilbake eller forlater serveren, og `"item_spill"` spør om hver stabel, slik den også gjør om en stabel du la til i `drops`. Når en behandler kjører, er det som faller, alt ute av inventaret til spilleren, og det du legger i det, er borte når spilleren kommer tilbake. En plugin laget av en Java-plugin finner fortsatt alt der. Bare en plugin med `api_version` 1.60 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
+Avbryter du hendelsen, lever spilleren videre med `revive` i helse, eller full helse hvis feltet mangler, og resten av døden skjer ikke. Ellers er `message` det alle får vite og det dødsskjermen viser, med mindre `screen_message` er satt. `keep_inventory` og `keep_level` begynner slik spillregelen `keepInventory` har dem, og de endrer ikke `drops` og `xp`. Skal en spiller beholde alt, slår du på begge, tømmer `drops` og setter `xp` til 0. Skal de beholde noen items, flytter du dem fra `drops` til `keep_items`. Andre hører `sound`, og ingenting hvis du avbryter hendelsen eller fjerner feltet. Det spilleren hadde på pekeren eller i et arbeidsrutenett, er ikke i `drops`: det faller når spilleren kommer tilbake eller forlater serveren, og `"item_spill"` spør om hver stabel, slik den også gjør om en stabel du la til i `drops`. Når en behandler kjører, er det som faller, alt ute av inventaret til spilleren, og det du legger i det, er borte når spilleren kommer tilbake. En plugin laget av en Java-plugin finner fortsatt alt der. Bare en plugin med `api_version` 1.90 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
 
 Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe slippes. `drops` inneholder stablene fra inventar og utstyr som er i ferd med å falle, i plassrekkefølge. `xp` er erfaringspoengene som skal slippes. Med `keepInventory` på eller for en spiller i spectator er `drops` tom og `xp` er 0. Erstatt `drops` for å endre hva som havner på bakken. En tom liste slipper ingenting. En gravplugin kan bruke dette etter å ha lagret itemene. Items fra egne loot tables inngår ikke i `drops`. Dødsfallet kan ikke avbrytes. Serveren kan sende sin egen dødsmelding før eller etter denne hendelsen, så ikke regn med rekkefølgen.
 
@@ -424,22 +424,28 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"item_pickup_committed"` | nei | `player`, `record` |
 | `"world_restore_result"` | nei | `request`, `world`, `record` |
 | `"item_consumed"` | ja | `player`, `item`*, `hand`?, `replacement`*? |
-| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`?, `info`? |
+| `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*?, `menu`?, `accepts`?, `gives`?, `most`?, `clicked`?, `info`? |
 | `"recipe_book_place"` | ja | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | nei | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | ja | `player`, `pos`?, `inventory`, `info`?, `title`*? |
+| `"container_open"` | ja | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`?, `info`?, `title`*? |
 | `"container_closing"` | nei | `player`, `info`, `reason` |
 | `"container_close"` | nei | `player`, `inventory`, `info`?, `reason`? |
 | `"craft_item"` | ja | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | nei | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | ja | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | ja | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
+| `"anvil_prepare"` | ja | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | ja | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | ja | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
+| `"enchanting_prepare"` | ja | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | ja | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | nei | `player`, `changes` |
 | `"menu_drag"` | ja | `player`, `menu`, `kind`, `slots`, `carried`?, `left`*? |
 | `"creative_slot"` | ja | `player`, `slot`, `item`*? |
 | `"inventory_close"` | nei | `player` |
 | `"swap_hands"` | ja | `player`, `main`*?, `off`*? |
-| `"item_damage"` | ja | `player`, `item`, `slot`, `amount`*, `asked` |
 | `"item_break"` | nei | `player`, `item`, `slot` |
-| `"item_mend"` | ja | `player`, `item`, `slot`, `orb`?, `points`, `amount`* |
 | `"menu_result"` | nei | `player`, `info`, `slot`, `result`*?, `recipe`? |
 | `"enchant_offers"` | ja | `player`, `info`, `item`, `offers`*, `shelves` |
 | `"enchant_item"` | ja | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
@@ -453,6 +459,68 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"item_spill"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` og `"player_mined"` har med `input_flags` når klienten har meldt hvilke bevegelsestaster spilleren holder inne. Verdien er den siste klienten meldte, lest i ticken der blokken ødelegges (også ved sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles.
+
+`"item_damage"` utløses rett før et av spillerens items mister holdbarhet. `"mob_item_damage"` gjør det samme for en mob. `asked` er den opprinnelige kostnaden og `amount` det som gjenstår etter fortryllelser. Hendelsen utløses ikke i kreativ modus, for et uknuselig item eller hvis kostnaden blir null. Avbryt eller sett `amount` til null for å skåne itemet. Handlingen fortsetter. Med Multiskudd har hvert prosjektil sin egen kostnad. En kastet trefork beholder minst ett poeng selv om en plugin øker kostnaden.
+
+Dispensere og kopien av våpenet som prosjektilet har med seg, utløser ikke disse hendelsene. Under et live-kall fra en plugin utløses verken de to slitasjehendelsene eller `item_mend`. Selv med `whole_world` kan ingen laste inn en manglende chunk under disse tre hendelsene.
+
+`slot` bruker nummereringen til `inventory_get` (0–40) eller -1 for itemet på markøren og alt annet utenfor inventaret. `equipment` angir utstyrsplassen. Det `inventory_set` legger i spillerens inventar under `item_damage` og `item_mend`, ligger der før gjenstanden slites eller repareres. En stabel du legger på gjenstandens egen plass, blir slik du ga den. Mens spilleren gjør seg ferdig med å spise eller drikke, gir kallet `STATUS_CONFLICT`. Bruk feltene i hendelsen da. Dette eksemplet sparer det siste poenget i en stabel der `heirloom:keep` har heltallsverdien 1 i `minecraft:custom_data`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` utløses for hver reparasjon som betales med erfaring. Ved erfaring fra gruvedrift mangler `orb`. Avbryt for å gi spilleren resten av `points`. Sett `target` til en annen plass i inventaret for å reparere et annet skadet item. Er plassen tom eller itemet uskadet, får spilleren alle poengene. Serveren begrenser `amount` til skaden på målet. Sett `left` fra null til `points` for å endre den vanlige kostnaden. Erfaring som er igjen, kan reparere et annet item. Kjeden stopper når en endring gjør reparasjonen gratis, eller etter den 64. hendelsen.
+
+`send_to` endrer målet, men `Mend.amount()` viser fortsatt reparasjonen av det opprinnelige itemet til du angir et beløp. Som standard bruker serveren hele `worth` på det nye itemet, begrenset av skaden på det. En angitt `amount` kan reparere mer enn erfaringen dekker. Kostnaden rundes ned, så en reparasjon som koster under ett poeng, er gratis.
+
+Denne pluginen gir tilbake halve kostnaden, avrundet nedover, når `tinker:discount` har heltallsverdien 1 i stabelen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+Hvis en plugin lytter til en av disse tre hendelsene, må hele hendelsen med stabelen og alle andre felt få plass i 1 MiB (1 048 576 byte). NBT-dekoderen har en minnegrense på 2 MiB. Hvis serveren ikke kan skrive hendelsen eller lese den tilbake, får pluginen ingenting, og endringen regnes som avbrutt. Handlingen fortsetter, itemet forblir uendret og spilleren får resten av erfaringen. Hvis ingen lytter til hendelsen, gjelder vanlig kostnad.
 
 `"player_item_wear"` forteller pluginen hvilke av spillerens items som mistet holdbarhet i løpet av en tick. Hendelsen utløses i spillerens neste tick i spillet, etter enchantments og reparasjoner i samme tick, som Mending, og utelater plasser uten netto tap. `changes` er en liste med én sammensatt verdi per plass: `slot` (0 til 45 i spillerens egen meny, eller 46 for markøren), `item` (stabelen før den første endringen i ticken), `max` og `left` (holdbarheten som er igjen, 0 når itemet gikk i stykker). Denne pluginen sier fra når et verktøy snart er oppbrukt:
 
@@ -560,6 +628,81 @@ Fra neste tick kan du kalle `poll_breaks(ctx, ticket, offset)` i en region eller
 
 `"player_level_change"` utløses når nivået til en spiller endres, uansett årsak, ved neste plugin-barriere. Flere endringer i mellomtiden kommer som én, fra `old_level` til `new_level`, så nivåer kan hoppes over. Dør spilleren og mister nivåene, utløses den ved gjenoppstandelsen. Å bli med på serveren utløser den ikke.
 
+`"anvil_prepare"` utløses når en av stablene i en ambolt eller navnet som skrives der, endres, så lenge det er noe i den første plassen. Når et navn skrives, utløses den én gang per tast. `result` er det vanilla lager, og mangler når det ikke lager noe. `cost` er nivåene det koster, `materials` hvor mange av den andre stabelen det bruker, og `limit` kostnaden der det blir for dyrt. En behandler kan endre alle fire, og kan sette et `result` der vanilla ikke har noe. Det den siste behandleren etterlater, er det menyen viser, det spilleren får ved å ta resultatet, og det det koster, uansett hvordan spilleren tar det. En `cost` på 0 gjør det gratis. Den første stabelen brukes alltid opp. Der vanilla ikke lager noe, starter `materials` som hele den andre stabelen. Avbrytes den, er det ingenting å ta.
+
+Når vanilla begrenser nivået på en fortryllelse, viser `uncapped` og `uncapped_cost` gjenstanden uten grensen og hva den ville kostet. `uncapped_cost` kan være høyere enn 32767. Metoden `lift_caps` på `AnvilWork` i `calcite.enchanting` velger denne gjenstanden og begrenser `cost` til 32767. Dette eksemplet dobler prisen og setter den høyeste betalbare prisen til 60 nivåer.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+Fra 40 nivåer skriver klienten «For dyrt!» i stedet for kostnaden, uansett hva `limit` er, unntatt i kreativ modus. Plugins kan ikke endre den teksten. En spiller med nok nivåer kan likevel ta resultatet, så et som koster 40 eller mer, får en grå linje med kostnaden nederst i verktøytipset, bare mens det er i menyen. Passer ikke teksten, må du holde kostnaden under 40.
+
+`"grindstone_prepare"` utløses når en av stablene i en slipestein endres, så lenge det er minst én der. `xp_min` og `xp_max` er den minste og største erfaringen den slipper, og mengden trekkes mellom dem når resultatet tas. Sett begge til samme tall for en nøyaktig mengde, eller til 0 for ingen. Begge stablene brukes alltid opp. `GrindstoneWork` i `calcite.enchanting` leser denne. Begge plassene tar fortsatt bare imot gjenstander vanilla tillater, altså de som kan slites eller har fortryllelser.
+
+Klienten beregner selv resultatet fra vanilla. Et klikk sendt før et endret resultat kommer fram, tar ingenting. Hvis bare en del av stabelen får plass ved Skift-klikk, slipper spilleren resten bare når en plugin har endret selve resultatet eller antallet. En prisendring alene beholder oppførselen fra vanilla. En behandler som feiler, mister endringene sine. Er det ikke tid til å starte den, venter menyen til et senere tick før den tilbyr et resultat. Når en plugin lastes inn på nytt eller slås av, oppdateres åpne menyer. Virtuelle menyer utløser ikke disse hendelsene.
+
+`"smithing_prepare"` utløses foreløpig bare når en oppskrift på smibordet passer og gir en gjenstand. Både `recipe` og `result` kan mangle. Med `SmithingWork` i `calcite.enchanting` kan en behandler erstatte resultatet eller fjerne det med `clear_result(ctx)`. Sett `template_cost` og `addition_cost` fra null til antallet på hver plass. Hvert uttak bruker én grunngjenstand og de avtalte mengdene. Med en lytter tar Skift-klikk ett resultat, og det neste trenger en ny avgjørelse. Klienten har ingen etikett for endrede materialkostnader.
+
+På en ambolt, slipestein eller et smibord kan samme store stabel forekomme flere ganger i hendelsen som forbereder resultatet. Disse tre hendelsene har mer plass til kopiene. Er hendelsen likevel for stor, hopper serveren over behandlerne, logger en advarsel og bruker resultatet og kostnadene fra vanilla. Serveren logger advarselen én gang per hendelsestype.
+
+`"enchanting_prepare"` utløses når gjenstanden eller lasursteinen i et trolldomsbord endres, så lenge det ligger en gjenstand der. `offers` har alle tre tilbudene. Hvert av dem har nivået det krever (`required_level`), alt det gir (`enchantments`) og den ene fortryllelsen spilleren får se (`clue` og `clue_level`). Det den siste behandleren etterlater, er det bordet viser og det hver knapp gir. En gjenstand vanilla ikke fortryller, har `enchantable` satt til false og ingen tilbud, men en behandler kan lage noen til den. Avbrytes den, er det ingen igjen. Klienten sender nummeret på knappen. Hvis tilbudene endres mens knappetrykket er på vei, bruker serveren det nye tilbudet på den knappen.
+
+Hintet er alltid noe tilbudet gir. Hvis en behandler endrer `enchantments` og lar hintet være, flytter serveren det. En behandler kan likevel vise en annen fortryllelse med vilje, eller sette `clue` til en tom streng for å ikke vise noen. Da viser klienten ikke noe verktøytips for tilbudet. Klienten sjekker også selv at spilleren har 1, 2 eller 3 nivåer og like mye lasurstein, så et tilbud kan ikke trykkes på med mindre.
+
+`"enchanting_apply"` utløses når spilleren velger et tilbud vedkommende har råd til. `required_level` angir nivået som kreves for å velge tilbudet. `clue` og `clue_level` angir fortryllelsen som vises, hvis det finnes en. En behandler kan endre gjenstanden, hvilke `enchantments` den får, hvor mange nivåer den faktisk koster (`levels`), og hvor mye lasurstein som brukes (`lapis`). Serveren kontrollerer spilleren, den åpne menyen og betalingen igjen før noe trekkes. Avbrudd eller en mislykket kontroll stopper fortryllelsen. `TableOffers` og `TableEnchant` i `calcite.enchanting` leser de to hendelsene. Denne pluginen legger Bøting til det siste tilbudet når minst 30 bokhyller når bordet, og tar 5 nivåer for tilbudet.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+Tilbudene lages fra et frø som endres hver gang spilleren fortryller. `player_enchantment_seed` leser det, og `player_set_enchantment_seed` setter det og får et åpent bord til å lage tilbudene på nytt. Hvis en behandler for `"enchanting_apply"` setter det, blir det frøet værende i stedet for et nytt. En behandler som feiler, mister endringene sine. Hvis spillerens andel av ticket ikke gir tid til en behandler, har bordet ingen tilbud før den har kjørt i et senere tick, og å trykke på et gjør ingenting. Når en plugin lastes inn på nytt, eller serveren slår den av, spørres det igjen for hvert åpent bord.
+
 `"player_advancement_awarded"` utløses når et kriterium fullfører et fremskritt, før belønninger og kunngjøringer, som kan bli forsinket. `advancement` er register-ID-en og `criterion` angir det siste kriteriet. Hvis fremskrittet trekkes tilbake og fullføres på nytt, utløses hendelsen igjen. Den utløses ikke når samme kriterium tildeles på nytt eller når fremskrittet fullføres under et direkte pluginkall, for eksempel `live_player_grant`.
 
 De vanlige tidsbudsjettene for klienter gjelder. Hvis et budsjett er brukt opp, kan en behandler gå glipp av varselet. Under denne hendelsen returnerer `inventory_set` verdien `STATUS_CONFLICT` for inventaret til spilleren i hendelsen. Planlegg endringer i inventaret til etter at handlingen er fullført.
@@ -576,7 +719,33 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 
 `"item_drop"` utløses før en spiller kaster en stabel fra hånden, en bunt, markøren eller et menyspor, også i creative. Ved klikk skjer dette etter at `"inventory_click"` har tillatt klikket. Hvis hendelsen avbrytes, beholdes kilden og menyen sendes på nytt. I creative opprettes et nytt item, så en avbrutt handling legger ingenting i inventaret. Endringer i `item` påvirker det som faller på bakken. Det opprinnelige antallet fjernes fra kilden. Hendelsen gjelder ikke bytte ved død eller items som gis tilbake når en meny lukkes. Serveren avviser et ventende kast hvis en håndterer skriver til kildesporet, selv om itemet er identisk. For et menyklikk gjelder dette alle spillerens spor som klikket ville skrevet tilbake.
 
-`"container_open"` utløses etter at en eventuell loot table er pakket ut og før menyen åpnes. `pos` mangler for en beholder som ikke er en blokk, for eksempel en gruvevogn med kiste. Handlet `inventory` er bare gyldig i denne håndtereren. Les det med `inventory_size` og `inventory_get`. For blokker med inventar, enderkister og kjøretøy med inventar kan håndterere som ikke bare observerer, også bruke `inventory_set` når spilleren ikke er i spectator. Senere håndterere ser endringene, men de lagres bare hvis menyen åpnes. Avbrudd hindrer at menyen åpnes og synkroniserer spillerens inventar på nytt uten å angre genereringen av loot.
+For vanlige beholdere utløses `"container_open"` etter at en eventuell loot-tabell er pakket ut og før menyen åpnes. `pos` mangler for en beholder som ikke er en blokk, for eksempel en gruvevogn med kiste. Handlet `inventory` er bare gyldig i denne håndtereren. Les det med `inventory_size` og `inventory_get`. For blokker med inventar, enderkister og kjøretøy med inventar kan håndterere som ikke bare observerer, også bruke `inventory_set` når spilleren ikke er i spectator. Senere håndterere ser endringene, men de lagres bare hvis menyen åpnes. Avbrudd hindrer at menyen åpnes og synkroniserer spillerens inventar på nytt uten å angre genereringen av loot.
+
+**Reservert bytte (API 1.62).** Be om `reserved_loot` på øverste nivå i `plugin.toml` og oppgi 1 til 32 regler. Hver regel kobler en blokkentitets-ID til en mappe for loot-tabeller med `/` til slutt.
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+Reservasjonen gjelder kister og tønner som passer til regelen og ikke har lagrede gjenstander. Trakter og gruvevogner med trakt kan verken legge inn eller hente ut noe. Er begge halvdelene av en dobbeltkiste lastet inn og bare én passer til regelen, er kisten fortsatt felles. Ved innlasting varsler Calcite hvis to plugins reserverer overlappende mapper med loot-tabeller for samme blokktype eller hvis eieren mangler en håndterer for `"container_open"` som kan godkjenne åpningen. En håndterer med prioritet `Observe` kan bare følge med. I begge tilfeller forblir de berørte beholderne stengt.
+
+**Beskytt blokken.** Hvis noen knuser en reservert kiste eller tønne eller den sprenges, faller ingenting av byttet ut, og blokkens loot-tabell går tapt for alle. Avbryt `"block_break"` når det er mulig. For å stanse spilleren før blokken fjernes kan du bruke `"player_break_check"` med `protect_mining`. Ved `"explosion"` tar du blokken ut av `blocks` uten å endre `power`.
+
+Fra API 1.62 inneholder `"container_open"` for en reservert blokk både `pos` og eierens ID i `reserved_by`. Alle håndterere ser et tomt, skrivebeskyttet inventar. Bare eieren kan sette `loot_action`. Velg `LOOT_ACTION_RESUME` (1) for å hente en lagret visning eller `LOOT_ACTION_ROLL` (2) for å trekke nytt bytte til denne spilleren. Sett `LOOT_ACTION_NONE` (0) for å trekke forespørselen tilbake.
+
+Bare eieren får et nytt kall. Både `loot_action` og `loot_result` bruker opplistingstypen `LootAction`. I det andre kallet angir `loot_result` den godkjente handlingen. Det skrivebeskyttede inventaret er tomt for en lagret visning eller inneholder det nye byttet. Blokken beholder tabellen. Åpne en sporet virtuell meny i en oppgave for spilleren. Eieren får aldri `"container_open"` for sin egen reserverte meny. Vent på `"virtual_menu"` med verdien `opened` i feltet `phase` for å få bekreftet at menyen er åpnet. Andre plugins kan fortsatt hindre at menyen åpnes via `"container_open"`. Dette kallet utelater `pos` og krever ingen `loot_action`.
+
+Som standard gjelder kontrollen alle eierens sporede virtuelle menyer som bare tillater uttak (`take` ulik null og `put` lik null). Hvis du vil begrense den til enkelte nøkler du sender til `inventory_track_virtual`, setter du `reserved_loot_view = 7` eller `reserved_loot_view = [7, 9]` på øverste nivå i `plugin.toml`. Du kan angi 1 til 32 ikke-negative heltallsnøkler.
+
+Fra API 1.62 sjekker du `reserved_by` og `reserved_view` i `"inventory_click"` for disse menyene. Bare eieren kan sette `loot_approve = true` og må gjøre det i begge kallene. Når de andre kontrollene har godkjent klikket, får bare eieren et nytt kall med `loot_prepare = true`. Registrer uttaket som påbegynt før du godkjenner det i dette kallet. I begge kallene kan du trekke godkjenningen tilbake med `loot_approve = false` før håndtereren returnerer. Lagre det faktiske innholdet i plassene fra den tilhørende `"virtual_menu"`-meldingen før du tillater et nytt uttak.
+
+Både ved åpning av reserverte beholdere og ved klikk stoppes handlingen hvis noen sier nei, hvis godkjenningen mangler eller hvis en håndterer med vetorett gir en feil.
+
+Ved høy belastning kan Calcite utsette åpning av reserverte beholdere, klikk i menyene deres og engangsoppgaver eierprogramtillegget har planlagt for en spiller. Handlingene i køen beholder rekkefølgen per tilkobling.
+
+Sett `inventory_events_actor_only = true` i `plugin.toml` bare hvis `container_open`, `inventory_click` og `virtual_menu` kan nøye seg med den aktuelle spilleren i spillerlisten. Ved utsending til flere plugins trenger bare de aktiverte pluginene som lytter til hendelsen, å velge denne innstillingen.
 
 `"container_close"` utløses når en åpen meny lukkes eller erstattes, også for virtuelle menyer. Ved frakobling skjer det før `"player_quit"`. Det skrivebeskyttede øyeblikksbildet `inventory` inneholder bare beholderens spor slik de var ved lukking. Det utløper når håndtereren returnerer. Du kan verken avbryte lukkingen eller åpne en virtuell meny fra denne håndtereren. Et avvist forsøk på å åpne en meny og lukking av spillerens eget inventar gir ingen hendelse.
 
@@ -728,7 +897,7 @@ Noe av dette spør mobber om igjen og igjen, som et blikk, en trylleformel eller
 
 `"entity_damage"` utløses når en spiller eller en mob er i ferd med å bli skadet. Den er ikke immun mot treffet, og skjoldet, rustningen og ventetiden mellom skader har ikke gjort noe ennå. Avbryter du, er det som om treffet aldri kom: ingen skade, skyv, lyd eller ventetid. `amount` er det treffet gjør av skade før skjold og rustning. `knockback` er skyvet som følger med skaden, 0.4 eller 0, uten det ekstra skyvet fra en sprint, en enchantment eller en eksplosjon. Sett dem til et endelig tall, minst 0. `guards` er det skjoldet, rustningen, effektene og enchantmentene skal ta av `amount`. Sett `final` for å få trukket fra akkurat så mye i stedet. Et treff som ventetiden ignorerer, utløser den ikke, så det å stå i lava utløser den ikke hver tick. For et sterkere treff i ventetiden er `amount` bare det som overstiger forrige treff. Senere treff måles mot treffet slik det kom, uansett hva en behandler gjorde med det. Skade en plugin gir med `entity_damage`, utløser den også, og det gjør også skade fra en [live-instans](live-instance.md), men ikke hos instansens egen plugin. `/kill` og det å falle ut av verden utløser den også, så en behandler som avbryter alle treff, stopper også dem. `attacker` er entiteten som forårsaket treffet, for eksempel skytteren for en pil, og behandlere kan lese den. En pil ingen har skutt, er sin egen `attacker`. Feltet mangler når ingen forårsaket treffet, eller når den som gjorde det, er borte. Har en plugin registrert `invulnerability`, utløses den også i ventetiden når en spiller treffes, fordi registreringen avgjør det senere. Rustningsstativer, båter, gruvevogner, hengende entiteter, endekrystaller, items og egendefinerte entiteter utløser den ikke. En egendefinert entitet har sin egen [`hurt`-callback](registries.md). Vil du endre rustning, skjold eller ventetiden, tar du rollen som [`"combat"`-leverandør](providers.md#combat).
 
-`"entity_death"` utløses når en mob er i ferd med å dø. `killer` er spilleren som skadet den i løpet av de siste 100 tickene, og `weapon` er det spilleren holdt i hånden da moben døde. `source`, `attacker` og `direct` betyr det samme som i `"player_death"`. Endrer du `drops` og `xp`, endrer du hva som slippes. Serveren kan sende sin egen dødsmelding, for eksempel den eieren av et kjæledyr får, før eller etter denne hendelsen, så ikke regn med rekkefølgen. Når en spiller dør, utløses `"player_death"` i stedet. Avbryter du hendelsen, lever moben videre med `revive` i helse, og ingenting slippes, men den som drepte moben, har alt fått æren, og en raider har forlatt raidet sitt. `sound` er det som høres av døden, og ingenting høres når du avbryter den. Før et dødsfall spør `"player_totem"` eller `"mob_totem"` om en Totem of Undying redder dem. Sett `saves` til true for å redde dem uten et totem. Bare en plugin med `api_version` 1.60 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
+`"entity_death"` utløses når en mob er i ferd med å dø. `killer` er spilleren som skadet den i løpet av de siste 100 tickene, og `weapon` er det spilleren holdt i hånden da moben døde. `source`, `attacker` og `direct` betyr det samme som i `"player_death"`. Endrer du `drops` og `xp`, endrer du hva som slippes. Serveren kan sende sin egen dødsmelding, for eksempel den eieren av et kjæledyr får, før eller etter denne hendelsen, så ikke regn med rekkefølgen. Når en spiller dør, utløses `"player_death"` i stedet. Avbryter du hendelsen, lever moben videre med `revive` i helse, og ingenting slippes, men den som drepte moben, har alt fått æren, og en raider har forlatt raidet sitt. `sound` er det som høres av døden, og ingenting høres når du avbryter den. Før et dødsfall spør `"player_totem"` eller `"mob_totem"` om en Totem of Undying redder dem. Sett `saves` til true for å redde dem uten et totem. Bare en plugin med `api_version` 1.90 eller nyere, eller en som er laget av en Java-plugin, kan avbryte hendelsen. Andre får `denied`.
 
 To par med hendelser forteller om det som kommer og går:
 
@@ -774,7 +943,7 @@ Alle prosjektilene i en salve har samme positive nummer `shot` på spillerens gj
 
 Begge hendelsene oppgir hånden i `hand` og hele stabelen før bruk i `item`, inkludert egendefinerte data og hele ladningen i armbrøsten. Ved kast er det gjenstanden i hånden. Når `ammo` er med, inneholder feltet den valgte stabelen før uttak, det første ladde prosjektilet før armbrøsten avfyres, eller den faktiske pilen eller raketten som ble skutt ut. Bruk `Filter.Weapon` for gjenstanden i hånden og `Filter.Stack` for egen ammunisjon. I begge tilbakekall gir `inventory_set` på spilleren `STATUS_CONFLICT`. Dette gjelder også tjenester og egendefinerte hendelser som en av de to behandlerne kaller.
 
-`"projectile_launch"` utløses før en spiller skyter en pil, avfyrer en rakett med armbrøst, kaster en trylledrikk, en enderperle, en snøball, en iskule, et egg, en erfaringsflaske eller en vindkule, eller kaster ut en fiskekrok. Du kan avbryte hvert skudd for seg. Da dukker ikke prosjektilet opp, og fortryllelsene som ellers ville virket i det øyeblikket, aktiveres ikke. Bruken av itemet teller fortsatt, inkludert forbruk av itemet og slitasje på våpenet.
+`"projectile_launch"` utløses før en spiller skyter en pil, avfyrer en rakett med armbrøst, kaster en trylledrikk, en enderperle, en snøball, en iskule, et egg, en erfaringsflaske eller en vindkule, eller kaster ut en fiskekrok. Du kan avbryte hvert skudd for seg. Da dukker ikke prosjektilet opp, og fortryllelsene som ellers ville virket i det øyeblikket, aktiveres ikke. Bruken av itemet teller fortsatt, inkludert forbruk av itemet og slitasje på våpenet. For en bue eller armbrøst kommer `"entity_shoot"` først. Avbryter du den hendelsen, flyr ikke prosjektilet og våpenet slites ikke. Da følger verken `"projectile_launch"` eller `"projectile_fired"`.
 
 `shooter` er spillerens entitetshåndtak. Håndtaket `projectile` har ikke noe øyeblikksbilde før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. Bare `velocity` kan endres, målt i blokker per tick, hver del fra -10 til 10. Kastede treforker, enderøyne, skudd fra mobs, dispensere, raketter brukt for hånd, tilkalling, overføring og innlasting av entiteter utløser ikke hendelsen.
 
@@ -936,7 +1105,7 @@ En plugin med `whole_world` når blokkene og entitetene i alle verdener, og NBT-
 
 API 1.23 legger til `"world_state_change"` og `"game_rule_change"`, som forteller en plugin hva som er endret, i stedet for å spørre den først. `"world_state_change"` utløses når tiden i en verden blir flyttet, klokken starter eller stopper, eller været, vanskelighetsgraden, PvP eller mobbene som dukker opp endres, uansett grunn. `what` er en `WORLD_STATE_FIELD_`-konstant og sier hvordan `before` og `after` skal leses. `cause` er en `STATE_CAUSE_`-konstant: en kommando, søvn, værsyklusen, en plugin, en operatørs menyer, administrasjonsserveren eller en spilltest. En kommando som når flere verdener, gir én hendelse for hver av dem.
 
-Begge kjører i den globale instansen ved neste plugin-barriere, i den rekkefølgen ting ble endret. En plugin som har brukt opp tick-budsjettet sitt, får dem i en senere tick. Endringer av det samme i mellomtiden kommer som én hendelse, eller ingen hvis det ender som det var. At tiden går, at en regel settes til verdien den allerede har, og at en verden lastes inn eller ut, utløser dem ikke. `/gamerule pvp false` utløser `"game_rule_change"` for regelen og `"world_state_change"` for hver verden uten en egen PvP-innstilling. En håndterer kan sette en verdi tilbake, og det kommer som en ny hendelse én tick senere. En verden som en plugin har laget, har sin egen `pvp` og `spawn_mobs`, som settes med `/gamerule` der. Fra API 1.60 har hendelsen da den verdenen som `world`. Feltet er utelatt når regelen er serverens. En plugin som ikke leser `world`, tar en slik endring for en av serverens, selv om de andre verdenene beholder sin verdi: `world_game_rule` forteller hva hver verden har.
+Begge kjører i den globale instansen ved neste plugin-barriere, i den rekkefølgen ting ble endret. En plugin som har brukt opp tick-budsjettet sitt, får dem i en senere tick. Endringer av det samme i mellomtiden kommer som én hendelse, eller ingen hvis det ender som det var. At tiden går, at en regel settes til verdien den allerede har, og at en verden lastes inn eller ut, utløser dem ikke. `/gamerule pvp false` utløser `"game_rule_change"` for regelen og `"world_state_change"` for hver verden uten en egen PvP-innstilling. En håndterer kan sette en verdi tilbake, og det kommer som en ny hendelse én tick senere. En verden som en plugin har laget, har sin egen `pvp` og `spawn_mobs`, som settes med `/gamerule` der. Fra API 1.90 har hendelsen da den verdenen som `world`. Feltet er utelatt når regelen er serverens. En plugin som ikke leser `world`, tar en slik endring for en av serverens, selv om de andre verdenene beholder sin verdi: `world_game_rule` forteller hva hver verden har.
 
 `"piston_move"` kjører i regionen til stempelet før det skyves ut eller trekkes inn. `blocks` lister opp de opprinnelige posisjonene til blokkene stempelet vil skyve eller trekke. Blokker som vil bli ødelagt, utelates. API 1.5 legger til `destroyed`, blokkene bevegelsen vil ødelegge, og `affected`, hver posisjon bevegelsen vil endre: stempelet, stempelhodet, hvor hver flyttet blokk starter og ender, og hver ødelagt blokk, én gang hver. Når et klebrig stempel trekkes inn mens en blokk to foran det fortsatt skyves ut i samme retning, av det eller et annet stempel, har `affected` også den posisjonen, der blokken stopper. Hvis det stempelet ville trekke, endrer seg mellom hendelsen og bevegelsen, så bevegelsen ville endret en posisjon `affected` ikke lister opp, går bare stempelhodet tilbake. Blokker som bevegelsens blokkoppdateringer endrer etterpå, som en fakkel som mister støtten sin, listes ikke opp. En beskyttelsesplugin sjekker `affected`, så et stempel utenfor et beskyttet område ikke kan skyve en blokk inn i det. Avbrudd stopper bevegelsen.
 
@@ -976,4 +1145,4 @@ Når en annen plugin er ferdig med å laste, får en plugin som allerede lytter,
 
 En vellykket omlasting gir `"plugin_disabled"` med `reload` i `reason`, deretter `"plugin_enabled"`. Hvis innlastingen eller utskiftingen blir avvist, sendes det ikke varsel om aktivering eller omlasting. Hvis en plugin deaktiveres, er årsaken `budget` ved overskredet tids- eller drivstoffgrense og `faults` ved panikk eller feilstatus. Hosten varsler etter at det mislykkede kallet er avsluttet, ved neste tick eller før omlasting eller avslutning. Hvis en lytter feiler, venter varslet om det til alle har fått det pågående varslet. Ved endelig avslutning lastes pluginene ut i omvendt rekkefølge, og bare gjenværende lyttere får `unload`. En overlevering som kan reverseres, sender ingen slike varsler.
 
-Utløses nå: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"armor_stand_death"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_act"`, `"block_break"`, `"block_break_block"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_can_build"`, `"block_command"`, `"block_cook"`, `"block_crack"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_fall"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"code_of_conduct"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_click"`, `"configuration_start"`, `"connection_configured"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"cookie_answer"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"dispenser_shear"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_coming"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_left"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"game_rule_change"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_target"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_arriving"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_end"`, `"player_effect_expire"`, `"player_effect_give"`, `"player_effect_removed"`, `"player_entering"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_loaded"`, `"player_login"`, `"player_lunge"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_op_change"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_respawned"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"query"`, `"raid_change"`, `"recipe_book_place"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"spawn_change"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"whitelist_change"`, `"whitelist_toggled"`, `"world_load"`, `"world_restore_result"`, `"world_state_change"`, `"world_unload"`, `"xp_bottle"`. Serveren utløser ikke de øvrige hendelsene ennå.
+Utløses nå: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"anvil_prepare"`, `"armor_stand_death"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_act"`, `"block_break"`, `"block_break_block"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_can_build"`, `"block_command"`, `"block_cook"`, `"block_crack"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_fall"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"code_of_conduct"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_click"`, `"configuration_start"`, `"connection_configured"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"cookie_answer"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"dispenser_shear"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_coming"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_left"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_item_damage"`, `"mob_move"`, `"mob_target"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_arriving"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_end"`, `"player_effect_expire"`, `"player_effect_give"`, `"player_effect_removed"`, `"player_entering"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_loaded"`, `"player_login"`, `"player_lunge"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_op_change"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_respawned"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"query"`, `"raid_change"`, `"recipe_book_place"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"smithing_prepare"`, `"spawn_change"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"whitelist_change"`, `"whitelist_toggled"`, `"world_load"`, `"world_restore_result"`, `"world_state_change"`, `"world_unload"`, `"xp_bottle"`. Serveren utløser ikke de øvrige hendelsene ennå.

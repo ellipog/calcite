@@ -1,0 +1,337 @@
+/// The order plugins hear of one thing by several events (D3018): a shot by `projectile_prepare`, `entity_shoot`,
+/// `projectile_launch`, `entity_coming` and `projectile_fired`, and what comes of refusing it at each of the first
+/// three; an anvil's result by `anvil_prepare` and then `menu_result`; and an enchanting table's offers and what one
+/// puts on by `enchanting_prepare`, `enchant_offers`, `enchanting_apply` and `enchant_item`. The later of two sees
+/// what the earlier left, and what it leaves is what the player gets. On native and wasm guests.
+module test.plugin_event_order
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundPlayerAction, ServerboundUseItem}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.menu_client.{MenuClient}
+import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
+import world.digging.{RELEASE_USE_ITEM}
+import world.menu.{ANVIL_MENU, ENCHANTMENT_MENU}
+import world.pos.{BlockPos}
+
+// Tells each event and does what its rule says.
+const TELLER: str = #"
+import calcite.{AbiError, Entity, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Owner, command, on, plugin, session}
+import calcite.kit.{Event, Greedy, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "teller", api: "1.90")
+pub struct Teller {
+    rule: Rule
+    obey: Obey
+    prepares: Prepares
+    shoots: Shoots
+    launches: Launches
+    comes: Comes
+    flown: Flown
+    forges: Forges
+    results: Results
+    offers: Offers
+    shows: Shows
+    applies: Applies
+    enchants: Enchants
+}
+
+@session(per: Owner.Global)
+pub struct Rule {
+    pub text: String = "look"
+}
+
+@command("teller")
+pub fn obey(ctx: GlobalCtx, rule: Greedy) -> Text ! Text {
+    let told = Rule { text: rule.text.copy() }
+    told.put(ctx)!
+    return Text.plain("done.")
+}
+
+// Logs `text`, and whether the rule is `rule`.
+fn told(ctx: RegionCtx, text: String, rule: str) -> bool ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, text)
+    return (try Rule.of(ctx)).text == rule
+}
+
+fn row(entries: List<(str, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (name, value) in entries { m.insert(String(name), value.copy()) }
+    return Tag.Compound(m)
+}
+
+fn stack(id: str, count: i32) -> Tag { return row([("id", Tag.String(String(id))), ("count", Tag.Int(count))]) }
+
+// The projectile the event names, which can be looked up by now.
+fn found(ctx: RegionCtx, e: Event) -> bool ! AbiError {
+    let Tag.Long(raw) = e.fields["projectile"] else panic("no projectile")
+    return match ctx.entity_snapshot(Entity { raw: u64.wrap(raw) }) { ok(s) => s.entity == u64.wrap(raw), err(_) => false }
+}
+
+@on("projectile_prepare")
+pub fn prepares(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    if try told(ctx, "prepare", "no prepare") { try Event.cancel(ctx, true) }
+}
+
+@on("entity_shoot")
+pub fn shoots(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(try found(ctx, e), "the projectile can't be looked up yet")
+    if try told(ctx, "shoot", "no shoot") { try Event.cancel(ctx, true) }
+}
+
+@on("projectile_launch")
+pub fn launches(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(try found(ctx, e), "the projectile went again before its launch")
+    if try told(ctx, "launch", "no launch") { try Event.cancel(ctx, true) }
+}
+
+@on("entity_coming")
+pub fn comes(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.fields.find("kind") != some(Tag.String("minecraft:arrow")) { return }
+    if try told(ctx, "coming", "no coming") { try Event.cancel(ctx, true) }
+}
+
+@on("projectile_fired")
+pub fn flown(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    _ = try told(ctx, "fired", "")
+}
+
+fn named(value: Tag?) -> String {
+    let Tag.Compound(m) = value ?? Tag.End else return String("nothing")
+    let Tag.String(id) = m["id"] else return String("nothing")
+    let count = if let Tag.Int(n) = m.find("count") ?? Tag.End { n } else { 1 }
+    return "{count} {id[10..]}"
+}
+
+@on("anvil_prepare")
+pub fn forges(ctx: RegionCtx, e: Event) ! AbiError {
+    let got = if let r = e.fields.find("result") { some(r.copy()) } else { none }
+    let is_gold = (try Rule.of(ctx)).text == "gold"
+    if (try told(ctx, "anvil_prepare {named(got)}", "emeralds")) or is_gold {
+        try ctx.event_set_field("result", to_bytes(stack("minecraft:emerald", 3)))
+        try ctx.event_set_field("cost", to_bytes(Tag.Int(2)))
+    }
+}
+
+@on("menu_result")
+pub fn results(ctx: RegionCtx, e: Event) ! AbiError {
+    let got = if let r = e.fields.find("result") { some(r.copy()) } else { none }
+    if try told(ctx, "menu_result {named(got)}", "gold") { try ctx.event_set_field("result", to_bytes(stack("minecraft:gold_ingot", 1))) }
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = (try Rule.of(ctx)).text
+    if try told(ctx, "enchanting_prepare", "look") { return }
+    if rule != "looting" and rule != "smite" and rule != "nothing" { return }
+    let Tag.List(rows) = e.fields["offers"] else panic("no offers")
+    var out = rows.copy()
+    out[0] = row([("required_level", Tag.Int(5)), ("enchantments", row([("minecraft:looting", Tag.Int(3))]))])
+    try ctx.event_set_field("offers", to_bytes(Tag.List(out)))
+}
+
+@on("enchant_offers")
+pub fn shows(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(all) = e.fields["offers"] else panic("no offers")
+    let Tag.List(rows) = all["offers"] else panic("no list of offers")
+    let Tag.Compound(first) = rows[0] else panic("no first offer")
+    let Tag.Int(cost) = first["cost"] else panic("no cost")
+    let Tag.String(name) = first["enchantment"] else panic("no enchantment")
+    _ = try told(ctx, "enchant_offers {cost} {name[10..]}", "")
+}
+
+fn levels(e: Event) -> String {
+    let Tag.Compound(m) = e.fields["enchantments"] else panic("no enchantments")
+    var out: List<String> = []
+    for (name, level) in m { if let Tag.Int(n) = level { out.push("{name[10..]} {n}") } }
+    return if out.is_empty() { String("nothing") } else { out.join(" ") }
+}
+
+@on("enchanting_apply")
+pub fn applies(ctx: RegionCtx, e: Event) ! AbiError {
+    let to = if try told(ctx, "enchanting_apply {levels(e)}", "nothing") { row([]) } else { row([("minecraft:looting", Tag.Int(2))]) }
+    try ctx.event_set_field("enchantments", to_bytes(to))
+}
+
+@on("enchant_item")
+pub fn enchants(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "enchant_item {levels(e)}", "smite") { try ctx.event_set_field("enchantments", to_bytes(row([("minecraft:smite", Tag.Int(4))]))) }
+}
+"#
+
+const ANVIL: BlockPos = BlockPos { x: 2, y: -60, z: 0 }
+const TABLE: BlockPos = BlockPos { x: -2, y: -60, z: 0 }
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn expect(rig: mut Rig, want: str, what: str) {
+    let got = heard(mut rig).join(", ")
+    assert(got == want, "{what}: expected {want}, got {got}")
+}
+
+fn rule(rig: mut Rig, text: str) {
+    let said = answer(mut rig, "teller {text}")
+    assert(said.contains("done."), "{text}: {said}")
+    _ = heard(mut rig)
+}
+
+fn holds(rig: mut Rig, condition: String) -> bool { return answer(mut rig, "execute if {condition}").contains("passed") }
+
+// Draws a bow with ten arrows and lets go. What's told of it, whether it wore the bow, whether an arrow was spent and
+// whether one flies.
+fn shoots(rig: mut Rig, text: str, told: str, wears: bool, spends: bool, flies: bool, sequence: i32) {
+    rig.console("kill @e[type=arrow]")
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:bow")
+    rig.console("give Steve minecraft:arrow 10")
+    rule(mut rig, text)
+    rig.tick()
+    rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: sequence, y_rot: 0.0f32, x_rot: -60.0f32 }, State.Play))
+    rig.tick_n(24)
+    rig.send(0, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, told, text)
+    assert(holds(mut rig, String("items entity Steve weapon.mainhand minecraft:bow[minecraft:damage=1]")) == wears, "{text}: the bow's wear")
+    assert(holds(mut rig, String("items entity Steve hotbar.* minecraft:arrow[minecraft:count=9]")) == spends, "{text}: the arrows left")
+    assert(holds(mut rig, String("entity @e[type=arrow]")) == flies, "{text}: whether an arrow flies")
+}
+
+fn shots(rig: mut Rig) {
+    shoots(mut rig, "look", "prepare, shoot, launch, coming, fired", true, true, true, 1)
+    shoots(mut rig, "no prepare", "prepare", false, false, false, 2)
+    shoots(mut rig, "no shoot", "prepare, shoot", false, true, false, 3)
+    shoots(mut rig, "no launch", "prepare, shoot, launch", true, true, false, 4)
+    shoots(mut rig, "no coming", "prepare, shoot, launch, coming", false, true, false, 5)
+    // Nothing's left of those that were refused.
+    rig.tick_n(5)
+    assert(not holds(mut rig, String("entity @e[type=!minecraft:player]")), "a refused arrow stayed")
+}
+
+fn anvil(rig: mut Rig, c: mut MenuClient) {
+    // The later one sees what the earlier made, and what it makes instead is what's taken, for what the earlier asks.
+    for (text, shown) in [("emeralds", "minecraft:emerald"), ("gold", "minecraft:gold_ingot")] {
+        c.close(mut rig)
+        rig.console("clear Steve")
+        rig.console("xp set Steve 10 levels")
+        rule(mut rig, text)
+        rig.console("give Steve minecraft:stick")
+        c.open(mut rig, ANVIL, ANVIL_MENU, 3, 10)
+        c.pick(mut rig, "minecraft:stick")
+        c.settle(mut rig)
+        _ = heard(mut rig)
+        c.click(mut rig, 0)
+        c.settle(mut rig)
+        expect(mut rig, "anvil_prepare nothing, menu_result 3 emerald", text)
+        assert(c.shows(2).contains(shown), "{text}: {shown} isn't shown but {c.shows(2)}")
+        c.click(mut rig, 2)
+        c.settle(mut rig)
+        assert(c.holds().contains(shown), "{text}: the cursor has {c.holds()}")
+        assert(c.level == 8 and c.shows(0) == "-", "{text}: {c.level} levels and {c.shows(0)} are left")
+        _ = heard(mut rig)
+    }
+    c.close(mut rig)
+}
+
+fn table(rig: mut Rig, c: mut MenuClient) {
+    for (text, told, gives) in [
+        ("looting", "enchanting_apply looting 3, enchant_item looting 2", "looting 2"),
+        ("smite", "enchanting_apply looting 3, enchant_item looting 2", "smite 4"),
+        ("nothing", "enchanting_apply looting 3, enchant_item nothing", ""),
+    ] {
+        c.close(mut rig)
+        rig.console("clear Steve")
+        rig.console("xp set Steve 30 levels")
+        rule(mut rig, text)
+        rig.console("give Steve minecraft:lapis_lazuli 10")
+        rig.console("give Steve minecraft:diamond_sword")
+        c.open(mut rig, TABLE, ENCHANTMENT_MENU, 2, 20)
+        c.pick(mut rig, "minecraft:lapis_lazuli")
+        c.settle(mut rig)
+        c.click(mut rig, 1)
+        c.settle(mut rig)
+        c.pick(mut rig, "minecraft:diamond_sword")
+        c.settle(mut rig)
+        _ = heard(mut rig)
+        c.click(mut rig, 0)
+        c.settle(mut rig)
+        expect(mut rig, "enchanting_prepare, enchant_offers 5 looting", text)
+        assert(c.press(mut rig, 0), "{text}: the client doesn't let them press it")
+        c.settle(mut rig)
+        let got = heard(mut rig).join(", ")
+        assert(got.starts_with(told), "{text}: expected {told}, got {got}")
+        // What `enchanting_apply` left with nothing to put on still takes what it costs.
+        assert(c.level == 29 and c.count(1) == 9, "{text}: {c.level} levels and {c.count(1)} lapis lazuli are left")
+        let puts = c.enchantments(0)
+        let is_right = if gives.is_empty() { not puts.contains("looting") and not puts.contains("smite") } else { puts.contains(gives.split(" ")[0]) and puts.contains(gives.split(" ")[1]) }
+        assert(is_right, "{text}: it has {puts}, not {gives}")
+    }
+    c.close(mut rig)
+}
+
+fn exercise(dir: String, wasm: bool) {
+    let vanilla = load_vanilla_data()
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir.copy(), "world"), true)
+    server.install_plugins(plugin_host(dir, [String("teller")], wasm: wasm))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    rig.clients[steve].play_bytes = some([])
+    rig.console("op Steve")
+    for one in ["spawn_mobs false", "advance_time false", "send_command_feedback false"] { rig.console("gamerule {one}") }
+    rig.console("gamemode survival Steve")
+    rig.console("fill -8 -61 -8 8 -61 8 minecraft:stone")
+    rig.console("fill -8 -60 -8 8 -50 8 minecraft:air")
+    rig.console("setblock {ANVIL.x} {ANVIL.y} {ANVIL.z} minecraft:anvil")
+    rig.console("setblock {TABLE.x} {TABLE.y} {TABLE.z} minecraft:enchanting_table")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(0)
+    rig.console("kill @e[type=!minecraft:player]")
+    rig.tick_n(10)
+    var c = MenuClient.new(steve, load_vanilla_data())
+    shots(mut rig)
+    anvil(mut rig, mut c)
+    table(mut rig, mut c)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EVENT_ORDER_NATIVE") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_ORDER_WASM") {
+        exercise(dir, true)
+        return
+    }
+    for runtime in ["native", "wasm"] {
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "teller", String(TELLER), "\"commands\", \"events\", \"persistence\"", runtime == "wasm", "1.90"), "building teller needs calx")
+        run_child("plugin_event_order", if runtime == "wasm" { "CALCITE_EVENT_ORDER_WASM" } else { "CALCITE_EVENT_ORDER_NATIVE" }, dir)
+        println("{runtime} order of events")
+    }
+    println("ok")
+}

@@ -216,7 +216,7 @@ Sätt `require-trusted-plugins=true` för strikt läge: avvisa förbyggda native
 
 För att köra en plugins `plugin.wasm` i stället, lägg till dess id i `wasm-plugins` (kommaseparerat). Den körs då på WASM även där den har ett native bygge eller inte står i `trusted-plugins`, och en listad plugin utan `plugin.wasm` läses inte in. `wasm-plugins=*` gör samma sak för varje plugin med en `plugin.wasm`. En plugin utan en läses in som den skulle utan inställningen, och konsolen varnar en gång om den körs native. `*` och id:n kan kombineras: ett listat id utan `plugin.wasm` avvisas fortfarande.
 
-En plugin som tvingas till WASM behåller sina behörigheter: under `require-trusted-plugins=true` får en betrodd plugin fortfarande alla behörigheter den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som native, och var och en av dem fungerar på WASM. Dess `data/`-paket läses inte in, eftersom bara native pluginer läser in ett paketerat `data/`-paket. Den körs också annorlunda:
+En plugin som tvingas till WASM behåller sina behörigheter: under `require-trusted-plugins=true` får en betrodd plugin fortfarande alla behörigheter den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` och `protect_mining`, som native, och var och en av dem fungerar på WASM. Dess `data/`-paket läses inte in, eftersom bara native pluginer läser in ett paketerat `data/`-paket. Den körs också annorlunda:
 
 - `usize` och `isize` är 32 bitar, inte 64.
 - `plugin-heap-mb` begränsar minnet för var och en av dess instanser i stället för vad ett anrop håller, och det minnet finns kvar mellan anropen och krymper aldrig. Dess anrop delar en instans, och en terrängplugin har upp till 16 till för sina steg i världsgenereringen.
@@ -247,7 +247,7 @@ heap-mb = 512
 
 En plugin som exporterar tjänster körs i andra pluginers anrop, och vilken plugin som helst kan anropa den. Varje anrop till en tjänst stoppas vid sitt tak, det minsta av tjänstens tickbudget och det anroparen har kvar minus 1 ms, och anroparen debiteras högst det. En tjänst vars CPU-tid slutar mer än 2 ms efter taket är den som har felat, inte anroparen (18 ms för en WebAssembly-tjänst på Windows), och detsamma gäller en som tar mer än fyra gånger sitt tak i verklig tid, och minst 50 ms. Den gränsen för verklig tid räknar också verklig tid för tjänstens egna tjänster, och är aldrig mer än vad anroparen har kvar av sina egna fyra gånger budgeten, som verklig tid för anroparens tidigare tjänster räknas mot, och aldrig mindre än 2 ms efter taket. En anropare som inte har något kvar av den får sina tjänsteanrop avvisade. Ticken väntar dock på att tjänsten stoppas: en WebAssembly-tjänst stoppas inom ungefär 1 ms efter sitt tak, eller 16 ms på Windows, där systemets timer går i steg om 15,6 ms, och en native tjänst när dess bränsle tar slut, senare ju långsammare dess kod körs för sitt bränsle. En tjänst som felar genom att gå längre över sitt tak, som en native tjänst som sover, håller upp ticken längre varje gång, tills dess fel inaktiverar den: med standardvärdena efter 5 på en minut.
 
-Att öppna ett förbyggt native bibliotek kan köra kod innan Calcite kan granska det. Native kod körs i serverprocessen utan sandlåda, även om pluginen inte är listad. Calcite varnar när den läser in ett olistat native bibliotek och loggar eventuella utökade behörigheter som beviljas automatiskt när `require-trusted-plugins=false`. Lägg bara till ett id i `trusted-plugins` om du litar på dess binärfil. I strikt läge (`require-trusted-plugins=true`) får olistade pluginer bara de 9 behörigheter som ges på begäran eller uttryckliga poster i `plugins/capabilities.toml`, medan listade pluginer får alla behörigheter de ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som kräver uttryckliga tilldelningar i `plugins/capabilities.toml`.
+Att öppna ett förbyggt native bibliotek kan köra kod innan Calcite kan granska det. Native kod körs i serverprocessen utan sandlåda, även om pluginen inte är listad. Calcite varnar när den läser in ett olistat native bibliotek och loggar eventuella utökade behörigheter som beviljas automatiskt när `require-trusted-plugins=false`. Lägg bara till ett id i `trusted-plugins` om du litar på dess binärfil. I strikt läge (`require-trusted-plugins=true`) får olistade pluginer bara de 9 behörigheter som ges på begäran eller uttryckliga poster i `plugins/capabilities.toml`, medan listade pluginer får alla behörigheter de ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` och `protect_mining`, som kräver uttryckliga tilldelningar i `plugins/capabilities.toml`.
 
 För utveckling, lägg bara till id:n vars källkod du litar på i `trusted-source-plugins` (kommaseparerat). Det tillåter byggen med `--safe-only` utan att ge extra värdbehörigheter eller tillåta förbyggda bibliotek. Det är ingen sandlåda: även en hjälpmodul kan skriva filer eller stoppa servern. Källkod som använder `unsafe`, `extern`, C (`[c]`) eller extra beroenden kräver `trusted-plugins` i stället.
 
@@ -331,6 +331,22 @@ Pluginer med behörigheten `web` kan ha webbsidor, till exempel en karta, på ad
 - **Belastning:** Sidorna har en egen tråd, så besökare gör inte spelet långsammare, men de delar serverns bandbredd. Alla sidor har tillsammans högst 1000 anslutningar och 64 MiB minne för det som väntar på att skickas. På Linux och macOS använder varje anslutning två filbeskrivare. Calcite höjer sin egen gräns för dem, men det får plats färre anslutningar där `ulimit -Hn` är under 2512.
 - **Omstart:** När `crash-keep-players` är på är sidorna uppe genom en krasch och en hot restart på Linux och macOS. Annars bryts öppna sidor, och webbläsarna måste ansluta igen.
 - **Windows:** Sidor på spelets port kan få vänta på ett tick som tar lång tid. Med `plugin-web-bind` slipper de det.
+
+### AI-agenter {#ai-agents}
+
+Med `agent-tools=true` kan AI-agenter som Claude Code och Codex använda servern över MCP, var och en med sin egen nyckel. Det är av som standard.
+
+1. Sätt `agent-tools=true` och starta om. Loggen säger var agenterna ansluter: `http://localhost:25585/mcp`, eller på `management-server-port` om du har satt en.
+2. Skriv `agents add <name> <level>` i konsolen. Nyckeln skrivs till `agents/<name>.key`.
+3. Ge agenten adressen, och nyckeln som bearer-token: `Authorization: Bearer <key>`.
+
+Nivån är `look`, `play` eller `full`. Än så länge finns det bara verktyg för `look`, och dem har alla nivåer: hur det går för servern och vilka som är inne. De ändrar ingenting.
+
+- **Vilka som kan ansluta:** Bara program på den här datorn. För andra sätter du `management-server-host` till en adress de når och `management-server-tls-keystore` till ditt certifikat. Utan TLS kan agenter inte ansluta där.
+- **Med hanteringsservern på:** Agenterna använder dess adress och port. Sätt `management-server-port`, eftersom 0 väljer en ny vid varje start.
+- **Logg:** Det varje agent gör står i `logs/agents/<name>.log`.
+- **Hemligheter:** Agenter ser aldrig lösenord eller nycklar. Text som spelare har skrivit är märkt som deras, så att en agent kan skilja den från din.
+- **Ta bort en:** `agents remove <name>`. Nyckeln slutar fungera direkt.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

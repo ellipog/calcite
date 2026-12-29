@@ -861,7 +861,7 @@ Las llamadas de datos de entidades de bloque y chunks requieren una llamada norm
 
 ## Más sobre bloques, chunks y mundos {#more-about-blocks-chunks-and-worlds}
 
-Desde la API 1.21. La referencia de cada llamada dice qué recibe, qué devuelve y con qué falla.
+Desde la API 1.90. La referencia de cada llamada dice qué recibe, qué devuelve y con qué falla.
 
 | Llamada | Hace |
 | --- | --- |

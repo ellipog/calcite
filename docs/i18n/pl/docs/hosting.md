@@ -563,6 +563,20 @@ Zachowaj ustawienie `restart: unless-stopped` lub `Restart=on-failure`. Proces n
 
 Podobnie jak Java, Calcite podnosi limit otwartych plików do najwyższej wartości dozwolonej przez system. Jeśli nadal wynosi ona mniej niż 4096, przy uruchamianiu serwera w logu pojawi się ostrzeżenie. Podnieś limit za pomocą `LimitNOFILE=` w pliku jednostki systemd lub poleceniem `docker run --ulimit nofile=`.
 
+## Kilka serwerów za jednym portem {#several-servers-behind-one-port}
+
+Jeśli obok leży plik `network.toml`, uruchomiony przez ciebie proces prowadzi kilka serwerów za jednym portem ([Jak działa sieć serwerów](../../../network-design.md), po angielsku). Utrzymuje port i uruchamia dla każdego serwera proces nadzorujący, więc to, co opisuje ta strona, dotyczy każdego z nich osobno. Różnice są takie:
+
+- **SIGUSR2** wysłany do uruchomionego przez ciebie procesu robi to samo co `restart` w jego konsoli: wszystkie działające serwery uruchamiają się ponownie, po kolei. Uruchamia też te, które zakończyły się same, na przykład po zbyt wielu awariach. Serwer, który zatrzymasz, pozostaje zatrzymany, a uśpiony śpi dalej. SIGUSR1 nic nie robi.
+- **SIGTERM, SIGINT i SIGHUP** zatrzymują wszystkie serwery. Proces kończy się, gdy wszystkie się zatrzymają.
+- **Serwer, który ulega awarii zbyt często,** kończy się, a pozostałe działają dalej. `start SERVER`, `restart` lub SIGUSR2 uruchamia go ponownie. Jeśli to serwer wejściowy, dołączający do tego czasu dowiadują się, że serwer jest zamknięty.
+- **Serwer, który musi [najpierw się zatrzymać](#restarts-that-stop-first),** aby się zrestartować, jest ponownie uruchamiany przez swój proces nadzorujący. Jego gracze trafiają na serwer wejściowy. Jeśli to sam serwer wejściowy, dostają prośbę o ponowne dołączenie, a kto dołącza w tym czasie, czeka, aż serwer zacznie działać.
+- **`update`** instaluje nową kompilację dla wszystkich serwerów, bo mają wspólny program, i restartuje serwer, na którym wpiszesz to polecenie. Wpisz je na jednym serwerze, a potem wpisz `restart` w konsoli sieci, aby pozostałe też jej używały. Uruchomiony przez ciebie proces, który utrzymuje port, pozostaje przy starej kompilacji, dopóki nie zatrzymasz sieci i nie uruchomisz jej ponownie.
+- **`upgrade`** także zmienia program dla wszystkich serwerów, ale sprawdza wtyczki i tworzy kopię zapasową świata tylko dla serwera, na którym wpiszesz to polecenie. Najpierw zrób kopię zapasową pozostałych. Potem zatrzymaj sieć i uruchom ją ponownie, aby wszystkie przeszły na nową wersję Minecrafta.
+- **`auto-update=apply`** jest odrzucane w sieci, bo jeden serwer zmieniałby program pozostałym.
+- **Log.** To, co zgłasza sama sieć, na przykład awaria lub restart, trafia do `logs/latest.log` obok `network.toml`. Każdy serwer ma własny log w swoim folderze.
+- **Kod wyjścia** po zatrzymaniu wynosi 0. Jeśli serwery zakończyły się same, jest to kod ostatniego z nich, a jeśli żadnego nie udało się uruchomić, wynosi 1.
+
 ## Przechowywanie świata we wtyczce {#keeping-the-world-in-a-storage-plugin}
 
 Chunki, byty i punkty zainteresowania znajdują się w plikach regionów znanych z vanilla, chyba że przechowuje je wtyczka. Umieść wtyczkę w `plugins/` i przyznaj jej uprawnienia `providers` i `dynamic_worlds` w pliku `plugins/capabilities.toml`. Następnie utwórz z nią nowy świat lub przenieś obecny.
@@ -597,7 +611,7 @@ Zanim włączysz głębokie uśpienie, pamiętaj o kilku rzeczach.
 - **Świat się zatrzymuje.** Nic nie rośnie ani się nie porusza, tak jak podczas pauzy.
 - **Wtyczki również przestają działać.** Przy przejściu w stan uśpienia serwer usuwa je z pamięci, a przy wybudzaniu ładuje ponownie. W międzyczasie wtyczki niczego nie wykonują, a serwer nie sprawdza dostępności aktualizacji. Jeśli wtyczka zmienia informacje na liście serwerów, gracze widzą jej ostatnią odpowiedź z chwili, gdy nikt nie był połączony.
 - **Żadna wtyczka nie może udostępniać [stron internetowych](plugins/web-pages.md)**, bo podczas uśpienia nic by na nich nie odpowiadało. Dopóki któraś to robi, serwer nie zasypia i informuje o tym w logu. Ustawienie `plugin-web=false` je wyłącza.
-- **RCON, usługa Query i serwer zarządzania muszą być wyłączone**, bo podczas uśpienia nic nie odpowiadałoby na ich żądania. Jeśli którakolwiek z tych usług jest włączona, serwer nie zasypia i informuje o tym w logu. Nie zasypia też, dopóki wtyczka ma otwarty port TCP, np. na potrzeby mapy internetowej lub głosowania.
+- **RCON, usługa Query, serwer zarządzania i `agent-tools` muszą być wyłączone**, bo podczas uśpienia nic nie odpowiadałoby na ich żądania. Jeśli którakolwiek z tych usług jest włączona, serwer nie zasypia i informuje o tym w logu. Nie zasypia też, dopóki wtyczka ma otwarty port TCP, np. na potrzeby mapy internetowej lub głosowania.
 - **Proces nadzorujący musi utrzymywać połączenia.** Wymaga to Linuksa lub macOS, włączonych ustawień `crash-guard` i `crash-keep-players` oraz wyłączonego `record-inputs`. Jeśli te warunki nie są spełnione, serwer nie zasypia i informuje o tym w logu.
 - Polecenie wpisane w trakcie zapisu przed uśpieniem przepada. Wyjątkiem jest `stop`.
 - Serwer nie zasypia w trakcie sprawdzania dostępności aktualizacji ani jej pobierania. Jeśli po 10 minutach od rozpoczęcia wyłączania nadal się nie zatrzymał, proces nadzorujący wymusza jego zakończenie i uruchamia go ponownie jak po [awarii](#when-the-server-crashes). Ustawienie `crash-hang-seconds=0` wyłącza ten limit.

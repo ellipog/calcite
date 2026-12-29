@@ -1,0 +1,145 @@
+/// A reservation must stop automation before the first player visits. A seeded
+/// roll should have the same stacks in the same slots as an ordinary opening.
+module test.plugin_reserved_loot
+
+import nbt.tag.{Tag}
+import rig.registries.{load_vanilla}
+import server.level.{Level, SPAWN_RADIUS}
+import test.cal_2849.{flat_level, state}
+import world.analog_output.{analog_output}
+import world.block_use.{item_stack}
+import world.chunk.{BlockStates}
+import world.container_loot.{items_of, preview_loot, removed_loot, unpack_loot}
+import world.containers.{items_at}
+import world.entities.{Entities}
+import world.hopper.{Hoppers, cart_pulls, container_slot, crafter_puts, hopper_tick, reached_size, set_container_slot}
+import world.level_writer.{UPDATE_KNOWN_SHAPE}
+import world.loot.{Loot, LootEntity, LootParams}
+import world.minecart.{Minecart}
+import worldgen.facts.{Facts, SOUTH}
+
+const TABLE: str = "minecraft:chests/simple_dungeon"
+
+fn pending(level: mut Level, block: u32, x: i32) -> Tag {
+    assert(level.set_block(x, -59, 2, block, UPDATE_KNOWN_SHAPE))
+    level.set_block_entity_key(x, -59, 2, "LootTable", Tag.Str(String(TABLE)))
+    level.set_block_entity_key(x, -59, 2, "LootTableSeed", Tag.Long(17))
+    return level.block_entity_tag(x, -59, 2)!
+}
+
+fn automation(f: Facts, level: mut Level) {
+    let hopper = state(f, "hopper")
+    let chest = state(f, "chest")
+    let barrel = state(f, "barrel")
+    var hoppers = Hoppers()
+    assert(level.set_block(2, -60, 2, hopper, UPDATE_KNOWN_SHAPE))
+    var entities = Entities.new()
+    entities.add_cart(Minecart.placed(1, 11, 4.5, -60.0, 2.5, String("minecraft:hopper_minecart")))
+    level.hopper_world = some(entities.hopper_world())
+    let box = pending(mut level, chest, 2)
+    let cask = pending(mut level, barrel, 4)
+    let target = pending(mut level, barrel, 6)
+    let cargo = some(item_stack(String("minecraft:diamond")))
+    for x in [6, 8] {
+        if x == 8 { assert(level.set_block(x, -59, 2, barrel, UPDATE_KNOWN_SHAPE)) }
+        assert(level.set_block(x, -58, 2, hopper, UPDATE_KNOWN_SHAPE))
+        level.set_block_entity_key(x, -58, 2, "Items", items_of([cargo.copy()]))
+        hopper_tick(f, mut level, hopper, x, -58, 2, mut hoppers)!
+    }
+    assert(items_at(level, 6, -58, 2, 5)[0] == cargo, "hopper lost its input to a reserved barrel")
+    assert(items_at(level, 8, -58, 2, 5)[0] == none and items_at(level, 8, -59, 2, 27)[0] == cargo, "ordinary barrel did not receive the item")
+    let loot = level.loot.copy()!
+    assert(crafter_puts(f, mut level, 6, -59, 2, SOUTH, 6, -59, 3, cargo.copy()!)! == (true, cargo.copy()), "a dropper must keep the rejected stack")
+    assert(not set_container_slot(f, mut level, 6, -59, 2, 0, cargo, loot.value)!)
+    assert(container_slot(f, mut level, 2, -59, 2, 0)! == none)
+    assert(analog_output(f, level, chest, 2, -59, 2, SOUTH)! == 0)
+    assert(analog_output(f, level, barrel, 4, -59, 2, SOUTH)! == 0)
+    assert(analog_output(f, level, barrel, 8, -59, 2, SOUTH)! > 0)
+    hopper_tick(f, mut level, hopper, 2, -60, 2, mut hoppers)!
+    assert(items_at(level, 2, -60, 2, 5).all(|s| s == none))
+    assert(cart_pulls(f, mut level, 4, -60, 2, 0, hoppers)! == (true, false), "the cart must find a container but take nothing")
+    assert(level.hopper_world!.boxes[0].slots.all(|s| s == none))
+    assert(level.block_entity_tag(6, -59, 2)!.java_equals(target))
+    assert(level.block_entity_tag(4, -59, 2)!.java_equals(cask))
+
+    let player = LootParams { this_entity: true, this: some(LootEntity { kind: "minecraft:player" }), luck: 2.0f32 }
+    assert(unpack_loot(f, mut level, chest, 2, -59, 2, player.copy())! == none)
+    assert(removed_loot(f, mut level, box, chest, 2, -59, 2)!!.is_empty())
+    let roll = preview_loot(f, mut level, 2, -59, 2, player.copy())!
+    assert(roll.len() == 27 and roll.any(|s| s != none))
+    assert(level.block_entity_tag(2, -59, 2)!.java_equals(box), "the roll or a physical read consumed the template")
+
+    // Use the same collectors and the same untouched tables as positive controls.
+    level.loot_rules = none
+    assert(unpack_loot(f, mut level, chest, 2, -59, 2, player)! == some(String(TABLE)))
+    assert(items_of(roll).java_equals(items_of(items_at(level, 2, -59, 2, 27))))
+    hopper_tick(f, mut level, hopper, 2, -60, 2, mut hoppers)!
+    assert(items_at(level, 2, -60, 2, 5)[0] != none)
+    assert(cart_pulls(f, mut level, 4, -60, 2, 0, hoppers)! == (true, true))
+    assert(level.hopper_world!.boxes[0].slots[0] != none)
+}
+
+fn halves(f: Facts, level: mut Level) {
+    let chest = f.with_name(state(f, "chest"), "facing", "north")!
+    let left = f.with_name(chest, "type", "left")!
+    let right = f.with_name(chest, "type", "right")!
+    _ = pending(mut level, left, 15)
+    assert(level.set_block(16, -59, 2, right, UPDATE_KNOWN_SHAPE))
+    assert(reached_size(f, mut level, 15, -59, 2)! == some(54usize), "a mixed chest stays shared")
+    level.set_block_entity_key(16, -59, 2, "LootTable", Tag.Str(String(TABLE)))
+    for x in [15, 16] {
+        assert(level.loot_owner(f, x, -59, 2) == some(String("first")))
+        assert(reached_size(f, mut level, x, -59, 2)! == some(0usize))
+    }
+    level.set_block_entity_key(16, -59, 2, "LootTable", Tag.Str(String("other:chests/test")))
+    for x in [15, 16] {
+        assert(level.loot_owner(f, x, -59, 2) == some(String()), "neither owner may claim the pair")
+        assert(reached_size(f, mut level, x, -59, 2)! == some(0usize))
+    }
+    let edge = SPAWN_RADIUS * 16 + 15
+    _ = pending(mut level, left, edge)
+    assert(not level.is_loaded(edge + 1, -59, 2))
+    assert(reached_size(f, mut level, edge, -59, 2)! == some(0usize), "wait for the other chunk")
+    assert(not level.is_loaded(edge + 1, -59, 2))
+}
+
+fn claims(f: Facts, level: mut Level) {
+    _ = pending(mut level, state(f, "chest"), 10)
+    for raw in ["chests/simple_dungeon", ":chests/simple_dungeon"] {
+        level.set_block_entity_key(10, -59, 2, "LootTable", Tag.Str(String(raw)))
+        assert(level.loot_owner(f, 10, -59, 2) == some(String("first")))
+        assert(reached_size(f, mut level, 10, -59, 2)! == some(0usize))
+    }
+    level.set_block_entity_key(10, -59, 2, "LootTable", Tag.Str("minecraft:chests/INVALID"))
+    assert(level.loot_owner(f, 10, -59, 2) == none)
+    level.set_block_entity_key(10, -59, 2, "LootTable", Tag.Str("minecraft:chests/village/village_armorer"))
+    assert(level.loot_owner(f, 10, -59, 2) == some(String()), "two plugins claimed the same table")
+    assert(reached_size(f, mut level, 10, -59, 2)! == some(0usize))
+    let stack = some(item_stack(String("minecraft:stone")))
+    level.set_block_entity_key(10, -59, 2, "Items", items_of([stack.copy()]))
+    assert(level.loot_owner(f, 10, -59, 2) == none, "a table tag alone cannot claim stored items")
+    assert(items_at(level, 10, -59, 2, 27)[0] == stack)
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin("block")!
+    let fluids = r.find_builtin("fluid")!
+    let f = Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    var level = flat_level(f, r, 17)
+    level.shared_items = some(loaded.items.copy())
+    level.items = some(loaded.items.value.copy())
+    level.loot = some(Shared(Loot.new(Shared(r.copy()))))
+    let rules: List<(String, String, String)> = [
+        ("minecraft:chest", "minecraft:chests/", "first"),
+        ("minecraft:barrel", "minecraft:chests/", "first"),
+        ("minecraft:chest", "other:chests/", "second"),
+        ("minecraft:chest", "minecraft:chests/village/", "second"),
+    ]
+    level.loot_rules = some(Shared(rules))
+    claims(f, mut level)
+    halves(f, mut level)
+    automation(f, mut level)
+    println("ok")
+}

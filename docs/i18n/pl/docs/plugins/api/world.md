@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.60 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
+| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.90 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt środkowy. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `count` | `i32` | Liczba cząsteczek. Wartość 0 oznacza jedną cząsteczkę poruszającą się w kierunku `spread` z prędkością `speed`. |
@@ -745,7 +745,7 @@ Odczytuje jedną część wczytanego świata, z uwzględnieniem tego, co zrobił
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 585 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -764,7 +764,7 @@ Po udanym wywołaniu zmienia na barierze ticka właściwość wczytanego świata
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.60 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 586 | 1.90 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -783,7 +783,7 @@ Co element terenu, np. drzewo, ustawiłby w danym miejscu, bez ustawiania go. Za
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 587 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -804,7 +804,7 @@ Odczytuje jedną część obecnego stanu chunka bez wczytywania go. `state` zawi
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 588 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -825,7 +825,7 @@ Bloki, biomy lub światło całego wczytanego chunka w jednym wywołaniu. Zwraca
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 589 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Otwiera świat, a wywołanie na to czeka, i tworzy go, jeśli nie ma świata o t
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 591 | 1.90 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -865,7 +865,7 @@ Zamyka świat otwarty przez wtyczkę, a wywołanie na to czeka. Z `whole_world` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 592 | 1.90 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -884,7 +884,7 @@ Następny chunk czekający na tę wtyczkę w świecie, który otworzyła z `made
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.60 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 593 | 1.90 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -898,7 +898,7 @@ Nadaje chunkowi zwróconemu przez `terrain_next` bloki i biomy oraz pozwala kont
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.60 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 594 | 1.90 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -919,7 +919,7 @@ Co daje tabela łupów, losowana z generatora wtyczki, bez umieszczania tego gdz
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 595 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -938,7 +938,7 @@ Odczytuje szablon struktury w postaci z jego pliku: z paczek danych lub z folder
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 596 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ Co szablon struktury ustawiłby w danym miejscu, bez ustawiania tego. Niewczytan
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 597 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ Odczytuje jedną część mapy. `view` zawiera środek `x` i `z`, `scale` od 0 d
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 598 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -994,7 +994,7 @@ Natychmiast tworzy lub zmienia mapę. Zwraca `not_found` dla nieistniejącej map
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.60 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 599 | 1.90 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1012,7 +1012,7 @@ Co struktura utworzona w danym miejscu ustawiłaby w jednym chunku, bez ustawian
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.60 | server | brak | `core` | odporne na zmiany wersji |
+| 624 | 1.90 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1034,7 +1034,7 @@ Część świata zapisana przez starszą wersję Minecrafta, w postaci używanej
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.60 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 625 | 1.90 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1054,7 +1054,7 @@ Wczytuje kilka chunków przed powrotem, tak jak `chunk_load` wczytuje jeden, a n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.60 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 626 | 1.90 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1073,7 +1073,7 @@ Przenosi katalog świata, który nie jest otwarty, do katalogu danych wtyczki, a
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 665 | 1.90 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1092,7 +1092,7 @@ Usuwa folder świata, który nie jest otwarty, a wywołanie na to czeka. Nazwy m
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 682 | 1.90 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1110,7 +1110,7 @@ Kopiuje folder świata pod nową nazwę, a wywołanie na to czeka. Kopiowane są
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 683 | 1.90 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

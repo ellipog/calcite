@@ -92,7 +92,7 @@ Dá permissões a um jogador ou as retira, não importa o que digam o nível, os
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.60 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
+| 507 | 1.90 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +111,7 @@ Faz o servidor perguntar ao plugin se um jogador tem um nó de permissão de que
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.60 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
+| 650 | 1.90 | region, global, server, live | `player_admin` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +129,7 @@ Os nós de permissão que os plugins registraram e os que os comandos deles exig
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.60 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 652 | 1.90 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ Registra um nó de permissão depois que o plugin carregou, ou muda o padrão de
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.60 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 656 | 1.90 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

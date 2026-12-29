@@ -192,7 +192,7 @@ Das jetzige Scoreboard der Welt, ohne die in diesem Aufruf verlangten Änderunge
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.60 | server | keine | `core` | versionsunabhängig |
+| 508 | 1.90 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Ergebnis: `bytes`. Das Scoreboard.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.60 | global, server, live | `world_write` | `core` | versionsunabhängig |
+| 509 | 1.90 | global, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ Eine der Listen, die festlegen, wer beitreten darf und was jemand darf, ohne die
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.60 | region, global, net, server, live | `moderation` | `core` | versionsunabhängig |
+| 510 | 1.90 | region, global, net, server, live | `moderation` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Ergebnis: `bytes`. Eine NBT-Liste von Compounds. Ein Operator hat `uuid`, `name`
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.60 | global, server, live | `moderation` | `core` | versionsunabhängig |
+| 511 | 1.90 | global, server, live | `moderation` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ Die Einstellungen, mit denen der Server jetzt läuft, nach ihren Namen in `serve
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.60 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 512 | 1.90 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Ergebnis: `bytes`. Ein NBT-Compound: ein Byte für jede, die ein- oder ausgescha
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 513 | 1.60 | global, server, live | `console` | `core` | versionsunabhängig |
+| 513 | 1.90 | global, server, live | `console` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ Die Zahl, die das Spiel dem Format seiner gespeicherten Daten gibt. Sie steigt m
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 515 | 1.60 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 515 | 1.90 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ Die vom Server gefundenen Datenpakete und welche davon aktiviert sind, wie bei `
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 641 | 1.60 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 641 | 1.90 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +327,7 @@ Der Name der Zeitzone, in der der Rechner des Servers steht, laut tz-Datenbank, 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 670 | 1.60 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 670 | 1.90 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

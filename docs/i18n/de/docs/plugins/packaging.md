@@ -108,7 +108,7 @@ Plugins aus dem Store installierst du mit `/plugin install` (siehe [Plugins inst
 
 Starte den Server. Bei einem nicht gelisteten Paket verwendet Calcite standardmäßig `plugin.wasm`, sofern vorhanden, andernfalls die native Bibliothek. Ist `require-trusted-plugins=true` gesetzt, trage die ID aus dem Manifest in `trusted-plugins` ein, um die native Bibliothek zuzulassen, oder wähle mit `wasm-plugins` den WASM-Build aus. `trusted-source-plugins` erlaubt ausschließlich lokale Builds aus dem Quellcode mit `--safe-only`. Weitere Informationen findest du unter [calcite.properties](../guide/configuration.md#plugins).
 
-Nativer Code läuft ohne Sandbox und kann bereits beim Öffnen der Bibliothek ausgeführt werden. Standardmäßig erhält jedes Plugin alle angeforderten Berechtigungen, unabhängig davon, ob es gelistet ist. Bei `require-trusted-plugins=true` gewährt `trusted-plugins` alle angeforderten Berechtigungen außer `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` und `protect_mining`. Das Vertrauen gilt für die ID und ist an keine bestimmte Datei gebunden. Prüfe deshalb vor der Installation jede native Binärdatei, auch bei einem Austausch.
+Nativer Code läuft ohne Sandbox und kann bereits beim Öffnen der Bibliothek ausgeführt werden. Standardmäßig erhält jedes Plugin alle angeforderten Berechtigungen, unabhängig davon, ob es gelistet ist. Bei `require-trusted-plugins=true` gewährt `trusted-plugins` alle angeforderten Berechtigungen außer `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` und `protect_mining`. Das Vertrauen gilt für die ID und ist an keine bestimmte Datei gebunden. Prüfe deshalb vor der Installation jede native Binärdatei, auch bei einem Austausch.
 
 ## Spielerränge {#player-ranks}
 
@@ -119,6 +119,8 @@ Native Plugins und WASM-Plugins können `player_join` oder das globale Ereignis 
 - Fordere für `player_set_op_level` die Berechtigung `session_op` an. `player_admin` allein reicht nicht aus. Bei `require-trusted-plugins=true` benötigt ein Plugin namens `ranks` zusätzlich den Eintrag `grant = ["session_op"]` unter `[plugins.ranks]` in `plugins/capabilities.toml`. Mit `player_set_op_level(player, 0)` entziehst du vorübergehend die Operatorrechte. Die Stufen 1 bis 4 verleihen echte Befehlsrechte, auch für Befehle mit dauerhaften Auswirkungen. Beim Aufruf von `player_clear_op_level(player)`, beim Trennen der Verbindung oder beim Entladen des Plugins gilt wieder die aktuelle Stufe aus `ops.json`. Die vorübergehende Einstellung selbst wird nie gespeichert.
 
 ## Über MCP veröffentlichen {#publish-through-mcp}
+
+[API des Plugin-Stores](store-api.md) zeigt, wie du einen Agenten verbindest, aus GitHub Actions veröffentlichst und den Store ausliest.
 
 Melde dich im Plugin-Verzeichnis an und erstelle einen Creator-Schlüssel. HTTP-Clients senden ihn als Bearer-Token an `POST /mcp`. Für stdio kompilierst du den Agenten mit `calx build src/directory/agent.calx -o build/directory-agent`. Übergib ihm die vollständige MCP-URL sowie absolute Pfade zur Schlüsseldatei und zu einem eigenen, vertrauenswürdigen Paketverzeichnis. Verwende außer bei lokalen Loopback-Verbindungen immer HTTPS.
 

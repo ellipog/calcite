@@ -70,7 +70,7 @@ Registriert einen Befehl wie `command_register`, aber nach dem Laden des Plugins
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.60 | global, server, live | `commands` | `core` | versionsunabhängig |
+| 501 | 1.90 | global, server, live | `commands` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Nimmt einen vom Plugin registrierten Befehl zurück. Liefert `stale_handle` für
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.60 | global, server, live | `commands` | `core` | versionsunabhängig |
+| 502 | 1.90 | global, server, live | `commands` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Führt an der Barriere einen Befehl als Spieler aus, mit dessen Rechten. Es ist,
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.60 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
+| 503 | 1.90 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Die Namen aller Befehle, der des Servers und der von Plugins, letztere auch mit 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.60 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 517 | 1.90 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Führt vor der Rückkehr einen Befehl als Konsole, Entität oder Befehlsblock au
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.60 | server | `console` | `core` | versionsunabhängig |
+| 522 | 1.90 | server | `console` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ Führt vor der Rückkehr einen Befehl als Spieler aus, mit dessen Rechten, wie `
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.60 | server | `player_admin` | `core` | versionsunabhängig |
+| 523 | 1.90 | server | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Untersucht ein Argument eines Befehls, für ein Plugin, das seine Befehle selbst
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.60 | server | `whole_world` | `core` | versionsunabhängig |
+| 640 | 1.90 | server | `whole_world` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ Lässt während eines laufenden Befehls dessen Warteschlange das Plugin zurückr
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.60 | server | keine | `core` | versionsunabhängig |
+| 660 | 1.90 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Ob eine Zeile ausgeführt werden könnte: ob der Ausführende den Befehl des ers
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.60 | server | keine | `core` | versionsunabhängig |
+| 661 | 1.90 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

@@ -196,7 +196,7 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.60 | region, global, net, server, live | `events` | `core` | プロトコルバージョンに非依存 |
+| 657 | 1.90 | region, global, net, server, live | `events` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

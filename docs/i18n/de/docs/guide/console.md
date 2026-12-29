@@ -51,7 +51,7 @@ Bei einigen Befehlen weicht Calcite von Vanilla ab.
 - **`test`** führt die beiden Vanilla-Testarten aus, Funktionstests und blockbasierte Tests. Andere Testarten schlagen mit dem Hinweis fehl, dass Calcite sie noch nicht unterstützt.
 - **`version`** zeigt am Ende eine zusätzliche Zeile zum Calcite-Build mit der Release-Version oder dem Hinweis auf einen Entwicklungsbuild sowie dem Commit und der Plattform.
 
-Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und die anderen Spielmodus-Kürzel sowie `flyspeed`, `dimension`, `language`, `tps`, `mspt` und `health` brauchst du Berechtigungsstufe 2. Für `profile` brauchst du Stufe 3, für `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` und `plugin` Stufe 4.
+Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und die anderen Spielmodus-Kürzel sowie `flyspeed`, `dimension`, `language`, `tps`, `mspt` und `health` brauchst du Berechtigungsstufe 2. Für `profile` brauchst du Stufe 3, für `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` und `plugin` Stufe 4.
 
 | Befehl | Funktion |
 | --- | --- |
@@ -67,6 +67,7 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `update channel [release\|nightly]` | Zeigt, ob der Server Nightly-Builds oder stabilen Versionen folgt, oder wechselt zwischen beiden |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Wechselt zu einer neueren Minecraft-Version oder listet neuere Versionen auf ([Updates und Upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Listet die Auslöser von Serverabstürzen auf, die Calcite von der Welt fernhält, oder gibt einen davon wieder frei ([Quarantäne](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Listet die KI-Agenten auf, die den Server nutzen können, gibt einem einen Schlüssel oder nimmt ihn zurück ([KI-Agenten](configuration.md#ai-agents)) |
 | `plugin ...` | Damit kannst du Plugins suchen, installieren, aktualisieren, entfernen und neu laden ([Plugins installieren](installing-plugins.md)) |
 | `flyspeed [<speed>]` | Legt für Tests die Fluggeschwindigkeit eines Spielers als Vielfaches der Vanilla-Geschwindigkeit fest, bis zum 1.000-Fachen. Die zulässige Bewegungsdistanz beim Fliegen steigt entsprechend, damit der Server den Spieler bei schnellen Flügen nicht zurücksetzt |
 | `dimension <dimension> [<player>]` | Versetzt einen Spieler zu Testzwecken in eine andere Dimension |

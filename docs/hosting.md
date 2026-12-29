@@ -563,6 +563,20 @@ Keep `restart: unless-stopped` or `Restart=on-failure`. The supervisor handles c
 
 As Java does, Calcite raises its limit on open files as far as the system lets it. If that's still under 4096, the log warns of it as the server starts. Raise it with `LimitNOFILE=` in the systemd unit, or with `docker run --ulimit nofile=`.
 
+## Several servers behind one port
+
+With a `network.toml` beside it, the process you start runs several servers behind one port ([How a network of servers works](network-design.md)). It holds the port and starts a supervisor for each server, so what this page says goes for each of them on its own. This is what's different:
+
+- **SIGUSR2** to the process you started does what `restart` does in its console: every server that runs restarts, one after another. It also starts the servers that ended by themselves, such as one that crashed too often. One you stopped stays stopped, and one that's asleep stays asleep. SIGUSR1 does nothing.
+- **SIGTERM, SIGINT and SIGHUP** stop every server. The process ends once they have.
+- **A server that crashes too often** ends, and the others go on. `start SERVER`, `restart` or SIGUSR2 starts it again. Until then, if it's the entry, who joins is told that the server is closed.
+- **A server that has to [stop first](#restarts-that-stop-first)** is started again by its supervisor. Its players go to the entry. If it's the entry itself, they're told to join again, and who joins meanwhile waits until it's up.
+- **`update`** installs the new build for every server, as they share one program, and restarts the server you typed it to. Type it to one server, then type `restart` in the network's console so that the others run it too. The process you started, which holds the port, stays on the old build until you stop the network and start it again.
+- **`upgrade`** also changes the program for every server, but checks the plugins and backs up the world of only the server you typed it to. Back up the other servers first. Afterwards, stop the network and start it again, so that all of them move to the new Minecraft version.
+- **`auto-update=apply`** is refused in a network, as one server would change the program under the others.
+- **The log.** What the network says itself, such as a crash or a restart, is in `logs/latest.log` beside `network.toml`. Each server has its own log in its folder.
+- **The status it ends with** is 0 after a stop. If the servers ended by themselves, it's the status of the last one that did, and if none could be started, it's 1.
+
 ## Keeping the world in a storage plugin
 
 Chunks, entities and points of interest are in vanilla's region files unless a storage plugin keeps them. Put the plugin in `plugins/` and grant it `providers` and `dynamic_worlds` in `plugins/capabilities.toml`. Then either start a new world on it or move the one you have.
@@ -596,7 +610,7 @@ Before you turn it on:
 
 - **The world stands still.** Nothing grows or moves, as while the server is paused.
 - **Plugins stop too.** They're unloaded as the server goes to sleep and loaded again as it wakes, so they do nothing in between, and the server doesn't look for updates. Where a plugin changes what the server list shows, the last answer it gave with nobody online is shown.
-- **RCON, the query and the management server must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log. It also stays awake while a plugin has a TCP port open, for a web map or for votes.
+- **RCON, the query, the management server and `agent-tools` must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log. It also stays awake while a plugin has a TCP port open, for a web map or for votes.
 - **No plugin may have [web pages](plugins/web-pages.md)**, as nothing would answer for them. While one has, the server stays awake and says so in the log. `plugin-web=false` turns them off.
 - **It needs the supervisor to hold the connections**: Linux or macOS, with `crash-guard` and `crash-keep-players` on and `record-inputs` off. Elsewhere the server stays awake and says so in the log.
 - A command typed while the server is saving to go to sleep is lost. `stop` isn't.

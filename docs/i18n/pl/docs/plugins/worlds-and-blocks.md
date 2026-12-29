@@ -861,7 +861,7 @@ Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania region
 
 ## Więcej o blokach, chunkach i światach {#more-about-blocks-chunks-and-worlds}
 
-Od API 1.21. Dokumentacja każdego wywołania podaje, co przyjmuje, co zwraca i jakie błędy zgłasza.
+Od API 1.90. Dokumentacja każdego wywołania podaje, co przyjmuje, co zwraca i jakie błędy zgłasza.
 
 | Wywołanie | Działanie |
 | --- | --- |

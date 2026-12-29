@@ -563,6 +563,20 @@ Mantenha `restart: unless-stopped` ou `Restart=on-failure`. O supervisor trata o
 
 Assim como o Java, o Calcite aumenta seu limite de arquivos abertos até onde o sistema permite. Se ainda ficar abaixo de 4096, o log avisa quando o servidor inicia. Aumente-o com `LimitNOFILE=` na unit do systemd ou com `docker run --ulimit nofile=`.
 
+## Vários servidores atrás de uma porta {#several-servers-behind-one-port}
+
+Com um `network.toml` ao lado, o processo que você inicia executa vários servidores atrás de uma única porta ([Como funciona uma rede de servidores](../../../network-design.md), em inglês). Ele segura a porta e inicia um supervisor para cada servidor, então o que esta página diz vale para cada um deles separadamente. O que muda é isto:
+
+- **SIGUSR2** para o processo que você iniciou faz o mesmo que `restart` no console dele: todos os servidores em execução reiniciam, um após o outro. Ele também inicia os que terminaram sozinhos, como um que deu crash vezes demais. Um que você parou continua parado, e um que está dormindo continua dormindo. SIGUSR1 não faz nada.
+- **SIGTERM, SIGINT e SIGHUP** param todos os servidores. O processo termina quando todos pararam.
+- **Um servidor que dá crash vezes demais** termina, e os outros continuam. `start SERVER`, `restart` ou SIGUSR2 o inicia de novo. Até lá, se for o servidor de entrada, quem entra é avisado de que o servidor está fechado.
+- **Um servidor que precisa [parar antes](#restarts-that-stop-first)** para reiniciar é iniciado de novo pelo supervisor dele. Os jogadores dele vão para o servidor de entrada. Se for o próprio servidor de entrada, eles são avisados para entrar de novo, e quem entra enquanto isso espera até ele estar no ar.
+- **`update`** instala o novo build para todos os servidores, já que eles compartilham um programa, e reinicia o servidor em que você o digitou. Digite-o em um servidor e depois digite `restart` no console da rede, para que os outros também usem o novo build. O processo que você iniciou, que segura a porta, continua no build antigo até você parar a rede e iniciá-la de novo.
+- **`upgrade`** também troca o programa de todos os servidores, mas verifica os plugins e faz o backup do mundo só do servidor em que você o digitou. Faça antes o backup dos outros. Depois, pare a rede e inicie-a de novo, para que todos passem para a nova versão do Minecraft.
+- **`auto-update=apply`** é recusado em uma rede, porque um servidor trocaria o programa dos outros.
+- **O log.** O que a própria rede diz, como um crash ou um reinício, fica em `logs/latest.log`, ao lado do `network.toml`. Cada servidor tem o próprio log na pasta dele.
+- **O status de saída** é 0 depois de uma parada. Se os servidores terminaram sozinhos, é o status do último que terminou assim, e se nenhum pôde ser iniciado, é 1.
+
 ## Guardar o mundo em um plugin de armazenamento {#keeping-the-world-in-a-storage-plugin}
 
 Chunks, entidades e pontos de interesse ficam nos arquivos de região do vanilla, a menos que um plugin de armazenamento os guarde. Coloque o plugin em `plugins/` e conceda a ele `providers` e `dynamic_worlds` em `plugins/capabilities.toml`. Depois, crie um mundo novo com ele ou mova o que você já tem.
@@ -596,7 +610,7 @@ Antes de ativar:
 
 - **O mundo fica parado.** Nada cresce nem se move, como quando o servidor está pausado.
 - **Os plugins também param.** Eles são descarregados quando o servidor dorme e carregados de novo quando ele acorda, então não fazem nada nesse intervalo, e o servidor não procura atualizações. Se um plugin muda o que a lista de servidores mostra, aparece a última resposta que ele deu sem ninguém online.
-- **O RCON, o query e o servidor de gerenciamento precisam estar desativados**, pois nada responderia a eles. Com um deles ativado, o servidor continua acordado e avisa no log. O mesmo vale quando um plugin tem uma porta TCP aberta, para um mapa web ou para votos.
+- **O RCON, o query, o servidor de gerenciamento e `agent-tools` precisam estar desativados**, pois nada responderia a eles. Com um deles ativado, o servidor continua acordado e avisa no log. O mesmo vale quando um plugin tem uma porta TCP aberta, para um mapa web ou para votos.
 - **Nenhum plugin pode ter [páginas web](plugins/web-pages.md)**, pois nada responderia por elas. Enquanto algum tiver, o servidor continua acordado e avisa no log. `plugin-web=false` as desativa.
 - **O supervisor precisa segurar as conexões**: Linux ou macOS, com `crash-guard` e `crash-keep-players` ativados e `record-inputs` desativado. Fora disso, o servidor continua acordado e avisa no log.
 - Um comando digitado enquanto o servidor salva para dormir se perde. O `stop` não.

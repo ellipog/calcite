@@ -80,6 +80,15 @@ impl Input {
         return self.items[x + y * self.width].copy()
     }
 
+    // A shapeless recipe must be able to use this item somewhere, even on a grid
+    // whose upper left slot is empty.
+    fn first_item(self) -> String {
+        for stack in self.items {
+            if stack != none { return item_of(stack) }
+        }
+        return String()
+    }
+
     /// How many of its slots have something, `ingredientCount`.
     pub fn count(self) -> usize {
         var n: usize = 0
@@ -170,6 +179,7 @@ fn claims_said(recipes: Recipes, i: usize, input: Input, items: ItemCodecs) -> R
 // The first match without the claims. A recipe that only they match isn't one.
 fn unclaimed(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List<String>, automated: bool, stops: bool) -> Found {
     let input_count = input.count()
+    let first = input.first_item()
     for i in 0..recipes.crafting.len() {
         // An ineligible recipe must not hide the next valid match.
         if automated and recipes.crafting[i].player_only { continue }
@@ -182,7 +192,7 @@ fn unclaimed(recipes: Recipes, input: Input, items: ItemCodecs, warned: mut List
             }
             continue
         }
-        if matches(recipes, recipes.crafting[i], input, input_count, items, mut warned) {
+        if matches(recipes, recipes.crafting[i], input, input_count, first, items, mut warned) {
             return Found { at: some(i) }
         }
     }
@@ -391,13 +401,13 @@ pub fn crafting_remainder(stack: Tag?, items: ItemCodecs) -> Tag? {
 }
 
 // Whether `input` matches the recipe `c`, as its class's `matches` has it.
-fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, items: ItemCodecs, warned: mut List<String>) -> bool {
+fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, first: String, items: ItemCodecs, warned: mut List<String>) -> bool {
     if c.asked != none { return asked_makes(c, input, items) != none }
     if c.kind == "minecraft:crafting_shaped" {
         return shaped(c, input, input_count, items)
     }
     if c.kind == "minecraft:crafting_shapeless" {
-        return shapeless(c, input, input_count, items)
+        return shapeless(c, input, input_count, first, items)
     }
     if c.kind == "minecraft:crafting_transmute" {
         return transmutes(recipes, c, input, input_count, items, mut warned)
@@ -429,7 +439,7 @@ fn matches(recipes: Recipes, c: Crafting, input: Input, input_count: usize, item
         return c.tests("back", input.items[1]) and c.tests("left", input.items[input.width]) and c.tests("right", input.items[2 + input.width]) and c.tests("front", input.items[1 + 2 * input.width])
     }
     if c.kind == "minecraft:crafting_special_bookcloning" {
-        return clones(c, recipes.all[c.at].tag(), input, items)
+        return clones(recipes, c, input, items)
     }
     if c.kind == "minecraft:crafting_special_firework_rocket" {
         return rocket(c, input)
@@ -506,61 +516,55 @@ fn shaped_as(c: Crafting, input: Input, flipped: bool, items: ItemCodecs) -> boo
 // `ShapelessRecipe.matches`: as many stacks as ingredients, and each ingredient to a stack of its
 // own, as `StackedItemContents.canCraft` finds one where there is, a stack of one alone tested
 // by the one ingredient. An ingredient of no items can't be placed, so it never matches.
-fn shapeless(c: Crafting, input: Input, input_count: usize, items: ItemCodecs) -> bool {
+fn shapeless(c: Crafting, input: Input, input_count: usize, first: String, items: ItemCodecs) -> bool {
     if input_count != c.ingredients.len() {
         return false
     }
-    if input.items.len() == 1 and c.ingredients.len() == 1 {
+    // Rule out impossible assignments before allocating the search lists. This
+    // only checks the item ID. Even a single stack still has to pass `accepts`.
+    var takes_first = false
+    for ingredient in c.ingredients {
+        if ingredient.is_empty() { return false }
+        if not takes_first and ingredient.items.contains(first) { takes_first = true }
+    }
+    if not takes_first { return false }
+    if input.items.len() == 1 {
         return accepts(c, 0, input.items[0], items)
     }
-    for ingredient in c.ingredients {
-        if ingredient.is_empty() {
-            return false
-        }
-    }
-    if input.items.len() == input_count {
-        return shapeless_assign(c, input.items, items)
-    }
-    var stacks = List<Tag?>()
-    for item in input.items {
-        if item != none {
-            stacks.push(item.copy())
-        }
-    }
-    return shapeless_assign(c, stacks, items)
-}
-
-// Each stack's ingredient, by place, or -1: Kuhn's augmenting paths, which find an assignment
-// wherever there is one, as `tryPick` does.
-fn shapeless_assign(c: Crafting, stacks: List<Tag?>, items: ItemCodecs) -> bool {
-    var owner = List<i32>()
-    for _ in stacks {
-        owner.push(-1)
+    // Keep the occupied slots in grid order. Plugin grids can have large gaps that
+    // would otherwise be visited on every attempt to move an ingredient.
+    var slots = List<MatchSlot>()
+    slots.reserve(input_count)
+    for at in 0..input.items.len() {
+        if input.items[at] != none { slots.push(MatchSlot { at: at }) }
     }
     for i in 0..c.ingredients.len() {
-        var seen = List<bool>()
-        for _ in stacks {
-            seen.push(false)
-        }
-        if not assign(c, stacks, i, mut owner, mut seen, items) {
+        if not assign(c, input.items, i, mut slots, i + 1, items) {
             return false
         }
     }
     return true
 }
 
-// Ingredient `i` given a stack, moving others' where they can go elsewhere.
-fn assign(c: Crafting, stacks: List<Tag?>, i: usize, owner: mut List<i32>, seen: mut List<bool>, items: ItemCodecs) -> bool {
-    for s in 0..stacks.len() {
-        if seen[s] or not accepts(c, i, stacks[s], items) {
+struct MatchSlot {
+    at: usize
+    owner: usize? = none
+    seen: usize = 0
+}
+
+// Each ingredient starts a new search. Its recursive moves share the same mark
+// so they can't revisit a stack. Keep the old assignment until a move succeeds.
+fn assign(c: Crafting, stacks: List<Tag?>, i: usize, slots: mut List<MatchSlot>, search: usize, items: ItemCodecs) -> bool {
+    for s in 0..slots.len() {
+        if slots[s].seen == search or not accepts(c, i, stacks[slots[s].at], items) {
             continue
         }
-        seen[s] = true
-        let held = owner[s]
-        if held < 0 or assign(c, stacks, usize.wrap(held), mut owner, mut seen, items) {
-            owner[s] = i32.wrap(i)
-            return true
+        slots[s].seen = search
+        if let held = slots[s].owner {
+            if not assign(c, stacks, held, mut slots, search, items) { continue }
         }
+        slots[s].owner = some(i)
+        return true
     }
     return false
 }
@@ -569,8 +573,9 @@ fn assign(c: Crafting, stacks: List<Tag?>, i: usize, owner: mut List<i32>, seen:
 // or the other, and a result that isn't the input as it was, made, `computeResult`, where it's
 // of 1.
 fn transmutes(recipes: Recipes, c: Crafting, input: Input, input_count: usize, items: ItemCodecs, warned: mut List<String>) -> bool {
+    // The codec allows one input and one to eight materials, even on a larger plugin grid.
+    if input_count < 2 or input_count > 9 { return false }
     var found_idx: usize? = none
-    var materials: i32 = 0
     for idx in 0..input.items.len() {
         if input.items[idx] == none {
             continue
@@ -580,31 +585,24 @@ fn transmutes(recipes: Recipes, c: Crafting, input: Input, input_count: usize, i
                 return false
             }
             found_idx = some(idx)
-        } else {
-            if not c.tests("material", input.items[idx]) {
-                return false
-            }
-            materials += 1
+        } else if not c.tests("material", input.items[idx]) {
+            return false
         }
     }
+    // With exactly one input, every other occupied slot is a material. Only now do we
+    // need the recipe's material count and result.
     let given_idx = found_idx else return false
+    let materials = i32.wrap(input_count - 1)
     let value = recipes.all[c.at].tag()
     let (low, high) = material_counts(value)
-    let least = low ?? 1
-    let most = high ?? 8
-    let n = i32.wrap(input_count)
-    if n < least + 1 or n > most + 1 {
-        return false
-    }
-    if (low != none and materials < least) or (high != none and materials > most) {
+    if materials < (low ?? 1) or materials > (high ?? 8) {
         return false
     }
     if result_count(value, materials) != 1 {
         return true
     }
-    let given = input.items[given_idx].copy() else return false
-    let back = transmuted(value, some(given.copy()), 0, items, mut warned) else return false
-    return not same_item_components(some(given), some(back))
+    let back = transmuted(value, input.items[given_idx], 0, items, mut warned) else return false
+    return not same_item_components(input.items[given_idx], some(back))
 }
 
 // The ends of a transmute's `material_count`, either left out.
@@ -754,11 +752,10 @@ fn fades(c: Crafting, input: Input, items: ItemCodecs) -> bool {
 
 // `BookCloningRecipe.matches`: one written book whose generation may be copied, and one or more
 // books to copy it into.
-fn clones(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> bool {
+fn clones(recipes: Recipes, c: Crafting, input: Input, items: ItemCodecs) -> bool {
     if input.count() < 2 {
         return false
     }
-    let (low, high) = generations(value)
     var material = false
     var source = false
     for stack in input.items {
@@ -766,12 +763,11 @@ fn clones(c: Crafting, value: Tag, input: Input, items: ItemCodecs) -> bool {
             continue
         }
         if c.tests("source", stack) {
+            if source { return false }
             let content = items.component(stack.copy() ?? Tag.End, String("minecraft:written_book_content")) else return false
             let generation = int_of(field(content, "generation")) ?? 0
+            let (low, high) = generations(recipes.all[c.at].tag())
             if (low != none and generation < (low ?? 0)) or (high != none and generation > (high ?? 0)) {
-                return false
-            }
-            if source {
                 return false
             }
             source = true
@@ -1514,10 +1510,10 @@ fn components_tag(stack: Tag) -> Tag {
 }
 
 fn item_of(stack: Tag?) -> String {
-    return match field(stack.copy() ?? Tag.End, "id") {
-        Tag.Str(s) => s.copy(),
-        _ => String(),
-    }
+    let value = stack else return String()
+    let Tag.Compound(m) = value else return String()
+    if let Tag.Str(id) = m.find("id") { return id.copy() }
+    return String()
 }
 
 fn count_of(stack: Tag?) -> i32 {
@@ -1581,7 +1577,7 @@ pub fn matches_recipe(recipes: Recipes, at: usize, input: Input, items: ItemCode
         if not answer.value.as_found { return claims_said(recipes, i, input, items) != none }
     }
     if recipes.crafting[i].by_claim { return false }
-    return matches(recipes, recipes.crafting[i], input, input_count, items, mut warned)
+    return matches(recipes, recipes.crafting[i], input, input_count, input.first_item(), items, mut warned)
 }
 // `MapExtendingRecipe.matches` (CAL-338): its pattern, `###`, `#x#`, `###`, the map in the middle
 // and its material about it, whose first stack with a map ID, `findFilledMap`, has its data, by

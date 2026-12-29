@@ -563,6 +563,20 @@ Behalte `restart: unless-stopped` oder `Restart=on-failure` bei. Der Supervisor 
 
 Wie Java erhöht Calcite die Obergrenze für offene Dateien so weit wie vom System erlaubt. Liegt sie dann noch unter 4096, erscheint beim Serverstart eine Warnung im Log. Erhöhe sie mit `LimitNOFILE=` in der systemd-Unit oder mit `docker run --ulimit nofile=`.
 
+## Mehrere Server hinter einem Port {#several-servers-behind-one-port}
+
+Liegt eine `network.toml` daneben, betreibt der von dir gestartete Prozess mehrere Server hinter einem Port ([So funktioniert ein Netzwerk aus Servern](../../../network-design.md), auf Englisch). Er hält den Port und startet für jeden Server einen Supervisor. Was auf dieser Seite steht, gilt deshalb für jeden Server einzeln. Das ist anders:
+
+- **SIGUSR2** an den von dir gestarteten Prozess tut dasselbe wie `restart` in seiner Konsole: Alle laufenden Server starten nacheinander neu. Außerdem starten die Server wieder, die von selbst geendet haben, etwa nach zu vielen Abstürzen. Ein von dir angehaltener Server bleibt angehalten, ein schlafender schläft weiter. SIGUSR1 bewirkt nichts.
+- **SIGTERM, SIGINT und SIGHUP** halten alle Server an. Danach endet der Prozess.
+- **Ein Server, der zu oft abstürzt,** endet, und die anderen laufen weiter. `start SERVER`, `restart` oder SIGUSR2 startet ihn wieder. Ist es der Einstiegsserver, erfahren neue Spieler bis dahin, dass der Server geschlossen ist.
+- **Ein Server, der für einen Neustart [zuerst anhalten](#restarts-that-stop-first) muss,** wird von seinem Supervisor wieder gestartet. Seine Spieler kommen auf den Einstiegsserver. Ist er selbst der Einstiegsserver, werden sie gebeten, erneut beizutreten. Wer währenddessen beitritt, wartet, bis er läuft.
+- **`update`** installiert den neuen Build für alle Server, da sie sich ein Programm teilen, und startet den Server neu, auf dem du es eingibst. Gib es auf einem Server ein und danach `restart` in der Konsole des Netzwerks, damit auch die anderen den neuen Build verwenden. Der von dir gestartete Prozess, der den Port hält, bleibt beim alten Build, bis du das Netzwerk anhältst und wieder startest.
+- **`upgrade`** tauscht das Programm ebenfalls für alle Server aus, prüft die Plugins und sichert die Welt aber nur für den Server, auf dem du es eingibst. Sichere vorher die anderen Server. Halte danach das Netzwerk an und starte es wieder, damit alle auf die neue Minecraft-Version wechseln.
+- **`auto-update=apply`** wird in einem Netzwerk abgelehnt, da ein Server das Programm der anderen austauschen würde.
+- **Das Log.** Was das Netzwerk selbst meldet, etwa einen Absturz oder Neustart, steht in `logs/latest.log` neben der `network.toml`. Jeder Server hat ein eigenes Log in seinem Ordner.
+- **Der Exit-Status** ist nach einem Stopp 0. Enden die Server von selbst, ist es der Status des letzten davon. Konnte keiner gestartet werden, ist er 1.
+
 ## Die Welt in einem Speicher-Plugin aufbewahren {#keeping-the-world-in-a-storage-plugin}
 
 Chunks, Entitäten und interessante Orte liegen in den Regionsdateien von Vanilla, sofern kein Speicher-Plugin sie verwaltet. Lege das Plugin in `plugins/` ab und erteile ihm in `plugins/capabilities.toml` die Berechtigungen `providers` und `dynamic_worlds`. Starte damit eine neue Welt oder ziehe die vorhandene um.
@@ -597,7 +611,7 @@ Beachte vor dem Aktivieren Folgendes.
 - **Die Welt steht still.** Wie bei einem pausierten Server wächst und bewegt sich nichts.
 - **Auch Plugins stoppen.** Beim Einschlafen werden sie entladen und beim Aufwachen wieder geladen. Dazwischen sind sie inaktiv, und der Server sucht nicht nach Updates. Ändert ein Plugin die Anzeige in der Serverliste, erscheint seine letzte Antwort bei leerem Server.
 - **Kein Plugin darf [Webseiten](plugins/web-pages.md) anbieten**, da niemand ihre Anfragen beantworten würde. Solange eines das tut, bleibt der Server wach und vermerkt das im Log. Mit `plugin-web=false` schaltest du sie aus.
-- **RCON, Query und Verwaltungsserver müssen deaktiviert sein**, da niemand ihre Anfragen beantworten würde. Ist eine dieser Funktionen aktiv, bleibt der Server wach und vermerkt das im Log. Er bleibt auch wach, solange ein Plugin einen TCP-Port offen hat, etwa für eine Webkarte oder für Votes.
+- **RCON, Query, Verwaltungsserver und `agent-tools` müssen deaktiviert sein**, da niemand ihre Anfragen beantworten würde. Ist eine dieser Funktionen aktiv, bleibt der Server wach und vermerkt das im Log. Er bleibt auch wach, solange ein Plugin einen TCP-Port offen hat, etwa für eine Webkarte oder für Votes.
 - **Der Supervisor muss die Verbindungen offen halten.** Dafür brauchst du Linux oder macOS mit aktiviertem `crash-guard` und `crash-keep-players` sowie deaktiviertem `record-inputs`. Andernfalls bleibt der Server wach und vermerkt das im Log.
 - Ein Befehl, den du während des Speicherns vor dem Einschlafen eingibst, geht verloren. Eine Ausnahme ist `stop`.
 - Während der Suche nach Updates und beim Herunterladen bleibt der Server wach. Ist das Herunterfahren nach 10 Minuten noch nicht abgeschlossen, beendet der Supervisor den Server und startet ihn wie nach einem [Absturz](#when-the-server-crashes) neu. `crash-hang-seconds=0` deaktiviert dieses Zeitlimit.

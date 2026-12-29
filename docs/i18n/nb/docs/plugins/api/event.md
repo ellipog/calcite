@@ -196,7 +196,7 @@ Sier på hvilke av de seks nivåene i `EventLevel` pluginen hører en innebygd h
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.60 | region, global, net, server, live | `events` | `core` | versjonsuavhengig |
+| 657 | 1.90 | region, global, net, server, live | `events` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

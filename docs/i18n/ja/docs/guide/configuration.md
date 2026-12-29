@@ -216,7 +216,7 @@ WASM プラグインの導入方法は**どちらか一方**を選びます。zi
 
 代わりにプラグインの `plugin.wasm` を使うには、その ID を `wasm-plugins`（カンマ区切り）に追加します。ネイティブビルドがあっても、`trusted-plugins` になくても WASM で実行され、リストにあるのに `plugin.wasm` がないプラグインは読み込まれません。`wasm-plugins=*` は `plugin.wasm` を持つすべてのプラグインに同じことをします。持たないプラグインはこの設定がない場合と同じように読み込まれ、コンソールに一度だけ名前が出ます（「ネイティブで実行されます：wasm-plugins=* で使える WASM ビルドがありません」）。`*` と ID は併用でき、リストにあるのに `plugin.wasm` がない ID はその場合も拒否されます。
 
-WASM に強制したプラグインの権限は変わりません。`require-trusted-plugins=true` では、信頼済みのものはネイティブと同じく、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外をすべて受け取り、どれも WASM で動作します。その `data/` パックは読み込まれません。バンドル内の `data/` パックを読み込むのはネイティブプラグインだけだからです。また、動作が次の点で異なります。
+WASM に強制したプラグインの権限は変わりません。`require-trusted-plugins=true` では、信頼済みのものはネイティブと同じく、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` と `protect_mining` 以外をすべて受け取り、どれも WASM で動作します。その `data/` パックは読み込まれません。バンドル内の `data/` パックを読み込むのはネイティブプラグインだけだからです。また、動作が次の点で異なります。
 
 - `usize` と `isize` は 64 ビットではなく 32 ビットです。
 - `plugin-heap-mb` は 1 回の呼び出しが使う量ではなく、インスタンスごとのメモリを制限します。このメモリは呼び出しをまたいで残り、縮むことはありません。呼び出しは 1 つのインスタンスを共有し、地形プラグインはワールド生成の段階用にさらに最大 16 個を持ちます。
@@ -247,7 +247,7 @@ heap-mb = 512
 
 サービスをエクスポートするプラグインはほかのプラグインの呼び出しの中で実行され、どのプラグインからも呼び出せます。サービスへの各呼び出しは、サービスのティック予算と、呼び出し元の残りから 1 ms を引いたもののうち小さいほうの上限で止められ、呼び出し元が払うのは最大でもその分です。CPU 時間で上限を 2 ms (Windows の WebAssembly のサービスでは 18 ms) より多く過ぎて終わったサービスは、呼び出し元ではなくサービスの障害になります。実時間で上限の 4 倍 (最低でも 50 ms) を超えたサービスも同じです。この実時間 (サービス自身が呼び出したサービスの実時間も含みます) の上限は、呼び出し元自身の予算の 4 倍のうち残っている分 (それまでに呼び出したサービスの実時間も含めて数えます) を超えることはなく、上限を 2 ms 過ぎた時間を下回ることもありません。その残りがなくなった呼び出し元のサービス呼び出しは拒否されます。ただしティックはサービスが止まるまで待ちます。WebAssembly のサービスは上限を過ぎておよそ 1 ms 以内、システムのタイマーが 15.6 ms 刻みで進む Windows では 16 ms 以内に止められ、ネイティブのサービスは燃料が尽きたときに止められるため、燃料に対してコードの実行が遅いほど遅れて止まります。スリープするネイティブのサービスのように、上限をさらに過ぎて障害を起こすサービスは、そのたびにティックをより長く止めます。これはサービスの障害でそのプラグインが無効になるまで続き、既定値では 1 分に 5 回で無効になります。
 
-ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。一覧にないネイティブプラグインもサンドボックスなしで実行され、Calcite は警告を記録します。また、`require-trusted-plugins=false` で昇格権限が自動付与された場合も起動時に記録します。バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。厳格モード（`require-trusted-plugins=true`）では、一覧にないプラグインは基本 9 権限と `plugins/capabilities.toml` の明示的な許可のみを受け取り、信頼したプラグインは要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは `plugins/capabilities.toml` で明示的に付与する必要があります。
+ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。一覧にないネイティブプラグインもサンドボックスなしで実行され、Calcite は警告を記録します。また、`require-trusted-plugins=false` で昇格権限が自動付与された場合も起動時に記録します。バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。厳格モード（`require-trusted-plugins=true`）では、一覧にないプラグインは基本 9 権限と `plugins/capabilities.toml` の明示的な許可のみを受け取り、信頼したプラグインは要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは `plugins/capabilities.toml` で明示的に付与する必要があります。
 
 開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
 
@@ -331,6 +331,22 @@ Paper 用の Java プラグインから作られたプラグインの `plugin.to
 - **負荷:** ページは専用のスレッドで動くため、訪問者がゲームを遅くすることはありませんが、サーバーの帯域は共有します。全ページの合計で、接続は最大 1,000、送信待ちのデータに使うメモリは最大 64 MiB です。Linux と macOS では、1 つの接続がファイル記述子を 2 つ使います。Calcite は自身の上限を引き上げますが、`ulimit -Hn` が 2,512 未満の場合、受け入れられる接続はこれより少なくなります。
 - **再起動:** Linux と macOS で `crash-keep-players` を有効にしていれば、クラッシュ時もホットリスタート中もページは動き続けます。無効の場合は開いているページが切断され、ブラウザーは接続し直す必要があります。
 - **Windows:** ゲームのポートのページは、時間のかかるティックを待つことがあります。`plugin-web-bind` を使えば待ちません。
+
+### AI エージェント {#ai-agents}
+
+`agent-tools=true` にすると、Claude Code や Codex などの AI エージェントが MCP でサーバーを使えるようになります。キーはエージェントごとに別です。既定では無効です。
+
+1. `agent-tools=true` に設定して再起動します。接続先はログに出ます。`http://localhost:25585/mcp` です。`management-server-port` を設定している場合はそのポートになります。
+2. コンソールで `agents add <name> <level>` と入力します。キーは `agents/<name>.key` に書き込まれます。
+3. エージェントに接続先とキーを渡します。キーは bearer トークンとして送ります：`Authorization: Bearer <key>`。
+
+レベルは `look`、`play`、`full` のいずれかです。今あるのは `look` のツールだけで、どのレベルでも使えます。サーバーの状態と参加中のプレイヤーを確認でき、何も変更しません。
+
+- **接続できる相手：** このコンピューター上のプログラムだけです。ほかのコンピューターから接続させるには、`management-server-host` に外から届くアドレスを、`management-server-tls-keystore` に証明書を設定します。TLS がなければ、エージェントはそのアドレスに接続できません。
+- **管理サーバーが有効な場合：** エージェントは管理サーバーと同じアドレスとポートを使います。0 だと起動のたびにポートが変わるため、`management-server-port` を設定してください。
+- **ログ：** 各エージェントの操作は `logs/agents/<name>.log` に残ります。
+- **秘密情報：** エージェントにパスワードやキーは見えません。プレイヤーが書いた文章にはその印が付くので、あなたの指示と区別できます。
+- **削除：** `agents remove <name>`。キーはすぐに使えなくなります。
 
 ### プラグインディレクトリ {#the-plugin-directory}
 

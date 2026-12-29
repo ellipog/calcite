@@ -196,6 +196,7 @@ export const STORE_PL: StoreDict = {
 		mine_from_origin: 'Kontynuuje wydobywanie po odejściu gracza, domyślnie w odległości do 16 bloków od pierwszego bloku',
 		mining_observer: 'Sprawdza, co wydobywają gracze i co pokazuje im w pobliżu ochrona przed X-ray',
 		visibility_control: 'Tymczasowo zaostrza ochronę przed X-ray dla danego gracza',
+		reserved_loot: 'Rezerwuje nieotwarte skrzynie i beczki według tabeli łupów',
 		whole_world: 'Przy każdym wywołaniu ma dostęp do wszystkich graczy, bloków i bytów',
 		data_folder: 'Odczytuje i zapisuje dane w jednym folderze w katalogu plugins, np. w dawnym folderze wtyczki Java',
 		hold_tick: 'Może wstrzymać pracę serwera na maksymalnie 5 sekund za każdym razem',
