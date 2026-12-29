@@ -141,6 +141,7 @@ export const STORE_PT: StoreDict = {
 		web: 'Publica no endereço do servidor páginas web de um programa desta máquina',
 		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
 		ore_settings: 'Altera a forma de ocultar minérios no servidor a partir da próxima inicialização',
+		pause_hold: 'Mantém o servidor processando ticks sem jogadores',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

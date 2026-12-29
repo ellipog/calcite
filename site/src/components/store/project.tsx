@@ -267,7 +267,7 @@ function Capabilities({ entry }: { entry: Entry }) {
 			<h2>{d.page.capabilities}</h2>{' '}
 			<ul className="capabilities">
 				{listed.map((c) => {
-					const note = c === 'ore_settings' ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
+					const note = c === 'ore_settings' || c === 'pause_hold' ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
 					return (
 						<li key={c}>
 							{d.capabilities[c] ?? <code>{c}</code>}

@@ -7,7 +7,7 @@ description: Cómo funciona la API de plugins de Calcite, con la convención de 
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.95, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.96, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -156,7 +156,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 
 ## Capacidades {#capabilities}
 
-El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el administrador no deniegue en `plugins/capabilities.toml`, salvo `ore_settings`, que siempre requiere una concesión explícita allí. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, concédelas allí o, si la capacidad lo permite, incluye el plugin en `trusted-plugins` (D15, D2514).
+El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el administrador no deniegue en `plugins/capabilities.toml`, salvo `ore_settings` y `pause_hold`, que siempre requieren una concesión explícita allí. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, concédelas allí o, si la capacidad lo permite, incluye el plugin en `trusted-plugins` (D15, D2514).
 
 | Capacidad | Bit | Concedida al solicitarla | Permite |
 | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el a
 | `web` | 32 | no | Pasar solicitudes web de fuera a un programa de esta máquina al que antes solo se llegaba desde ella. |
 | `reserved_loot` | 33 | no | Reserva cofres y barriles sin abrir según su tabla de botín. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
 | `ore_settings` | 34 | no | Cambia cuatro ajustes de minerales en `calcite.properties` para el próximo inicio. El propietario debe conceder este permiso explícitamente, incluso para plugins de confianza con `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | no | Permite que el servidor siga procesando ticks sin jugadores. El propietario debe conceder esta capacidad de forma explícita incluso a los plugins de confianza. La denegación tiene prioridad. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -232,6 +233,7 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Exportaciones {#exports}
 

@@ -136,6 +136,7 @@ export const STORE_ZH: StoreDict = {
 		web: '在服务器的地址上提供本机程序的网页',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
 		ore_settings: '更改下次启动时生效的服务器矿石隐藏设置',
+		pause_hold: '在没有玩家时保持服务器运行',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

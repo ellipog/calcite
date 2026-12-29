@@ -3904,4 +3904,20 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
     return t->chunk_entities_loaded(t->host, ctx, world, chunk_x, chunk_z);
 }
 
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 483u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_pause_hold) + sizeof(t->server_pause_hold) || t->server_pause_hold == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_pause_hold(t->host, ctx, on);
+}
+
+int32_t calcite_v1_server_paused(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 484u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_paused) + sizeof(t->server_paused) || t->server_paused == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_paused(t->host, ctx);
+}
+
 #endif

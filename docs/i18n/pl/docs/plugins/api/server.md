@@ -185,3 +185,35 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Wynik: `str`. Nazwa, np. `world`.
+
+## server_pause_hold
+
+Określa, czy ta wtyczka zapobiega wstrzymaniu pustego serwera. Działa w `on_load`, poleceniu globalnym lub zadaniu globalnym. W pozostałych przypadkach zwraca `wrong_phase`. Liczy się tylko ostatnie żądanie udanego wywołania. Nieznane polecenie lub polecenie zgłaszające błąd niczego nie zmienia. Wyłączenie lub zastąpienie wtyczki usuwa jej żądanie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, server, live | `pause_hold` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `on` | `bool` | `true` utrzymuje ticki bez graczy. `false` wycofuje tylko żądanie tej wtyczki. |
+
+W razie powodzenia zwraca 0.
+
+## server_paused
+
+Zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na odliczanie. Żądanie działa od następnej decyzji. Ta wartość jest niezależna od `/tick freeze`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.95, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.96, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -156,7 +156,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 
 ## Berechtigungen {#capabilities}
 
-Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle, die der Betreiber in `plugins/capabilities.toml` nicht verweigert. Für `ore_settings` ist dort immer eine ausdrückliche Freigabe nötig. Bei `require-trusted-plugins=true` genügt für die entsprechend gekennzeichneten Berechtigungen die Anforderung. Die anderen muss der Betreiber dort freigeben oder, soweit zulässig, das Plugin in `trusted-plugins` eintragen (D15, D2514).
+Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle, die der Betreiber in `plugins/capabilities.toml` nicht verweigert. Für `ore_settings` und `pause_hold` ist dort immer eine ausdrückliche Freigabe nötig. Bei `require-trusted-plugins=true` genügt für die entsprechend gekennzeichneten Berechtigungen die Anforderung. Die anderen muss der Betreiber dort freigeben oder, soweit zulässig, das Plugin in `trusted-plugins` eintragen (D15, D2514).
 
 | Berechtigung | Bit | Auf Anfrage erteilt | Erlaubt |
 | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erh
 | `web` | 32 | nein | Webanfragen von außen an ein Programm auf diesem Rechner weiterleiten, das zuvor nur dieser Rechner erreichen konnte. |
 | `reserved_loot` | 33 | nein | Ungeöffnete Truhen und Fässer anhand ihrer Beutetabelle reservieren. Im strengen Modus brauchen selbst vertrauenswürdige Plugins eine ausdrückliche Freigabe. |
 | `ore_settings` | 34 | nein | Ändert vier Erzeinstellungen in `calcite.properties` für den nächsten Start. Der Betreiber muss dies ausdrücklich erlauben, auch bei vertrauenswürdigen Plugins mit `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | nein | Lässt einen leeren Server weiterticken. Auch bei vertrauenswürdigen Plugins ist eine ausdrückliche Freigabe durch den Betreiber nötig. Ein Verbot hat Vorrang. |
 
 ### Importe nach Berechtigung {#imports-by-capability}
 
@@ -232,6 +233,7 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Exporte {#exports}
 

@@ -530,6 +530,7 @@ export const STORE_EN: StoreDict = {
 		web: 'Puts web pages from a program on this machine on the server’s address',
 		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
 		ore_settings: 'Changes the server’s ore hiding settings for the next start',
+		pause_hold: 'Keeps an empty server ticking',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

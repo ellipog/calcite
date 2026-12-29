@@ -185,3 +185,35 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultat: `str`. Namnet, till exempel `world`.
+
+## server_pause_hold
+
+Anger om den här pluginen ska hindra paus när servern är tom. Använd `on_load`, ett globalt kommando eller en global uppgift. Annars returneras `wrong_phase`. Bara den sista begäran i ett lyckat anrop gäller. Ett okänt kommando eller ett kommando som rapporterar fel ändrar ingenting. Begäran tas bort när pluginen inaktiveras eller ersätts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, server, live | `pause_hold` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `on` | `bool` | `true` håller servern igång utan spelare. `false` återkallar bara den här pluginens begäran. |
+
+Returnerar 0 vid framgång.
+
+## server_paused
+
+Visar det senaste beslutet om paus för en tom server. Avläsningen påverkar inte nedräkningen. En begäran gäller från nästa beslut. Värdet är oberoende av `/tick freeze`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.

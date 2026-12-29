@@ -185,3 +185,35 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 结果： `str`. 名称，例如 `world`。
+
+## server_pause_hold
+
+设置本插件是否阻止空服自动暂停。仅可在 `on_load`、全局命令或全局任务中调用，否则返回 `wrong_phase`。仅成功调用中的最后一次请求生效。命令未知或报告失败时不会改变状态。插件停用或被替换时会撤销请求。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, server, live | `pause_hold` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `on` | `bool` | `true` 让空服继续运行，`false` 仅撤销本插件的请求。 |
+
+成功时返回 0。
+
+## server_paused
+
+返回服务器最近一次判断是否因无人在线而暂停的结果。读取该值不会改变倒计时。保持运行的请求从下一次判断起生效。该值与 `/tick freeze` 无关。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+是则返回 1，否则返回 0。

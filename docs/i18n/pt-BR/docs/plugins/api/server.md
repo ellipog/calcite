@@ -185,3 +185,35 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultado: `str`. O nome, como `world`.
+
+## server_pause_hold
+
+Define se este plugin impede a pausa do servidor vazio. Use em `on_load`, em um comando global ou em uma tarefa global. Fora desses casos, retorna `wrong_phase`. Só vale o último pedido de uma chamada bem-sucedida. Um comando desconhecido ou que informe falha não muda nada. Desativar ou substituir o plugin remove o pedido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, server, live | `pause_hold` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `on` | `bool` | `true` mantém os ticks sem jogadores. `false` retira apenas o pedido deste plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## server_paused
+
+Indica a última decisão de pausa por falta de jogadores. A leitura mantém a contagem regressiva. Um pedido entra em vigor na próxima decisão. O valor independe de `/tick freeze`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

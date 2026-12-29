@@ -202,6 +202,7 @@ export const STORE_PL: StoreDict = {
 		web: 'Udostępnia pod adresem serwera strony internetowe programu działającego na tym komputerze',
 		live: 'Korzysta z własnej pamięci, aby natychmiast odczytywać i zmieniać świat, jego byty oraz graczy',
 		ore_settings: 'Zmienia sposób ukrywania rud na serwerze od następnego uruchomienia',
+		pause_hold: 'Utrzymuje działanie serwera bez graczy',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 95u
-#define CALCITE_V1_ABI_VERSION 0x1005fu
-#define CALCITE_V1_FN_COUNT 483u
+#define CALCITE_V1_ABI_MINOR 96u
+#define CALCITE_V1_ABI_VERSION 0x10060u
+#define CALCITE_V1_FN_COUNT 485u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -163,6 +163,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WEB 32u
 #define CALCITE_V1_CAP_RESERVED_LOOT 33u
 #define CALCITE_V1_CAP_ORE_SETTINGS 34u
+#define CALCITE_V1_CAP_PAUSE_HOLD 35u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -2517,6 +2518,8 @@ typedef struct CalciteHostV1 {
     int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t on);
+    int32_t (*server_paused)(void* host, uint64_t ctx);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4906,6 +4909,16 @@ CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(ui
  * while it stays loaded, so check and search in the same call. (ID 482)
  */
 CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+/* Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a global
+ * task. Other calls return `wrong_phase`. Only the last request in a successful call takes effect.
+ * A command that reports failure or is unknown changes nothing. Disabling or replacing the plugin
+ * drops its hold. (ID 483)
+ */
+CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t on);
+/* Reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A
+ * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 484)
+ */
+CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -22946,7 +22946,7 @@ impl Network {
             return true
         }
         let threshold = self.pause_when_empty.wrapping_mul(20)
-        return threshold > 0 and self.empty_ticks < threshold
+        return threshold > 0 and self.empty_ticks < threshold and not self.plugin_keeps_ticking()
     }
 
     /// With `rig-gate`, whether the next tick waits, at `now` on the caller's clock: the levels'
@@ -23555,7 +23555,9 @@ impl Network {
             self.flush()
             return false
         }
-        if self.paused() {
+        let paused = self.paused()
+        if let driver = mut self.driver.value { driver.host.bindings.empty_pause = paused }
+        if paused {
             self.profiler.mark_flag(FLAG_PAUSED)
             let p_net_0 = self.profiler.clock_ns()
             self.tick_connections(now)
@@ -24908,8 +24910,13 @@ impl Network {
         return not self.entity_reads_out()
     }
 
+    fn plugin_keeps_ticking(self) -> bool {
+        if let d = self.driver.value { return d.host.has_pause_hold() }
+        return false
+    }
+
     fn nobody_here(self) -> bool {
-        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting()
+        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.plugin_keeps_ticking()
     }
 
     // Whether `paused` is about to say so of this tick.
@@ -42244,6 +42251,7 @@ impl Network {
         }
         let anchor = if session != 0 and not suggesting { self.grant_anchor(owner, call.plugin, session) } else { none }
         var grant: InventoryGrant? = none
+        var pause_hold: (u64, bool)? = none
         var ore_settings = List<(String, String)>()
         var ore_command: (u32, i32)? = none
         if not suggesting and self.driver.value!.host.plugins[owner].granted & (1u64 << CAP_ORE_SETTINGS) != 0 {
@@ -42271,6 +42279,7 @@ impl Network {
             }
             d.host.bindings.world_borders_read_only = suggesting
             d.host.bindings.ore_command = ore_command
+            if call.global and not suggesting { d.host.bindings.pause_owner = some(u32.wrap(owner)) }
             d.host.bindings.levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -42293,13 +42302,16 @@ impl Network {
             d.host.client = 0
             d.host.bindings.grant_command = none
             d.host.bindings.ore_command = none
+            d.host.bindings.pause_owner = none
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
                 // A command can fail with a text reply even when its ABI call succeeded.
-                if not out.effects.ore_settings.is_empty() and out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
-                    ore_settings = out.effects.ore_settings.copy()
+                if (out.effects.pause_hold != none or not out.effects.ore_settings.is_empty()) and
+                    out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
+                    if let on = out.effects.pause_hold { pause_hold = some((d.host.plugins[owner].reload_epoch, on)) }
+                    if not out.effects.ore_settings.is_empty() { ore_settings = out.effects.ore_settings.copy() }
                 }
                 if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
                     if d.host.inventory_changes.position(|change| change.player == session) != none or
@@ -42333,6 +42345,11 @@ impl Network {
         if let plan = grant {
             let original = anchor else return none
             if session != plan.player or not self.commit_grant(owner, call.plugin, original, plan) { return none }
+        }
+        if let (epoch, on) = pause_hold {
+            if result != none {
+                if let d = mut self.driver.value { d.host.set_pause_hold(owner, epoch, on) }
+            }
         }
         if not ore_settings.is_empty() and result != none {
             let job = OreJob { folder: self.access.server_folder(), plugin: call.plugin.copy(), locale: self.locale, entries: ore_settings }
