@@ -223,6 +223,27 @@ Ved skriving angir du [`BlockUpdate`](api/types.md#blockupdate)-flagg som for `s
 | `block_entity_nbt_merge(world, pos, nbt)` | Fletter NBT-data inn i en blokkentitet som `/data merge block` og sender resultatet til klientene. | `out_of_region`. `not_found` når det ikke er noen blokkentitet der. `bad_layout` for byte som ikke er én NBT-tagg, og `bad_argument` for en tagg som ikke er en sammensetning. `denied` uten `console` for blokkene der vanilla bare lar operatører endre data: kommandoblokker, lesepulter, skilt, hengende skilt, spawnere og trial spawners. `budget_exceeded` ved mer enn 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Setter loot-tabellen og seed for en innlastet blokkbeholder i regionen før det trekkes loot, som `/data merge block`. Krever `world_write`. Sett kallet i kø etter `block_set` for å fylle en nyplassert beholder i samme kall. Null bruker den vanlige kilden til tilfeldige tall. | `bad_argument` ved ugyldig tabell-ID eller en blokk som ikke lagrer en loot-tabell. |
 
+## Blokkdata og sider {#block-data-and-faces}
+
+`BlockFace.relative` teller skritt i blokkrutenettet og gir `none` hvis en koordinat kommer utenfor gyldig område. Bare de seks sidene av blokken har en akse (`axis()`) og en ID (`id()`). Her fylles eiketrappen over en blokk med vann uten at den endrer form eller retning.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+Med `BlockData.parse` fyller serveren inn standardverdiene. `matches` sjekker bare egenskapene som står i mønsteret. `merge` bruker bare disse egenskapene og krever et mønster lest fra tekst for samme blokktype. `text(true)` utelater standardverdier du ikke oppga. En blokk som er lest fra verdenen, endret, slått sammen eller transformert, er ikke lenger et mønster: Den passer bare med nøyaktig sin egen tilstand, og `merge` avviser den. `transform` bruker `blocks_transform` på én tilstand. Bare `place` endrer verdenen og krever `world_write` på samme måte som `block_set`.
+
 ## Hvordan en blokk er {#what-a-block-is-like}
 
 Disse forteller hvordan en blokktilstand er uansett hvor den plasseres, både for vanilla-blokker og for plugins egne. De kom med API 1.39, trenger verken verden eller kapabilitet og virker i alle scopes når pluginene er lastet inn. Bare et lagringskall, `init` og `shutdown` hos en leverandør for verdensgenerering og handlerne for [hendelsene med handlingsoppføringer](events.md#blocks-items-and-inventories) får `wrong_phase`.
