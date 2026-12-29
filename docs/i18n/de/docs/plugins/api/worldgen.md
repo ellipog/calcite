@@ -76,7 +76,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_heightmap_write
 
-Ersetzt eine Höhenkarte des Chunks für Generatoren, die die Höhen bereits kennen.
+Ersetzt eine Höhenkarte des Chunks für Generatoren, die die Höhen bereits kennen. Während `complete` und `initial_mobs` wird `wrong_phase` zurückgegeben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_claim
 
-Erweitert oder ersetzt ausgewählte Phasen der Chunk-Generierung einer Dimension. Spawnpunktbestimmung und Struktursuche lassen sich nur ersetzen. Eine Wrapper-Maske mit einer dieser Operationen liefert `bad_argument`. Verwende für einen vollständigen Generator über alle Dimensionen hinweg dieselbe Maske mit leerem Ziel oder `*`. Eine ältere Übernahme der Weltgenerierung umfasst nur das Gelände.
+Erweitert oder ersetzt ausgewählte Phasen der Chunk-Generierung einer Dimension. Spawnpunktbestimmung und Struktursuche lassen sich nur ersetzen. Eine Wrapper-Maske mit einer dieser Operationen liefert `bad_argument`. Verwende für einen vollständigen Generator über alle Dimensionen hinweg dieselbe Maske mit leerem Ziel oder `*`. Eine ältere Übernahme der Weltgenerierung umfasst nur das Gelände. `complete` erfordert `complete_worldgen`, den Ersetzungsmodus, eine benannte Dimension und die Maske 512 allein. Andere Ansprüche in dieser Dimension, auch Platzhalter, führen zu `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

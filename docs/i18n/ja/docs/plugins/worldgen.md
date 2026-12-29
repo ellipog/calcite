@@ -36,6 +36,12 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `stages:` は、取得の対象をマスクで選びます：各 [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage) は `1 << stage`、スポーン位置は 128、構造物の検索は 256 です。`stages: 36` は `terrain` と `features` を対象にします。チャンクのステージをラップするには、`replace: true` を省きます。`stages:` を指定すると、`@override` は `provider_claim` の代わりに `worldgen_claim` で登録します。`worldgen_claim` は、空のマスク、不明なビット、`*` でも名前空間付き ID でもない対象では `bad_argument`、プラグインがその対象のステージのいずれかをすでに取得していれば `conflict`、読み込み後は `wrong_phase` で失敗します。
 
+**`complete` (1.97)**. プラグインが 1 つの `--render-generator` と `--check-generator` でのみ利用できます。サーバーでは利用できません。 空気からバイオームと地物を含む独立したチャンクを生成します。高さマップは Calcite が計算します。ツールはバニラの初期スポーンを省略し、生成器が提供したエンティティを比較します。 `complete` には `complete_worldgen`、置換モード、特定のディメンション、他のビットを含まないマスク 512 が必要です。ワイルドカードを含め、同じディメンションへの別の申請は `conflict` になります。
+
+`@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
+
+省略した空気のセクションには登録済みのバイオーム ID を 16 個、`4 * quart_z + quart_x` の順に並べ、`calcite.complete_chunk.biome_plane(columns)` を返します。書き込んだセクションは独自の ID 64 個を使います。失敗時や平面が不正な場合はすべての書き込みを破棄します。順序や再試行で結果が変わらないようにしてください。
+
 ## 実行される条件 {#when-it-runs}
 
 ネイティブライブラリは、自分でビルドしたものでも、サーバーがビルドしたものでも地形を生成できます。ビルド済みのものに必要なのは、ほかのビルド済みネイティブライブラリと同じく、`require-trusted-plugins=true` のときに ID を `trusted-plugins` に登録することだけです。サーバーにソースからビルドさせるには、`compile-source-plugins=true` を設定し、ID を `trusted-source-plugins` に登録します。WASM プロバイダーには、これらの設定は必要ありません。Calcite 1.0 と 1.1 では、ビルド済みのネイティブライブラリで地形を生成できません。記録には確定した地形が保存され、リプレイはプロバイダーを呼び出さずにその結果を読み込みます。
@@ -131,7 +137,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_config()` | 生成中のワールドに使うプラグインの設定。ワールドが保存している設定か、`worldgen_config_offer` で提示した設定です。 | なければ空です。 |
 | `worldgen_section_read(section_y)` | `ChunkSection`：インデックス `(y * 16 + z) * 16 + x` の 4096 個のブロックステート ID、64 個のバイオーム ID、空気以外のブロック数。`section_y` はセクションのインデックスで、ブロックの Y 座標を 16 で割った値です。 | ワールド外のセクションは `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs`, `complete` では `wrong_phase`。 |
 | `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。座標が有限でない場合やワールドの限界を超える場合、空でない NBT が 1 つのコンパウンドでない場合、または NBT に `Passengers` がある場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。ハンドルがエンティティタイプでない場合は `bad_handle`。NBT が壊れている場合は `bad_layout`。 |
 | `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。NBT が壊れている場合は `bad_layout`。NBT が 1 つのコンパウンドでない場合、または `id` がない、識別子でない、既知のブロックエンティティを指さない場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。`initial_mobs` では `wrong_phase`。 |
 | `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。ハンドルが密度関数レジストリのエントリでない場合は `bad_handle`。ステージに密度ソースがない場合は `wrong_phase`。サンプリングに失敗した場合は `bad_argument`。 |

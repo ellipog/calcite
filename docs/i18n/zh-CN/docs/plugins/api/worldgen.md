@@ -76,7 +76,7 @@ int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const
 
 ## worldgen_heightmap_write
 
-替换区块的一种高度图，供已知各高度的生成器使用。
+替换区块的一种高度图，供已知各高度的生成器使用。 在 `complete` 和 `initial_mobs` 阶段返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 ## worldgen_claim
 
-包装或替换指定维度中的选定区块生成阶段。出生点和结构查找只能替换；包含任一操作的包装掩码会返回 `bad_argument`。若要跨维度声明整个生成器，请使用同一掩码，并将目标留空或设为 `*`。旧版世界生成声明只覆盖地形。
+包装或替换指定维度中的选定区块生成阶段。出生点和结构查找只能替换；包含任一操作的包装掩码会返回 `bad_argument`。若要跨维度声明整个生成器，请使用同一掩码，并将目标留空或设为 `*`。旧版世界生成声明只覆盖地形。 `complete` 要求启用 `complete_worldgen`，使用替换模式、指定单个维度且掩码仅为 512。在同一维度上的其他声明（包括通配符）会导致 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

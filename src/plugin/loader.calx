@@ -118,8 +118,9 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
-import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.abi_v1.{FEATURE_COMPLETE_WORLDGEN, WORLDGEN_STAGE_COMPLETE}
+import plugin.worldgen.{CompleteChunk, Generation}
+import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_COMPLETE, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
 import plugin.block_info.{BlockBook}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
@@ -216,6 +217,8 @@ pub struct Settings {
     /// The features this host provides, one bit each.
     pub features: u64 = 1
     pub live_terrain: bool = false
+    /// Only the generator tools use an empty disposable world with one plugin.
+    pub fresh_generator: bool = false
     /// Whether the server records or replays an input log: terrain providers' calls then settle
     /// at ticks and managed waits, where the log keeps the result (CAL-1689).
     pub terrain_inputs: bool = false
@@ -1368,6 +1371,15 @@ impl TerrainProvider for StoppedTerrain {
 }
 
 impl TerrainProvider for TerrainChain {
+    fn complete(self) -> bool {
+        return not self.choices.is_empty() and self.choices[0].slot.value.info.stage == WORLDGEN_STAGE_COMPLETE
+    }
+
+    fn make_complete(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: own DensitySource) -> CompleteChunk? {
+        let (_, complete) = self.invoke(self.choices[0], x, z, states, chunk, registries, some(density)) else return none
+        return complete
+    }
+
     fn worker_cache(self) -> bool {
         for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
             if group.any(|c| c.slot.value.ops & WORLDGEN_INIT != 0) { return true }
@@ -1450,22 +1462,24 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
-        return self.run(x, z, states, mut chunk, registries, density)
+        if self.choices.is_empty() { return TerrainResult.Vanilla }
+        let choice = self.choices[0].copy()
+        let (generated, _) = self.invoke(choice, x, z, states, chunk, registries, density) else return TerrainResult.Unavailable
+        chunk = generated
+        return TerrainResult.Replaced(choice.slot.value.id.copy())
     }
 }
 
 impl TerrainChain {
-    fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+    fn invoke(self, choice: TerrainChoice, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (Chunk, CompleteChunk?)? {
         // Only the claim that won makes terrain. The next one doesn't take over from it (CAL-3446).
-        if self.choices.is_empty() { return TerrainResult.Vanilla }
-        let choice = self.choices[0].copy()
-        if choice.pool.account.disabled() { return TerrainResult.Unavailable }
+        if choice.pool.account.disabled() { return none }
         var permits = choice.pool.permits.value.share()
         var back = permits.sender()
         let active = permits.wait()!
         if not active or choice.pool.account.disabled() {
             back.send(active)
-            return TerrainResult.Unavailable
+            return none
         }
         // GenRun catches host panics without dropping locals. Return the
         // permit before propagating one to the generator's normal retry.
@@ -1479,16 +1493,15 @@ impl TerrainChain {
                 panic(p.message)
             },
         }
-        let (status, generated, _) = result else {
+        let (status, generated, edits) = result else {
             choice.pool.account.heap_unavailable()
             back.send(true)
-            return TerrainResult.Unavailable
+            return none
         }
         if native { self.scratch.release() }
         back.send(true)
-        if status < 0 { return TerrainResult.Unavailable }
-        chunk = generated
-        return TerrainResult.Replaced(choice.slot.value.id.copy())
+        if status < 0 { return none }
+        return some((generated, edits))
     }
 }
 
@@ -1940,7 +1953,7 @@ impl TerrainSlot {
         }
     }
 
-    fn run_stage(self, choice: TerrainChoice, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (i32, Chunk, List<u8>)? {
+    fn run_stage(self, choice: TerrainChoice, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (i32, Chunk, CompleteChunk?)? {
         // A WASM stage runs in its store's own memory, with no scratch heap.
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
@@ -1951,17 +1964,33 @@ impl TerrainSlot {
         match choice.cached(mut worker) {
             ok(true) => {},
             err(STORE_UNAVAILABLE) => return none,
-            _ => return some((STATUS_SERVICE_FAILED, candidate, [])),
+            _ => return some((STATUS_SERVICE_FAILED, candidate, none)),
         }
-        let (out, logs) = match worker.run(x, z, states, mut candidate) {
+        let (answer, logs) = match worker.run(x, z, states, mut candidate) {
             ok(result) => result,
             err(code) => {
                 if code == STORE_UNAVAILABLE { return none }
-                return some((code, candidate, []))
+                return some((code, candidate, none))
             },
         }
+        var out = answer
+        var plane: [u32; 16]? = none
+        if self.info.stage == WORLDGEN_STAGE_COMPLETE and out.fault == none and out.code() >= 0 {
+            plane = CompleteChunk.plane(out.output, states.biome_count())
+            if plane == none {
+                out.fault = some(worker.guard.bad_answer("worldgen.stage", "expected 16 registered column biome IDs"))
+            }
+        }
         self.account.publish(out, StageReport { world: self.info.world, x: x, z: z, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
-        return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
+        let status = if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }
+        // Move the validated sections straight to the generator instead of copying each
+        // through a temporary chunk that would also lose which sections were omitted.
+        if let columns = plane {
+            let Outcome { effects: effects, .. } = out
+            let Effects { sections: edits, .. } = effects
+            return some((status, candidate, some(CompleteChunk { columns: columns, edits: edits })))
+        }
+        return some((status, candidate, none))
     }
 
     // Has the plugin place a feature, given `input`, in the site at `site`, or none where there's no
@@ -2199,10 +2228,9 @@ impl TerrainWorker {
         } else {
             self.run_native("worldgen.stage", state, token, len, clock)
         }
-        if out.fault == none and out.code() >= 0 and info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
+        if out.fault == none and out.code() >= 0 and (info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or info.stage == WORLDGEN_STAGE_COMPLETE) {
             out.output = self.host.output()
-        }
-        if out.fault == none and out.code() >= 0 and info.stage != WORLDGEN_STAGE_STRUCTURE_STARTS {
+        } else if out.fault == none and out.code() >= 0 {
             let gen = self.host.continued_generation()!
             chunk = gen.value.chunk()
             gen.value.commit(out.effects.sections, mut chunk)
@@ -4781,7 +4809,11 @@ impl PluginHost {
         host.settings.replays = host.settings.replays or tape.tape_replays()
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC) | (1u64 << FEATURE_RESOURCE_PACKS) | (1u64 << FEATURE_LIVE) | (1u64 << FEATURE_DATA_FOLDER)
         if host.settings.web { host.settings.features |= 1u64 << FEATURE_WEB }
+        // Keep this out of the defaults used on reload. Only the generator tools
+        // grant it to an eligible provider when starting a fresh world.
+        host.settings.features &= ~(1u64 << FEATURE_COMPLETE_WORLDGEN)
         let (found, unreadable) = discover(host.settings.dir.copy())
+        host.settings.fresh_generator = host.settings.fresh_generator and before_packs and found.len() == 1 and not host.settings.terrain_inputs and not host.settings.replays
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
@@ -5049,6 +5081,7 @@ impl PluginHost {
         var features = if c.manifest.protocol.is_empty() { self.settings.features & ~(1u64 << FEATURE_RAW_PACKETS) } else { self.settings.features }
         if let mapped = c.mapped.take() {
             if self.settings.live_terrain { features |= mapped.worker_features() }
+            if self.settings.fresh_generator and features & (1u64 << FEATURE_WORLDGEN) != 0 { features |= 1u64 << FEATURE_COMPLETE_WORLDGEN }
             let start = unsafe { Instant.now() }
             match mapped.start(c.granted, features, budgets.limits(true)) {
                 ok(lib) => native = some(lib),
@@ -5113,6 +5146,7 @@ impl PluginHost {
                 // Every WASM plugin runs metered in a store of its own, so each may provide
                 // terrain on the chunk workers (CAL-1736).
                 if self.settings.live_terrain { features |= (1u64 << FEATURE_WORLDGEN) | (1u64 << FEATURE_FEATURE_TYPES) }
+                if self.settings.fresh_generator { features |= 1u64 << FEATURE_COMPLETE_WORLDGEN }
                 match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
@@ -6415,6 +6449,15 @@ impl PluginHost {
     /// the winner is disabled. World indices and dimension type IDs are distinct.
     pub fn terrain_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<TerrainHook>? {
         if self.opened_stopped(world) { return some(TerrainHook.new(StoppedTerrain {})) }
+        // A complete claim is exclusive in its dimension. It uses the same permits, fault
+        // accounting and worker scratch as a terrain replacement, with no stage chain.
+        if self.settings.fresh_generator and world < self.dimensions.len() and self.stage_claims.any(|c| c.2.stages == WORLDGEN_COMPLETE and c.2.target == self.dimensions[world].1) {
+            let complete = self.stage_choices(WORLDGEN_STAGE_COMPLETE, world, worlds, type_id, seed, min_y, height)
+            if complete.len() != 1 { return some(TerrainHook.new(StoppedTerrain {})) }
+            self.makes_chunks(world, complete)
+            if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
+            return some(TerrainHook.new(TerrainChain { choices: complete.copy(), starts: [], biomes: [], terrain: [], surface: [], features: [], initial_mobs: [], accounts: complete, scratch: self.terrain_scratch!.copy() }))
+        }
         let explicit = self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN)
         let choices: List<TerrainChoice> = if explicit { [] } else { self.terrain_choices(world, worlds, type_id, seed, min_y, height) }
         let terrain = self.stage_choices(WORLDGEN_STAGE_TERRAIN, world, worlds, type_id, seed, min_y, height)

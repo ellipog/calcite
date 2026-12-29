@@ -76,7 +76,7 @@ Returns 0 on success.
 
 ## worldgen_heightmap_write
 
-Replaces one of the chunk's heightmaps, for generators that know their heights.
+Replaces one of the chunk's heightmaps, for generators that know their heights. Returns wrong_phase during complete generation and initial mob spawning.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Returns 0 on success.
 
 ## worldgen_claim
 
-Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain.
+Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are replace-only. Use an empty target or `*` for every dimension. A legacy worldgen claim only covers terrain. The complete stage requires the complete_worldgen feature (otherwise unsupported), replacement mode, a single named dimension and no other bits. It conflicts with other generation claims on that dimension, including wildcards.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

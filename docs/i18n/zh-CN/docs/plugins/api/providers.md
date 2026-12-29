@@ -19,7 +19,7 @@ description: 插件可以替换的所有游戏系统，例如世界生成、战�
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | 对区块运行一个 `WorldgenStage`。 | 操作 ID。用 `worldgen_stage` 读取区块，用 `worldgen_section_read` 读取区段。 | 对于 `structure_starts`，通过 `invocation_output` 返回一个 NBT 列表，其中的复合标签采用结构起点的保存格式。任何无效起点都会使整个结果被拒绝。其他阶段不需要返回值，可使用世界生成函数写入区段、高度图、实体和方块实体。 |
+| `stage` | 0 | 对区块运行一个 `WorldgenStage`。 | 操作 ID。用 `worldgen_stage` 读取区块，用 `worldgen_section_read` 读取区段。 | 对于 `structure_starts`，返回存档格式的有效结构起点 NBT 列表。对于 `complete`，为省略的空气区段返回 16 个生物群系 ID（小端 u32，X 先变化，然后是 Z）。写入的区段使用自己的 64 个 ID（X、Z、Y 依次变化），每个 ID 对应 4 × 4 × 4 个方块。其他阶段不返回数据。 |
 | `spawn_position` | 1 | 选择世界的出生位置。 | 操作 ID，后跟小端序 `u64` 的世界句柄。 | 一个 `BlockPos`。 |
 | `locate_structure` | 2 | 为 `/locate` 查找最近的结构。 | 操作 ID，后跟包含 `structure` 和方块坐标 `from` 的 NBT 复合标签。 | 一个 `BlockPos`；范围内找不到时无返回。 |
 | `init` | 3 | 使用 `provider_claim_ops` 显式启用。生成工作线程的副本首次使用该声明时运行。阶段调用的输入会在操作 ID 后附加缓存字节。 | 依次为小端序的操作 ID、原始种子（`i64`）、最低 Y 和高度（`i32`），随后是 UTF-8 世界 ID。 | 通过 `invocation_output` 返回最多 64 KiB 的不可变缓存。 |
