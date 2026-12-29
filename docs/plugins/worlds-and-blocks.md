@@ -843,8 +843,8 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `bad_argument` for a chunk coordinate or `section_y` outside -134217728 to 134217727. `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `bad_argument` for a chunk coordinate or `section_y` outside -134217728 to 134217727. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `out_of_region`, `not_found`. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, or a section above or below the world. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, a section above or below the world, or a block state or biome number that doesn't exist. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
 

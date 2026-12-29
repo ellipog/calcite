@@ -843,8 +843,8 @@ Den ber om `commands`, `permissions`, `persistence` og `world_write`.
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Tilstander og biomer i en hel seksjon som en `ChunkSection`. | `bad_argument` for en chunkkoordinat eller `section_y` utenfor -134217728 til 134217727. `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Erstatter en hel seksjon, beregner belysningen på nytt og sender den til klientene. Krever `world_write`. | `bad_argument` for en chunkkoordinat eller `section_y` utenfor -134217728 til 134217727. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. `out_of_region`, `not_found`. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Tilstander og biomer i en hel seksjon som en `ChunkSection`. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727 eller en seksjon over eller under verdenen. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Erstatter en hel seksjon, beregner belysningen på nytt og sender den til klientene. Krever `world_write`. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727, en seksjon over eller under verdenen eller et nummer på en blokktilstand eller et biom som ikke finnes. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Chunken på de angitte chunkkoordinatene, for NBT-dataene, [postene](data-and-config.md#owners-and-lifetimes) og oppgavene til chunken. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `out_of_region`, `not_found`. `budget_exceeded` når serveren er tom for chunkhandles. |
 | `chunk_nbt_read(chunk)` | NBT-dataene til chunken slik Anvil lagrer dem, i en midlertidig buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for et chunkhandle som ikke lenger er gyldig. `budget_exceeded` ved for mange midlertidige buffere. |
 

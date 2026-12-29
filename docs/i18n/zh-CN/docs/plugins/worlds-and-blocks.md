@@ -843,8 +843,8 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | 区块坐标或 `section_y` 超出 -134217728 到 134217727 时返回 `bad_argument`。`out_of_region`、`not_found`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | 区块坐标或 `section_y` 超出 -134217728 到 134217727 时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。`out_of_region`、`not_found`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | 区块坐标超出 -134217728 到 134217727，或区块段位于世界上方或下方时返回 `bad_argument`。`out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | 区块坐标超出 -134217728 到 134217727、区块段位于世界上方或下方，或方块状态或生物群系编号不存在时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。`out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
