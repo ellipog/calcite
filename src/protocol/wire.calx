@@ -12,7 +12,17 @@ import resources.identifier.{Identifier}
 import std.crypto.{RsaPublicKey}
 import std.text.utf8.{decode_lossy}
 
-extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+    fn memmove(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+@inline
+fn swap_u64(x: u64) -> u64 {
+    let a = ((x & 0x00FF00FF00FF00FFu64) << 8) | ((x >> 8) & 0x00FF00FF00FF00FFu64)
+    let b = ((a & 0x0000FFFF0000FFFFu64) << 16) | ((a >> 16) & 0x0000FFFF0000FFFFu64)
+    return (b << 32) | (b >> 32)
+}
 
 /// Why a packet couldn't be read. Where vanilla reports the same problem, the message is its.
 pub struct DecodeError {
@@ -64,10 +74,14 @@ impl Wire for Identifier {
         let total = ns_len + 1usize + path_len
         if total <= usize.wrap(MAX_STRING) {
             w.reserve(total + 5usize)
-            w.varint(i32.wrap(total))
-            w.raw_str_bytes(self.namespace)
-            w.u8(58u8)
-            w.raw_str_bytes(self.path)
+            unsafe {
+                w.varint_unchecked(i32.wrap(total))
+                w.raw_ptr_unchecked(self.namespace.as_ptr(), ns_len)
+                let at = w.data.len()
+                w.data.as_mut_ptr().add(at).write(58u8)
+                w.data.set_len(at + 1usize)
+                w.raw_ptr_unchecked(self.path.as_ptr(), path_len)
+            }
             return
         }
         w.string(self.to_string(), MAX_STRING)
@@ -264,33 +278,57 @@ impl Reader {
     pub fn varint(mut self) -> i32 ! DecodeError {
         let n = self.data.len()
         let p = self.at
-        if p < n {
+        let left = n - p
+        if left >= 5usize {
             let b0 = unsafe { self.data.as_ptr().add(p).read() }
             if b0 < 0x80u8 {
                 self.at = p + 1usize
                 return i32(b0)
             }
-            if p + 1usize < n {
-                let b1 = unsafe { self.data.as_ptr().add(p + 1usize).read() }
-                if b1 < 0x80u8 {
-                    self.at = p + 2usize
-                    return i32(b0 & 0x7Fu8) | (i32(b1) << 7)
-                }
+            let b1 = unsafe { self.data.as_ptr().add(p + 1usize).read() }
+            let v1 = i32(b0 & 0x7Fu8) | (i32(b1 & 0x7Fu8) << 7)
+            if b1 < 0x80u8 {
+                self.at = p + 2usize
+                return v1
             }
-        }
-        var out: i32 = 0
-        var bytes: i32 = 0
-        loop {
-            let b = try self.u8()
-            out |= i32(b & 0x7F) << (bytes * 7)
-            bytes += 1
-            if bytes > 5 {
+            let b2 = unsafe { self.data.as_ptr().add(p + 2usize).read() }
+            let v2 = v1 | (i32(b2 & 0x7Fu8) << 14)
+            if b2 < 0x80u8 {
+                self.at = p + 3usize
+                return v2
+            }
+            let b3 = unsafe { self.data.as_ptr().add(p + 3usize).read() }
+            let v3 = v2 | (i32(b3 & 0x7Fu8) << 21)
+            if b3 < 0x80u8 {
+                self.at = p + 4usize
+                return v3
+            }
+            let b4 = unsafe { self.data.as_ptr().add(p + 4usize).read() }
+            let v4 = v3 | (i32(b4 & 0x7Fu8) << 28)
+            if b4 < 0x80u8 {
+                self.at = p + 5usize
+                return v4
+            }
+            if left >= 6usize {
+                self.at = p + 6usize
                 fail bad("VarInt too big")
             }
-            if b < 0x80 {
+            self.at = p + 5usize
+            fail bad("not enough bytes: 1 wanted, 0 left")
+        }
+        var out: i32 = 0
+        var i: usize = 0
+        while i < left {
+            let b = unsafe { self.data.as_ptr().add(p + i).read() }
+            out |= i32(b & 0x7Fu8) << (i32.wrap(i) * 7)
+            i += 1usize
+            if b < 0x80u8 {
+                self.at = p + i
                 return out
             }
         }
+        self.at = n
+        fail bad("not enough bytes: 1 wanted, 0 left")
     }
 
     /// How far it's read, for `rewind`.
@@ -309,12 +347,20 @@ impl Reader {
     /// buffer as Netty 4.2's adaptive allocator makes it, as long as the packet, all of it read;
     /// a packet of no bytes is `Unpooled.EMPTY_BUFFER`, whose exception has no message.
     pub fn packet_id(mut self) -> i32 ! DecodeError {
+        let n = self.data.len()
         let p = self.at
-        if p < self.data.len() {
+        if p < n {
             let b0 = unsafe { self.data.as_ptr().add(p).read() }
             if b0 < 0x80u8 {
                 self.at = p + 1usize
                 return i32(b0)
+            }
+            if p + 1usize < n {
+                let b1 = unsafe { self.data.as_ptr().add(p + 1usize).read() }
+                if b1 < 0x80u8 {
+                    self.at = p + 2usize
+                    return i32(b0 & 0x7Fu8) | (i32(b1) << 7)
+                }
             }
         }
         return match self.varint() {
@@ -323,7 +369,6 @@ impl Reader {
                 if e.message == "VarInt too big" or self.at < self.data.len() {
                     fail e
                 }
-                let n = self.data.len()
                 if n == 0 {
                     fail bad("java.lang.IndexOutOfBoundsException")
                 }
@@ -333,47 +378,62 @@ impl Reader {
     }
 
     /// The VarInt next, which is left to read, or none if there's no whole one there.
-    pub fn peek_varint(mut self) -> i32? {
-        let at = self.at
-        let v = match self.varint() {
-            ok(v) => some(v),
-            err(_) => none,
+    pub fn peek_varint(self) -> i32? {
+        let n = self.data.len()
+        let p = self.at
+        var out: i32 = 0
+        var i: usize = 0
+        while i < 5usize {
+            if p + i >= n {
+                return none
+            }
+            let b = unsafe { self.data.as_ptr().add(p + i).read() }
+            out |= i32(b & 0x7Fu8) << (i32.wrap(i) * 7)
+            if b < 0x80u8 {
+                return some(out)
+            }
+            i += 1usize
         }
-        self.at = at
-        return v
+        return none
     }
 
     /// A VarLong: a VarInt of up to 10 bytes.
     pub fn varlong(mut self) -> i64 ! DecodeError {
         let n = self.data.len()
         let p = self.at
-        if p < n {
-            let b0 = unsafe { self.data.as_ptr().add(p).read() }
-            if b0 < 0x80u8 {
-                self.at = p + 1usize
-                return i64(b0)
-            }
-            if p + 1usize < n {
-                let b1 = unsafe { self.data.as_ptr().add(p + 1usize).read() }
-                if b1 < 0x80u8 {
-                    self.at = p + 2usize
-                    return i64(b0 & 0x7Fu8) | (i64(b1) << 7)
+        let left = n - p
+        if left >= 10usize {
+            var out: i64 = 0
+            var i: usize = 0
+            while i < 10usize {
+                let b = unsafe { self.data.as_ptr().add(p + i).read() }
+                out |= i64(b & 0x7Fu8) << (i64.wrap(i) * 7)
+                i += 1usize
+                if b < 0x80u8 {
+                    self.at = p + i
+                    return out
                 }
             }
-        }
-        var out: i64 = 0
-        var bytes: i64 = 0
-        loop {
-            let b = try self.u8()
-            out |= i64(b & 0x7F) << (bytes * 7)
-            bytes += 1
-            if bytes > 10 {
+            if left >= 11usize {
+                self.at = p + 11usize
                 fail bad("VarLong too big")
             }
-            if b < 0x80 {
+            self.at = p + 10usize
+            fail bad("not enough bytes: 1 wanted, 0 left")
+        }
+        var out: i64 = 0
+        var i: usize = 0
+        while i < left {
+            let b = unsafe { self.data.as_ptr().add(p + i).read() }
+            out |= i64(b & 0x7Fu8) << (i64.wrap(i) * 7)
+            i += 1usize
+            if b < 0x80u8 {
+                self.at = p + i
                 return out
             }
         }
+        self.at = n
+        fail bad("not enough bytes: 1 wanted, 0 left")
     }
 
     /// A string of at most `max` UTF-16 units: its length in bytes as a VarInt, then its UTF-8,
@@ -632,34 +692,116 @@ impl Writer {
         self.i64(i64.wrap(v.to_bits()))
     }
 
+    /// Caller must have reserved at least 5 bytes in `self.data`.
+    unsafe fn varint_unchecked(mut self, v: i32) {
+        let u = u32.wrap(v)
+        let start = self.data.len()
+        unsafe {
+            let to = self.data.as_mut_ptr().add(start)
+            if u < 0x80u32 {
+                to.write(u8.wrap(u))
+                self.data.set_len(start + 1usize)
+            } else if u < 0x4000u32 {
+                to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                to.add(1usize).write(u8.wrap(u >> 7))
+                self.data.set_len(start + 2usize)
+            } else if u < 0x200000u32 {
+                to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                to.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+                to.add(2usize).write(u8.wrap(u >> 14))
+                self.data.set_len(start + 3usize)
+            } else if u < 0x10000000u32 {
+                to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                to.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+                to.add(2usize).write(u8.wrap(((u >> 14) & 0x7Fu32) | 0x80u32))
+                to.add(3usize).write(u8.wrap(u >> 21))
+                self.data.set_len(start + 4usize)
+            } else {
+                to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                to.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+                to.add(2usize).write(u8.wrap(((u >> 14) & 0x7Fu32) | 0x80u32))
+                to.add(3usize).write(u8.wrap(((u >> 21) & 0x7Fu32) | 0x80u32))
+                to.add(4usize).write(u8.wrap(u >> 28))
+                self.data.set_len(start + 5usize)
+            }
+        }
+    }
+
+    /// Caller must have reserved at least `n` bytes in `self.data`.
+    unsafe fn raw_ptr_unchecked(mut self, src: *const u8, n: usize) {
+        if n == 0usize {
+            return
+        }
+        let start = self.data.len()
+        unsafe {
+            _ = memcpy(self.data.as_mut_ptr().add(start), src, n)
+            self.data.set_len(start + n)
+        }
+    }
+
     pub fn varint(mut self, v: i32) {
-        var u = u32.wrap(v)
+        let u = u32.wrap(v)
         if u < 0x80u32 {
             self.data.push(u8.wrap(u))
             return
         }
-        let start = self.data.len()
-        if u < 0x4000u32 {
-            self.data.reserve(2usize)
-            unsafe {
-                let to = self.data.as_mut_ptr().add(start)
-                to.add(0).write(u8.wrap((u & 0x7Fu32) | 0x80u32))
-                to.add(1).write(u8.wrap(u >> 7))
-                self.data.set_len(start + 2usize)
-            }
+        self.data.reserve(5usize)
+        unsafe { self.varint_unchecked(v) }
+    }
+
+    /// Reserves a 3-byte VarInt length placeholder so a caller can append bytes directly to
+    /// `into_bytes()` and finalize with `finish_varint_bytes` without an intermediate copy.
+    pub fn begin_varint_bytes(mut self) -> usize {
+        let slot = self.data.len()
+        self.data.reserve(3usize)
+        unsafe { self.data.set_len(slot + 3usize) }
+        return slot
+    }
+
+    /// Patches the VarInt length at `slot` for the bytes appended after `slot + 3`, checking `max`.
+    pub fn finish_varint_bytes(mut self, slot: usize, max: usize) {
+        let sec_len = self.data.len() - slot - 3usize
+        if sec_len > max {
+            self.data.truncate(slot)
+            self.refuse("ByteArray with size {sec_len} is bigger than allowed {max}")
             return
         }
-        self.data.reserve(5usize)
-        unsafe {
-            let to = self.data.as_mut_ptr().add(start)
-            var i: usize = 0
-            while u >= 0x80u32 {
-                to.add(i).write(u8.wrap((u & 0x7Fu32) | 0x80u32))
-                u >>= 7
-                i += 1
+        let u = u32.wrap(i32.wrap(sec_len))
+        if u < 0x80u32 {
+            unsafe {
+                let p = self.data.as_mut_ptr().add(slot)
+                if sec_len > 0usize {
+                    _ = memmove(p.add(1usize), p.add(3usize), sec_len)
+                }
+                p.write(u8.wrap(u))
+                self.data.set_len(slot + 1usize + sec_len)
             }
-            to.add(i).write(u8.wrap(u))
-            self.data.set_len(start + i + 1usize)
+        } else if u < 0x4000u32 {
+            unsafe {
+                let p = self.data.as_mut_ptr().add(slot)
+                _ = memmove(p.add(2usize), p.add(3usize), sec_len)
+                p.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                p.add(1usize).write(u8.wrap(u >> 7))
+                self.data.set_len(slot + 2usize + sec_len)
+            }
+        } else if u < 0x200000u32 {
+            unsafe {
+                let p = self.data.as_mut_ptr().add(slot)
+                p.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                p.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+                p.add(2usize).write(u8.wrap(u >> 14))
+            }
+        } else {
+            self.data.reserve(1usize)
+            unsafe {
+                let p = self.data.as_mut_ptr().add(slot)
+                _ = memmove(p.add(4usize), p.add(3usize), sec_len)
+                p.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                p.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+                p.add(2usize).write(u8.wrap(((u >> 14) & 0x7Fu32) | 0x80u32))
+                p.add(3usize).write(u8.wrap(u >> 21))
+                self.data.set_len(slot + 4usize + sec_len)
+            }
         }
     }
 
@@ -673,17 +815,24 @@ impl Writer {
         unsafe {
             let from = values.as_ptr()
             let to = self.data.as_mut_ptr().add(start)
-            for i in 0usize..n {
-                let v = from.add(i).read()
-                let off = i * 8usize
-                to.add(off).write(u8.wrap(v >>> 56))
-                to.add(off + 1usize).write(u8.wrap(v >>> 48))
-                to.add(off + 2usize).write(u8.wrap(v >>> 40))
-                to.add(off + 3usize).write(u8.wrap(v >>> 32))
-                to.add(off + 4usize).write(u8.wrap(v >>> 24))
-                to.add(off + 5usize).write(u8.wrap(v >>> 16))
-                to.add(off + 6usize).write(u8.wrap(v >>> 8))
-                to.add(off + 7usize).write(u8.wrap(v))
+            if (to.addr() & 7usize) == 0usize {
+                let wp = to.cast<u64>()
+                for i in 0usize..n {
+                    wp.add(i).write(swap_u64(u64.wrap(from.add(i).read())))
+                }
+            } else {
+                for i in 0usize..n {
+                    let v = u64.wrap(from.add(i).read())
+                    let off = i * 8usize
+                    to.add(off).write(u8.wrap(v >> 56))
+                    to.add(off + 1usize).write(u8.wrap(v >> 48))
+                    to.add(off + 2usize).write(u8.wrap(v >> 40))
+                    to.add(off + 3usize).write(u8.wrap(v >> 32))
+                    to.add(off + 4usize).write(u8.wrap(v >> 24))
+                    to.add(off + 5usize).write(u8.wrap(v >> 16))
+                    to.add(off + 6usize).write(u8.wrap(v >> 8))
+                    to.add(off + 7usize).write(u8.wrap(v))
+                }
             }
             self.data.set_len(start + n * 8usize)
         }
@@ -721,47 +870,50 @@ impl Writer {
     }
 
     /// The VarLongs in a section update pack the state above 12 bits of position. Reserve
-    /// once for states through 65535, which take at most four bytes each. If a wider value
-    /// turns up, leave it and the rest of the list to the ordinary writer.
+    /// once for states through 65535, which take at most four bytes each. Wide values fall
+    /// through individually and then resume the fast loop for the remaining entries.
     pub fn varlong_list(mut self, values: List<i64>) {
         let n = values.len()
         if n == 0usize { return }
-        let start = self.data.len()
-        self.data.reserve(n * 4usize)
         var i = 0usize
-        unsafe {
-            let from = values.as_ptr()
-            let to = self.data.as_mut_ptr().add(start)
-            var used = 0usize
-            while i < n {
-                let u = u64.wrap(from.add(i).read())
-                if u >= 0x10000000u64 { break }
-                let p = to.add(used)
-                if u < 0x80u64 {
-                    p.write(u8.wrap(u))
-                    used += 1
-                } else if u < 0x4000u64 {
-                    p.write(u8.wrap(u) | 0x80u8)
-                    p.add(1).write(u8.wrap(u >> 7))
-                    used += 2
-                } else {
-                    p.write(u8.wrap(u) | 0x80u8)
-                    p.add(1).write(u8.wrap(u >> 7) | 0x80u8)
-                    if u < 0x200000u64 {
-                        p.add(2).write(u8.wrap(u >> 14))
-                        used += 3
+        while i < n {
+            let start = self.data.len()
+            self.data.reserve((n - i) * 4usize)
+            unsafe {
+                let from = values.as_ptr()
+                let to = self.data.as_mut_ptr().add(start)
+                var used = 0usize
+                while i < n {
+                    let u = u64.wrap(from.add(i).read())
+                    if u >= 0x10000000u64 { break }
+                    let p = to.add(used)
+                    if u < 0x80u64 {
+                        p.write(u8.wrap(u))
+                        used += 1
+                    } else if u < 0x4000u64 {
+                        p.write(u8.wrap(u) | 0x80u8)
+                        p.add(1).write(u8.wrap(u >> 7))
+                        used += 2
                     } else {
-                        p.add(2).write(u8.wrap(u >> 14) | 0x80u8)
-                        p.add(3).write(u8.wrap(u >> 21))
-                        used += 4
+                        p.write(u8.wrap(u) | 0x80u8)
+                        p.add(1).write(u8.wrap(u >> 7) | 0x80u8)
+                        if u < 0x200000u64 {
+                            p.add(2).write(u8.wrap(u >> 14))
+                            used += 3
+                        } else {
+                            p.add(2).write(u8.wrap(u >> 14) | 0x80u8)
+                            p.add(3).write(u8.wrap(u >> 21))
+                            used += 4
+                        }
                     }
+                    i += 1
                 }
+                self.data.set_len(start + used)
+            }
+            if i < n {
+                self.varlong(values[i])
                 i += 1
             }
-            self.data.set_len(start + used)
-        }
-        for j in i..n {
-            self.varlong(values[j])
         }
     }
 
@@ -775,42 +927,60 @@ impl Writer {
                 return
             }
         }
-        self.data.reserve(s.len() + 5usize)
-        self.varint(i32.wrap(s.len()))
-        self.raw_str_bytes(s)
+        let n = s.len()
+        self.data.reserve(n + 5usize)
+        unsafe {
+            self.varint_unchecked(i32.wrap(n))
+            self.raw_ptr_unchecked(s.as_ptr(), n)
+        }
     }
 
     /// Writes a UTF-8 string preceded by its byte length as a VarInt, without UTF-16 counting,
     /// for local caches.
     pub fn raw_string(mut self, s: String) {
-        self.data.reserve(s.len() + 5usize)
-        self.varint(i32.wrap(s.len()))
-        self.raw_str_bytes(s)
-    }
-
-    fn raw_str_bytes(mut self, s: String) {
         let n = s.len()
-        if n == 0 {
-            return
-        }
-        let start = self.data.len()
-        self.data.reserve(n)
+        self.data.reserve(n + 5usize)
         unsafe {
-            _ = memcpy(self.data.as_mut_ptr().add(start), s.as_ptr(), n)
-            self.data.set_len(start + n)
+            self.varint_unchecked(i32.wrap(n))
+            self.raw_ptr_unchecked(s.as_ptr(), n)
         }
     }
 
     pub fn uuid(mut self, v: Uuid) {
-        self.i64(v.most)
-        self.i64(v.least)
+        let start = self.data.len()
+        self.data.reserve(16usize)
+        let m = u64.wrap(v.most)
+        let l = u64.wrap(v.least)
+        unsafe {
+            let to = self.data.as_mut_ptr().add(start)
+            to.add(0usize).write(u8.wrap(m >> 56))
+            to.add(1usize).write(u8.wrap(m >> 48))
+            to.add(2usize).write(u8.wrap(m >> 40))
+            to.add(3usize).write(u8.wrap(m >> 32))
+            to.add(4usize).write(u8.wrap(m >> 24))
+            to.add(5usize).write(u8.wrap(m >> 16))
+            to.add(6usize).write(u8.wrap(m >> 8))
+            to.add(7usize).write(u8.wrap(m))
+            to.add(8usize).write(u8.wrap(l >> 56))
+            to.add(9usize).write(u8.wrap(l >> 48))
+            to.add(10usize).write(u8.wrap(l >> 40))
+            to.add(11usize).write(u8.wrap(l >> 32))
+            to.add(12usize).write(u8.wrap(l >> 24))
+            to.add(13usize).write(u8.wrap(l >> 16))
+            to.add(14usize).write(u8.wrap(l >> 8))
+            to.add(15usize).write(u8.wrap(l))
+            self.data.set_len(start + 16usize)
+        }
     }
 
     /// The bytes after their count as a VarInt.
     pub fn byte_array(mut self, bytes: List<u8>) {
-        self.data.reserve(bytes.len() + 5usize)
-        self.varint(i32.wrap(bytes.len()))
-        self.raw(bytes)
+        let n = bytes.len()
+        self.data.reserve(n + 5usize)
+        unsafe {
+            self.varint_unchecked(i32.wrap(n))
+            self.raw_ptr_unchecked(bytes.as_ptr(), n)
+        }
     }
 
     /// The bytes after their count, which can't be more than `max`, as vanilla's
