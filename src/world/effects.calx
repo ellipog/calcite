@@ -10,7 +10,8 @@ module world.effects
 
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries}
-import world.attributes.{attribute_id}
+import resources.identifier.{Identifier}
+import world.attributes.{Attributes, Modifier, attribute_id, modifier_id}
 
 /// The effects Calcite acts on, by their IDs.
 pub const SPEED: i32 = 0
@@ -98,9 +99,31 @@ pub struct EffectFacts {
     pub modifier: (u32, String, f64, i32)?
     pub sound: String? = none
     pub ticks: i32 = NEVER
+    /// A plugin's own effect's `instant`. Its `name` has its namespace.
+    pub instant: bool = false
+    /// A plugin's own effect's changes, as `modifier` has one, each path with the namespace.
+    pub own_modifiers: List<(u32, String, f64, i32)> = []
 }
 
 impl EffectFacts {
+    /// A plugin's own effect's changes at `amplifier` put on `attributes`, in place of those it
+    /// put there. They aren't saved, so none stays where the plugin is gone, and what reads the
+    /// effect puts them on again.
+    pub fn own_on(self, attributes: mut Attributes, amplifier: i32) {
+        for m in self.own_modifiers {
+            let (a, path, amount, operation) = m
+            attributes.replace(a, Modifier.named(path.copy(), amount * f64(amplifier + 1), operation))
+        }
+    }
+
+    /// A plugin's own effect's changes taken off `attributes`.
+    pub fn own_off(self, attributes: mut Attributes) {
+        for m in self.own_modifiers {
+            let (a, path, _, _) = m
+            attributes.take_off(a, modifier_id(path.copy()))
+        }
+    }
+
     /// `shouldApplyEffectTickThisTick` with `tick_count`, its duration left, or the entity's tick
     /// count where it lasts for ever, and its amplifier.
     pub fn should_tick(self, tick_count: i32, amplifier: i32) -> bool {
@@ -128,7 +151,7 @@ impl EffectFacts {
     /// `isInstantaneous`: instant health's, instant damage's and saturation's,
     /// `InstantaneousMobEffect` (D519).
     pub fn instantaneous(self) -> bool {
-        return self.ticks == HEALS_NOW or self.ticks == HARMS_NOW or self.ticks == PLAYERS_NOW
+        return self.ticks == HEALS_NOW or self.ticks == HARMS_NOW or self.ticks == PLAYERS_NOW or self.instant
     }
 
     /// `createParticleOptions`: its particle's ID and, for `entity_effect`, its colour with an
@@ -253,6 +276,42 @@ pub fn effect_id(name: String) -> i32? {
     return if at < 0 { none } else { some(at) }
 }
 
+/// A plugin's own effect `name`, with its namespace, as `EffectFacts`: `category` as a definition
+/// names it, shown with `entity_effect` in its colour. It does nothing itself as it ticks.
+pub fn own_effect(name: String, category: String, color: i32, instant: bool, modifiers: List<(u32, f64, i32)>) -> EffectFacts {
+    let kind = match category {
+        "beneficial" => BENEFICIAL,
+        "harmful" => HARMFUL,
+        _ => NEUTRAL,
+    }
+    let at = name.find(":") ?? 0
+    var changes = List<(u32, String, f64, i32)>()
+    for m in modifiers {
+        let (a, amount, operation) = m
+        changes.push((a, "{name[..at]}:effect.{name[at + 1..]}", amount, operation))
+    }
+    return EffectFacts { name: name.copy(), category: kind, color: color, particle: place_of(builtin_entries(10), String("entity_effect")), colored: true, modifier: none, instant: instant, own_modifiers: changes }
+}
+
+/// Whether `name` is a plugin's own effect's, there or not: an ID with a namespace other than
+/// vanilla's.
+pub fn of_plugin(name: String) -> bool {
+    if name.starts_with("minecraft:") or (name.find(":") ?? 0) == 0 { return false }
+    if let ok(_) = Identifier.parse(name) { return true }
+    return false
+}
+
+/// The ID of the effect `name`: vanilla's, as `effect_id` has it, or among `kinds` a plugin's by its
+/// whole name.
+pub fn effect_among(kinds: List<EffectFacts>, name: String) -> i32? {
+    if let id = effect_id(name.copy()) { return some(id) }
+    if not of_plugin(name) { return none }
+    for i in 0..kinds.len() {
+        if kinds[i].name == name { return some(i32.wrap(i)) }
+    }
+    return none
+}
+
 /// What an effect is beside its kind, `MobEffectInstance.Details`: its ticks left, -1 for ever;
 /// its amplifier, from 0 to 255; whether it's ambient, as a beacon's is; and whether it shows its
 /// particles and its icon.
@@ -296,6 +355,8 @@ pub struct ActiveEffect {
     pub id: i32
     pub now: Details
     pub hidden: List<Details> = List<Details>()
+    /// A plugin's own effect's whole name, which it's saved by; empty for vanilla's.
+    pub own_name: String = String()
 }
 
 impl ActiveEffect {
@@ -367,13 +428,14 @@ impl ActiveEffect {
             let longer = i32.saturate((f32.nearest(d.duration) * scale).floor())
             d.duration = longer.max(1)
         }
-        return ActiveEffect { id: self.id, now: d }
+        return ActiveEffect { id: self.id, now: d, own_name: self.own_name.copy() }
     }
 
     /// It as `MobEffectInstance.CODEC` saves it, `names` the effects' names: its `id`, then its
     /// details, each but `show_icon` left out where it's its default, `hidden_effect` the one it
     /// hides, with those that one hides.
     pub fn saved(self, names: List<String>) -> Tag {
+        if not self.own_name.is_empty() { return details_tag(some(self.own_name.copy()), self.now, self.hidden, 0) }
         let name = if self.id >= 0 and usize.wrap(self.id) < names.len() { names[usize.wrap(self.id)].copy() } else { String() }
         return details_tag(some("minecraft:{name}"), self.now, self.hidden, 0)
     }
@@ -381,14 +443,15 @@ impl ActiveEffect {
     /// An effect as `MobEffectInstance.CODEC` reads one from `tag`, none where its `id` isn't an
     /// effect or a detail doesn't read: its amplifier an unsigned byte, 0 where it's left out,
     /// its duration 0, not ambient, its particles shown and its icon where its particles are,
-    /// unless it says, and the effects it hides, each of its kind.
-    pub fn read(tag: Tag) -> ActiveEffect? {
+    /// unless it says, and the effects it hides, each of its kind. Plugins' own are read where
+    /// `kinds` has them.
+    pub fn read(tag: Tag, kinds: List<EffectFacts> = []) -> ActiveEffect? {
         let Tag.Compound(m) = tag else return none
         if not m.contains("id") {
             return none
         }
         let Tag.Str(name) = m["id"] else return none
-        let id = effect_id(name) else return none
+        let id = effect_among(kinds, name) else return none
         var chain = List<Details>()
         var at = tag.copy()
         loop {
@@ -401,7 +464,8 @@ impl ActiveEffect {
             at = fields["hidden_effect"].copy()
         }
         let now = chain.remove(0)
-        return some(ActiveEffect { id: id, now: now, hidden: chain })
+        let named = if of_plugin(name) { name.copy() } else { String() }
+        return some(ActiveEffect { id: id, now: now, hidden: chain, own_name: named })
     }
 }
 
