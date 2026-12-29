@@ -104,3 +104,5 @@ Kjør kommandoen fra den midlertidige mappen. Se etter begge linjene. Den først
 hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
+
+Vil du teste en plugin på en ekte server, kan du begynne med `plugins/template` og følge [Test en plugin](testing.md).

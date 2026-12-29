@@ -104,3 +104,5 @@ Kör kommandot från den tillfälliga katalogen. Leta efter båda raderna: den f
 hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
+
+Vill du testa en plugin på en riktig server börjar du med `plugins/template` och följer [Testa en plugin](testing.md).

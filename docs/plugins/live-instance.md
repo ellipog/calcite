@@ -621,7 +621,7 @@ Most of these came up while the Create mod was made into a plugin.
 
 ## Testing
 
-A live instance needs a server with worlds, so [a test of the host alone](testing.md) isn't enough. Start a test server on a world folder of its own, never on one you care about, and check through commands: `/setblock`, `/data get block`, `/execute if block`, `/tick step` and `/forceload`. What `data get block` shows is what's saved, so it also tests `block_entity_read`.
+A live instance needs a server with worlds, so [a test of the host alone](testing.md#test-the-host-alone) isn't enough. Start a test server on a world folder of its own, never on one you care about, and check through commands: `/setblock`, `/data get block`, `/execute if block`, `/tick step` and `/forceload`. What `data get block` shows is what's saved, so it also tests `block_entity_read`.
 
 Tests worth having for each block entity:
 
