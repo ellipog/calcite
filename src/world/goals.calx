@@ -1660,7 +1660,7 @@ fn goal_kind_bit(g: Goal) -> u32 {
         Goal.Flock(_) => KIND_FLOCK,
         Goal.Stroll(_) => KIND_STROLL,
         Goal.Avoid(_) => KIND_PINNED_PREY,
-        Goal.LookAtPlayer(_) => KIND_PINNED_PREY,
+        Goal.LookAtPlayer(l) => if l.of != LOOK_PLAYERS { KIND_PINNED_PREY } else { 0u32 },
         Goal.Nearest(_) => KIND_PINNED_PREY,
         Goal.HurtBy(_) => KIND_PINNED_PREY,
         Goal.OwnerHurt(_) => KIND_PINNED_PREY,
@@ -1933,6 +1933,40 @@ fn goal_refs_into(g: Goal, r: mut EntityRefs) {
         _ => {},
     }
 }
+
+/// Result codes for `GoalSelector.try_start_fast`.
+pub const TRY_START_REJECT: i8 = 0
+pub const TRY_START_ALLOW: i8 = 1
+pub const TRY_START_FALLBACK: i8 = 2
+pub const TRY_START_DRAWN: i8 = 3
+
+/// Bit flags packed into one `u32` register for `GoalSelector.try_start_fast`.
+pub const TS_BABY: u32 = 1u32 << 0u32
+pub const TS_IN_LOVE: u32 = 1u32 << 1u32
+pub const TS_RECENTLY_HURT: u32 = 1u32 << 2u32
+pub const TS_IN_FLUID: u32 = 1u32 << 3u32
+pub const TS_ON_FIRE: u32 = 1u32 << 4u32
+pub const TS_HAS_TARGET: u32 = 1u32 << 5u32
+pub const TS_HAS_HURT_BY: u32 = 1u32 << 6u32
+pub const TS_MOB_GRIEFING: u32 = 1u32 << 7u32
+pub const TS_PEACEFUL: u32 = 1u32 << 8u32
+pub const TS_HARD: u32 = 1u32 << 9u32
+pub const TS_CONTROLLED: u32 = 1u32 << 10u32
+pub const TS_PLAYER_RIDER: u32 = 1u32 << 11u32
+pub const TS_ON_GROUND: u32 = 1u32 << 12u32
+pub const TS_H_COLLISION: u32 = 1u32 << 13u32
+pub const TS_NAV_DONE: u32 = 1u32 << 14u32
+pub const TS_NO_ACTION_100: u32 = 1u32 << 15u32
+pub const TS_FOX_PANDA: u32 = 1u32 << 16u32
+pub const TS_SPIDER_PLAIN: u32 = 1u32 << 17u32
+pub const TS_HELD_KINETIC: u32 = 1u32 << 18u32
+pub const TS_USING_ITEM: u32 = 1u32 << 19u32
+pub const TS_HEAL_CD: u32 = 1u32 << 20u32
+pub const TS_BRIGHT: u32 = 1u32 << 21u32
+pub const TS_HAS_HELMET: u32 = 1u32 << 22u32
+pub const TS_MONSTER_OWN_POS: u32 = 1u32 << 23u32
+pub const TS_HAS_TEMPT: u32 = 1u32 << 24u32
+pub const TS_HOLDING_BOW: u32 = 1u32 << 25u32
 
 impl GoalSelector {
     /// The entities its goals name, for the split tick's census (CAL-2305): any at all where a
@@ -2845,6 +2879,145 @@ impl GoalSelector {
         return true
     }
 
+    /// Evaluates common `canUse` fast-rejects and in-place cooldown/RNG checks
+    /// in a single 6-register call (no stack spills, no `take_box` / `put_box_same_kind`).
+    /// Assumes caller already checked `can_try_start(i)`.
+    pub fn try_start_fast(mut self, i: usize, random: mut LegacyRandom, game_time: i64, flags: u32, tempt_mask: u64) -> i8 {
+        let kind = self.entries[i].start_kind
+        if kind != START_NONE {
+            if kind == START_LOOK_AROUND {
+                return if random.next_float() < 0.02f32 { TRY_START_ALLOW } else { TRY_START_REJECT }
+            }
+            if kind == START_FLOAT {
+                return if flags & TS_IN_FLUID != 0u32 { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+            if kind == START_HURT_BY {
+                return if flags & TS_HAS_HURT_BY != 0u32 { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+            if kind == START_FLEE_SUN {
+                return if (flags & (TS_ON_FIRE | TS_BRIGHT | TS_HAS_HELMET)) == (TS_ON_FIRE | TS_BRIGHT) { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+            if kind == START_BOW {
+                return if (flags & (TS_HAS_TARGET | TS_HOLDING_BOW)) == (TS_HAS_TARGET | TS_HOLDING_BOW) { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+            if kind == START_FOLLOW_PARENT {
+                return if flags & TS_BABY != 0u32 { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+            if kind == START_BREED {
+                return if flags & TS_IN_LOVE != 0u32 { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+            if kind == START_PANIC {
+                return if flags & TS_RECENTLY_HURT != 0u32 { TRY_START_FALLBACK } else { TRY_START_REJECT }
+            }
+        }
+        let bx = mut self.entries[i].goal else return TRY_START_FALLBACK
+        return match mut bx.value {
+            Goal.Melee(g) => {
+                if flags & TS_FOX_PANDA != 0u32 {
+                    TRY_START_FALLBACK
+                } else if game_time - g.last_check < 20 {
+                    TRY_START_REJECT
+                } else if flags & TS_HAS_TARGET == 0u32 {
+                    g.last_check = game_time
+                    TRY_START_REJECT
+                } else {
+                    TRY_START_FALLBACK
+                }
+            },
+            Goal.Stroll(g) => {
+                if g.merge or g.swim or g.turtle or g.village != 0 or flags & TS_PLAYER_RIDER != 0u32 {
+                    TRY_START_FALLBACK
+                } else if flags & TS_CONTROLLED != 0u32 {
+                    TRY_START_REJECT
+                } else if not g.force {
+                    if g.check_no_action and flags & TS_NO_ACTION_100 != 0u32 {
+                        TRY_START_REJECT
+                    } else if random.next_int_below(reduced_tick_delay(g.interval)) != 0 {
+                        TRY_START_REJECT
+                    } else {
+                        TRY_START_DRAWN
+                    }
+                } else {
+                    TRY_START_FALLBACK
+                }
+            },
+            Goal.LookAtPlayer(g) => {
+                if g.panda or g.trading {
+                    TRY_START_FALLBACK
+                } else if random.next_float() >= g.probability {
+                    TRY_START_REJECT
+                } else {
+                    TRY_START_DRAWN
+                }
+            },
+            Goal.Nearest(g) => {
+                if g.defend or g.bee or flags & TS_SPIDER_PLAIN != 0u32 or g.seek == SEEK_RAIDER or g.seek == SEEK_JOHNNY or g.non_tame or g.seek == SEEK_SHULKER_DEFENSE {
+                    TRY_START_FALLBACK
+                } else if g.peaceful_off and flags & TS_PEACEFUL != 0u32 {
+                    TRY_START_REJECT
+                } else if g.polar and flags & TS_BABY != 0u32 {
+                    TRY_START_REJECT
+                } else if g.witch and flags & TS_HEAL_CD != 0u32 {
+                    TRY_START_REJECT
+                } else if g.interval > 0 {
+                    if random.next_int_below(g.interval) != 0 {
+                        TRY_START_REJECT
+                    } else {
+                        TRY_START_DRAWN
+                    }
+                } else {
+                    TRY_START_FALLBACK
+                }
+            },
+            Goal.RemoveBlock(g) => {
+                if flags & TS_MOB_GRIEFING == 0u32 {
+                    TRY_START_REJECT
+                } else if g.next_start > 0 {
+                    g.next_start -= 1
+                    TRY_START_REJECT
+                } else {
+                    TRY_START_FALLBACK
+                }
+            },
+            Goal.Tempt(g) => {
+                if g.calm_down > 0 {
+                    g.calm_down -= 1
+                    TRY_START_REJECT
+                } else if flags & TS_HAS_TEMPT != 0u32 and not g.cube and not g.ghast and (tempt_mask & g.bit) == 0u64 {
+                    g.player = none
+                    TRY_START_REJECT
+                } else {
+                    TRY_START_FALLBACK
+                }
+            },
+            Goal.RestrictSun(_) => if (flags & (TS_BRIGHT | TS_HAS_HELMET)) == TS_BRIGHT { TRY_START_ALLOW } else { TRY_START_REJECT },
+            Goal.Swell(_) => if (flags & (TS_HAS_TARGET | TS_MONSTER_OWN_POS)) == 0u32 { TRY_START_REJECT } else { TRY_START_FALLBACK },
+            Goal.Leap(_) => if (flags & (TS_CONTROLLED | TS_HAS_TARGET | TS_ON_GROUND)) != (TS_HAS_TARGET | TS_ON_GROUND) { TRY_START_REJECT } else { TRY_START_FALLBACK },
+            Goal.Door(g) => {
+                if g.zombie {
+                    if (flags & (TS_H_COLLISION | TS_NAV_DONE | TS_MOB_GRIEFING | TS_HARD)) != (TS_H_COLLISION | TS_MOB_GRIEFING | TS_HARD) {
+                        TRY_START_REJECT
+                    } else {
+                        TRY_START_FALLBACK
+                    }
+                } else if not g.breaks and (flags & (TS_H_COLLISION | TS_NAV_DONE)) != TS_H_COLLISION {
+                    TRY_START_REJECT
+                } else {
+                    TRY_START_FALLBACK
+                }
+            },
+            Goal.SpearUse(_) => if (flags & (TS_HAS_TARGET | TS_HELD_KINETIC | TS_USING_ITEM)) != (TS_HAS_TARGET | TS_HELD_KINETIC) { TRY_START_REJECT } else { TRY_START_FALLBACK },
+            Goal.EatBlock(_) => {
+                if random.next_int_below(reduced_tick_delay(if flags & TS_BABY != 0u32 { 50 } else { 1000 })) != 0 {
+                    TRY_START_REJECT
+                } else {
+                    TRY_START_DRAWN
+                }
+            },
+            _ => TRY_START_FALLBACK,
+        }
+    }
+
     @inline
     pub fn take_box(mut self, i: usize) -> Box<Goal>? {
         if self.entries[i].pin_kind {
@@ -3250,6 +3423,11 @@ impl PlayerOrder {
         }
         order.rows.sort_by(|a, b| a.0.total_cmp(b.0))
         return order
+    }
+
+    @inline
+    pub fn tempts_mask(self) -> u64 {
+        return self.tempts
     }
 
     pub fn first(self, x: f64, reach: f64 = 0.0) -> usize {
