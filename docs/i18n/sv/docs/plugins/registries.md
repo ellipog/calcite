@@ -87,6 +87,20 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 
 `id_resolve` hittar egna poster via namn, som den hittar vanilla-poster.
 
+Ett `calcite.registry_sets.RegistrySet` sparar poster från ett register i den ordning du lade till dem. `add` och `add_entry` ger false för dubbletter. `names` ger en ögonblicksbild. `entries` slår upp namnen för det aktuella anropet.
+
+Använd `from_nbt` och `to_nbt` för predikat som tar ett namn, en lista med namn eller en tagg som `#minecraft:logs`. Taggen bevaras. `contains` kontrollerar de aktuella paketen med `id_in_tag`. Det kan misslyckas under inläsning eller om taggen är okänd. För taggar ger `names` värdet `none` och `entries` ger `unsupported`. `entries` ger `not_found` om en omladdning har tagit bort ett av namnen. `contains` fungerar fortfarande för de andra. I en [liveinstans](live-instance.md) listar `live_tag` vad en tagg innehåller. I ett `"feature"`-anrop kan bara blocktaggar kontrolleras, och en tagg som inte finns innehåller ingenting.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## Spelhändelser {#game-events}
 
 Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anropssammanhang för att hämta handtaget för ett steg. Skicka det till `ctx.game_event_info` för att läsa räckvidden (`range`) på 16 block och frekvensen (`frequency`) på 1. Det kräver ingen extra behörighet. Ett insticksprogram med en live-instans kan skicka händelsen med `live_game_event`.

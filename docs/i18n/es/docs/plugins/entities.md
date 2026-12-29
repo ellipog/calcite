@@ -108,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede pasarse de ella, y entonces `entities_in_box` falla con `out_of_region`.
 
+## Entidades de visualización e interacción {#displays-and-interactions}
+
+`calcite.displays` modifica entidades guardadas para todos los jugadores que las ven. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Crear y editar requiere `world_write` y los cambios se aplican al final del paso. Para que solo un jugador vea el objeto, usa uno virtual.
+
+`DisplayState.read` devuelve la transformación, la iluminación y el contenido. El ancho y la altura de una entidad de visualización determinan cuándo deja de dibujarse. En una interacción cambian su zona de detección. `Interaction.read` también devuelve el último ataque y el último uso, cada uno con el UUID del jugador y el tick de juego si existe.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+El último argumento de `DisplayEdit.apply` fija un nuevo retardo en ticks para iniciar la interpolación. El servidor lo envía a los espectadores y lo omite al guardar. `teleport_duration` admite de 0 a 59 ticks. `Brightness` fija la luz de bloque y la del cielo, ambas de 0 a 15. `clear_brightness` elimina el ajuste y la entidad vuelve a usar la luz del mundo. El editor rechaza dimensiones y duraciones negativas, transformaciones con valores no finitos y cuaterniones de rotación de longitud cero.
+
+Usa `DisplayEdit.spawn` con `DisplayKind.Item(some(stack))` para un `ItemEdit`. Las ediciones posteriores permiten cambiar `item_display` y conservar la pila. Combinar componentes de objetos no garantiza que se reemplace la pila entera. Para mostrar un bloque, proporciona un `BlockData` resuelto.
+
 ## Órdenes a mobs {#mob-orders}
 
 Un plugin puede decirle a un mob qué hacer sin reemplazar su IA. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` funcionan con cualquier mob de la región desde eventos, tareas y comandos, con la capacidad `providers`, en servidores desde 1.45. Este plugin manda a los gólems de hierro contra un jugador que ataca a otro:

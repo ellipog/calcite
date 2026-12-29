@@ -497,6 +497,10 @@ Varje värld har sin egen ändringslogg med egna nummer, och den sparas inte på
 
 `copy_area` kopierar en box på upp till 268 435 456 block, nära eller långt bort, med blockentiteternas data och, om du ber om det, biomen och entiteterna. Läs raderna med `read_edit` när den är klar och klistra in varje sida med `paste`, flyttad så långt du vill, eller gå via `rows_in` för att vrida eller filtrera dem först. Medan en redigering eller kopiering pågår i en värld faller inte tavlor och ramar där ned om väggen saknas, så de kan klistras in före den. En plugins kopior, redigeringar och ångerrader tar högst 64 MiB i en värld, och en som inte hittar mer plats stannar där med `EDIT_STOPPED`. Med `stream: true` stannar kopieringen före en rad som tillsammans med sidhuvudet på 64 byte skulle överskrida 1 MiB. Att fråga boxarna tar långt under en mikrosekund hur många de än är, bevakning lägger lite till varje blockändring, och inget loggas i en värld som ingen plugin bevakar.
 
+Behåll en rad från `rows_in` med `edit.row(row)` eller hoppa över den. Hoppa över `ROW_ADD_ENTITY` för att utelämna en kopierad entitet. På en rad med minst fem block behåller `edit.row(try row.block_span(3, 2))` det fjärde och femte blocket, räknat österut före rotationen. Ersätt det fjärde med `edit.row(try row.block_span(3, 1, some(stone)))`. Ett enskilt block har förskjutningen 0. Resultatet behåller `expect` och tar bara bort blockentitetens data om tillståndet ändras. För att vända en kista och behålla innehållet lägger du tillbaka datan med `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` i `calcite.world_tools` läser ett befintligt resultat från `live_tree` i ordning, inklusive luft. Ange plantans position som `origin` för världskoordinater eller utelämna den för relativa positioner. Ett anrop till `live_tree` flyttar fram världens slumptalsgenerator. Att läsa raderna påverkar den inte. Raderna innehåller bara blocktillstånd, så ett bibo blir tomt.
+
 För att återställa ett område som det genererades öppnar du en tillfällig värld med `world_like`, som sätter `like` i inställningarna ovan, och använder `copy_area` på den med samma box. Klistra in raderna i den riktiga världen utan att flytta dem och ta bort den tillfälliga världen med `world_delete`. Det kräver behörigheten `dynamic_worlds`.
 
 ```calx
@@ -890,6 +894,12 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 | `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
+
+I ett regionanrop eller ett `whole_world`-anrop sparar `calcite.chunk_view.ChunkView` en kopia av en inläst chunk. Använd `ChunkView.section(ctx, world, cx, sy, cz)` för en sektion där `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` läser alla sektioner i tur och ordning. Inget av anropen läser in terräng. Om en läsning misslyckas avbryts kopieringen.
+
+`state(x, y, z)` och `biome(x, y, z)` tar lokala X- och Z-koordinater från 0 till 15 och världens Y-koordinat. De ger `none` utanför kopian. `section_non_air(sy)` räknar block i sektionen som inte är luft. `contains_state` och `contains_biome` söker i kopian. Dessa anrop läser aldrig från världen igen.
+
+För att få kolumnhöjder anger du `some(HEIGHTMAP_WORLD_SURFACE)` som sista argument till `capture`. Det ger 256 extra läsningar. `top_y(x, z)` ger Y-koordinaten precis ovanför det högsta matchande blocket, eller `none` om höjdkartan saknas eller kolumnen ligger utanför chunken.
 
 ## Spegla och vrida ett urval {#mirror-and-rotate-a-selection}
 

@@ -497,6 +497,10 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
 
+对于 `rows_in` 返回的每一行，可以用 `edit.row(row)` 保留，也可以跳过。跳过 `ROW_ADD_ENTITY` 就不会放置所复制的实体。如果一行至少有五个方块，`edit.row(try row.block_span(3, 2))` 会在旋转前从西向东保留第四和第五个方块。用 `edit.row(try row.block_span(3, 1, some(stone)))` 替换第四个方块。单个方块的偏移量为 0。结果会保留 `expect`，只有状态改变时才会丢弃方块实体数据。要转动箱子并保留其中的物品，请用 `data: row.data.copy()` 放回数据。
+
+`calcite.world_tools` 中的 `tree_rows(bytes, origin)` 按顺序读取已有的 `live_tree` 结果，包括空气。将树苗的位置作为 `origin` 传入可得到世界坐标，省略则得到相对偏移。调用 `live_tree` 会推进世界的随机数生成器。读取这些行不会改变它的状态。这些行只包含方块状态，因此蜂巢会是空的。
+
 要将某个区域恢复为最初生成时的样子，请用 `world_like` 打开一个临时世界（它会在上面的设置中使用 `like`），并对其中相同的框使用 `copy_area`。将各行原位粘贴到真实世界，然后用 `world_delete` 删除临时世界。这需要 `dynamic_worlds` 能力。
 
 ```calx
@@ -890,6 +894,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
+
+在区域调用或 `whole_world` 调用中，可用 `calcite.chunk_view.ChunkView` 保存已加载区块的副本。用 `ChunkView.section(ctx, world, cx, sy, cz)` 读取单个区段，其中 `sy = y >> 4`。`ChunkView.capture(ctx, world, cx, cz)` 依次读取所有区段。两者都不会加载地形。任何一次读取失败都会中止整个操作。
+
+`state(x, y, z)` 和 `biome(x, y, z)` 使用 0 到 15 的局部 X、Z 坐标和世界 Y 坐标。超出副本范围时返回 `none`。`section_non_air(sy)` 统计区段内的非空气方块。`contains_state` 和 `contains_biome` 在副本中查找。这些查询都不会再次读取世界。
+
+如需各列的高度，可将 `some(HEIGHTMAP_WORLD_SURFACE)` 作为 `capture` 的最后一个参数。这会多读取 256 次。`top_y(x, z)` 返回符合条件的最高方块上方一格的 Y 坐标。没有高度图或坐标超出区块时返回 `none`。
 
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 

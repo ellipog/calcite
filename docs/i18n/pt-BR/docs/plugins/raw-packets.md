@@ -186,6 +186,28 @@ Em uma chamada net, ele vai para a própria conexão da chamada, no estado atual
 | `bad_handle` | `connection` não é um handle de conexão. |
 | `budget_exceeded` | As alterações na fila da chamada passam de 8 MiB. |
 
+### Desenhar em um mapa {#drawing-on-a-map}
+
+Use `calcite.maps` para enviar um retângulo de pixels a uma conexão. O envio exige `raw_packets` e o protocolo 779. As decorações e os dados salvos do mapa ficam intactos. As próximas atualizações do servidor podem cobrir o desenho. `filled_map(id)` cria um item para um ID existente. `map_id(ctx, item)` lê esse ID. Obtenha a escala e o estado de bloqueio com `live_map` em uma instância ao vivo.
+
+Mantenha um `Canvas` para cada visualização distinta. `Canvas.new()` começa transparente. `Canvas.new(base)` recebe 16.384 bytes em ordem de linhas. Em `put` e `fill`, `none` revela o fundo. Os bytes 0–3 desenham pixels transparentes e 248–255 são inválidos. `draw` verifica toda a origem antes de recortar nas coordenadas 0–127. `packed` combina o `map_color` de um bloco com um tom de 0 a 3. Forneça a `Palette.from_rgb` suas 244 cores na ordem dos bytes 4–247. `nearest` compara no máximo 244 cores e retorna 0 para alfa abaixo de 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` fornece a visualização completa. Envie-a primeiro, mesmo quando o canvas tem um fundo. `changes()` fornece um retângulo que inclui também os pixels entre as mudanças. O canvas não conhece os pixels do mapa salvo, então sem um fundo eles ficam transparentes. Chame `acknowledge(patch)` quando todos os envios previstos desse retângulo estiverem na fila. Os pixels alterados depois de `changes()` continuam pendentes.
+
+Um canvas só permanece na memória em uma instância ao vivo ou em um `Global` de um plugin Wasm. A memória de um plugin nativo comum é limpa após cada chamada. Nesse caso, crie o canvas de novo e envie `snapshot()`.
+
 ## Canais de payload personalizado {#custom-payload-channels}
 
 `channel_register(channel, states)` registra um canal no carregamento, aberto nos estados de protocolo que `states` nomeia, um bit por estado: `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` ou `PROTOCOL_STATE_PLAY`. O Calcite anuncia os canais abertos na configuração e no jogo a cada cliente em `minecraft:register` quando ele entra nesses estados, e guarda os canais que cada cliente anuncia (até 256, de até 128 bytes cada).

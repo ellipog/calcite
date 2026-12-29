@@ -2518,3 +2518,23 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
 
 W razie powodzenia zwraca 0.
+
+## live_minecart_explode
+
+Natychmiast detonuje wagonik z TNT. Zwraca true, jeśli doszło do wybuchu. Wagonik określa siłę wybuchu. Wagonik z zapalonym lontem oszczędza tory i podtrzymujące je bloki. Przy wyłączonym `tnt_explodes` nie dochodzi do wybuchu i usuwany jest tylko wagonik z zapalonym lontem. Daje `conflict`, gdy odmówi reguła ochrony, wagonik już wybucha, w tym ticku należy do innego regionu albo jego własny ruch lub siła nie są skończone. Daje `not_found` w chunku, który nie jest w pełni wczytany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | Komu przypisać obrażenia, lub 0 dla tego, kto podpalił lont. Może to być uchwyt null. |
+| `speed` | `f64` | Prędkość w blokach na tick. Większa prędkość daje silniejszy wybuch, najwyżej do 5. Podaj -1, aby użyć własnej prędkości poziomej wagonika. Inna wartość ujemna lub nieskończona daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
