@@ -22,7 +22,7 @@ import nbt.tag.{Tag as WireTag}
 import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
 import registry.builtin.{builtin_entries, builtin_names}
 import resources.identifier.{Identifier}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -32,7 +32,7 @@ import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundMoveEntityPos, ClientboundMoveEntityRot, ClientboundRemoveEntities, ClientboundRotateHead, ClientboundHurtAnimation, ClientboundSwingAnimation, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
-import protocol.play.{ClientboundMapItemData}
+import protocol.play.{BossOperation, ClientboundBossEvent, ClientboundMapItemData}
 import protocol.play.{ClientboundInitializeBorder, ClientboundLogin, ClientboundSetCamera, ClientboundSetEquipment, ServerboundInteract}
 import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetScore, ClientboundTabList}
 import protocol.play.{ADD_PLAYER, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, UPDATE_LISTED}
@@ -73,10 +73,11 @@ const MIRAGE: str = #"
 import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
 import calcite.{PARTICLE_FLAG_FORCE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
 import calcite.items.{edit_item}
 import calcite.maps.{Canvas, Palette, filled_map, map_id, packed, unpack}
 import calcite.attrs.{command, on, on_dialog, plugin}
-import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, log, to_bytes}
+import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, from_bytes, log, to_bytes}
 import calcite.scoreboards.{CollisionRule, NameTagVisibility, ScoreFormat, ScoreSlot, ScoreView, Sidebar, SidebarEntry, SidebarRows, TeamView}
 import std.nbt.{Tag}
 
@@ -298,8 +299,69 @@ fn board_spec(kind: String, label: String) -> List<u8> ! AbiError {
     return try Sidebar.plain(label, [label.copy()]).spec()
 }
 
+fn boss_fields(bar: BossBar) -> LinkedMap<String, Tag> ! AbiError {
+    let Tag.Compound(m) = try from_bytes(try bar.spec()) else fail AbiError { code: -1 }
+    return m
+}
+
+fn boss_limits(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: -1 }
+    for p in [-0.01f32, 1.01f32, f32.NAN, f32.INFINITY, -f32.INFINITY] {
+        let bar = BossBar { progress: some(p) }
+        let err(e) = bar.spec() else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    for t in [Tag.Int(0), Tag.List(List<Tag>()), Tag.Compound(LinkedMap<String, Tag>())] {
+        let bar = BossBar { title: some(t.copy()) }
+        let err(e) = bar.spec() else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let colors = [BarColor.Pink, BarColor.Blue, BarColor.Red, BarColor.Green, BarColor.Yellow, BarColor.Purple, BarColor.White]
+    for i in 0..colors.len() {
+        let m = try boss_fields(BossBar { color: some(colors[i]) })
+        assert(m.len() == 1 and m["color"] == Tag.Int(i32.wrap(i)))
+    }
+    let styles = [BarOverlay.Progress, BarOverlay.Notched6, BarOverlay.Notched10, BarOverlay.Notched12, BarOverlay.Notched20]
+    for i in 0..styles.len() {
+        let m = try boss_fields(BossBar { overlay: some(styles[i]) })
+        assert(m.len() == 1 and m["overlay"] == Tag.Int(i32.wrap(i)))
+    }
+    for mask in 0..8 {
+        let flags = BarFlags { darken_screen: (mask & 1) != 0, play_music: (mask & 2) != 0, create_fog: (mask & 4) != 0 }
+        let m = try boss_fields(BossBar { flags: some(flags) })
+        assert(m.len() == 1 and m["flags"] == Tag.Int(mask))
+    }
+    let full = BossBar { progress: some(1.0f32) }
+    // Valid as an update, but a new bar needs a title.
+    assert(code(ctx, VIRTUAL_KIND_BOSS_BAR, try full.spec()) == STATUS_BAD_ARGUMENT)
+}
+
+fn update_boss(ctx: RegionCtx, kind: String, label: String) ! AbiError {
+    var patch = BossBar {}
+    if kind == "boss_full" {
+        try boss_limits(ctx)
+        var title = LinkedMap<String, Tag>()
+        title.insert("text", Tag.String("Charge"))
+        title.insert("bold", Tag.Byte(1i8))
+        patch.title = some(Tag.Compound(title))
+        patch.progress = some(0.5f32)
+        patch.color = some(BarColor.White)
+        patch.overlay = some(BarOverlay.Notched20)
+        patch.flags = some(BarFlags { darken_screen: true, play_music: true, create_fog: true })
+    } else if kind == "boss_empty" {
+        patch.progress = some(0.0f32)
+    } else {
+        patch.flags = some(BarFlags {})
+    }
+    try ctx.virtual_update(object(label), try patch.spec())
+}
+
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
+    if kind == "boss_full" or kind == "boss_empty" or kind == "boss_calm" {
+        try update_boss(ctx, kind, label)
+        return String("done")
+    }
     if kind == "update_rules" {
         let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never), friendly_fire: some(false) }
         try ctx.virtual_update(object(label), try patch.spec())
@@ -330,13 +392,23 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
     } else if kind == "hidden_players" {
         m.insert(String("mode"), Tag.String(kind.copy()))
         m.insert(String("players"), Tag.List([Tag.String(label.copy())]))
-    } else if kind == "boss" {
-        m.insert(String("title"), Tag.String(label.copy()))
     }
-    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" or kind == "header_footer" or kind == "hidden_players" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
-    let spec = if k == VIRTUAL_KIND_SCOREBOARD { try board_spec(kind, label) } else { spec_of(m) }
+    let k = if kind == "boss" or kind == "hidden_boss" {
+        VIRTUAL_KIND_BOSS_BAR
+    } else if kind == "tab" or kind == "header_footer" or kind == "hidden_players" {
+        VIRTUAL_KIND_TAB_LIST
+    } else {
+        VIRTUAL_KIND_SCOREBOARD
+    }
+    let spec = if k == VIRTUAL_KIND_BOSS_BAR {
+        try BossBar.named(label).spec()
+    } else if k == VIRTUAL_KIND_SCOREBOARD {
+        try board_spec(kind, label)
+    } else {
+        spec_of(m)
+    }
     let o = try ctx.virtual_create(k, spec)
-    try ctx.virtual_show(o, p)
+    if kind != "hidden_boss" { try ctx.virtual_show(o, p) }
     return "made {o.raw}"
 }
 
@@ -1977,6 +2049,56 @@ fn extended_hud(rig: mut Rig, steve: usize, alex: usize) {
     done(mut rig, steve, "mirage:vdestroy {lower}")
 }
 
+fn boss_bars(rig: mut Rig, steve: usize, alex: usize) {
+    let (s, a) = (mark(rig, steve), mark(rig, alex))
+    let h = made(mut rig, steve, "mirage:vhud hidden_boss Ready")
+    let id = ClientboundBossEvent.id(State.Play)
+    check(not ids_since(rig, steve, s).contains(id), "creating a boss bar showed it")
+    done(mut rig, steve, "mirage:vshow {h}")
+    done(mut rig, steve, "mirage:vshow {h}")
+    done(mut rig, steve, "mirage:vhud boss_full {h}")
+    done(mut rig, steve, "mirage:vhud boss_empty {h}")
+    done(mut rig, steve, "mirage:vhide {h}")
+    done(mut rig, steve, "mirage:vhide {h}")
+    done(mut rig, steve, "mirage:vhud boss_calm {h}")
+    done(mut rig, steve, "mirage:vshow {h}")
+    done(mut rig, steve, "mirage:vdestroy {h}")
+    let stale = said(mut rig, steve, "mirage:vhud boss_empty {h}")
+    check(stale.contains("error {STATUS_STALE_HANDLE}"), "an update after virtual_destroy: {stale}")
+    check(not ids_since(rig, alex, a).contains(id), "the boss bar reached another player")
+
+    var bar: Uuid? = none
+    var ops = List<BossOperation>()
+    let packets = rig.clients[steve].play_bytes.copy()!
+    for i in s..packets.len() {
+        if packets[i].0 != id { continue }
+        var r = Reader.new(packets[i].1.copy())
+        let p = ClientboundBossEvent.read(mut r)!
+        check(r.left() == 0, "trailing boss bar data")
+        if let first = bar { check(p.bar == first, "boss bar changed identity") }
+        bar = some(p.bar)
+        ops.push(p.operation)
+    }
+    // Add, two updates, hide, show again with the flags cleared, destroy.
+    check(ops.len() == 12, "boss bar operations: {ops.len()}")
+    let BossOperation.Add(initial) = ops[0] else panic("missing initial boss bar")
+    check(initial.name.to_json().contains("Ready") and initial.progress == 1.0f32 and initial.color == 0 and initial.overlay == 0 and initial.flags == 0, "boss bar defaults")
+    for at in [1usize, 5usize] {
+        let BossOperation.Name(name) = ops[at] else panic("missing name")
+        let BossOperation.Progress(progress) = ops[at + 1] else panic("missing progress")
+        let BossOperation.Style(color, overlay) = ops[at + 2] else panic("missing style")
+        let BossOperation.Properties(flags) = ops[at + 3] else panic("missing flags")
+        check(name.to_json().contains("Charge") and name.style.bold == some(true), "boss bar lost its title style")
+        check(progress == (if at == 1 { 0.5f32 } else { 0.0f32 }), "wrong boss bar progress")
+        check(color == 6 and overlay == 4 and flags == 7, "a sparse update lost the boss bar style or flags")
+    }
+    let BossOperation.Remove = ops[9] else panic("hiding a boss bar left it shown")
+    let BossOperation.Add(again) = ops[10] else panic("showing a hidden bar did not restore it")
+    check(again.name.to_json().contains("Charge") and again.name.style.bold == some(true) and again.progress == 0.0f32, "lost the hidden bar's title or progress")
+    check(again.color == 6 and again.overlay == 4 and again.flags == 0, "clearing the flags changed the boss bar style")
+    let BossOperation.Remove = ops[11] else panic("destroying a boss bar left it shown")
+}
+
 fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
     let workers = case_workers()
     set_workers(workers)
@@ -2002,6 +2124,7 @@ fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
     let alex = joined(mut rig, "Alex")
     hud_slots(mut rig, steve, alex)
     extended_hud(mut rig, steve, alex)
+    boss_bars(mut rig, steve, alex)
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(tape, rig.server.take_log())!

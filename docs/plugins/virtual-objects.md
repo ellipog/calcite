@@ -139,6 +139,30 @@ Text fields take strings or text components. Updates can omit unchanged fields b
 
 `mode: team` also accepts `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), and the NBT byte booleans `friendly_fire` and `see_friendly_invisibles` (`0b` or `1b`). The defaults are `always`, `always`, and `0b` for both flags. These settings are sent to the viewer only and do not change server-side collisions or combat.
 
+With the `virtual` grant, use `calcite.boss_bars` to show a boss bar to selected players. Supply a title with `BossBar.named` or set `title` to a text component. The default bar is full, pink and unsegmented, with all flags off.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+An update keeps omitted fields. `progress` must be finite and between 0 and 1 inclusive. Supplying `flags` replaces `darken_screen`, `play_music` and `create_fog` together. Use `some(BarFlags {})` to clear all three. Use `virtual_hide` to hide the bar from one player and `virtual_destroy` to remove it for everyone.
+
 Use `calcite.scoreboards` to build a scoreboard. Start with `Sidebar.plain` for simple lines or `SidebarRows.Entries` for individual scores and number formats. Use `ScoreView` with `ScoreSlot.PlayerList` or `ScoreSlot.BelowName` for scores next to player names.
 
 For a team, start with `var team = TeamView.named("Blue")` and set `team.members = some(["Alex"])`. Pass `VIRTUAL_KIND_SCOREBOARD` and `try team.spec()` to `virtual_create`. Show the team to a player with `virtual_show`. To hide the name tags, set `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` and pass the handle and `try patch.spec()` to `virtual_update`. Omitting `members` keeps Alex on the team. Setting `members: some(List<String>())` clears the overlay’s membership.
