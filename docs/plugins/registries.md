@@ -107,6 +107,30 @@ In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get
 
 The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
 
+## Tag files
+
+Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` and `TagFile.json` preserve the order and repeated references in one file. A missing namespace becomes `minecraft`. The server combines the packs in order, expands nested tags and keeps the first occurrence of each entry. Use `replace: true` to discard earlier layers. Read the current members with `live_tag`.
+
 ## What can be registered
 
 | Registry | Definition keys |

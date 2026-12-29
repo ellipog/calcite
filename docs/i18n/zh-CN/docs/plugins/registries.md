@@ -107,6 +107,30 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。查询插件自定义的事件会返回 `unsupported`。
 
+## 标签文件 {#tag-files}
+
+使用 `calcite.tag_files` 在数据包中编写标签。将 `tools_file` 返回的 JSON 保存到它返回的路径 `data/garden/tags/item/tools.json`。填写 `TagEntry.id` 时省略开头的 `#`。要引用同一注册表中的其他标签，请设置 `tag: true`。要在引用的目标不存在时跳过该项，请设置 `required: false`。
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` 和 `TagFile.json` 会保留单个文件中的顺序和重复引用。省略命名空间时使用 `minecraft`。服务器会依次合并数据包，展开嵌套标签，并且只保留每个条目第一次出现的位置。设置 `replace: true` 可丢弃先前数据包提供的条目。使用 `live_tag` 可读取当前成员。
+
 ## 可以注册的内容 {#what-can-be-registered}
 
 | 注册表 | 定义键 |

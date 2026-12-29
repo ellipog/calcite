@@ -107,6 +107,30 @@ Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anrop
 
 Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens. Ett insticksprograms egen händelse ger `unsupported`.
 
+## Taggfiler {#tag-files}
+
+Använd `calcite.tag_files` för att skriva en tagg i ett datapaket. Spara JSON-innehållet från `tools_file` på sökvägen som funktionen returnerar, `data/garden/tags/item/tools.json`. Ange `TagEntry.id` utan inledande `#`. Använd `tag: true` för att ta med en annan tagg i samma register och `required: false` för att hoppa över en referens som saknas.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` och `TagFile.json` bevarar ordningen och upprepade referenser i en enskild fil. Utelämnar du namnrymden används `minecraft`. Servern kombinerar paketen i ordning, expanderar nästlade taggar och behåller den första förekomsten av varje post. Använd `replace: true` för att ta bort bidrag från tidigare paket och `live_tag` för att läsa de aktuella medlemmarna.
+
 ## Vad som kan registreras {#what-can-be-registered}
 
 | Register | Definitionsnycklar |
