@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 87u
-#define CALCITE_V1_ABI_VERSION 0x10057u
-#define CALCITE_V1_FN_COUNT 479u
+#define CALCITE_V1_ABI_MINOR 88u
+#define CALCITE_V1_ABI_VERSION 0x10058u
+#define CALCITE_V1_FN_COUNT 480u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2509,6 +2509,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_player_hook)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
     int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
     int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
+    int32_t (*item_potion)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4873,6 +4874,10 @@ CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t c
  * (ID 478)
  */
 CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+/* Read a stack's potion contents, base effects before delivery and displayed color. This applies
+ * no effects. (ID 479)
+ */
+CALCITE_V1_IMPORT("item_potion") int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

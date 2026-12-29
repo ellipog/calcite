@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | Nienazwany złożony tag NBT o rozmiarze do 262144 bajtów, łącznie z before i after. Lista changes zawiera od 1 do 41 różnych pól. Każdy wpis zawiera liczbę Int o nazwie slot i opcjonalne stosy before i after. Brak stosu oznacza puste pole. Opcjonalna lista give dodaje od 1 do 36 stosów po zamianach. Polecenie może wysłać samo give. |
 
 W razie powodzenia zwraca 0.
+
+## item_potion
+
+Odczytuje zawartość mikstury w stosie, efekty bazowe przed użyciem i wyświetlany kolor. Nie nakłada efektów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos w formacie NBT. |
+
+Wynik: `bytes`. Złożony znacznik NBT z zapisaną wartością `contents`, listą `base_effects` i 32-bitową liczbą całkowitą `color`. Brak bajtów, gdy brakuje komponentu lub stos jest pusty.

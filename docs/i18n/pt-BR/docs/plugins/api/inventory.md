@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | Um composto NBT sem nome de até 262144 bytes, contando before e after. A lista changes contém de 1 a 41 espaços distintos. Cada entrada tem um Int chamado slot e as pilhas opcionais before e after. Uma pilha ausente indica um espaço vazio. A lista opcional give adiciona de 1 a 36 pilhas após as substituições. Um comando pode enviar apenas give. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## item_potion
+
+Lê o conteúdo de poção de uma pilha, os efeitos básicos antes do uso e a cor exibida. Não aplica efeitos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha em NBT. |
+
+Resultado: `bytes`. Um composto NBT com o valor salvo `contents`, a lista `base_effects` e o inteiro de 32 bits `color`. Retorna zero bytes se o componente não existir ou a pilha estiver vazia.

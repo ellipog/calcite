@@ -3872,4 +3872,12 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
     return t->live_hook_retrieve(t->host, ctx, hook, hand);
 }
 
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 479u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_potion) + sizeof(t->item_potion) || t->item_potion == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_potion(t->host, ctx, stack_ptr, stack_len, out_ptr, out_cap);
+}
+
 #endif

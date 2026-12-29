@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | 未命名的 NBT 复合标签，最多 262144 字节，before 和 after 都计入上限。changes 列表指定 1 到 41 个互不重复的槽位。每行包含 Int 类型的 slot 以及可选的 before 和 after 物品堆。省略物品堆表示空槽。可选的 give 列表在替换后添加 1 到 36 堆物品。命令可以只发送 give。 |
 
 成功时返回 0。
+
+## item_potion
+
+读取物品堆叠的药水内容、生效前的基础效果和显示颜色。不会施加效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 格式的物品堆叠。 |
+
+结果： `bytes`. NBT 复合标签，包含已保存的 `contents`、列表 `base_effects` 和 32 位整数 `color`。组件缺失或物品堆叠为空时返回空字节串。

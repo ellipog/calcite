@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte, inklusive både before och after. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int med namnet slot och de valfria staplarna before och after. En saknad stapel betyder tom plats. Den valfria listan give lägger till 1 till 36 staplar efter bytena. Ett kommando kan skicka enbart give. |
 
 Returnerar 0 vid framgång.
+
+## item_potion
+
+Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stapeln som NBT. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Tom byteföljd om komponenten saknas eller stapeln är tom.

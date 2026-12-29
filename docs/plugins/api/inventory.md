@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | An unnamed NBT compound up to 262144 bytes, counting both before and after. The changes list holds 1 to 41 distinct slots. Each row has an Int slot and optional before and after stacks. A missing stack means empty. The optional give list adds 1 to 36 stacks after replacements. A command can send give alone. |
 
 Returns 0 on success.
+
+## item_potion
+
+Read a stack's potion contents, base effects before delivery and displayed color. This applies no effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack as NBT. |
+
+Result: `bytes`. An NBT compound with the saved `contents`, the list `base_effects` and the 32-bit integer `color`. Empty bytes for a missing component or empty stack.
