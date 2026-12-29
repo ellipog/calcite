@@ -1694,3 +1694,56 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `amplifier` | `i32` | 否 | 效果等级减一。 |
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## sulfur_cube_swallow
+
+硫磺怪即将吞下玩家手中的方块。取消后，两组物品均留在原处。更改拟吞下的物品需要 `world_write`，更改后玩家的物品堆保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 硫磺怪。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `old` | `item` | 否 | 硫磺怪将吐出的方块，若没有则省略。 可选。 |
+| `item` | `item` | 是 | 要吞下的一个方块。最终的方块必须可吞下，且类型与之前的方块不同。 |
+
+## sulfur_launch
+
+强效硫磺的喷泉给实体增加了向上的速度。每次实际施加推力时都会通知，包括对玩家施加的推力。过滤器选择被喷起的实体。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.97 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 强效硫磺方块。 |
+| `source` | `block_pos` | 否 | 喷泉在水面上方的出口。 |
+| `velocity` | `vec3` | 否 | 此次喷发增加的速度，单位为格/刻。 |
+| `motion` | `vec3` | 否 | 施加推力后瞬间的速度，单位为格/刻。 |
+
+## dragon_cloud
+
+末影龙的龙息或末影龙火球即将生成效果云。取消可阻止效果云生成，若为火球，还会阻止溅射特效。之后的 `entity_spawn` 仍可拒绝生成效果云。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.97 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 尚未生成的效果云。用 `entity_snapshot` 读取中心位置。 |
+| `source` | [`handle:entity`](README.md#handles) | 否 | 末影龙或火球。即使火球已经消失，也可以用此值匹配 `projectile_hit` 中的 `projectile`。 |
+| `cause` | `str` | 否 | `breath` 表示停栖的末影龙喷吐龙息，`fireball` 表示火球命中。 |
+| `radius` | `f32` | 否 | 初始半径，单位为格。 |
+| `wait_ticks` | `i32` | 否 | 效果云开始施加效果前等待的游戏刻数。 |
+| `duration` | `i32` | 否 | 等待结束后的有效游戏刻数。效果云可能提前消失。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | 否 | 仅火球提供。按搜索顺序列出最多 1024 个用于确定中心的候选实体。列表可以为空，列出的实体也不一定会受到影响。 可选。 |
+| `more` | `bool` | 否 | 仅火球提供。若有候选实体未列出，则为真。 可选。 |

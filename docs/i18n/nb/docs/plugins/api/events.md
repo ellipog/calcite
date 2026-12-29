@@ -1694,3 +1694,56 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `amplifier` | `i32` | nei | Effektnivået minus én. |
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
+
+## sulfur_cube_swallow
+
+En svovelkube har godtatt en blokk fra hånden til en spiller. Avbryt for å la begge stablene ligge. Å endre den foreslåtte gjenstanden krever `world_write` og lar spillerens stabel være urørt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Svovelkuben. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `old` | `item` | nei | Blokken kuben ville spyttet ut, hvis den har en. Valgfritt. |
+| `item` | `item` | ja | Én blokk å svelge. Den endelige blokken må kunne svelges og ha en annen type enn den forrige. |
+
+## sulfur_launch
+
+En geysir fra kraftig svovel har gitt en entitet fart oppover. Hver påført impuls blir rapportert, også for spillere. Filteret velger entiteten som ble skutt opp.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 108 | 1.97 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken med kraftig svovel. |
+| `source` | `block_pos` | nei | Stedet der geysiren bryter frem over vannet. |
+| `velocity` | `vec3` | nei | Hastigheten som impulsen la til, i blokker per tick. |
+| `motion` | `vec3` | nei | Hastigheten rett etter impulsen, i blokker per tick. |
+
+## dragon_cloud
+
+Pusten til en drage eller en ildkule fra en drage er i ferd med å danne en sky. Avbryter du, uteblir skyen og, for en ildkule, partikkeleffekten ved treff. Etterpå kan `entity_spawn` fortsatt avvise skyen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 109 | 1.97 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Skyen før den dannes. Les av midtpunktet med `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | nei | Dragen eller ildkulen. Sammenlign ildkulen med `projectile` i `projectile_hit` selv om den allerede er borte. |
+| `cause` | `str` | nei | `breath` for pusten til en sittende drage, `fireball` når en ildkule treffer. |
+| `radius` | `f32` | nei | Startradius i blokker. |
+| `wait_ticks` | `i32` | nei | Antall tikk før skyen begynner å gi effekter. |
+| `duration` | `i32` | nei | Antall aktive tikk etter ventetiden, med mindre skyen fjernes tidligere. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nei | For en ildkule, opptil 1024 kandidater til midtpunktet i søkerekkefølge. Listen kan være tom. Kandidatene blir ikke nødvendigvis truffet. Valgfritt. |
+| `more` | `bool` | nei | For en ildkule, sann hvis noen kandidater ble utelatt. Valgfritt. |

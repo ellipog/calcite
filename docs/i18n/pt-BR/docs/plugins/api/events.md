@@ -1694,3 +1694,56 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `amplifier` | `i32` | não | O nível do efeito menos um. |
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
+
+## sulfur_cube_swallow
+
+Um cubo de enxofre aceitou um bloco da mão de um jogador. Cancele para manter as duas pilhas no lugar. Alterar o item proposto requer `world_write` e mantém intacta a pilha do jogador.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O cubo de enxofre. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `old` | `item` | não | O bloco que o cubo expeliria, se houver. Opcional. |
+| `item` | `item` | sim | Um bloco para engolir. O bloco final precisa ser aceito e de um tipo diferente do anterior. |
+
+## sulfur_launch
+
+Um gêiser de enxofre potente impulsionou uma entidade para cima. Cada impulso aplicado é informado, inclusive em jogadores. O filtro seleciona a entidade lançada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.97 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco de enxofre potente. |
+| `source` | `block_pos` | não | O ponto onde o gêiser emerge acima da água. |
+| `velocity` | `vec3` | não | Velocidade adicionada pelo impulso em blocos por tick. |
+| `motion` | `vec3` | não | Velocidade logo após o impulso em blocos por tick. |
+
+## dragon_cloud
+
+O bafo do dragão ou uma bola de fogo do dragão está prestes a formar uma nuvem. Cancelar impede a nuvem e, no caso da bola de fogo, o efeito visual do impacto. O evento `entity_spawn` ainda pode impedir a criação da nuvem depois.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 109 | 1.97 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A nuvem antes de surgir. Leia o centro com `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | não | O dragão ou a bola de fogo. Mesmo se ela já tiver sumido, compare este valor com `projectile` em `projectile_hit`. |
+| `cause` | `str` | não | `breath` para o bafo do dragão pousado, `fireball` para o impacto de uma bola de fogo. |
+| `radius` | `f32` | não | Raio inicial em blocos. |
+| `wait_ticks` | `i32` | não | Espera em ticks até a nuvem começar a aplicar efeitos. |
+| `duration` | `i32` | não | Duração em ticks após a espera, a menos que a nuvem seja removida antes. |
+| `targets` | [`list:handle:entity`](README.md#handles) | não | Para uma bola de fogo, até 1024 candidatos ao centro, na ordem da busca. A lista pode estar vazia. Nem todos os candidatos serão necessariamente atingidos. Opcional. |
+| `more` | `bool` | não | Para uma bola de fogo, verdadeiro se algum candidato foi omitido. Opcional. |

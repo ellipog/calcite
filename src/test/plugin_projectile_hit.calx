@@ -8,7 +8,7 @@
 module test.plugin_projectile_hit
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID}
+import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID}
 import plugin.async_io.{IoTape}
 import plugin.bundle.{native_ext}
 import plugin.hooks.{ActiveHooks}
@@ -29,6 +29,7 @@ import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, open_server_on, stopped, use_item}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, published, run_child_on}
+import world.fireball.{FIREBALL_SPLASH}
 
 const ID: str = "butts"
 
@@ -42,7 +43,7 @@ import calcite.attrs.{Priority, entity_filter, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "butts", api: "1.87")
+@plugin(id: "butts", api: "1.97")
 pub struct Butts {
     hit: Hit
     seen: Seen
@@ -50,6 +51,8 @@ pub struct Butts {
     shots: Shots
     entered: Entered
     changed: Changed
+    cloud: Cloud
+    spawn: Spawn
 }
 
 fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
@@ -125,6 +128,48 @@ pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
     if let entity = e.get<u64>("entity") { met.push_str(try kind_of(ctx, entity)) }
     if let pos = e.get<BlockPos>("pos") { met.push_str("{pos.x} {pos.y} {pos.z}") }
     try ctx.log(LOG_LEVEL_INFO, "{what} {met} {try ctx.event_cancelled()}")
+    if what == "dragon_fireball" { try ctx.log(LOG_LEVEL_INFO, "shot {e.get<u64>("projectile")!}") }
+}
+
+@on("dragon_cloud")
+pub fn cloud(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity")!
+    let by = e.get<u64>("source")!
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert(e.get<u64>("world") == some(world.raw))
+    assert(by != 0 and by != raw and at.entity == raw and (try kind_of(ctx, raw)) == "area_effect_cloud")
+    assert(e.get<i32>("wait_ticks") == some(20))
+    let Tag.String(cause) = e.fields["cause"] else fail AbiError { code: -1 }
+    if cause == "breath" {
+        assert((try kind_of(ctx, by)) == "ender_dragon")
+        assert(e.get<f32>("radius") == some(5.0f32) and e.get<i32>("duration") == some(200))
+        assert(not e.fields.contains("targets") and not e.fields.contains("more"))
+        if at.x < -10.0 { try Event.cancel(ctx, true) }
+        try ctx.log(LOG_LEVEL_INFO, "breath {raw} {try ctx.event_cancelled()}")
+    } else {
+        assert(cause == "fireball")
+        assert(e.get<f32>("radius") == some(3.0f32) and e.get<i32>("duration") == some(600))
+        assert(e.get<bool>("more") == some(false))
+        let targets = e.get<List<u64>>("targets")!
+        if not targets.is_empty() {
+            assert(targets.len() == 2 and (try kind_of(ctx, targets[0])) == "pig")
+            assert((try kind_of(ctx, targets[1])) == "cow")
+            assert(at.x == 6.5 and at.z == 18.5)
+        }
+        if at.z.floor() == 3.0 { try Event.cancel(ctx, true) }
+        try ctx.log(LOG_LEVEL_INFO, "impact {by} {raw} {targets.len()} {try ctx.event_cancelled()}")
+    }
+}
+
+@on("entity_spawn")
+pub fn spawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity")!
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    // Lane 11 belongs to the lingering potion.
+    if at.z.floor() == 11.0 or (try ctx.id_name(RegistryEntry { raw: at.kind })) != "minecraft:area_effect_cloud" { return }
+    if at.z.floor() == 6.0 or at.x > 16.0 { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "spawn {raw} {try ctx.event_cancelled()}")
 }
 
 @on("portal_use")
@@ -394,6 +439,67 @@ fn fireballs(rig: mut Rig, trace: mut List<String>) {
     }
 }
 
+// A refused hit never offers a cloud. A refused cloud has no splash. Refusing
+// the later spawn leaves the splash, as before. A hit on a pig settles the
+// cloud on it even though another candidate follows it.
+fn cloud_shots(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    let listening = rig.clients[steve].listening
+    rig.clients[steve].listening = true
+    for z in [-3, 3, 6, 9, 18] {
+        if z == 18 {
+            stands(mut rig, "pig", 6.5, z)
+            stands(mut rig, "cow", 6.5, z + 3)
+        }
+        rig.clients[steve].level_event_ids.clear()
+        fire(mut rig, "dragon_fireball", z, String(""))
+        let got = heard(mut rig)
+        let met = if z == 18 { String("pig") } else { "12 -50 {z}" }
+        let count = if z < 0 { 2usize } else if z == 3 { 3usize } else { 4usize }
+        check(got.len() == count and got[0] == "dragon_fireball {met} {z < 0}", "lane {z}: {got}")
+        if z > 0 {
+            let row = got[2].split(" ")
+            check(got[1] == "shot {row[1]}" and got[2] == "impact {row[1]} {row[2]} {if z == 18 { 2 } else { 0 }} {z == 3}", "the hit's cloud in {z}: {got}")
+            if z != 3 { check(got[3] == "spawn {row[2]} {z == 6}", "the same cloud in {z}: {got}") }
+        }
+        trace.extend(got)
+        let splashes = rig.clients[steve].level_event_ids.filter(|i| i == FIREBALL_SPLASH)
+        check(splashes.len() == (if z >= 6 { 1usize } else { 0 }), "splashes in {z}: {splashes}")
+        passes(mut rig, "unless entity @e[type=dragon_fireball]")
+        if z >= 9 {
+            passes(mut rig, "if entity @e[type=area_effect_cloud,nbt=\{WaitTime:20,Duration:600\}]")
+        } else {
+            passes(mut rig, "unless entity @e[type=area_effect_cloud]")
+        }
+        if z == 18 {
+            health(mut rig, "pig", z, "10.0")
+            rig.tick_n(24)
+            passes(mut rig, "unless entity @e[type=pig,nbt=\{Health:10.0f\}]")
+        }
+        clear(mut rig, mut trace)
+    }
+    rig.clients[steve].listening = listening
+}
+
+// The first dragon breathes, the second is refused, the third loses its cloud
+// to the general spawn guard. Only the first needs a flame put out at tick 200.
+fn breath(rig: mut Rig, trace: mut List<String>) {
+    for x in [0, -18, 18] {
+        rig.console("summon ender_dragon {mid(x)} -42 27.5 \{DragonPhase:5,Rotation:[0f,0f]\}")
+        rig.tick_n(12)
+        let got = heard(mut rig)
+        check(got.len() == (if x < 0 { 1usize } else { 2 }), "breath at {x}: {got}")
+        let row = got[0].split(" ")
+        check(got[0] == "breath {row[1]} {x < 0}", "the dragon's cloud at {x}: {got}")
+        if x >= 0 { check(got[1] == "spawn {row[1]} {x > 0}", "admission at {x}: {got}") }
+        trace.extend(got)
+        passes(mut rig, "{if x == 0 { "if" } else { "unless" }} entity @e[type=area_effect_cloud,x={x - 1},y=-48,z=17,dx=2,dy=12,dz=3]")
+    }
+    // Its 200-tick duration plus 20 ticks of waiting has not elapsed yet.
+    rig.tick_n(169)
+    passes(mut rig, "unless entity @e[type=area_effect_cloud]")
+    expect(mut rig, mut trace, "")
+}
+
 // What a handler asks for is done once the hit is over.
 fn orders(rig: mut Rig, trace: mut List<String>) {
     for z in [29, -29] {
@@ -465,7 +571,7 @@ fn liquid_shots(rig: mut Rig, trace: mut List<String>, steve: usize) {
 }
 
 // Shots through water into a mob or the wall in one movement, and a hook that floats, with a plugin
-// that hears only of liquid entries and changes of hook state, or of nothing. Compare each packet.
+// that hears only of liquid entries, changes of hook state and dragon clouds, or of nothing.
 fn alone(dir: String, listens: bool) {
     set_workers(1)
     var tape = LiveInputs {}
@@ -486,6 +592,7 @@ fn alone(dir: String, listens: bool) {
         if listens {
             assert(hooks.add(EVENT_PROJECTILE_ENTER_LIQUID))
             assert(hooks.add(EVENT_FISHING_HOOK_STATE))
+            assert(hooks.add(EVENT_DRAGON_CLOUD))
         }
         d.host.hooks = hooks
     }
@@ -526,6 +633,13 @@ fn alone(dir: String, listens: bool) {
         check(bobbed.filter(|l| l == "hook Steve bobbing").len() == 1, "one change while bobbing: {bobbed}")
         check(bobbed.filter(|l| l.starts_with("fishing_bobber minecraft:water ")).len() == 1, "one entry: {bobbed}")
     }
+    fire(mut rig, "dragon_fireball", 14, String(""))
+    rig.console("summon ender_dragon 0.5 -42 27.5 \{DragonPhase:5,Rotation:[0f,0f]\}")
+    rig.tick_n(12)
+    let clouds = heard(mut rig)
+    check(clouds.len() == (if listens { 2usize } else { 0 }), "{name}: dragon clouds: {clouds}")
+    passes(mut rig, "if entity @e[type=area_effect_cloud,nbt=\{Duration:600\}]")
+    passes(mut rig, "if entity @e[type=area_effect_cloud,nbt=\{Duration:200\}]")
     if let sent = rig.clients[steve].play_bytes {
         let names = packet_names(State.Play, Bound.Clientbound)
         for (id, body) in sent { trace.push("{names[usize.wrap(id)]} {sha256(body)}") }
@@ -553,6 +667,7 @@ fn session(rig: mut Rig) -> List<String> {
     arrows(mut rig, mut trace)
     thrown(mut rig, mut trace, steve)
     fireballs(mut rig, mut trace)
+    cloud_shots(mut rig, mut trace, steve)
     orders(mut rig, mut trace)
     liquid_shots(mut rig, mut trace, steve)
 
@@ -563,6 +678,7 @@ fn session(rig: mut Rig) -> List<String> {
     rig.console("summon arrow -20.5 -50.5 -16.5 \{NoGravity:1b,Motion:[9d,0d,0d]\}")
     rig.tick_n(2)
     expect(mut rig, mut trace, "arrow ender_dragon true")
+    breath(mut rig, mut trace)
 
     // In a chunk far from everyone, and with nobody on.
     rig.console("forceload add 4000 0 4016 0")
@@ -826,7 +942,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.87"), String("building butts needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.97"), String("building butts needs calx"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         for threads in [1usize, 4] { run_child_on("plugin_projectile_hit", "CALCITE_HITS_RECORD", dir.copy(), threads, true) }

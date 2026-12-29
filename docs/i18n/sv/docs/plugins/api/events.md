@@ -1694,3 +1694,56 @@ En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången ö
 | `amplifier` | `i32` | nej | Effektens nivå minus ett. |
 | `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
 | `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## sulfur_cube_swallow
+
+En svavelkub har tagit emot ett block från en spelares hand. Avbryt för att låta båda staplarna ligga kvar. Att ändra det föreslagna föremålet kräver `world_write` och lämnar spelarens stapel orörd.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.97 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Svavelkuben. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
+| `old` | `item` | nej | Blocket som kuben skulle spotta ut, om den har ett. Valfritt. |
+| `item` | `item` | ja | Ett block att svälja. Det slutliga blocket måste gå att svälja och ha en annan typ än det förra. |
+
+## sulfur_launch
+
+En gejser från kraftfullt svavel har gett en entitet fart uppåt. Varje tillämpad impuls rapporteras, även för spelare. Filtret väljer entiteten som sköts upp.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 108 | 1.97 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket av kraftfullt svavel. |
+| `source` | `block_pos` | nej | Platsen där gejsern bryter fram ovanför vattnet. |
+| `velocity` | `vec3` | nej | Hastigheten som impulsen tillförde, i block per tick. |
+| `motion` | `vec3` | nej | Hastigheten direkt efter impulsen, i block per tick. |
+
+## dragon_cloud
+
+Drakens andedräkt eller ett av drakens eldklot är på väg att bilda ett moln. Ett avbrott hindrar molnet och, för eldklot, partikeleffekten vid träffen. Även efteråt kan `entity_spawn` hindra molnet från att bildas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 109 | 1.97 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Molnet innan det bildas. Läs av mittpunkten med `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | nej | Draken eller eldklotet. Jämför eldklotet med `projectile` i `projectile_hit` även om det redan har försvunnit. |
+| `cause` | `str` | nej | `breath` för en sittande drakes andedräkt, `fireball` för ett eldklot som träffar något. |
+| `radius` | `f32` | nej | Ursprunglig radie i block. |
+| `wait_ticks` | `i32` | nej | Antal tick innan molnet börjar ge effekter. |
+| `duration` | `i32` | nej | Antal aktiva tick efter väntetiden om molnet inte tas bort tidigare. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nej | För ett eldklot, upp till 1024 kandidater till mittpunkten i sökordning. Listan kan vara tom. Alla kandidater behöver inte träffas. Valfritt. |
+| `more` | `bool` | nej | För ett eldklot, sant om någon kandidat utelämnades. Valfritt. |
