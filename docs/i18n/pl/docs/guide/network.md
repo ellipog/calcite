@@ -162,6 +162,7 @@ Zawartość folderu `plugins` obok `network.toml` jest dla wszystkich serwerów.
 - **Zmiana** wtyczki lub jej ustawień we wspólnym folderze trafia na wszystkie serwery przy następnym starcie. Jeśli kopia na serwerze też była zmieniona, zostaje obok nowej jako `config.toml.old`.
 - **Usunięcie wtyczki** ze wspólnego folderu usuwa ją ze wszystkich serwerów przy następnym starcie. To, co zapisała, zostaje.
 - **To, co zapisuje wtyczka**, na przykład domy graczy, każdy serwer ma osobno.
+- **Plik `capabilities.toml`** we wspólnym folderze jest dla serwerów, które nie mają własnego. Te pliki nie są łączone, więc nowy wpis `deny` we wspólnym nie dociera do serwera z własnym plikiem. Dodaj go także tam.
 
 ## Typowe konfiguracje {#common-setups}
 

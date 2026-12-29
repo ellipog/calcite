@@ -162,6 +162,7 @@ Lo que hay en la carpeta `plugins` junto a `network.toml` es para todos los serv
 - **Un cambio** en un plugin o en sus ajustes en la carpeta compartida llega a todos los servidores en el siguiente inicio. Si la copia de un servidor también se había cambiado, se conserva junto a la nueva como `config.toml.old`.
 - **Al quitar un plugin** de la carpeta compartida, desaparece de todos los servidores en el siguiente inicio. Lo que guardó se queda.
 - **Lo que guarda un plugin**, como los hogares de los jugadores, es de cada servidor.
+- **El `capabilities.toml`** de la carpeta compartida es para los servidores que no tienen uno propio. No se combinan, así que un `deny` nuevo en el compartido no llega a un servidor que tiene el suyo. Añádelo también allí.
 
 ## Configuraciones habituales {#common-setups}
 

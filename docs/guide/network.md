@@ -162,6 +162,7 @@ What's in the `plugins` folder beside `network.toml` is for every server. Calcit
 - **A change** to a plugin or to its settings in the shared folder goes to every server at the next start. If a server's copy had been changed too, it's kept beside the new one, as `config.toml.old`.
 - **Taking a plugin out** of the shared folder takes it out of every server at the next start. What it saved stays.
 - **What a plugin saves**, such as players' homes, is each server's own.
+- **`capabilities.toml`** in the shared folder is for servers without one of their own. The two aren't merged, so a new `deny` in the shared one doesn't reach a server that has its own. Add it there too.
 
 ## Common setups
 

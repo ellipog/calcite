@@ -162,6 +162,7 @@ Was im Ordner `plugins` neben `network.toml` liegt, gilt für alle Server. Calci
 - **Eine Änderung** an einem Plugin oder seinen Einstellungen im gemeinsamen Ordner gelangt beim nächsten Start auf alle Server. Wurde auch die Kopie eines Servers geändert, bleibt sie als `config.toml.old` neben der neuen erhalten.
 - **Nimmst du ein Plugin heraus**, verschwindet es beim nächsten Start von allen Servern. Was es gespeichert hat, bleibt.
 - **Was ein Plugin speichert**, etwa die Homes der Spieler, hat jeder Server für sich.
+- **Die `capabilities.toml`** im gemeinsamen Ordner gilt nur für Server ohne eigene. Die beiden werden nicht zusammengeführt: Ein neues `deny` darin erreicht keinen Server, der seine eigene hat. Trag es dort zusätzlich ein.
 
 ## Typische Konfigurationen {#common-setups}
 

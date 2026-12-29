@@ -7,7 +7,9 @@
 /// - A dialog vanilla can't read is refused, and another plugin's is there beside the sample's. Neither
 ///   changes what a hot restart says clients were told.
 /// - A second plugin hears `player_change_server` for each: it takes one player elsewhere, keeps another
-///   here, and can't send them on itself. A server it makes up is left out.
+///   here, and can't send them on itself. A server it makes up is refused, and so is the one they're on, and
+///   what an earlier handler chose stays.
+/// - A dialog whose short forms take more than a client reads once they're written out is refused.
 /// - A server that isn't in the network, the one they're on, and one that can't take them are told apart.
 module test.plugin_servers
 
@@ -38,11 +40,11 @@ const SAMPLE: str = "plugins/samples/servers"
 const IDS: [str; 5] = ["lobby", "survival", "arena", "vault", "maze"]
 const NAMES: [str; 5] = ["The lobby", "Survival world", "The arena", "The vault", "The maze"]
 
-// Sends whoever goes to the arena to survival, and keeps those who go to the vault here. The maze it
-// changes to a server there isn't, which changes nothing.
+// Sends whoever goes to the arena to survival, and keeps those who go to the vault here. After that it asks
+// for servers they can't go to, which changes nothing.
 const DOORMAN: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
-import calcite.attrs.{on, plugin}
+import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, log, servers, to_bytes}
 import std.nbt.{Tag}
 
@@ -50,6 +52,7 @@ import std.nbt.{Tag}
 pub struct Doorman {
     started: Started
     leaving: Leaving
+    astray: Astray
 }
 
 // A dialog with one button, or one with none, which vanilla can't read.
@@ -65,8 +68,27 @@ fn rules(whole: bool) -> List<u8> {
     return to_bytes(Tag.Compound(fields))
 }
 
+// A choice of `count` options in their short form.
+fn choice(count: i32) -> List<u8> {
+    var options = List<Tag>()
+    for i in 0..count { options.push(Tag.String("{i}")) }
+    var input = LinkedMap<String, Tag>()
+    input.insert(String("type"), Tag.String(String("minecraft:single_option")))
+    input.insert(String("key"), Tag.String(String("pick")))
+    input.insert(String("label"), Tag.String(String("Pick one")))
+    input.insert(String("options"), Tag.List(options))
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("type"), Tag.String(String("minecraft:notice")))
+    fields.insert(String("title"), Tag.String(String("A choice")))
+    fields.insert(String("inputs"), Tag.List([Tag.Compound(input)]))
+    return to_bytes(Tag.Compound(fields))
+}
+
 @on("server_started")
 pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let few = if let err(f) = ctx.pause_dialog_set(choice(20)) { f.name() } else { "set" }
+    let many = if let err(f) = ctx.pause_dialog_set(choice(20000)) { f.name() } else { "set" }
+    try log(ctx, LOG_LEVEL_INFO, "few {few}, many {many}")
     let half = if let err(f) = ctx.pause_dialog_set(rules(false)) { f.name() } else { "set" }
     let bytes = if let err(f) = ctx.pause_dialog_set([1u8, 2, 3]) { f.name() } else { "set" }
     try ctx.pause_dialog_set(rules(true))
@@ -88,8 +110,15 @@ pub fn leaving(ctx: RegionCtx, e: Event) ! AbiError {
         let half = if let err(f) = ctx.dialog_show(p, rules(false)) { f.name() } else { "shown" }
         try log(ctx, LOG_LEVEL_INFO, "the rules: {half}")
         try ctx.dialog_show(p, rules(true))
-        try ctx.event_set_field("server", to_bytes(Tag.String("nowhere")))
     }
+}
+
+@on("player_change_server", priority: Priority.Late)
+pub fn astray(ctx: RegionCtx, e: Event) ! AbiError {
+    let to = if let Tag.String(id) = e.fields.find("server") { id.copy() } else { String() }
+    let nowhere = if let err(f) = ctx.event_set_field("server", to_bytes(Tag.String("nowhere"))) { f.name() } else { "set" }
+    let here = if let err(f) = ctx.event_set_field("server", to_bytes(Tag.String("lobby"))) { f.name() } else { "set" }
+    try log(ctx, LOG_LEVEL_INFO, "then {to}, nowhere {nowhere}, lobby {here}")
 }
 "#
 
@@ -190,11 +219,13 @@ fn comes_back(real: mut Real) -> String {
     return said
 }
 
+// What the doorman said of who leaves, first and last.
 fn heard(real: mut Real) -> String {
+    var said = List<String>()
     for line in noted(mut real) {
-        if line.starts_with("leaving for ") { return line.copy() }
+        if line.starts_with("leaving for ") or line.starts_with("then ") { said.push(line.copy()) }
     }
-    return String()
+    return said.join("; ")
 }
 
 // What the lobby's plugins logged since this was last asked.
@@ -231,7 +262,7 @@ fn exercise(dir: String, wasm: bool) {
     let started = noted(mut real).join("; ")
     real.log_in()
     real.until(1, 0, "Alice logs in")
-    check(started, String("half bad_argument, bytes bad_layout; The icon no_such_thing isn't shown: there's no item called no_such_thing"), "what the plugins log as the server starts")
+    check(started, String("few set, many bad_argument; half bad_argument, bytes bad_layout; The icon no_such_thing isn't shown: there's no item called no_such_thing"), "what the plugins log as the server starts")
     // The pause screen's list, which has come with the registries.
     for (words, there) in [
         ("servers:pause", true), ("doorman:pause", true), ("House rules", true), ("Change server", true), ("options.online.servers.header", true), ("minecraft:block/grass_block_side", true),
@@ -253,12 +284,13 @@ fn exercise(dir: String, wasm: bool) {
 
     // The command, and what the doorman makes of it.
     let all = "lobby/The lobby/true/true survival/Survival world/false/false arena/The arena/false/false vault/The vault/false/false maze/The maze/false/false"
-    check(goes(mut real, "server survival"), "leaving for survival, denied, denied, {all}", "what the doorman's told of the command")
-    check(goes(mut real, "server arena"), "leaving for arena, denied, denied, {all}", "what the doorman's told of the arena")
+    let refused = "nowhere bad_argument, lobby bad_argument"
+    check(goes(mut real, "server survival"), "leaving for survival, denied, denied, {all}; then survival, {refused}", "what the doorman's told of the command")
+    check(goes(mut real, "server arena"), "leaving for arena, denied, denied, {all}; then survival, {refused}", "what the doorman's told of the arena")
     types(mut real, "server vault")
     for _ in 0..50 { real.turn() }
     real.until(1, 0, "the doorman keeps Alice here")
-    check(heard(mut real), "leaving for vault, denied, denied, {all}", "what the doorman's told of the vault")
+    check(heard(mut real), "leaving for vault, denied, denied, {all}; then vault, {refused}", "what the doorman's told of the vault")
     for (command, told) in [
         ("server maze", "multiplayer.status.cannot_connect"), ("server lobby", "You're already on lobby."), ("server nowhere", "There's no server called nowhere."),
     ] {

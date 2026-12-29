@@ -162,6 +162,7 @@ O que está na pasta `plugins` ao lado do `network.toml` vale para todos os serv
 - **Uma mudança** em um plugin ou nas configurações dele na pasta compartilhada chega a todos os servidores no próximo início. Se a cópia de um servidor também tinha sido alterada, ela fica ao lado da nova como `config.toml.old`.
 - **Ao tirar um plugin** da pasta compartilhada, ele sai de todos os servidores no próximo início. O que ele salvou continua lá.
 - **O que um plugin salva**, como as casas dos jogadores, é de cada servidor.
+- **O `capabilities.toml`** da pasta compartilhada vale para os servidores que não têm um próprio. Os dois não são combinados, então um `deny` novo no compartilhado não chega a um servidor que tem o seu. Adicione-o lá também.
 
 ## Casos comuns {#common-setups}
 

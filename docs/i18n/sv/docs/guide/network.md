@@ -162,6 +162,7 @@ Det som ligger i mappen `plugins` bredvid `network.toml` gäller alla servrar. C
 - **En ändring** av en plugin eller dess inställningar i den gemensamma mappen når alla servrar vid nästa start. Om en servers kopia också hade ändrats behålls den bredvid den nya som `config.toml.old`.
 - **Tar du bort en plugin** ur den gemensamma mappen försvinner den från alla servrar vid nästa start. Det den har sparat finns kvar.
 - **Det en plugin sparar**, till exempel spelarnas hem, har varje server för sig.
+- **`capabilities.toml`** i den gemensamma mappen gäller servrar som inte har en egen. De två slås inte ihop, så ett nytt `deny` i den gemensamma når inte en server som har en egen. Lägg till det där också.
 
 ## Vanliga upplägg {#common-setups}
 
