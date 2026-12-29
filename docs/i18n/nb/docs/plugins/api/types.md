@@ -541,6 +541,22 @@ Hvorfor en spiller flyttet seg. Foreløpig melder `player_move_block` bare `walk
 | `vehicle` | 2 | Et kjøretøy eller ridedyr spilleren sitter på. |
 | `pushed` | 3 | Skyvet av en entitet, et stempel eller vann. |
 
+### TeleportRelative
+
+Hvilke deler av teleporteringen som er relative når hendelsen starter. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `x` | 1 | Flytt i forhold til spillerens nåværende X-koordinat. |
+| `y` | 2 | Flytt i forhold til spillerens nåværende Y-koordinat. |
+| `z` | 4 | Flytt i forhold til spillerens nåværende Z-koordinat. |
+| `yaw` | 8 | Snu i forhold til retningen spilleren ser i vannrett. |
+| `pitch` | 16 | Vipp i forhold til vinkelen spilleren ser i loddrett. |
+| `velocity_x` | 32 | Behold hastigheten langs X-aksen. |
+| `velocity_y` | 64 | Behold hastigheten langs Y-aksen. |
+| `velocity_z` | 128 | Behold hastigheten langs Z-aksen. |
+| `rotate_velocity` | 256 | Roter hastighetsvektoren etter endringen i vannrett og loddrett synsvinkel før hastigheten videreføres. |
+
 ### TeleportCause
 
 Hvorfor spilleren teleporteres utenom respawn.
@@ -649,6 +665,17 @@ Hvorfor en entitet spawnet.
 | `structure` | 7 | En struktur som settes inn i verdenen, for eksempel med `/place`. |
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
 | `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
+
+### OrbSource
+
+Belønningen som skapte en erfaringskule. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `bottle` | 0 | En erfaringsflaske knuste. |
+| `trade` | 1 | En kjøpmann ga en belønning for en handel. |
+| `breeding` | 2 | Dyr paret seg. |
+| `fishing` | 3 | En spiller dro inn en fangst. |
 
 ### WorldgenStage
 
@@ -1085,6 +1112,46 @@ Hvordan det står til med raidet til en angriper.
 | `victory` | 2 | Spillerne vant. |
 | `loss` | 3 | Angriperne vant. |
 | `stopped` | 4 | Avlyst. |
+
+### QuitCause
+
+Hvorfor en spiller forlot serveren.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andre enden lukket forbindelsen, eller den nøyaktige årsaken er ukjent. |
+| `kicked` | 1 | Spilleren ble kastet ut, utestengt eller fjernet fra listen over tillatte spillere. |
+| `timed_out` | 2 | Fristen for lesing eller svar på en keep-alive-melding gikk ut. |
+| `fault` | 3 | Lesing, behandling eller koding av en pakke mislyktes. |
+| `server` | 4 | Serveren avsluttet økten av en annen grunn, for eksempel for mange meldinger. |
+| `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
+| `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
+| `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
+
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
+### HealSource
+
+Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
+| `passive` | 1 | En mob får helse tilbake av seg selv. |
+| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
+| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
+| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
+| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
+| `interaction` | 6 | En spiller mater eller reparerer en mob. |
+| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
 
 ## Minneoppsett {#layouts}
 
