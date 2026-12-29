@@ -417,12 +417,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Se o último `insert` colocar menos do que foi retirado, ou falhar, cabe ao plugin devolver o resto ou guardá-lo.
+A simulação não verifica as proteções de outros plugins, então consulte `guarded` antes de retirar algo. Se o último `insert` colocar menos do que foi retirado, ou falhar, cabe ao plugin devolver o resto ou guardá-lo. Para energia, `calcite.energy` já faz isso: `move(ctx, from, to, most)` retorna o `amount` que chegou e quanto ficou `unconfirmed`, o que nenhuma das pontas confirma. Ele só devolve energia à origem quando é certo que o destino não a guardou.
 
 ## Menus {#menus}
 

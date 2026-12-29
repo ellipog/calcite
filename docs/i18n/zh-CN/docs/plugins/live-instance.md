@@ -417,12 +417,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。
+模拟不检查其他插件的保护，因此取出之前请先调用 `guarded`。如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。能量可以用 `calcite.energy`：`move(ctx, from, to, most)` 返回已到达的 `amount` 和 `unconfirmed`，后者是两端都没有确认的量。只有确定目标没有存入时，它才会把能量放回来源。
 
 ## 菜单 {#menus}
 

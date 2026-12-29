@@ -417,12 +417,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep.
+Simulating doesn't check other plugins' guards, so ask `guarded` before you take anything out. If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep. For energy, `calcite.energy` does this: `move(ctx, from, to, most)` gives the `amount` that arrived and how much is `unconfirmed`, which is what neither end answers for. It puts energy back only where it's sure the target didn't store it.
 
 ## Menus
 

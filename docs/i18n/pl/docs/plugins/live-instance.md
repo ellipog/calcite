@@ -417,12 +417,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować.
+Symulacja nie sprawdza ochrony innych wtyczek, więc zanim coś wyjmiesz, zapytaj o `guarded`. Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować. Dla energii robi to `calcite.energy`: `move(ctx, from, to, most)` zwraca `amount`, który dotarł, oraz `unconfirmed`, czyli ilość, której żaden koniec nie potwierdza. Oddaje energię do źródła tylko wtedy, gdy cel na pewno jej nie zapisał.
 
 ## Menu {#menus}
 
