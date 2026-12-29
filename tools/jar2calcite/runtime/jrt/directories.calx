@@ -1,0 +1,246 @@
+module jrt.directories
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BASIC_ATTRIBUTE, BASIC_ATTRIBUTES, COMMUNICATION_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, NAMES_ENUMERATION, NAME_NOT_FOUND_EXCEPTION, NO_SUCH_ELEMENT_EXCEPTION, OPERATION_NOT_SUPPORTED_EXCEPTION, SERVICE_UNAVAILABLE_EXCEPTION, STRING}
+import jrt.dns.{look_up}
+import jrt.game.{add_to, listed}
+import jrt.iterators.{array_items}
+import jrt.naming.{ENVIRONMENT, nothing_there}
+import jrt.object.{table_get}
+import jrt.vm.{Vm}
+import jrt.waits.{DIRECTORY_FRAME}
+
+// `javax.naming.directory`, as far as it's how a Java program asks DNS: the MongoDB driver finds the servers of a
+// `mongodb+srv` address with it, and others where a Minecraft server is (`_minecraft._tcp`). A context is for DNS where its
+// settings name Java's factory for it, or where the name asked for is a `dns:` URL. No other directory is there.
+
+const FACTORY: str = "java.naming.factory.initial"
+const PROVIDER: str = "java.naming.provider.url"
+const DNS_FACTORY: str = "com.sun.jndi.dns.DnsContextFactory"
+
+/// What's asked for where a program names no type: Java asks for any there, which name servers no longer answer.
+const TYPES: str = "A AAAA CNAME MX NS SRV TXT"
+
+// `Attributes`: a List of `Attribute`, each with its name and a List of its values.
+const ALL: usize = 0
+const ID: usize = 0
+const VALUES: usize = 1
+// `NamingEnumeration`: a List, and the place of the next.
+const NEXT: usize = 0
+
+fn setting(vm: mut Vm, this: Ref, name: str) -> String ! Thrown {
+    let settings = try vm.get_r(this, ENVIRONMENT)
+    if settings == NULL { return String() }
+    let key = vm.new_text(String(name))
+    let value = try table_get(mut vm, settings, key)
+    return if vm.is_a(value, STRING) { try vm.text(value) } else { String() }
+}
+
+// The name server and what a name goes before, of a URL such as `dns://192.0.2.1:53/example.net`.
+fn parts_of(url: String) -> (String, String) {
+    let rest = url.trim_prefix("dns:")
+    if not rest.starts_with("//") { return (String(), rest.trim_prefix("/").copy()) }
+    let (server, domain) = rest[2..].split_once("/") ?? (rest[2..].copy(), String())
+    return (server, domain)
+}
+
+// The question for the type `kind` of `name`, as the server takes it.
+fn question(vm: mut Vm, this: Ref, name: String, kind: String) -> String ! Thrown {
+    var server = String()
+    var whole = name.copy()
+    if name.starts_with("dns:") {
+        let (at, path) = parts_of(name)
+        server = at
+        whole = path
+    } else {
+        if (try setting(mut vm, this, FACTORY)) != DNS_FACTORY { fail nothing_there(mut vm) }
+        // Several can be there with spaces between them. The first is asked.
+        let url = (try setting(mut vm, this, PROVIDER)).split(" ")[0].copy()
+        let (at, domain) = parts_of(url)
+        server = at
+        let below = domain.trim_suffix(".")
+        if not below.is_empty() { whole = if whole.is_empty() { below.copy() } else { "{whole.trim_suffix(".")}.{below}" } }
+    }
+    return if server.is_empty() { "{kind} {whole}" } else { "{kind} {whole} {server}" }
+}
+
+// What Java throws for an answer that's none.
+fn refusal(vm: mut Vm, why: String) -> Thrown {
+    return match why {
+        "NXDOMAIN" => vm.raise(NAME_NOT_FOUND_EXCEPTION, "DNS name not found [response code 3]"),
+        "SERVFAIL" => vm.raise(SERVICE_UNAVAILABLE_EXCEPTION, "DNS server failure [response code 2]"),
+        "REFUSED" => vm.raise(OPERATION_NOT_SUPPORTED_EXCEPTION, "DNS service refused [response code 5]"),
+        _ => vm.raise(COMMUNICATION_EXCEPTION, "DNS error: {why}"),
+    }
+}
+
+//~ pausable
+fn ask_for(vm: mut Vm, this: Ref, name: Ref, kinds: List<String>) -> Ref ! Thrown {
+    let asked = try vm.text(name)
+    var made = NULL
+    var at = 0usize
+    if let back = vm.back_to(DIRECTORY_FRAME) {
+        made = back.refs[0]
+        at = usize.wrap(back.prims[0])
+    } else {
+        made = vm.new_object(BASIC_ATTRIBUTES)
+        let all = vm.new_list([])
+        vm.put_r(made, ALL, all)
+    }
+    while at < kinds.len() {
+        let kind = kinds[at].to_upper_root()
+        let line = try question(mut vm, this, asked, kind)
+        var found: List<String> = []
+        match look_up(mut vm, line) {
+            ok(answer) => {
+                if not answer.1.is_empty() { fail refusal(mut vm, answer.1) }
+                found = answer.0.copy()
+            },
+            err(e) => fail vm.leave(e, DIRECTORY_FRAME, [made], [i64.wrap(at)]),
+        }
+        if not found.is_empty() {
+            var values: List<Ref> = []
+            for text in found { values.push(vm.new_text(text.copy())) }
+            let one = vm.new_object(BASIC_ATTRIBUTE)
+            let id = vm.new_text(kind)
+            let held = vm.new_list(values)
+            vm.put_r(one, ID, id)
+            vm.put_r(one, VALUES, held)
+            let all = vm.peek_r(made, ALL)
+            add_to(mut vm, all, one)
+        }
+        at += 1
+    }
+    return made
+}
+
+//@ javax/naming/directory/DirContext.getAttributes(Ljava/lang/String;[Ljava/lang/String;)Ljavax/naming/directory/Attributes;
+//@ javax/naming/directory/InitialDirContext.getAttributes(Ljava/lang/String;[Ljava/lang/String;)Ljavax/naming/directory/Attributes;
+//~ pausable
+pub fn get_attributes(vm: mut Vm, this: Ref, name: Ref, ids: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(name)
+    if ids == NULL { return try ask_for(mut vm, this, name, TYPES.split(" ").map(|t| t.copy())) }
+    var kinds: List<String> = []
+    for id in try array_items(vm, ids) { kinds.push(try vm.text(id)) }
+    return try ask_for(mut vm, this, name, kinds)
+}
+
+//@ javax/naming/directory/DirContext.getAttributes(Ljava/lang/String;)Ljavax/naming/directory/Attributes;
+//@ javax/naming/directory/InitialDirContext.getAttributes(Ljava/lang/String;)Ljavax/naming/directory/Attributes;
+//~ pausable
+pub fn get_all_attributes(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return try get_attributes(mut vm, this, name, NULL)
+}
+
+// What came of it.
+
+fn all_in(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
+    return listed(vm, try vm.get_r(this, ALL))
+}
+
+/// By its name in any case, as DNS has names, or null.
+//@ javax/naming/directory/Attributes.get(Ljava/lang/String;)Ljavax/naming/directory/Attribute;
+pub fn attribute_named(vm: Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    let wanted = (try vm.text(id)).to_lower_root()
+    for one in try all_in(vm, this) {
+        if (try vm.text(vm.peek_r(one, ID))).to_lower_root() == wanted { return one }
+    }
+    return NULL
+}
+
+//@ javax/naming/directory/Attributes.size()I
+pub fn how_many(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try all_in(vm, this)).len())
+}
+
+fn enumeration(vm: mut Vm, all: own List<Ref>) -> Ref {
+    let held = vm.new_list(all)
+    let o = vm.new_object(NAMES_ENUMERATION)
+    vm.put_r(o, ALL, held)
+    return o
+}
+
+//@ javax/naming/directory/Attributes.getAll()Ljavax/naming/NamingEnumeration;
+pub fn all_attributes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try all_in(vm, this)
+    return enumeration(mut vm, all)
+}
+
+//@ javax/naming/directory/Attributes.getIDs()Ljavax/naming/NamingEnumeration;
+pub fn all_ids(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let ids = (try all_in(vm, this)).map(|one| vm.peek_r(one, ID))
+    return enumeration(mut vm, ids)
+}
+
+fn values_in(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
+    return listed(vm, try vm.get_r(this, VALUES))
+}
+
+//@ javax/naming/directory/Attribute.getID()Ljava/lang/String;
+pub fn attribute_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ID)
+}
+
+//@ javax/naming/directory/Attribute.size()I
+pub fn value_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try values_in(vm, this)).len())
+}
+
+//@ javax/naming/directory/Attribute.get()Ljava/lang/Object;
+pub fn first_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try values_in(vm, this)
+    if all.is_empty() {
+        let id = try vm.text(vm.peek_r(this, ID))
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "Attribute {id} has no value")
+    }
+    return all[0]
+}
+
+//@ javax/naming/directory/Attribute.get(I)Ljava/lang/Object;
+pub fn value_at(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let all = try values_in(vm, this)
+    if at < 0 or usize.wrap(at) >= all.len() { fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {at} out of bounds for length {all.len()}") }
+    return all[usize.wrap(at)]
+}
+
+//@ javax/naming/directory/Attribute.getAll()Ljavax/naming/NamingEnumeration;
+pub fn all_values(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try values_in(vm, this)
+    return enumeration(mut vm, all)
+}
+
+//@ javax/naming/directory/Attribute.contains(Ljava/lang/Object;)Z
+pub fn has_value(vm: mut Vm, this: Ref, value: Ref) -> bool ! Thrown {
+    for one in try values_in(vm, this) {
+        if (try (vm.hooks.equals)(mut vm, one, value)) != 0 { return true }
+    }
+    return false
+}
+
+//@ javax/naming/NamingEnumeration.hasMore()Z
+//@ calcite/NamesEnumeration.hasMoreElements()Z
+pub fn has_more(vm: Vm, this: Ref) -> bool ! Thrown {
+    let all = listed(vm, try vm.get_r(this, ALL))
+    return usize.wrap(vm.peek_i(this, NEXT)) < all.len()
+}
+
+//@ javax/naming/NamingEnumeration.next()Ljava/lang/Object;
+//@ calcite/NamesEnumeration.nextElement()Ljava/lang/Object;
+pub fn next_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, ALL))
+    let at = vm.peek_i(this, NEXT)
+    if usize.wrap(at) >= all.len() { fail vm.raise_plain(NO_SUCH_ELEMENT_EXCEPTION) }
+    vm.put_i(this, NEXT, at + 1)
+    return all[usize.wrap(at)]
+}
+
+//@ javax/naming/NamingEnumeration.close()V
+pub fn close_enumeration(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// A program only looks for the class, to know whether it can ask.
+//@ com/sun/jndi/dns/DnsContextFactory.<init>()V
+pub fn init_factory(_this: Ref) {
+}

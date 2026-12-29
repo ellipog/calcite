@@ -1,0 +1,164 @@
+// Names asked of DNS, through `InetAddress` and through a directory as the MongoDB driver and Minecraft's client do it,
+// against the stand-in host, whose `dns` has the answers.
+import code.{start}
+import jrt.addresses.{ip_text, name_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMMUNICATION_EXCEPTION, HASHTABLE, INITIAL_DIR_CONTEXT, NAME_NOT_FOUND_EXCEPTION, NO_INITIAL_CONTEXT_EXCEPTION, NO_SUCH_ELEMENT_EXCEPTION, SERVICE_UNAVAILABLE_EXCEPTION, STRING_ARRAY, UNKNOWN_HOST_EXCEPTION}
+import jrt.data.{Data}
+import jrt.directories
+import jrt.dns
+import jrt.hashtables
+import jrt.iterators.{array_items}
+import jrt.maps.{put}
+import jrt.naming.{init_with_settings}
+import jrt.vm.{Vm}
+
+fn main() {
+    var vm = start()
+    for (question, answer) in [
+        ("SRV _mongodb._tcp.db.example.net", "0 5 27017 one.example.net.\n10 0 27018 two.example.net."),
+        ("TXT db.example.net", "authSource=admin replicaSet=rs0"),
+        ("SRV _minecraft._tcp.example.net", "0 5 25566 mc.example.net."),
+        ("SRV _x._tcp.example.net 192.0.2.1:5353", "1 2 3 x."),
+        ("TXT empty.example.net", ""),
+        ("A broken.example.net", "!SERVFAIL"),
+        ("A quiet.example.net", "!no name server answered"),
+        ("HOST example.net", "192.0.2.7\n2001:db8::7"),
+        ("A all.example.net", "192.0.2.9"), ("AAAA all.example.net", ""), ("CNAME all.example.net", ""), ("MX all.example.net", "10 mail.example.net."),
+        ("NS all.example.net", ""), ("SRV all.example.net", ""), ("TXT all.example.net", "\"two words\""),
+    ] {
+        vm.host.dns.insert(String(question), String(answer))
+    }
+    directories_ask(mut vm)!
+    refusals(mut vm)!
+    addresses(mut vm)!
+    println("dns: all passed")
+}
+
+fn text(vm: mut Vm, t: str) -> Ref {
+    return vm.new_text(String(t))
+}
+
+fn context(vm: mut Vm, settings: List<(str, str)>) -> Ref ! Thrown {
+    let all = vm.new_object(HASHTABLE)
+    hashtables.old_init(mut vm, all)
+    for (key, value) in settings {
+        let (k, v) = (text(mut vm, key), text(mut vm, value))
+        _ = try put(mut vm, all, k, v)
+    }
+    let o = vm.new_object(INITIAL_DIR_CONTEXT)
+    try init_with_settings(mut vm, o, all)
+    return o
+}
+
+fn dns_context(vm: mut Vm, url: str) -> Ref ! Thrown {
+    return try context(mut vm, [("java.naming.factory.initial", "com.sun.jndi.dns.DnsContextFactory"), ("java.naming.provider.url", url)])
+}
+
+fn words(vm: mut Vm, all: List<str>) -> Ref {
+    var refs: List<Ref> = []
+    for t in all { refs.push(text(mut vm, t)) }
+    return vm.new_with(STRING_ARRAY, Data.Refs(refs))
+}
+
+// The values of the attribute `kind`, gone through as a program does it.
+fn values(vm: mut Vm, attributes: Ref, kind: str) -> String ! Thrown {
+    let id = text(mut vm, kind)
+    let one = try directories.attribute_named(vm, attributes, id)
+    if one == NULL { return "none" }
+    let all = try directories.all_values(mut vm, one)
+    var out: List<String> = []
+    while try directories.has_more(vm, all) { out.push(try vm.text(try directories.next_one(mut vm, all))) }
+    match directories.next_one(mut vm, all) {
+        ok(_) => panic("there's one more"),
+        err(e) => assert(vm.class_at(vm.caught(e)) == NO_SUCH_ELEMENT_EXCEPTION, "another exception at the end"),
+    }
+    return out.join(" | ")
+}
+
+fn directories_ask(vm: mut Vm) ! Thrown {
+    // The MongoDB driver: the servers of `mongodb+srv://db.example.net`, and then its settings.
+    let mongo = try dns_context(mut vm, "dns:")
+    let (servers, srv) = (text(mut vm, "_mongodb._tcp.db.example.net"), words(mut vm, ["SRV"]))
+    let found = try directories.get_attributes(mut vm, mongo, servers, srv)
+    let all = try values(mut vm, found, "srv")
+    assert(all == "0 5 27017 one.example.net. | 10 0 27018 two.example.net." and (try directories.how_many(vm, found)) == 1, "the servers: {all}")
+    let (name, txt) = (text(mut vm, "db.example.net"), words(mut vm, ["TXT"]))
+    let settings = try directories.get_attributes(mut vm, mongo, name, txt)
+    let said = try values(mut vm, settings, "TXT")
+    assert(said == "authSource=admin replicaSet=rs0", "its settings: {said}")
+
+    // Minecraft's client, whose name comes below the provider's here.
+    let mine = try dns_context(mut vm, "dns:///example.net")
+    let below = text(mut vm, "_minecraft._tcp")
+    let there = try directories.get_attributes(mut vm, mine, below, srv)
+    let kind = text(mut vm, "SRV")
+    let one = try directories.attribute_named(vm, there, kind)
+    let first = try vm.text(try directories.first_value(mut vm, one))
+    assert(first == "0 5 25566 mc.example.net.", "a server: {first}")
+
+    // A URL needs no factory, and can say which name server.
+    let plain = try context(mut vm, [])
+    let url = text(mut vm, "dns://192.0.2.1:5353/_x._tcp.example.net")
+    let by_url = try directories.get_attributes(mut vm, plain, url, srv)
+    let from = try values(mut vm, by_url, "SRV")
+    assert(from == "1 2 3 x.", "of another name server: {from}")
+
+    // Nothing of that type isn't an error, and without a type each is asked for.
+    let empty = text(mut vm, "empty.example.net")
+    let nothing = try directories.get_attributes(mut vm, mongo, empty, txt)
+    let none_of_it = try values(mut vm, nothing, "TXT")
+    assert((try directories.how_many(vm, nothing)) == 0 and none_of_it == "none", "nothing there")
+    let each = text(mut vm, "all.example.net")
+    let every = try directories.get_all_attributes(mut vm, mongo, each)
+    let ids = try directories.all_ids(mut vm, every)
+    var kinds: List<String> = []
+    while try directories.has_more(vm, ids) { kinds.push(try vm.text(try directories.next_one(mut vm, ids))) }
+    assert(kinds == ["A", "MX", "TXT"], "what there is: {kinds}")
+}
+
+fn refused(vm: mut Vm, this: Ref, name: str, class: i32, words_of: str) ! Thrown {
+    let (asked, ids) = (text(mut vm, name), words(mut vm, ["A"]))
+    match directories.get_attributes(mut vm, this, asked, ids) {
+        ok(_) => panic("{name} has an answer"),
+        err(e) => {
+            let o = vm.caught(e)
+            let message = try vm.text(vm.peek_r(o, 0))
+            assert(vm.class_at(o) == class and message.contains(words_of), "{name}: {vm.class_name(vm.class_at(o))} {message}")
+        },
+    }
+}
+
+fn refusals(vm: mut Vm) ! Thrown {
+    let mongo = try dns_context(mut vm, "dns:")
+    try refused(mut vm, mongo, "gone.example.net", NAME_NOT_FOUND_EXCEPTION, "DNS name not found [response code 3]")
+    try refused(mut vm, mongo, "broken.example.net", SERVICE_UNAVAILABLE_EXCEPTION, "[response code 2]")
+    try refused(mut vm, mongo, "quiet.example.net", COMMUNICATION_EXCEPTION, "no name server answered")
+    let other = try context(mut vm, [("java.naming.factory.initial", "org.example.Files")])
+    try refused(mut vm, other, "example.net", NO_INITIAL_CONTEXT_EXCEPTION, "initial")
+}
+
+fn addresses(vm: mut Vm) ! Thrown {
+    let host = text(mut vm, "example.net")
+    let one = try dns.get_by_name(mut vm, host)
+    assert((try ip_text(vm, one)) == some("192.0.2.7") and (try name_of(mut vm, one)) == "example.net", "the first of them")
+    let all = try dns.get_all_by_name(mut vm, host)
+    var ips: List<String> = []
+    for a in try array_items(vm, all) { ips.push((try ip_text(vm, a)) ?? "none") }
+    assert(ips.len() == 2 and ips[0] == "192.0.2.7" and ips[1].starts_with("2001:db8:"), "all of them: {ips}")
+    vm.host.done.clear()
+    for known in ["localhost", "192.0.2.3", ""] {
+        let name = text(mut vm, known)
+        _ = try dns.get_by_name(mut vm, name)
+        _ = try dns.get_all_by_name(mut vm, name)
+    }
+    assert(vm.host.done.is_empty(), "nobody's asked of those that are known: {vm.host.done}")
+    let gone = text(mut vm, "gone.example.net")
+    match dns.get_by_name(mut vm, gone) {
+        ok(_) => panic("it's gone"),
+        err(e) => {
+            let o = vm.caught(e)
+            assert(vm.class_at(o) == UNKNOWN_HOST_EXCEPTION and (try vm.text(vm.peek_r(o, 0))) == "gone.example.net: Name or service not known", "a name nobody has")
+        },
+    }
+}
