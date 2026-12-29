@@ -336,7 +336,7 @@ Resultado: `bytes`. Um composto NBT sem nome com `origin:Long`, `count:Int`, `of
 
 ## block_decay_leaves
 
-Enfileira um tick natural para folhas não persistentes a distância 7. Usa as verificações, o limite e a ordem de block_set. O sucesso só confirma a inclusão na fila. Ignora estados alterados, outros blocos, folhas com suporte ou persistentes e posições protegidas. Valem as regras e os itens soltos de costume.
+Enfileira um tick natural para folhas não persistentes a distância 7. Usa as verificações, o limite e a ordem de `block_set`. O sucesso só confirma a inclusão na fila. Ignora estados alterados, outros blocos, folhas com suporte ou persistentes e posições protegidas. Valem as regras e os itens soltos de costume.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
