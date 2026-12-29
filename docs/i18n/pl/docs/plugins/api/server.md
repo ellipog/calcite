@@ -186,13 +186,27 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 Wynik: `str`. Nazwa, np. `world`.
 
-## server_ticking_worlds
+## server_plugins
 
-Czy to wywołanie trwa w trakcie aktualizacji świata. Zagnieżdżone wywołania widzą tę samą fazę. Zarówno `tick_start`, jak i `tick_end` odbywają się poza nią.
+Wyświetla włączone wtyczki w kolejności ładowania. Nowa wersja pojawia się dopiero po przejęciu działania. Gdy lista przekracza 1 MiB, zwraca `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, jeśli nie ma włączonych wtyczek.
+
+## server_ticking_worlds
+
+Czy to wywołanie trwa, gdy serwer jest w trakcie ticku świata, bez względu na to, którego. Zamrożony tick też się liczy. Zagnieżdżone wywołania widzą tę samą fazę. Zarówno `tick_start`, jak i `tick_end` odbywają się poza nią.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);

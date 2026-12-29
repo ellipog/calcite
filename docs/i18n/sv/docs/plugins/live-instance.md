@@ -296,6 +296,7 @@ Positioner är tre `i32` efter världens handtag. Världar följer med de flesta
 | `live_signal`, `live_signal_set` | Läser en redstonesignal, och sätter dem som ett av pluginens block ger. |
 | `live_tick_schedule`, `live_fluid_tick` | Schemalägger en tick för blocket eller vätskan på en plats, ett blocks högst 72 000 tickar framåt. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | En blockentitets sparade data, och det som klienter får av den. |
+| `live_sign_editor`, `live_sign_editor_set` | Läs, ange eller ta bort en reservation för att redigera en inläst skylt. Reservationen öppnar inget fönster och finns bara i minnet. Servern kontrollerar fortfarande texten som skickas in. Redigeringen öppnas när spelaren klickar på skylten eller när pluginen skickar paketet med `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hur långt en chunk är laddad, och vem som ser den. |
 | `live_chunk_pause` | Får en chunk att stå stilla, eller fortsätta. |
 | `live_drops`, `live_tree` | Vad ett block skulle släppa, och vad en planta skulle växa till. |
@@ -380,9 +381,28 @@ En spelare har två handtag: sitt eget, som `live_player` tar, och det för sin 
 
 En plugin som flyttar något tar det i ett anrop och ger det i ett annat, och det kan vara att bara det första nekas: En maskin vid kanten av ett skyddat område skulle kopiera en kista där med allt som den innehåller, eller ett föremål som ligger där, varje tick. Fråga därför `live_guarded` om varje position innan något tas eller ges, och behandla det som är skyddat som om det inte fanns där. Den ger 2 där pluginen inte får ändra något, 1 där bara andra positioner är skyddade, och 0 när inget i världen är det, och då räcker det att fråga en gång.
 
-Av andra pluginers händelser utlöses bara `"entity_damage"` och `"entity_heal"` under ett liveanrop, och deras hanterare kan ändra eller avbryta det som anropet gör med en spelare eller en mobb. Om de avbryter en träff ger `live_entity_hurt` false, och det blir ingen knuff, ingen `entity_hit` och inga drops. Skydden kommer först: En träff som de nekar frågas ingen om. Pluginens egna hanterare för de två händelserna körs inte under dess egna liveanrop, och det gör inte heller hanterarna i en plugin vars tjänst anropet använder eller som hanterar en händelse som anropet har utlöst. En entitet av en plugins typ utlöser dem aldrig, utan får sitt återanrop `hurt` som alltid. Det som hanterarna ändrar gäller efter liveanropet, utom det som de ger spelaren som träffas. De kan inte ladda chunkar eller skapa världar då, och deras tid räknas som liveanropets.
+Av andra pluginers händelser utlöses `"entity_damage"` och `"entity_heal"` under ett liveanrop, och deras hanterare kan ändra eller avbryta det som anropet gör med en spelare eller en mobb. Om de avbryter en träff ger `live_entity_hurt` false, och det blir ingen knuff, ingen `entity_hit` och inga drops. Skydden kommer först: En träff som de nekar frågas ingen om. Pluginens egna hanterare för de två händelserna körs inte under dess egna liveanrop, och det gör inte heller hanterarna i en plugin vars tjänst anropet använder eller som hanterar en händelse som anropet har utlöst. En entitet av en plugins typ utlöser dem aldrig, utan får sitt återanrop `hurt` som alltid. Det som hanterarna ändrar gäller efter liveanropet, utom det som de ger spelaren som träffas. De kan inte ladda chunkar eller skapa världar då, och deras tid räknas som liveanropets. `"explosion"` utlöses under ett liveanrop bara för `live_explode_with_source`, och detsamma gäller hanterarna där: pluginens egna körs inte, och deras tid räknas som liveanropets.
 
 Klickanropen kommer innan servern har gjort något med klicket. Svaret 1 betyder att det är klart: inget block används, inget föremål placeras, och ingen annan plugins liveinstans tillfrågas. Svara det bara för klick som är dina.
+
+### Spelarstatistik {#player-statistics}
+
+`StatisticKind.Mined` räknar block. `Crafted`, `Used`, `Broken`, `PickedUp` och `Dropped` räknar föremål. `Killed` och `KilledBy` räknar entitetstyper. `from_entry` kontrollerar registret även när ett block och ett föremål har samma namn.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` tar ett kort ID eller ett ID med namnrymd. Inbyggda räknare väljs bara med namn, som i `StatisticKind.Custom.named("jump")`. Servern kontrollerar namnet varje gång räknaren läses eller ökas. Ett okänt namn ger `not_found`. En känd statistik börjar på noll.
+
+`award` lägger till ett som standard. Noll eller ett negativt tal ger `bad_argument`. Servern begränsar räknaren till `2147483647` och uppdaterar motsvarande mål på poängtavlan som vanligt.
 
 ## Behållare och stackar {#containers-and-stacks}
 
@@ -394,7 +414,8 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | `live_container_side`, `live_container_may` | Platserna som en sida når, och om en stack får gå in eller ut. |
 | `live_storage_read`, `live_storage_move` | En annan plugins resurslager genom en sida, så som `Storage<T>` i Fabrics Transfer API läser det: vyer av föremål, vätskor eller energi, och att lägga in eller ta ut upp till en mängd, eller bara ta reda på hur mycket som skulle flyttas. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stack som paket skriver den, läst från ett paket, eller läst från ett recepts JSON. |
-| `live_item`, `live_burn_time` | Ett föremåls standardkomponenter, och hur länge det brinner. |
+| `live_item`, `live_item_info`, `live_burn_time` | Ett föremåls standardkomponenter, blocket det placerar och om det kan ligga i behållarföremål, och hur länge det brinner. |
+| `live_fluid_info` | Hur en vätska är i en värld, som `calcite.fluids.FluidInfo`: dess översättningsnyckel, block, hink, flöde och fysik. |
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
 | `live_craft_preview` | Skicka livestackarna rad för rad till `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutnätet `matrix` efter en tillverkning och `overflow` för föremål som inte fick plats, vart och ett med sin `slot`. Inga föremål flyttas och inga spelarhändelser utlöses. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord: en tillverkare matar ut allt som ett recept ger tillbaka och gör aldrig ett recept som är märkt `player_only`. |
 | `live_act`, `live_dispense` | Använder en stack som en spelare skulle, utan en spelare, eller som en dispenser skulle. |
@@ -465,11 +486,14 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Ljud, partiklar, nivåhändelser och sprickor, för spelarna i närheten. |
 | `live_game_event`, `live_explode` | Säger till sculk-sensorer, utlöser en explosion. |
 | `live_minecart_explode` | Spränger en TNT-gruvvagn. Skadan tillskrivs `igniter`, eller med `none` den som tände stubinen. `speed` anges i block per tick, och `-1.0` använder vagnens egen horisontella hastighet. När `tnt_explodes` är avstängd ger anropet false och tar bara bort vagnar med tänd stubin. Skadehanterare kan köras men ingen nästlad `explosion`-händelse utlöses. |
+| `live_explode_with_source` | Som `live_explode`, men kräver en källa. Med `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` i `flags` kan explosionen också skada och knuffa undan källan. I båda fallen kan andra pluginer ändra styrkan, skona block eller avbryta explosionen i `explosion`. `entities` i händelsen har med källan om explosionen kan träffa den, men inga andra spelare. Anropet ger false om det inte blev någon explosion, oftast för att den avbröts. `live_explode` skonar källan och utlöser inte `explosion` under anropet. |
 | `live_loot` | Slår en loot table. |
 | `live_portal_exit` | Vart en netherportal leder. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
 | `live_text_resolve` | Fyller i poängen, väljarna och NBT i en text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | En kartas plats och skala, och pluginens märken på den. |
+
+Från och med API 1.97 kan en vibration från `live_particles` följa en entitet i rörelse. Ange `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med dess UUID i `destination` och ett positivt heltal i `arrival_in_ticks`. Den går till fötterna. Ange `y_offset` i `destination` för en höjd över dem, till exempel 1.62 för ögonen på en stående spelare. Målet måste vara i den här världen. Även med `far` eller `only` kan bara spelare som spårar entiteten och målspelaren själv se partikeln.
 
 `live_portal_exit` kan behöva ladda chunkar, vilket inte kan ske under ett anrop. Första gången ger den `conflict`, och samma anrop ger svaret från slutet av den ticken, i 100 tickar. Behåll därför önskemålet och fråga igen nästa tick.
 

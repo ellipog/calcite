@@ -243,6 +243,23 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
 
+### Placed banners
+
+`placed_banner_layers` reads the `BannerLayer` list on a standing or wall banner, in order. A plain banner gives an empty list. `set_placed_banner_layers` needs `world_write` and replaces just the patterns. Pass `[]` to clear them. The name, base color and facing stay the same.
+
+Before queuing a `block_entity_nbt_merge`, the SDK checks the entire nonempty list with the item codec, including named patterns from data packs. It leaves inventories alone. The whole banner must still fit in the 1 MiB read limit. In a region call you still read the old layers until the call succeeds. Another replacement can overwrite yours. A banner placed with `block_set` can be painted from the next call on. Without a block entity there you get `not_found`, and with one of another kind `bad_argument`. If another banner takes its place before the write runs, that one gets the patterns.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Block data and faces
 
 `BlockFace.relative` counts grid steps and returns `none` on coordinate overflow. Only the six faces of a block have an `axis()` and an `id()`. This fills the oak stairs above a block with water, keeping their shape and facing.
@@ -316,6 +333,12 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Points of interest
+
+Since API 1.120, `point_of_interest(ctx, state)` in `calcite.blocks` returns a `PointOfInterest` or `none`. The head of a red bed has `kind` equal to `minecraft:home`. Its foot and a straw bed have no point. A plugin's block has no point today, whatever its template has. Later versions may let it have one.
+
+For a bell, `kind` is `minecraft:meeting`, `max_tickets` is 32 and `valid_range` is 6 blocks. The limit stays the same as mobs claim tickets. A beehive has a point with a limit of zero. The helper maps `not_found` from `block_poi(state)` to `none` and passes through other errors. Like `block_info`, it needs no world or capability.
+
 ### Fluid height
 
 `FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.
@@ -334,6 +357,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Fluid current
+
+Since API 1.119, `block_fluid_current(world, pos, state)` gives the direction a fluid flows in at one place, the way it pushes entities there. It's a vector of length 1, or zero for a dry block or still fluid, and says nothing about how hard the push is. Pass the result of `block_get` for the current there now, or another state to try it out. A ledge can pull a stream sideways and a wall can turn falling water down.
+
+Only committed neighbors count. In the server scope `block_get` shows a block the call has just set, but the current is still the one from before.
+
+It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
 
 ## Campfires
 
@@ -383,6 +414,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 The spawner's `target_cooldown_length` defaults to 36,000 ticks and `required_player_range` to 14 blocks (1–128). A vault's `activation_range` and `deactivation_range` default to 4 and 4.5 blocks. For `decode(state, bytes)` use a matching `BlockData` and full saved tag from the same tick, up to 1 MiB. A mismatched type gives `bad_argument`. Invalid timers or ranges give `bad_layout`.
+
+### Spawner settings
+
+Use `calcite.spawners` to edit a snapshot. `SpawnerSettings.read` reads a mob spawner. `decode(bytes)` expects its full saved tag, with ID `minecraft:mob_spawner`. A delay of `-1` requests a fresh draw. A player range of `0` disables activation. A negative range removes the distance check.
+
+`TrialSettings.read` keeps `normal` and `ominous` separate. `TrialConfig.Named` preserves the registry key. `TrialConfig.Inline` holds the spawn rules and weighted rewards. `targets(additional_players)` rounds down after counting players beyond the first. This example prepares a change only for inline ominous settings.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Reading checks field types so you can repair unusual saved values. `patch()` checks and returns only the fields that differ from the original read. If nothing changed, it returns an empty compound. A changed list replaces the whole list and keeps extra fields on entries you carry over.
+
+In the same callback, use `block_entity_nbt_merge` on the block you read. This queues the edit and requires both `world_write` and `console`. The server checks the block and applies its save rules. Read the block again after each merge before editing it further.
+
+For both kinds of spawner, changing `potentials` leaves the mob already chosen in place. A merge cannot delete keys. If replacing `next_spawn` on a mob spawner would drop rules, equipment or other data, `patch()` gives `bad_argument`. Replace `potentials` and set `delay = -1` for a fresh draw on activation. `SpawnPotential.of` checks the ID syntax without looking up the mob. For trial spawners the cooldown and player range are read-only.
 
 ## Restoring changes
 

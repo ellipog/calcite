@@ -496,4 +496,24 @@ Leverandør 10, operasjon 0 (`offers`), kjører bare når serveren trekker nye t
 
 Først kommer operasjons-ID-en som en `u32` i little-endian-rekkefølge. Deretter kommer en NBT-compound uten navn i overføringen, med strengene `trader` og `profession` og heltallet `level`. Vandrende handelsmenn bruker `minecraft:none` og nivå 1. Returner en navnløs NBT-liste med lagrede tilbud som compounds. Ta med `buy`, `sell`, eventuelt `buyB` og de lagrede feltene for pris, beholdning og XP. En tom liste fjerner hele utvalget. Ved feil eller ugyldig liste brukes vanilla. Serveren håndterer fortsatt påfyll, priser, betaling og XP.
 
+I en `@override` sender du `op` og `input` til `TradeDraw.read`. Ved direkte kall bruker du `TradeDraw.from_input` med operasjons-ID-en inkludert. Denne funksjonen tar imot svaret fra `call_next` og føyer en bok til tilbudene fra en bibliotekar på nivå 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` gir uavhengige kopier i den rekkefølgen tilbudene ble trukket. Hver `TradeItem` har et antall fra 1 til 99. Komponentene som er oppgitt for betalingen, må stemme nøyaktig. Bare i resultatet kan du fjerne en komponent med en tom sammensatt tagg under en nøkkel som begynner med `!`. `write_offers` kontrollerer de lagrede tallene og begrenser både kodet størrelse og beregnet minnebruk til 1 MiB hver. Serveren kontrollerer navnene på gjenstander og komponenter og beregner prisen for kunden.
+
 Referanse: [leverandør](api/provider.md), [leverandører](api/providers.md).

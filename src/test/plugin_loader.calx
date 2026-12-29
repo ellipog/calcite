@@ -20,6 +20,7 @@ import plugin.abi_v1.{EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{BlockPos, FN_BREAK_BATCH_RESULT, FN_BREAK_BLOCKS_AS_PLAYER}
 import plugin.host.{EventCall, EventEntity, MineRequest, MineUpdate, mob_handle}
 import server.access.{Named}
+import server.build_info.{LEGACY_CPU}
 import server.layout.{Layout, Placed}
 import server.regions.{Owners}
 import server.users.{UserCache}
@@ -49,10 +50,10 @@ import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import world.chunk.{BlockStates, Chunk}
-import plugin.abi_v1.{CAP_WORLD_WRITE, EVENT_PLAYER_USE_ITEM, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
-import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
+import plugin.abi_v1.{CAP_WORLD_WRITE, EVENT_PLAYER_USE_ITEM, FN_PLAYER_ALLY_RULES, FN_PLAYER_MOVE_BY, FN_PLAYER_REMOVE_ALLY_RULE, FN_PLAYER_SET_ALLY_RULE, FN_PLAYER_TELEPORT, Vec3}
+import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_RECONFIGURE, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
+import plugin.host.{AllyRule, Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
@@ -68,7 +69,7 @@ import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
 import plugin.native_v1.{TABLE_BYTES, TABLE_HEADER_WORDS, TABLE_WORDS, table}
 import plugin.notices.{entries, fault_line, ops_chat, took, why}
-import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
+import plugin.source_compiler.{Request, build_args, calx_version, compile, key, point_at_sdk, tree_hash}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.log.{Level}
 import test.support.terrain_registries.{terrain_registries}
@@ -340,6 +341,7 @@ fn capabilities() {
     mining_grants()
     player_effects()
     inventory_effects()
+    player_ally_rules()
     player_lookups()
     player_teleports()
     player_moves_by()
@@ -1167,6 +1169,83 @@ fn inventory_effects() {
     reader.end()
 }
 
+fn player_ally_rules() {
+    let p = AbiHandle.make(HANDLE_PLAYER, 1, 2)
+    let other = AbiHandle.make(HANDLE_PLAYER, 2, 1)
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    var bindings = Bindings.empty(none)
+    bindings.plugin = 3
+    bindings.region = 1
+    bindings.region_world = world
+    let foreign = AllyRule { owner: 2, epoch: 4, key: "guard:camp", team: "dogs" }
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: p.raw, world: world }, name: "Steve", region: 1, ally_rules: some(Shared([foreign.copy()])) },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: world }, name: "Alex", region: 2 },
+    ]))
+    var denied = HostBox.new("homes", 0, FEATURES_ALL)
+    _ = denied.attach(bindings)
+    let early = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_SET_ALLY_RULE, early, [p.raw, 0, 0, 0, 0]) == STATUS_MISSING_CAPABILITY, "adding allies needs world_write")
+    check(denied.dispatch(FN_PLAYER_REMOVE_ALLY_RULE, early, [p.raw, 0, 0]) == STATUS_MISSING_CAPABILITY, "removing allies needs world_write")
+    check(denied.dispatch(FN_PLAYER_ALLY_RULES, early, [p.raw, 0, 0]) == STATUS_MISSING_CAPABILITY, "reading allies needs world_write")
+    denied.end()
+    var h = HostBox.new("homes", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = h.attach(bindings, 7)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    var empty = List<u8>()
+    check(host.player_ally_rules(ctx, p, mut empty) == STATUS_OK and empty == [10u8, 0u8], "the other owner's rules are private")
+    check(host.player_set_ally_rule(ctx, other, "homes:gate", "red") == STATUS_OUT_OF_REGION, "another region")
+    check(host.player_remove_ally_rule(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), "homes:gate") == STATUS_STALE_HANDLE, "an old session")
+    check(host.player_remove_ally_rule(ctx, p, "guard:camp") == STATUS_DENIED, "another owner's key")
+    check(host.player_set_ally_rule(ctx, p, "guard:camp", "red") == STATUS_DENIED, "another owner's namespace")
+    for bad in ["gate", "homes:", "homes:C", "homes:gate:1"] {
+        check(host.player_set_ally_rule(ctx, p, String(bad), "red") == STATUS_BAD_ARGUMENT, "invalid key {bad}")
+    }
+    for bad in [String(), "has spaces", "a".repeat(129)] {
+        check(host.player_set_ally_rule(ctx, p, "homes:gate", bad) == STATUS_BAD_ARGUMENT, "invalid team {bad}")
+    }
+    check(host.player_set_ally_rule(ctx, p, "homes:gate", "red") == STATUS_OK, "a new key")
+    check(host.player_set_ally_rule(ctx, p, "homes:gate", "blue") == STATUS_OK, "replace the key")
+    var seen = List<u8>()
+    var fields = JavaHashMap<String, Tag>()
+    var rule_of = JavaHashMap<String, Tag>()
+    rule_of.insert(String("team"), Tag.Str("blue"))
+    fields.insert(String("homes:gate"), Tag.Compound(rule_of))
+    check(host.player_ally_rules(ctx, p, mut seen) == STATUS_OK and seen == nbt_of(Tag.Compound(fields)), "the projected replacement")
+    let longest = "homes:{"a".repeat(122)}"
+    check(host.player_set_ally_rule(ctx, p, "{longest}x", "red") == STATUS_BAD_ARGUMENT, "key over 128 bytes")
+    check(host.player_set_ally_rule(ctx, p, longest, "{"a".repeat(127)}+") == STATUS_OK, "longest key and team")
+    check(host.player_set_ally_rule(ctx, p, "homes:keep", "red") == STATUS_OK, "four total")
+    check(host.player_set_ally_rule(ctx, p, "homes:extra", "pink") == STATUS_BUDGET_EXCEEDED, "a fifth key")
+    check(host.player_set_ally_rule(ctx, p, "homes:gate", "green") == STATUS_OK, "replacement at the limit")
+    check(host.player_remove_ally_rule(ctx, p, "homes:gate") == STATUS_OK, "remove")
+    check(host.player_set_ally_rule(ctx, p, "homes:extra", "pink") == STATUS_OK, "a released slot")
+    let edits = collect_effects(state, true).players
+    check(edits.len() == 7, "only valid edits")
+    var rules: Shared<List<AllyRule>>? = some(Shared([foreign.copy()]))
+    for edit in edits {
+        let PlayerChange.Ally(raw, rule) = edit else panic("not a rule")
+        check(raw == p.raw and rule.owner == 3 and rule.epoch == 7, "the original player and plugin")
+        rule.apply(mut rules)
+    }
+    check(rules!.value.len() == 4 and rules!.value[0] == foreign and rules!.value[3].team == "pink", "other keys survive")
+    h.end()
+    _ = h.attach(bindings, 7)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(host.player_set_ally_rule(failed, p, "homes:gate", "red") == STATUS_OK, "a provisional ally")
+    check(collect_effects(state, false).players.is_empty(), "a fault discards the edit")
+    h.end()
+    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: p.raw, world: world }, name: "Steve", region: 1, removed: true, waiting_for_respawn: true }]))
+    _ = h.attach(bindings, 7)
+    let dead = h.begin(SCOPE_REGION, false, [])
+    check(host.player_set_ally_rule(dead, p, "homes:gate", "red") == STATUS_OK, "a rule on the death screen")
+    var kept = List<u8>()
+    check(host.player_ally_rules(dead, p, mut kept) == STATUS_OK and kept.len() > 2, "read on the death screen")
+    check(collect_effects(state, true).players.len() == 1, "the edit on the death screen")
+    h.end()
+}
+
 fn player_lookups() {
     let steve = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     let alex = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
@@ -1891,6 +1970,59 @@ fn raw_packet_sends() {
     drifting.end()
 }
 
+fn requested_configurations() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let remote = AbiHandle.make(HANDLE_PLAYER, 2, 1).raw
+    let busy = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
+    let asleep = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var hooks = Declarations()
+    let (_, task) = hooks.register_task(0, "demo", "check")
+    let (_, other) = hooks.register_task(1, "other", "check")
+    var bindings = Bindings.empty(none)
+    bindings.region = 7
+    bindings.region_world = world
+    bindings.hooks = Shared(hooks)
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 7 },
+        OnlinePlayer { info: PlayerInfo { player: remote, world: world }, name: "Alex", region: 8 },
+        OnlinePlayer { info: PlayerInfo { player: busy, world: world }, name: "Lee", region: 7, reconfiguring: true },
+        OnlinePlayer { info: PlayerInfo { player: asleep, world: world }, name: "Kim", region: 7, configurable: STATUS_CONFLICT },
+    ]))
+    let admin = 1u64 << u64(CAP_PLAYER_ADMIN)
+    let modded = 1u64 << u64(CAP_MODDED_CLIENTS)
+    for grant in [admin, modded] {
+        var denied = HostBox.new("demo", grant, FEATURES_ALL)
+        _ = denied.attach(bindings)
+        let ctx = denied.begin(SCOPE_REGION, false, [])
+        check(denied.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, task.raw]) == STATUS_MISSING_CAPABILITY, "both grants are needed")
+        denied.end()
+    }
+    var h = HostBox.new("demo", admin | modded, FEATURES_ALL)
+    let dropped = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, failed, [player, task.raw]) == STATUS_OK, "stage a request")
+    check(collect_effects(dropped, false).players.is_empty(), "a failed callback starts nothing")
+    h.end()
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, other.raw]) == STATUS_DENIED, "another plugin's task")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, player]) == STATUS_BAD_HANDLE, "a player is not a task")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [remote, task.raw]) == STATUS_OUT_OF_REGION, "remote player")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [busy, task.raw]) == STATUS_WRONG_PHASE, "already configuring")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [asleep, task.raw]) == STATUS_CONFLICT, "a busy player")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, task.raw]) == STATUS_STALE_HANDLE, "earlier session")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, task.raw]) == STATUS_OK, "owned task")
+    check(collect_effects(state, true).players == [PlayerChange.Reconfigure(player, task, 0)], "only the accepted request")
+    h.end()
+    bindings.event = some(EventCall { cancelled: false, writable: false, mutable: false })
+    let observed = h.attach(bindings)
+    let observer = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, observer, [player, task.raw]) == STATUS_DENIED, "a read-only event")
+    check(collect_effects(observed, true).players.is_empty(), "observer made no request")
+    h.end()
+}
+
 fn effect_budget() {
     var h = HostBox.new(String("demo"), (1u64 << u64(CAP_MODDED_CLIENTS)) | (1u64 << u64(CAP_RAW_PACKETS)), FEATURES_ALL)
     var hooks = Declarations()
@@ -2243,6 +2375,11 @@ fn source_hashes(scratch: String) {
     let simple = String("[package]\nname = \"p\"\nversion = \"1.0.0\"\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
     write_text(manifest.copy(), simple.copy())!
     check(key(request)! == key(request)!, "ordinary trusted builds reuse the local SDK")
+    var legacy = request.copy()
+    legacy.cpu = String(LEGACY_CPU)
+    check(key(legacy)! != key(request)!, "a Legacy server doesn't load a Standard build from the cache")
+    check(not build_args(request, String("p.so")).contains(String("--cpu")), "a Standard server builds for the default processor level")
+    check(build_args(legacy, String("p.so")).join(" ").contains(" --cpu x86-64-v2 "), "a Legacy server builds for its own processor level")
     for extra in ["[c]\nsources = [\"../helper.c\"]", "[c.linux]\ninclude = [\"../headers\"]", "[c]\nflags = [\"-I/headers\"]"] {
         write_text(manifest.copy(), "{simple}\n{extra}\n")!
         check(key(request)! != key(request)!, "C inputs bypass reuse: {extra}")
@@ -4433,6 +4570,7 @@ pub fn main() {
     attribution()
     short_descriptor()
     core_host()
+    requested_configurations()
     effect_budget()
     raw_packet_sends()
     log_budget()

@@ -186,13 +186,27 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 Resultat: `str`. Navnet, for eksempel `world`.
 
-## server_ticking_worlds
+## server_plugins
 
-Om dette kallet kjører mens serveren tikker en verden. Nøstede kall ser samme fase. Både `tick_start` og `tick_end` kjører utenfor den.
+Viser aktive plugins i den rekkefølgen de ble lastet inn. En ny versjon vises først når den tar over. En liste over 1 MiB gir `budget_exceeded`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Ett par `id version` per linje, uten byggmetadata. Hopp over det en rad har etter dem, for senere versjoner kan legge til mer. Tom hvis ingen plugins er aktive.
+
+## server_ticking_worlds
+
+Om dette kallet kjører mens serveren er midt i tikket til en verden, uansett hvilken. Et fryst tikk teller også. Nøstede kall ser samme fase. Både `tick_start` og `tick_end` kjører utenfor den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);

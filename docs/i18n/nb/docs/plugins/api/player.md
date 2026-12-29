@@ -420,7 +420,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_entity
 
-Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove` og `entity_nbt_merge`, som gir `denied` for en spiller.
+Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove`, `entity_nbt_merge` og `entity_nbt_remove`, som gir `denied` for en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1480,3 +1480,79 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Det absolutte målet. |
 
 Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen ankomst.
+
+## player_reconfigure
+
+Ber om ny konfigurering for en spiller i spill. Krever også `modded_clients`. Ved neste tickbarriere gjelder den første forespørselen for hver spiller. Etter at registrene er synkronisert, kjøres bare den valgte oppgaven fra dette programtillegget. Bruk `config_task_finish` i oppgavens nettverkstilbakekall for å fortsette spillet eller avvise klienten. Et vellykket kall legger forespørselen i kø. Returnerer `conflict` for en opptatt spiller, `unsupported` for en oversatt eller gateway-tilkoblet klient og under opptak, `denied` for oppgaven til en annen plugin og `wrong_phase` for en spiller som er død eller allerede konfigureres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `task` | [`handle:config_task`](README.md#handles) | En konfigureringsoppgave registrert av dette programtillegget. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_ally_rules
+
+Leser de midlertidige alliansereglene denne pluginen har satt for en spiller, inkludert endringer i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. En sammensatt NBT-tagg i nettverksformat med en sammensatt tagg for hver regelnøkkel, som har `team`. Senere versjoner kan legge til felt.
+
+## player_set_ally_rule
+
+Legger til eller erstatter en regel for en spiller. Så lenge laget finnes, regnes lagets skapninger og rustningsstativer som allierte. Lagmedlemskap og PvP forblir uendret. En femte nøkkel til sammen for alle plugins gir `budget_exceeded`. Senere versjoner kan tillate flere. Reglene utløper når spilleren kobler fra, pluginen deaktiveres eller lastes på nytt, eller serveren starter på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `key` | `str` | En nøkkel i navnerommet til denne pluginen, på opptil 128 byte. |
+| `team` | `str` | Lagnavn på opptil 128 byte: ASCII-bokstaver, tall, punktum, understrek, bindestrek eller plusstegn, som i `/team add`. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_remove_ally_rule
+
+Fjerner en av reglene denne pluginen har satt for spilleren. En manglende nøkkel har ingen virkning.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `key` | `str` | En nøkkel i navnerommet til denne pluginen, på opptil 128 byte. |
+
+Returnerer 0 når kallet lykkes.

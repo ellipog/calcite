@@ -69,6 +69,50 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
 
+## Områdeskyer med effekter {#area-effect-clouds}
+
+Bruk `CloudState.read` på en eksisterende `minecraft:area_effect_cloud` i en region eller med `whole_world`. Kallet leser alle NBT-dataene til entiteten. Eierens UUID kan bare leses her. De lagrede effektene har varigheten fra før skalering. `custom_color` viser bare en farge som er satt eksplisitt.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` teller tikk etter ventetiden. `-1` slår av tidsgrensen. En endring beholder alderen. Radien må være endelig og ligge mellom 0 og 32. Ventetiden og tiden mellom påføringer kan ikke være negative. Bruk bare innebygde brygg og effekter. En krympende sky med radius under `0.5` forsvinner ved neste aktive tikk.
+
+`put_custom` hopper som standard over en type som allerede finnes. `replace: true` erstatter første treff. `remove_custom` fjerner alle treff. `CloudEdit.apply` legger én sammenslåing med `world_write` i kø. Utelatte felt beholdes. `custom_effects` erstatter hele listen, så samle endringene før du bruker dem. En tom liste tømmer den. Les på nytt i et senere tilbakekall for å kontrollere resultatet.
+
+I `CloudEdit` beholder `none` den nåværende verdien av `base` eller `custom_color`. Ingen av dem kan fjernes på denne måten. Hvis to pluginer redigerer hver sin kopi av den samme effektlisten, kan begge kallene lykkes, og den andre listen erstatter den første.
+
+## Sladder blant landsbyboere {#villager-gossip}
+
+Les dataene til en landsbyboer eller zombielandsbyboer i en region eller med `whole_world`. En live-instans kan bruke `VillagerGossip.live(ctx, entity)`. Begge kallene leser hele NBT-strukturen til entiteten én gang. Ta vare på resultatet for å slå opp flere UUID-er.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` tar imot en lagret NBT-struktur du allerede har lest. Mangler feltet `Gossips`, får du `none`. En tom liste gir en tom `by_target`-tabell. Ugyldige oppføringer gir `bad_layout`. Sladdertyper som SDK-en din ikke kjenner, hoppes over. Lesekallene gir `budget_exceeded` ved mer enn 1 MiB.
+
+Hver `Reputation` inneholder de opprinnelige poengene. `weighted()` vekter `major_negative` med −5, `minor_negative` med −1, `minor_positive` med 1, `major_positive` med 5 og `trading` med 1. Summen er en `i64`. Prisene avhenger også av handelstilbudet og andre effekter.
+
 ## Kall {#calls}
 
 Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er borte, og `bad_handle` for et handle som ikke tilhører en entitet. Kall som endrer noe, krever `world_write`. En entitet som spawnes av et kall, kan endres senere i det samme kallet.
@@ -92,6 +136,7 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | `entity_remove_effect(entity, effect)` | Fjerner en mob-effekt. | `bad_argument` for noe som ikke er en mob-effekt. `out_of_region`. |
 | `entity_nbt_read(entity)` | Entitetens NBT slik `/data get entity` viser den. | `out_of_region`. `budget_exceeded` over 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Fletter NBT inn i entiteten som med `/data merge entity`. | `denied` for en spiller. `bad_layout` for byte som ikke er én NBT-tagg, `bad_argument` for en tagg som ikke er sammensatt. `out_of_region`. `budget_exceeded` over 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Fjerner ett felt når endringen utføres. `CustomName` tar for eksempel bort navnet. Punktum er en del av navnet. Hvis feltet mangler, skjer ingenting. Entiteten kan lagre en standardverdi neste gang. Fjerner du `Item` fra en gjenstand på bakken, forsvinner den. | `denied` for en spiller eller for `id`, `UUID` eller `Pos`. `bad_argument` hvis navnet er tomt eller lengre enn 65535 byte. `out_of_region`. |
 
 Kallene som endrer noe, gir også `wrong_phase` der det ikke er lov å endre entiteter, for eksempel i en tillatelsessjekk. I et `"mob_ai"`-kall virker endringer av entiteter som allerede finnes, bare på moben som handler ([mob-AI](providers.md#mob-ai)).
 
@@ -192,6 +237,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen til moben kjører fortsatt og kan endre sti eller angrepsmål etterpå. Gi ordren på nytt hvis moben skal holde på den. Den siste ordren av hver type teller. Hvis en [`"mob_ai"`-leverandør](providers.md#mob-ai) erstatter typen eller legger et lag rundt den, går ordrene fra `act` foran en ordre av samme type gitt her.
 
 En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
+
+## Utstyr på skapninger {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` gir et øyeblikksbilde av skapningens lagrede utstyr og grunnsjansene for å slippe det. Bruk `RegionCtx` eller `ServerCtx` med `whole_world`. Enhetsdataene må få plass i 1 MiB. Denne trekningen gjelder ikke spillere, rustningsstativer eller utstillingsdukker. `occupied()` viser plassene som er i bruk, i spillets rekkefølge, først hendene, så rustning fra føtter til hode, kroppsrustning og sal. `item(ctx, slot)` gir en frittstående kopi av gjenstanden eller `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+En grunnsjanse på `0` hopper over den vanlige utstyrstrekningen. Til og med `1` må en spiller få æren for drapet, og gjenstanden kan ta skade. Over `1` faller spillerkravet bort, og gjenstanden beholder slitasjen den hadde. Fortryllelser, forsvinningsforbannelsen og skapningens egne bytteregler kan fortsatt påvirke resultatet. Sjansen avgjør også om en skapning slipper den gamle gjenstanden når den plukker opp en bedre. Ved `0` blir den gamle gjenstanden ødelagt.
+
+Bruk endelige, ikke-negative verdier. `set_drop_chance(slot)` gjenoppretter standardverdien `0.085`. Den siste endringen per plass gjelder. `apply(ctx)` legger én sammenslåing med `world_write` i køen med bare de endrede sjansene. Les på nytt i et senere tilbakekall for å se resultatet. En live-instans kan bruke `MobEquipment.live(ctx, mob)` og `apply_live(ctx)` for å gjøre endringen straks.
+
+Begge kallene leser skapningens data på nytt. Hvis gjenstanden, antallet eller komponentene har endret seg på en av plassene du redigerer, avvises hele endringen med `STATUS_CONFLICT`. I en region kan utstyret fortsatt endre seg mellom denne kontrollen og sammenslåingen som ligger i kø.
 
 ## Rustningsstativer {#armor-stands}
 

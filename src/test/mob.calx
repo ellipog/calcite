@@ -52,7 +52,7 @@ import world.effects.{ActiveEffect, OOZING, WEAKNESS, WEAVING, WIND_CHARGED}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.entities.{EntityTicking, Entities, MobClaims, StackSizes, dismounts_underwater}
-import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, HOOKED_ENTITY, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
+import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, BITING, HEALTH, HOOKED_ENTITY, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
 import world.entity_facts.{CREATURE, MONSTER, types as entity_types}
 import world.experience_orb.{Follower}
 import world.raids.{RaidView}
@@ -167,6 +167,8 @@ struct World {
     stone: u32
     lit: f32 = 0.0f32
     burn: bool = false
+    raining: bool = false
+    covered: bool = false
     water: u32? = none
     head: u32? = none
     open: bool = false
@@ -229,7 +231,7 @@ impl EntityTicking for World {
 impl Rain for World {
     fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
         _ = x + y + z
-        return false
+        return self.raining
     }
 
     fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
@@ -280,7 +282,7 @@ impl MobLight for World {
 
     fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
         _ = x + y + z
-        return true
+        return not self.covered
     }
 
     fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
@@ -4182,6 +4184,78 @@ fn hook_state_turns(s: Setup) {
     }
 }
 
+// The game chooses the timers and plays the splash with or without a
+// listener. An angler away in another level can keep a hook alive too.
+fn hook_progress_turns(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    let water = f_state(s.f, "minecraft:water")
+    let fisher = Follower { id: 50, x: 4.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, object: 9u64, uuid: some((1i64, 2i64)), fishing_rod: true }
+    for (wait, approach, bite, wet, rain, cover, expected) in [
+        (1, 0, 0, true, false, false, "lured"),
+        (0, 1, 0, true, true, false, "bite"),
+        (0, 0, 1, true, false, true, "missed"),
+        (0, 0, 2, true, false, false, ""),
+        (0, 3, 0, true, false, true, ""),
+        (0, 1, 0, false, false, false, ""),
+        (0, 0, 1, false, false, false, ""),
+        (0, 0, 0, true, false, false, ""),
+    ] {
+        let w = World { stone: stone, water: if wet { some(water) } else { none }, raining: rain, covered: cover }
+        var baseline = List<String>()
+        for listens in [false, true] {
+            var store = Entities.new()
+            store.watches_hook_progress = listens
+            store.away = [fisher.copy()]
+            var hook = ThrownItem.hook_cast(7, 155, 0.5, 2.5, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 300)
+            hook.hook_state = HOOK_BOBBING
+            hook.until_lured = wait
+            hook.until_hooked = approach
+            hook.nibble = bite
+            hook.biting = bite > 0
+            hook.data.set(BITING, Value.Bool(hook.biting))
+            let start = hook.body.tick_count
+            store.add_thrown(hook)
+            store.begin_tick()
+            var sounds = List<EntitySound>()
+            var phases = List<String>()
+            var trace = List<String>()
+            while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, List<Follower>(), mut sounds) {
+                for shown in store.take_shown() {
+                    if let Shown.HookProgress(comes, biting) = shown {
+                        check(not store.hit_waits(), "reporting a bite stopped the turn")
+                        if biting > 0 {
+                            check(biting >= 20 and biting <= 40 and comes <= 0, "wrong bite counter")
+                            phases.push(String("bite"))
+                        } else if comes > 0 {
+                            check(comes >= 20 and comes <= 80, "wrong approach counter")
+                            phases.push(String("lured"))
+                        } else {
+                            check(biting == 0 and comes == 0, "expired bite kept a timer")
+                            phases.push(String("missed"))
+                        }
+                    }
+                    if let Shown.Spread(p) = shown { trace.push("{p.particle} {p.x} {p.y} {p.z} {p.count}") }
+                }
+            }
+            store.end_tick()
+            if phases.join(",") != (if listens { expected } else { "" }) {
+                panic("progress for {wait}/{approach}/{bite}, wet {wet}, listens {listens}: {phases}")
+            }
+            for sound in sounds { trace.push("{sound.sound} {sound.volume} {sound.pitch}") }
+            var done = store.lend_thrown(7) else panic("missing bobber")
+            check(done.body.tick_count == start + 1 and done.hook_state == HOOK_BOBBING, "a floating hook takes one turn")
+            check(done.biting == (done.nibble > 0) and done.biting == done.data.flag(BITING), "inconsistent bite metadata")
+            trace.push("{done.until_lured} {done.until_hooked} {done.nibble} {done.biting} {done.open_water}")
+            trace.push("{done.body.x} {done.body.y} {done.body.z} {done.body.vy} {done.body.random.next_long()}")
+            if not listens {
+                baseline = trace
+            } else if trace != baseline {
+                panic("watching a fish changed its turn: {trace} vs {baseline}")
+            }
+        }
+    }
+}
+
 // A tick of `store`'s entities in `w` with `players`.
 fn tick_once(s: Setup, store: mut Entities, w: World, players: List<Follower>) {
     store.begin_tick()
@@ -5360,6 +5434,7 @@ pub fn main() {
     job_site_elsewhere(s)
     hook_owner_away(s)
     hook_state_turns(s)
+    hook_progress_turns(s)
     wolf_credit(s)
     named_death(s)
     hurt_awake(s)

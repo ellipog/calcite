@@ -1,0 +1,97 @@
+/// A snapshot of a villager's saved gossip, grouped by the UUID of its subject.
+module gossip
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, LiveCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, Uuid}
+import kit.{one_tag}
+import std.nbt.{Tag}
+
+const LIMIT: usize = 1048576
+// A root compound with just the Gossips list takes 17 bytes. Even the shortest record
+// (trading) takes 58 more for Target, Type, Value and the end of the compound.
+const MAX_RECORDS: usize = (LIMIT - 17) / 58
+
+/// Raw gossip points about one subject. A category the villager hasn't heard of is zero.
+pub struct Reputation {
+    pub major_negative: i32 = 0
+    pub minor_negative: i32 = 0
+    pub minor_positive: i32 = 0
+    pub major_positive: i32 = 0
+    pub trading: i32 = 0
+}
+
+impl Reputation {
+    /// Sum the points with their reputation weights. Widen before multiplying because
+    /// saved values can exceed the limits on gossip earned during play.
+    pub fn weighted(self) -> i64 {
+        return 5 * (i64(self.major_positive) - i64(self.major_negative)) + i64(self.minor_positive) - i64(self.minor_negative) + i64(self.trading)
+    }
+}
+
+/// One entry per subject. Looking up a UUID doesn't require the subject to be online.
+pub struct VillagerGossip {
+    pub by_target: LinkedMap<Uuid, Reputation> = LinkedMap<Uuid, Reputation>()
+}
+
+fn check_kind(name: String) ! AbiError {
+    if name != "minecraft:villager" and name != "minecraft:zombie_villager" {
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
+}
+
+fn decode(bytes: List<u8>) -> VillagerGossip? ! AbiError {
+    if bytes.len() > LIMIT { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    return try VillagerGossip.from_nbt(try one_tag(bytes))
+}
+
+impl VillagerGossip {
+    /// Read the full entity compound in a region or with `whole_world`. Keep the result
+    /// for every subject you want to check in this call.
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> VillagerGossip? ! AbiError {
+        let region = ctx.blocks_ctx()
+        let snapshot = try region.entity_snapshot(entity)
+        try check_kind(try region.id_name(RegistryEntry { raw: snapshot.kind }))
+        return try decode(try region.entity_nbt_read(entity))
+    }
+
+    /// The same saved fields from a live instance.
+    pub fn live(ctx: LiveCtx, entity: Entity) -> VillagerGossip? ! AbiError {
+        let snapshot = try ctx.live_entity(entity)
+        try check_kind(try ctx.id_name(RegistryEntry { raw: snapshot.kind }))
+        return try decode(try ctx.live_entity_read(entity))
+    }
+
+    /// Use an entity compound already read. No `Gossips` field gives `none`, as on a zombie
+    /// villager with no saved gossip. An empty list gives a snapshot with no targets.
+    /// Require the saved format, but skip a record of a type this SDK doesn't know, so a plugin
+    /// keeps working if the game adds one. A later value for the same subject and type replaces
+    /// the first.
+    pub fn from_nbt(tag: Tag) -> VillagerGossip? ! AbiError {
+        let malformed = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(data) = tag else fail malformed
+        let field = data.find("Gossips") else return none
+        let Tag.List(rows) = field else fail malformed
+        if rows.len() > MAX_RECORDS { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        var out = VillagerGossip {}
+        for row in rows {
+            let Tag.Compound(entry) = row else fail malformed
+            let id = entry.find("Target") else fail malformed
+            let ok(target) = Uuid.from_nbt(id) else fail malformed
+            let Tag.String(kind) = entry.find("Type") else fail malformed
+            let Tag.Int(points) = entry.find("Value") else fail malformed
+            if points < 1 { fail malformed }
+            var rep = out.by_target.get(target) ?? Reputation {}
+            match kind {
+                "major_negative" => rep.major_negative = points,
+                "minor_negative" => rep.minor_negative = points,
+                "minor_positive" => rep.minor_positive = points,
+                "major_positive" => rep.major_positive = points,
+                "trading" => rep.trading = points,
+                // A type this SDK is too old to know, as the server skips one.
+                _ => continue,
+            }
+            out.by_target.insert(target, rep)
+        }
+        return some(out)
+    }
+}
