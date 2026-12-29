@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_ZH: CompareDict = {
 	title: 'Minecraft 服务端',
 	full: 'Minecraft 服务端对比：Paper、Fabric、Calcite 等',
-	description: '如何选择 Minecraft 服务端：Vanilla、Paper、Purpur、Folia、Fabric、NeoForge、Pumpkin 和 Calcite 有什么区别，各自能运行哪些插件和模组。',
-	lead: '选哪个取决于你想运行什么：插件、模组，还是纯原版。这里对比了八个 Minecraft Java 版服务端，其中 Calcite 由我们开发。',
+	description: '如何选择 Minecraft 服务端：Vanilla、Paper、Purpur、Folia、Fabric、NeoForge、Pumpkin、Basalt 和 Calcite 有什么区别，各自能运行哪些插件和模组。',
+	lead: '选哪个取决于你想运行什么：插件、模组，还是纯原版。这里对比了九个 Minecraft Java 版服务端，其中 Calcite 由我们开发。',
 	checked: '核对日期：{date}',
 	nav: '服务端对比',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_ZH: CompareDict = {
 			{
 				want: '想让 Java 版和基岩版玩家在同一个服务器里玩',
 				pick: '[Paper](https://papermc.io/software/paper) 或 [Calcite](/plugins/bedrock)',
-				text: '两者都需要插件。Paper 用 [Geyser](https://geysermc.org/)。Calcite 用 [Bedrock Bridge](/plugins/bedrock)，它在服务端内部运行 Geyser。它目前是预览版，需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。',
+				text: '两者都需要插件。Paper 用 [Geyser](https://geysermc.org/)。Calcite 用 [Bedrock Bridge](/plugins/bedrock)，它在服务端内部运行 Geyser。它目前是预览版，需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Basalt](https://basaltmc.org/) 原生支持基岩版，目前仍处于开发初期。',
 			},
 			{
 				want: '想要设置项更多的 Paper',
@@ -63,6 +63,7 @@ export const COMPARE_ZH: CompareDict = {
 			['Fabric', '不支持', 'Fabric', '是，除非模组改变了行为', '支持', 'Java 25', 'Apache-2.0'],
 			['NeoForge', '不支持', 'NeoForge', '取决于模组', '测试版', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', '自有插件和部分 Paper 插件', '不支持', '尚未完成', '支持', '不需要', 'GPL-3.0'],
+			['Basalt', 'Wasm, Bukkit/Spigot/Paper (Shim)', '不支持', '尚未完成', '支持', '不需要', 'GPL-3.0'],
 			['Calcite', '自有插件', '移植版，例如机械动力', '是', '支持', '不需要', 'MIT'],
 		],
 	},
@@ -72,6 +73,16 @@ export const COMPARE_ZH: CompareDict = {
 		server: '服务端',
 		threads: (n) => `${n} 线程`,
 		c2me: 'Fabric + C2ME',
+	},
+	basalt: {
+		title: 'Calcite 与 Basalt',
+		lead: '加载一片新区域需要多久？我们在 Minecraft {version} 中用 `/forceload` 让两个服务端持续加载相同的 {chunks} 个新区块。',
+		loaded: '全部加载完毕',
+		saved: '至保存完成',
+		exit: '至进程退出',
+		note: '在 Windows 11 上使用 Ryzen 7 9800X3D 的八个逻辑处理器，无玩家在线。取六次测试的中位数，从第一条命令开始计时，时间越短越好。',
+		scope: '两个服务端生成的周边地形范围不同，保存的区块数据也不同。测试衡量的是命令耗时，无法说明能容纳多少玩家。',
+		method: '测试方法和每次结果',
 	},
 	questions: {
 		title: '常见问题',
@@ -94,7 +105,7 @@ export const COMPARE_ZH: CompareDict = {
 			},
 			{
 				q: '哪些 Minecraft 服务端不需要 Java？',
-				a: '用 Calx 编写的 Calcite，以及用 Rust 编写的 Pumpkin。本页其他六个在 Minecraft 26.1 及更高版本上都需要 Java 25。',
+				a: '用 Calx 编写的 Calcite、用 Rust 编写的 Pumpkin 和用 C++ 编写的 Basalt。本页其他六个在 Minecraft 26.1 及更高版本上都需要 Java 25。',
 			},
 			{
 				q: '一个服务器能同时运行 Paper 插件和模组吗？',
@@ -102,7 +113,7 @@ export const COMPARE_ZH: CompareDict = {
 			},
 			{
 				q: '基岩版玩家能加入吗？',
-				a: '装上插件就可以：Paper 用 [Geyser](https://geysermc.org/)，Calcite 用 [Bedrock Bridge](/plugins/bedrock)。Bedrock Bridge 需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Pumpkin](https://pumpkinmc.org/) 无需插件就能让他们加入，但其官网说明它尚未完成。',
+				a: '装上插件就可以：Paper 用 [Geyser](https://geysermc.org/)，Calcite 用 [Bedrock Bridge](/plugins/bedrock)。Bedrock Bridge 需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Pumpkin](https://pumpkinmc.org/) 无需插件就能让他们加入，但其官网说明它尚未完成。[Basalt](https://basaltmc.org/) 原生支持基岩版，目前仍处于开发初期。',
 			},
 		],
 	},

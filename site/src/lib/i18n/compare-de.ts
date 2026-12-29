@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_DE: CompareDict = {
 	title: 'Minecraft-Server-Software',
 	full: 'Minecraft-Server-Software im Vergleich: Paper, Fabric, Calcite und mehr',
-	description: 'Welche Minecraft-Server-Software zu dir passt: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin oder Calcite, und welche Plugins und Mods darauf laufen.',
-	lead: 'Welche für dich die richtige ist, hängt davon ab, was laufen soll: Plugins, Mods oder reines Vanilla. Hier sind acht Server für Minecraft: Java Edition. Einen davon machen wir selbst, Calcite.',
+	description: 'Welche Minecraft-Server-Software zu dir passt: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin, Basalt oder Calcite, und welche Plugins und Mods darauf laufen.',
+	lead: 'Welche für dich die richtige ist, hängt davon ab, was laufen soll: Plugins, Mods oder reines Vanilla. Hier sind neun Server für Minecraft: Java Edition. Einen davon machen wir selbst, Calcite.',
 	checked: 'Geprüft am {date}',
 	nav: 'Server-Software',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_DE: CompareDict = {
 			{
 				want: 'Du willst Java- und Bedrock-Spieler auf einem Server',
 				pick: '[Paper](https://papermc.io/software/paper) oder [Calcite](/plugins/bedrock)',
-				text: 'Beide brauchen ein Plugin. Für Paper gibt es [Geyser](https://geysermc.org/). Für Calcite gibt es [Bedrock Bridge](/plugins/bedrock), das Geyser im Server ausführt. Es ist eine Vorabversion, braucht Java 21, und du musst die Neustarts abschalten, bei denen die Spieler verbunden bleiben.',
+				text: 'Beide brauchen ein Plugin. Für Paper gibt es [Geyser](https://geysermc.org/). Für Calcite gibt es [Bedrock Bridge](/plugins/bedrock), das Geyser im Server ausführt. Es ist eine Vorabversion, braucht Java 21, und du musst die Neustarts abschalten, bei denen die Spieler verbunden bleiben. [Basalt](https://basaltmc.org/) unterstützt Bedrock direkt und ist noch in einem frühen Entwicklungsstadium.',
 			},
 			{
 				want: 'Du willst Paper mit mehr Einstellungen',
@@ -63,6 +63,7 @@ export const COMPARE_DE: CompareDict = {
 			['Fabric', 'Nein', 'Fabric', 'Ja, bis eine Mod es ändert', 'Ja', 'Java 25', 'Apache-2.0'],
 			['NeoForge', 'Nein', 'NeoForge', 'Hängt von den Mods ab', 'Beta-Builds', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Eigene und einige von Paper', 'Nein', 'Noch nicht fertig', 'Ja', 'Nein', 'GPL-3.0'],
+			['Basalt', 'Wasm, Bukkit/Spigot/Paper (Shim)', 'Nein', 'Noch nicht fertig', 'Ja', 'Nein', 'GPL-3.0'],
 			['Calcite', 'Eigene', 'Portierungen wie Create', 'Ja', 'Ja', 'Nein', 'MIT'],
 		],
 	},
@@ -72,6 +73,16 @@ export const COMPARE_DE: CompareDict = {
 		server: 'Server',
 		threads: (n) => (n === 1 ? '1 Thread' : `${n} Threads`),
 		c2me: 'Fabric mit C2ME',
+	},
+	basalt: {
+		title: 'Calcite und Basalt',
+		lead: 'Wie lange dauert es, ein neues Gebiet zu laden? Auf beiden Servern haben wir mit `/forceload` dieselben {chunks} neuen Chunks in Minecraft {version} geladen gehalten.',
+		loaded: 'Alle geladen',
+		saved: 'Bis zum Speichern',
+		exit: 'Bis zum Beenden',
+		note: 'Median aus sechs Läufen auf Windows 11 mit einem Ryzen 7 9800X3D, acht logischen Prozessoren und ohne Spieler. Die Zeit läuft ab dem ersten Befehl. Kürzer ist besser.',
+		scope: 'Die Server erzeugen unterschiedlich viel Gelände um das Gebiet und speichern unterschiedliche Chunkdaten. Der Test misst die Dauer eines Befehls, nicht die mögliche Spielerzahl.',
+		method: 'Methode und Einzelmessungen',
 	},
 	questions: {
 		title: 'Fragen',
@@ -94,7 +105,7 @@ export const COMPARE_DE: CompareDict = {
 			},
 			{
 				q: 'Welche Minecraft-Server laufen ohne Java?',
-				a: 'Calcite, geschrieben in Calx, und Pumpkin, geschrieben in Rust. Die anderen sechs auf dieser Seite brauchen ab Minecraft 26.1 Java 25.',
+				a: 'Calcite (Calx), Pumpkin (Rust) und Basalt (C++). Die anderen sechs auf dieser Seite brauchen ab Minecraft 26.1 Java 25.',
 			},
 			{
 				q: 'Laufen Paper-Plugins und Mods auf demselben Server?',
@@ -102,7 +113,7 @@ export const COMPARE_DE: CompareDict = {
 			},
 			{
 				q: 'Können Bedrock-Spieler beitreten?',
-				a: 'Ja, mit einem Plugin: [Geyser](https://geysermc.org/) auf Paper und [Bedrock Bridge](/plugins/bedrock) auf Calcite. Bedrock Bridge braucht Java 21, und du musst die Neustarts abschalten, bei denen die Spieler verbunden bleiben. Bei [Pumpkin](https://pumpkinmc.org/) können sie ohne Plugin beitreten, aber laut seiner Website ist es noch nicht fertig.',
+				a: 'Ja, mit einem Plugin: [Geyser](https://geysermc.org/) auf Paper und [Bedrock Bridge](/plugins/bedrock) auf Calcite. Bedrock Bridge braucht Java 21, und du musst die Neustarts abschalten, bei denen die Spieler verbunden bleiben. Bei [Pumpkin](https://pumpkinmc.org/) können sie ohne Plugin beitreten, aber laut seiner Website ist es noch nicht fertig. [Basalt](https://basaltmc.org/) unterstützt Bedrock direkt und ist noch in einem frühen Entwicklungsstadium.',
 			},
 		],
 	},

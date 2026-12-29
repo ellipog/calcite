@@ -10,6 +10,7 @@ const fields = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1
 const texts = (c: CompareDict) => [
 	c.checked,
 	c.speed.text,
+	...Object.values(c.basalt),
 	...c.picks.items.flatMap((p) => [p.pick, p.text]),
 	...c.questions.items.map((q) => q.a),
 ];
@@ -19,6 +20,9 @@ test('every language compares the same servers, with the same links, commands an
 	for (const locale of LOCALES) {
 		const c = getCompareDict(locale);
 		const said = texts(c);
+		assert.ok(c.table.rows.some(([name]) => name === 'Basalt'), locale);
+		assert.ok(c.questions.items.some(({ a }) => a.includes('https://basaltmc.org/')), locale);
+		for (const value of Object.values(c.basalt)) assert.ok(value.trim(), locale);
 		assert.equal(said.length, english.length, locale);
 		said.forEach((text, i) => {
 			assert.deepEqual(links(text), links(english[i]), `${locale}: ${text}`);

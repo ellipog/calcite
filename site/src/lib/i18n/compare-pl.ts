@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_PL: CompareDict = {
 	title: 'Silniki serwera Minecraft',
 	full: 'Silniki serwera Minecraft: porównanie Paper, Fabric, Calcite i innych',
-	description: 'Który silnik serwera Minecraft wybrać: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin czy Calcite, oraz jakie wtyczki i mody na nich działają.',
-	lead: 'Wybór zależy od tego, czego chcesz używać: wtyczek, modów czy czystej wersji Vanilla. Oto osiem serwerów do gry Minecraft: Java Edition. Jeden z nich, Calcite, tworzymy my.',
+	description: 'Który silnik serwera Minecraft wybrać: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin, Basalt czy Calcite, oraz jakie wtyczki i mody na nich działają.',
+	lead: 'Wybór zależy od tego, czego chcesz używać: wtyczek, modów czy czystej wersji Vanilla. Oto dziewięć serwerów do gry Minecraft: Java Edition. Jeden z nich, Calcite, tworzymy my.',
 	checked: 'Sprawdzono {date}',
 	nav: 'Silniki serwera',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_PL: CompareDict = {
 			{
 				want: 'Chcesz, żeby gracze Java i Bedrock grali na jednym serwerze',
 				pick: '[Paper](https://papermc.io/software/paper) lub [Calcite](/plugins/bedrock)',
-				text: 'Oba potrzebują wtyczki. Dla Paper jest [Geyser](https://geysermc.org/). Dla Calcite jest [Bedrock Bridge](/plugins/bedrock), która uruchamia Geyser wewnątrz serwera. To wersja testowa, wymaga Javy 21, a restarty, przy których gracze pozostają połączeni, trzeba wyłączyć.',
+				text: 'Oba potrzebują wtyczki. Dla Paper jest [Geyser](https://geysermc.org/). Dla Calcite jest [Bedrock Bridge](/plugins/bedrock), która uruchamia Geyser wewnątrz serwera. To wersja testowa, wymaga Javy 21, a restarty, przy których gracze pozostają połączeni, trzeba wyłączyć. [Basalt](https://basaltmc.org/) ma wbudowaną obsługę Bedrock i jest jeszcze na wczesnym etapie rozwoju.',
 			},
 			{
 				want: 'Chcesz Paper z większą liczbą ustawień',
@@ -63,6 +63,7 @@ export const COMPARE_PL: CompareDict = {
 			['Fabric', 'Nie', 'Fabric', 'Tak, dopóki mod tego nie zmieni', 'Tak', 'Java 25', 'Apache-2.0'],
 			['NeoForge', 'Nie', 'NeoForge', 'Zależy od modów', 'Wersje beta', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Własne i niektóre z Paper', 'Nie', 'Nieukończony', 'Tak', 'Nie', 'GPL-3.0'],
+			['Basalt', 'Wasm, Bukkit/Spigot/Paper (Shim)', 'Nie', 'Nieukończony', 'Tak', 'Nie', 'GPL-3.0'],
 			['Calcite', 'Własne', 'Porty, np. Create', 'Tak', 'Tak', 'Nie', 'MIT'],
 		],
 	},
@@ -76,6 +77,16 @@ export const COMPARE_PL: CompareDict = {
 			return `${n} ${few ? 'wątki' : 'wątków'}`;
 		},
 		c2me: 'Fabric z C2ME',
+	},
+	basalt: {
+		title: 'Calcite i Basalt',
+		lead: 'Ile trwa wczytanie nowego obszaru? Poleceniem `/forceload` zleciliśmy obu serwerom utrzymanie w pamięci tych samych {chunks} nowych chunków w Minecraft {version}.',
+		loaded: 'Wczytano wszystkie',
+		saved: 'Do końca zapisu',
+		exit: 'Do zamknięcia',
+		note: 'Mediana z sześciu prób w Windows 11 na procesorze Ryzen 7 9800X3D z ośmioma procesorami logicznymi, bez graczy. Czas liczymy od pierwszego polecenia. Im krócej, tym lepiej.',
+		scope: 'Serwery generują różną ilość terenu wokół obszaru i zapisują różne dane chunków. Test mierzy czas wykonania polecenia i nie określa liczby obsługiwanych graczy.',
+		method: 'Metoda i wyniki poszczególnych prób',
 	},
 	questions: {
 		title: 'Pytania',
@@ -98,7 +109,7 @@ export const COMPARE_PL: CompareDict = {
 			},
 			{
 				q: 'Które serwery Minecraft działają bez Javy?',
-				a: 'Calcite, napisany w języku Calx, i Pumpkin, napisany w języku Rust. Pozostałe sześć na tej stronie wymaga Javy 25 od wersji Minecraft 26.1.',
+				a: 'Calcite (Calx), Pumpkin (Rust) i Basalt (C++). Pozostałe sześć na tej stronie wymaga Javy 25 od wersji Minecraft 26.1.',
 			},
 			{
 				q: 'Czy na jednym serwerze mogą działać wtyczki z Paper i mody?',
@@ -106,7 +117,7 @@ export const COMPARE_PL: CompareDict = {
 			},
 			{
 				q: 'Czy gracze Bedrock mogą dołączyć?',
-				a: 'Tak, z wtyczką: [Geyser](https://geysermc.org/) na Paper i [Bedrock Bridge](/plugins/bedrock) na Calcite. Bedrock Bridge wymaga Javy 21, a restarty, przy których gracze pozostają połączeni, trzeba wyłączyć. [Pumpkin](https://pumpkinmc.org/) wpuszcza ich bez wtyczki, ale według jego strony nie jest jeszcze ukończony.',
+				a: 'Tak, z wtyczką: [Geyser](https://geysermc.org/) na Paper i [Bedrock Bridge](/plugins/bedrock) na Calcite. Bedrock Bridge wymaga Javy 21, a restarty, przy których gracze pozostają połączeni, trzeba wyłączyć. [Pumpkin](https://pumpkinmc.org/) wpuszcza ich bez wtyczki, ale według jego strony nie jest jeszcze ukończony. [Basalt](https://basaltmc.org/) ma wbudowaną obsługę Bedrock i jest jeszcze na wczesnym etapie rozwoju.',
 			},
 		],
 	},

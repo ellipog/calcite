@@ -13,7 +13,7 @@ Five with recorded results, each on a release build:
 - [light](#light), Calcite's light engine against vanilla's;
 - [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
 
-[The split-layout benchmark](split-realistic.md) has a page of its own, and [the rest](#other-benchmarks) record nothing here.
+[The split-layout benchmark](split-realistic.md) and [loading a new area with Calcite and Basalt](basalt.md) have their own results. [The other benchmarks](#other-benchmarks) record nothing here.
 
 ## Calcite properties and plugins
 
