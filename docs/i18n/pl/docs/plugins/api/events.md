@@ -200,7 +200,7 @@ Gracz użył przedmiotu na bloku lub kliknął blok pustą ręką.
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Przedmiot w tej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
-| `use_block` | `bool` | tak | Pozwala klikniętemu blokowi zareagować, w tym otworzyć menu. Domyślnie `true`. |
+| `use_block` | `bool` | tak | Pozwala klikniętemu blokowi zareagować, w tym otworzyć menu. Domyślnie `true`. Jeśli obsługa kliknięcia trwa dalej, aktywna instancja nadal może je obsłużyć i otworzyć własne menu. |
 | `use_item` | `bool` | tak | Pozwala blokowi użyć trzymanego przedmiotu, a przedmiotowi zadziałać lub dać się postawić. Domyślnie `true`. |
 
 ## player_interact_entity

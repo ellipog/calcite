@@ -139,6 +139,10 @@ Falla con `denied` para una clave de otro espacio de nombres, y con `bad_argumen
 
 En `player_interact_block`, usa `BlockClick.read(e)` de `calcite.item_abilities`. Llama a `set_block(ctx, false)` para omitir la acción del bloque y dejar que actúe el objeto, por ejemplo para colocar un bloque contra un barril. Con `set_item(ctx, false)` se conserva la acción normal de la mano principal, como abrir el barril, sin que el bloque tome el objeto ni este se coloque.
 
+Con el objeto desactivado, el bloque solo ejecuta la acción predeterminada de la mano principal si la pila original daría `TRY_WITH_EMPTY_HAND`. Una segunda flor deja la maceta llena tal como está. Un palo no hace estallar un nexo de reaparición cargado si la otra mano sostiene piedra luminosa. Si se pudiera colocar una vela en un pastel, no se coloca ni se come el pastel.
+
+Aunque desactives el bloque, la instancia en vivo sigue recibiendo el clic y puede abrir su propio menú. En servidores anteriores, `BlockClick.read` usa `true` para cada opción ausente.
+
 Ambas opciones empiezan en `true` para cada mano. Otro manejador puede cambiarlas después. Se siguen comprobando la postura agachada, los permisos y el tiempo de reutilización. Cancelar detiene ambas acciones. Una petición aparte de `player_use_item` tiene su propia decisión.
 
 ```calx

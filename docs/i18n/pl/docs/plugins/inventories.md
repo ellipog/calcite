@@ -139,6 +139,10 @@ Moduł `calcite.item_abilities` przypisuje jedną akcję do kliknięcia z przedm
 
 W zdarzeniu `player_interact_block` odczytaj kliknięcie przez `BlockClick.read(e)` z `calcite.item_abilities`. Wywołaj `set_block(ctx, false)`, aby pominąć działanie bloku i pozwolić zadziałać przedmiotowi, na przykład postawić blok przy beczce. Dzięki `set_item(ctx, false)` główna ręka może nadal wykonać zwykłą czynność, jak otwarcie beczki, ale blok nie pobierze przedmiotu i przedmiot nie zostanie postawiony.
 
+Po wyłączeniu użycia przedmiotu blok wykona domyślną czynność głównej ręki tylko wtedy, gdy pierwotny stos normalnie dałby `TRY_WITH_EMPTY_HAND`. Drugi kwiat nie zmienia zawartości pełnej doniczki. Patyk nie wysadzi naładowanej kotwicy odrodzenia, gdy w drugiej ręce jest jasnogłaz. Jeśli można by postawić świecę na torcie, gracz ani jej nie postawi, ani nie zje tortu.
+
+Po wyłączeniu bloku aktywna instancja nadal otrzymuje kliknięcie i może otworzyć swoje menu. Na starszych serwerach `BlockClick.read` przyjmuje `true` dla każdej brakującej opcji.
+
 Oba ustawienia zaczynają od `true` dla każdej ręki. Kolejna procedura obsługi może je zmienić. Nadal obowiązują zwykłe kontrole skradania, uprawnień i czasu odnowienia. Anulowanie zatrzymuje obie czynności. Osobne żądanie `player_use_item` ma własną decyzję.
 
 ```calx

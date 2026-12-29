@@ -200,7 +200,7 @@ Un jugador usó un objeto en un bloque o hizo clic en él con la mano vacía.
 | `face` | [`enum:Face`](types.md#face) | no | La cara del bloque en la que se hizo clic. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
 | `item` | `item` | no | El objeto de esa mano. Se omite si está vacía. Opcional. |
-| `use_block` | `bool` | sí | Permite que el bloque pulsado responda, por ejemplo abriendo un menú. El valor inicial es `true`. |
+| `use_block` | `bool` | sí | Permite que el bloque pulsado responda, por ejemplo abriendo un menú. El valor inicial es `true`. Si el clic continúa, una instancia en vivo aún puede atenderlo y abrir su propio menú. |
 | `use_item` | `bool` | sí | Permite que el bloque use el objeto de la mano y que este actúe o se coloque. El valor inicial es `true`. |
 
 ## player_interact_entity

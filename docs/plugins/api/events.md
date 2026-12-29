@@ -200,7 +200,7 @@ A player used an item on a block, or clicked it with an empty hand.
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The item in that hand, left out if empty. Optional. |
-| `use_block` | `bool` | yes | Let the clicked block respond, including opening a menu. Defaults to `true`. |
+| `use_block` | `bool` | yes | Let the clicked block respond, including opening a menu. Defaults to `true`. If the click continues, a live instance can still handle it and open its own menu. |
 | `use_item` | `bool` | yes | Allow the block to use the held item and the item to act or be placed. Defaults to `true`. |
 
 ## player_interact_entity

@@ -139,6 +139,10 @@ Mit `calcite.item_abilities` löst ein Klick mit einem Gegenstand genau eine Akt
 
 Lies bei `player_interact_block` den Klick mit `BlockClick.read(e)` aus `calcite.item_abilities`. Mit `set_block(ctx, false)` überspringst du die Blockaktion und lässt den Gegenstand zum Zug kommen, etwa um einen Block an einem Fass zu platzieren. Mit `set_item(ctx, false)` bleibt die normale Aktion der Haupthand möglich, etwa das Öffnen des Fasses. Der Block nimmt dabei keinen Gegenstand an und der Gegenstand wird nicht platziert.
 
+Bei deaktiviertem Gegenstand führt der Block die Standardaktion der Haupthand nur aus, wenn der ursprüngliche Stapel normalerweise zu `TRY_WITH_EMPTY_HAND` führt. Eine zweite Blume lässt einen bepflanzten Topf unverändert. Ein Stock löst keinen geladenen Seelenanker aus, wenn die Zweithand Glowstone hält. Könnte man eine Kerze auf eine Torte stellen, passiert weder das noch wird von der Torte gegessen.
+
+Auch bei deaktiviertem Block erhält die Live-Instanz den Klick und kann ihr eigenes Menü öffnen. Auf älteren Servern nimmt `BlockClick.read` für jede fehlende Option `true` an.
+
 Beide Optionen beginnen für jede Hand mit `true`. Spätere Handler können sie ändern. Die üblichen Prüfungen für Schleichen, Berechtigungen und Abklingzeit bleiben bestehen. Ein Abbruch stoppt beide Aktionen. Über eine eigene Anfrage `player_use_item` wird gesondert entschieden.
 
 ```calx

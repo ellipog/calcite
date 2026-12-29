@@ -200,7 +200,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
-| `use_block` | `bool` | 是 | 允许被点击的方块响应，例如打开菜单。默认为 `true`。 |
+| `use_block` | `bool` | 是 | 允许被点击的方块响应，例如打开菜单。默认为 `true`。如果点击继续，实时实例仍可处理它并打开自己的菜单。 |
 | `use_item` | `bool` | 是 | 允许方块使用手中的物品，也允许物品生效或被放置。默认为 `true`。 |
 
 ## player_interact_entity

@@ -200,7 +200,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 | `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
-| `use_block` | `bool` | はい | クリックしたブロックがメニューを開くなどの反応をすることを許可します。既定値は `true` です。 |
+| `use_block` | `bool` | はい | クリックしたブロックがメニューを開くなどの反応をすることを許可します。既定値は `true` です。クリックが続く場合、ライブインスタンスは引き続き処理を行い、独自のメニューを開けます。 |
 | `use_item` | `bool` | はい | ブロックが手持ちのアイテムを使うことと、アイテム自体の使用や設置を許可します。既定値は `true` です。 |
 
 ## player_interact_entity

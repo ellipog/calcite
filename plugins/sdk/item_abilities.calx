@@ -19,6 +19,14 @@ pub struct BlockClick {
     pub use_item: bool
 }
 
+// Older hosts omit these fields. A present choice must be a boolean byte.
+fn click_flag(e: Event, name: str) -> bool ! AbiError {
+    let flag_tag = e.fields.find(String(name)) else return true
+    let Tag.Byte(value) = flag_tag else fail bad()
+    if value != 0 and value != 1 { fail bad() }
+    return value == 1
+}
+
 impl BlockClick {
     pub fn read(e: Event) -> BlockClick ! AbiError {
         if e.id != EVENT_PLAYER_INTERACT_BLOCK { fail AbiError { code: STATUS_BAD_ARGUMENT } }
@@ -26,8 +34,8 @@ impl BlockClick {
         let pos = e.get<BlockPos>("pos") else fail bad()
         let hand = e.get<u32>("hand") else fail bad()
         let face = e.get<u32>("face") else fail bad()
-        let block = e.get<bool>("use_block") else fail bad()
-        let item = e.get<bool>("use_item") else fail bad()
+        let block = try click_flag(e, "use_block")
+        let item = try click_flag(e, "use_item")
         return BlockClick { player, pos, hand, face, use_block: block, use_item: item }
     }
 
@@ -73,13 +81,14 @@ pub struct AbilityInput {
 
 fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
 
-/// Empty hands, unrelated events and previous claims are ignored.
+/// Empty hands, unrelated events, disabled item use and previous claims are ignored.
 pub fn ability_input(ctx: RegionCtx, e: Event) -> AbilityInput? ! AbiError {
     let use = e.id == EVENT_PLAYER_USE_ITEM
     let swing = e.id == EVENT_PLAYER_SWING
     if not use and not swing and e.id != EVENT_PLAYER_INTERACT_BLOCK and e.id != EVENT_PLAYER_INTERACT_ENTITY { return none }
     if not swing and (try ctx.event_cancelled()) { return none }
     if use and (e.get<bool>("handled") ?? true) { return none }
+    if e.id == EVENT_PLAYER_INTERACT_BLOCK and not (try click_flag(e, "use_item")) { return none }
     let p = e.player("player") else fail bad()
     let hand = e.get<u32>("hand") else fail bad()
     if hand != HAND_MAIN and hand != HAND_OFF { fail bad() }
@@ -130,6 +139,11 @@ impl AbilityInput {
         }
         if rule.after_use != none and self.trigger != EVENT_PLAYER_USE_ITEM { fail AbiError { code: STATUS_BAD_ARGUMENT } }
         if self.trigger != EVENT_PLAYER_SWING and (try ctx.event_cancelled()) { return false }
+        if self.trigger == EVENT_PLAYER_INTERACT_BLOCK {
+            // The item may have been disabled since this input was captured.
+            let ok(live) = Event.read(self.trigger, try ctx.invocation_input()) else fail bad()
+            if not (try click_flag(live, "use_item")) { return false }
+        }
         if self.hand == HAND_MAIN and (try ctx.player_selected_slot(self.player)) != self.slot { return false }
         let bag = try ctx.player_inventory(self.player)
         if (try ctx.inventory_get(bag, self.slot)) != self.stack { return false }
@@ -185,4 +199,41 @@ impl Nbt for AbilityGate {
         let last: i64? = try field(m, ["last"])
         return AbilityGate { last: last }
     }
+}
+
+@test
+fn old_block_clicks_default_each_missing_choice() {
+    var e = Event { id: EVENT_PLAYER_INTERACT_BLOCK, fields: LinkedMap<String, Tag>() }
+    e.fields.insert("player", Tag.Long(1))
+    e.fields.insert("pos", Tag.IntArray([1, 2, 3]))
+    e.fields.insert("hand", Tag.Int(0))
+    e.fields.insert("face", Tag.Int(1))
+    let both = BlockClick.read(e)!
+    assert(both.use_block and both.use_item)
+    e.fields.insert("use_block", Tag.Byte(0))
+    let item = BlockClick.read(e)!
+    assert(not item.use_block and item.use_item)
+    _ = e.fields.remove("use_block")
+    e.fields.insert("use_item", Tag.Byte(0))
+    let block = BlockClick.read(e)!
+    assert(block.use_block and not block.use_item)
+}
+
+@test
+fn block_clicks_reject_malformed_choices() {
+    var e = Event { id: EVENT_PLAYER_INTERACT_BLOCK, fields: LinkedMap<String, Tag>() }
+    e.fields.insert("player", Tag.Long(1))
+    e.fields.insert("pos", Tag.IntArray([1, 2, 3]))
+    e.fields.insert("hand", Tag.Int(0))
+    e.fields.insert("face", Tag.Int(1))
+    for name in ["use_block", "use_item"] {
+        for value in [Tag.Byte(2), Tag.Byte(-1), Tag.Int(0)] {
+            e.fields.insert(String(name), value.copy())
+            let err(failure) = BlockClick.read(e) else panic("accepted an invalid {name}")
+            assert(failure.code == STATUS_BAD_LAYOUT)
+        }
+        e.fields.insert(String(name), Tag.Byte(1))
+    }
+    let click = BlockClick.read(e)!
+    assert(click.use_block and click.use_item)
 }

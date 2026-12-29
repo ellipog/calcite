@@ -139,6 +139,10 @@ It fails with `denied` for a key in another namespace, and `bad_argument` past 3
 
 On `player_interact_block`, read `BlockClick.read(e)` from `calcite.item_abilities`. Call `set_block(ctx, false)` to skip the block and let the item try, for example to place a block against a barrel. Call `set_item(ctx, false)` to keep the normal main-hand action, such as opening the barrel, without letting the block take the item or the item place itself.
 
+With the item disabled, the block gets its default main-hand action only if the original stack would normally lead to `TRY_WITH_EMPTY_HAND`. A second flower leaves a full pot alone. A stick with glowstone in the other hand does not set off a charged respawn anchor. Neither adding a candle to a cake nor eating it happens when the candle would have been placed.
+
+Disabling the block leaves the live instance hook in place. It can still open its own menu. On older hosts, `BlockClick.read` treats each missing choice as `true`.
+
 Both choices start at `true` for each hand. A later handler can change either one. The usual checks for sneaking, permission and cooldown still apply. Cancelling stops both parts. A separate `player_use_item` request has its own decision.
 
 ```calx

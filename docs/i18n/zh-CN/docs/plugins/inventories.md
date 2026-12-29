@@ -139,6 +139,10 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 在 `player_interact_block` 中，用 `calcite.item_abilities` 的 `BlockClick.read(e)` 读取点击信息。调用 `set_block(ctx, false)` 可跳过方块操作，让物品尝试生效，例如靠着木桶放置方块。调用 `set_item(ctx, false)` 可保留主手的常规操作，例如打开木桶，同时阻止方块取走物品或将物品放置下来。
 
+禁用物品时，只有在原物品堆通常会返回 `TRY_WITH_EMPTY_HAND` 的情况下，方块才会执行主手的默认动作。手持另一朵花点击已有花的花盆时，花盆保持原样。副手拿着荧石时，用木棍点击已充能的重生锚不会引爆它。如果本来可以在蛋糕上放蜡烛，则既不会放蜡烛，也不会吃蛋糕。
+
+禁用方块并不阻止实时实例收到点击并打开自己的菜单。在旧版服务器上，`BlockClick.read` 会把每个缺失的选项视为 `true`。
+
 每只手的两个选项初始值均为 `true`，后续处理器可以分别修改。潜行、权限和冷却检查仍然有效。取消事件会阻止两项操作。单独的 `player_use_item` 请求会独立判定。
 
 ```calx

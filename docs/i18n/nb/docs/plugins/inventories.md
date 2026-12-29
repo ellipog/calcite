@@ -139,6 +139,10 @@ Kallet gir `denied` for en nøkkel i et annet navnerom, og `bad_argument` ved me
 
 Les klikket ved `player_interact_block` med `BlockClick.read(e)` fra `calcite.item_abilities`. Kall `set_block(ctx, false)` for å hoppe over handlingen til blokken og la gjenstanden prøve, for eksempel for å plassere en blokk inntil en tønne. Med `set_item(ctx, false)` kan hovedhånden fortsatt utføre den vanlige handlingen, som å åpne tønnen, uten at blokken tar gjenstanden eller gjenstanden blir plassert.
 
+Med gjenstanden slått av utfører blokken standardhandlingen for hovedhånden bare når den opprinnelige stabelen normalt ville gitt `TRY_WITH_EMPTY_HAND`. En ny blomst lar en full potte være i fred. En pinne utløser ikke et ladet gjenoppståelsesanker med glødestein i den andre hånden. Hvis et lys kunne ha blitt satt på en kake, blir verken lyset satt ned eller kaken spist.
+
+Selv om blokken er slått av, mottar den aktive instansen fortsatt klikket og kan åpne sin egen meny. På eldre tjenere bruker `BlockClick.read` verdien `true` for hvert valg som mangler.
+
 Begge valgene starter som `true` for hver hånd. En senere behandler kan endre dem. De vanlige kontrollene for sniking, tillatelser og nedkjøling gjelder fortsatt. Avbryting stopper begge handlingene. En egen forespørsel om `player_use_item` får en egen avgjørelse.
 
 ```calx

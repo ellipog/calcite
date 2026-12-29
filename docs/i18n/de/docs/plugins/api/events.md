@@ -200,7 +200,7 @@ Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit l
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
-| `use_block` | `bool` | ja | Erlaubt dem angeklickten Block zu reagieren, etwa ein Menü zu öffnen. Vorgabe ist `true`. |
+| `use_block` | `bool` | ja | Erlaubt dem angeklickten Block zu reagieren, etwa ein Menü zu öffnen. Vorgabe ist `true`. Wenn der Klick fortgesetzt wird, kann eine Live-Instanz ihn weiterhin verarbeiten und ihr Menü öffnen. |
 | `use_item` | `bool` | ja | Erlaubt dem Block, den gehaltenen Gegenstand zu verwenden, und dem Gegenstand, zu wirken oder platziert zu werden. Vorgabe ist `true`. |
 
 ## player_interact_entity
