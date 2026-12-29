@@ -1,11 +1,11 @@
 module tools.github_stats
 
-// Counts Calcite's merged pull requests and CI runs for https://calcitemc.com/github (CAL-3689).
+// Lists Calcite's merged pull requests and CI runs for https://calcitemc.com/github (CAL-3689).
 // .github/workflows/github-stats.yml runs it once a day and puts the file on the `media` branch,
-// which the site reads. It asks GitHub for everything each time, so a corrected `AI-Models:` line
-// counts from the next day.
+// where the site counts them, with what GitHub's webhook has told it since (site/src/lib/github-live.ts).
+// It asks GitHub for everything each time, which corrects anything the webhook missed.
 //
-//     calx run --release tools/github_stats.calx -- numbers.json
+//     calx run --release tools/github_stats.calx -- events.json
 
 import std.cli.{cli}
 import std.fs.{write_text}
@@ -17,16 +17,12 @@ import tools.repo.{die}
 
 const REPO: str = "ellipog/calcite"
 const DAY_MS: i64 = 86400000
-/// How many whole days the daily numbers cover. Four weeks, so each weekday counts four times.
+/// How many whole days are listed one by one. The page shows four weeks.
 const SHOWN_DAYS: i64 = 28
-/// A CI run shorter than this skipped the server tests, so its time says nothing about them.
-const SHORTEST_RUN: i64 = 3
-/// The speed chart starts on the first day with this many merges.
-const BUSY_DAY: i64 = 20
 
-const QUERY: str = "query($after: String) \{ repository(owner: \"ellipog\", name: \"calcite\") \{ pullRequests(states: MERGED, first: 100, after: $after) \{ pageInfo \{ hasNextPage endCursor \} nodes \{ createdAt mergedAt body author \{ __typename login ... on User \{ databaseId \} \} \} \} \} \}"
+const QUERY: str = "query($after: String) \{ repository(owner: \"ellipog\", name: \"calcite\") \{ pullRequests(states: MERGED, first: 100, after: $after) \{ pageInfo \{ hasNextPage endCursor \} nodes \{ number createdAt mergedAt body author \{ __typename login ... on User \{ databaseId \} \} \} \} \} \}"
 
-/// Counts merged pull requests and CI runs into a JSON file for the website.
+/// Lists merged pull requests and CI runs in a JSON file for the website.
 @cli(name: "github_stats")
 struct Args {
     /// The file to write.
@@ -35,6 +31,7 @@ struct Args {
 }
 
 pub struct Pull {
+    number: i64
     opened: i64
     merged: i64
     /// Empty for a bot or a deleted account.
@@ -44,6 +41,7 @@ pub struct Pull {
 }
 
 pub struct Run {
+    id: i64
     started: i64
     passed: bool
     minutes: i64
@@ -142,6 +140,7 @@ fn merged_pulls() -> List<Pull> {
             let n = nodes.at(i) ?? Json.Null
             let person = text_at(n, "/author/__typename") == "User"
             pulls.push(Pull {
+                number: int_at(n, "/number"),
                 opened: time_at(n, "/createdAt"),
                 merged: time_at(n, "/mergedAt"),
                 login: if person { text_at(n, "/author/login") } else { String() },
@@ -161,14 +160,14 @@ fn merged_pulls() -> List<Pull> {
 /// Cancelled runs are left out: a newer push replaced them.
 fn ci_runs(today: i64) -> List<Run> {
     var runs: List<Run> = []
-    for back in 1i64..=SHOWN_DAYS {
+    for back in 0i64..=SHOWN_DAYS {
         let day = day_of((today - back) * DAY_MS)
         let text = gh([
             String("api"),
             String("--paginate"),
             "repos/{REPO}/actions/workflows/rig.yml/runs?event=pull_request&status=completed&created={day}&per_page=100",
             String("--jq"),
-            String(".workflow_runs[]|select(.conclusion==\"success\" or .conclusion==\"failure\")|\{created_at,run_started_at,updated_at,conclusion\}"),
+            String(".workflow_runs[]|select(.conclusion==\"success\" or .conclusion==\"failure\")|\{id,created_at,run_started_at,updated_at,conclusion\}"),
         ])
         for line in text.lines() {
             if line.trim().is_empty() {
@@ -176,6 +175,7 @@ fn ci_runs(today: i64) -> List<Run> {
             }
             let r = json(line.copy())
             runs.push(Run {
+                id: int_at(r, "/id"),
                 started: time_at(r, "/created_at"),
                 passed: text_at(r, "/conclusion") == "success",
                 minutes: (time_at(r, "/updated_at") - time_at(r, "/run_started_at")) / 60000,
@@ -185,48 +185,27 @@ fn ci_runs(today: i64) -> List<Run> {
     return runs
 }
 
-fn add(to: mut Map<i64, List<i64>>, day: i64, n: i64) {
-    if not to.contains(day) {
-        to.insert(day, [])
-    }
-    to[day].push(n)
-}
-
-/// The value a share of `list` is under, in tenths: 5 is the median. 0 for an empty list.
-fn tenth(list: List<i64>, tenths: usize) -> i64 {
-    if list.is_empty() {
-        return 0
-    }
-    var sorted = list.copy()
-    sorted.sort()
-    return sorted[sorted.len() * tenths / 10]
-}
-
-/// The file's text. `today` is the current day, counted from 1970 in UTC. The daily numbers stop at
-/// the day before, so the last one isn't half a day.
-pub fn numbers(pulls: List<Pull>, runs: List<Run>, today: i64) -> String {
-    let week = today - 7
-    var per_day = Map<i64, i64>()
-    var waits = Map<i64, List<i64>>()
-    var week_waits: List<i64> = []
+/// The file's text. Pull requests merged on the last `SHOWN_DAYS` whole days or later are listed one
+/// by one, so the site can put a correction or a new one in. The ones before are only summed.
+pub fn listed(pulls: List<Pull>, runs: List<Run>, now: i64) -> String {
+    let from = now / DAY_MS - SHOWN_DAYS
+    var first = now / DAY_MS
+    var before = 0i64
     var people: List<Person> = []
-    var hours: List<i64> = [0; 168]
     var parts = Map<i64, Map<String, f64>>()
-    var first = today
+    var each: List<String> = []
     for p in pulls {
         let day = p.merged / DAY_MS
         first = if day < first { day } else { first }
-        let wait = (p.merged - p.opened) / 60000
-        let before = per_day.get(day) ?? 0
-        per_day.insert(day, before + 1)
-        add(mut waits, day, wait)
-        if day >= week and day < today {
-            week_waits.push(wait)
+        if day >= from {
+            var models: List<String> = []
+            for m in p.models {
+                models.push("\"{m}\"")
+            }
+            each.push("[{p.number},{p.opened / 1000},{p.merged / 1000},\"{p.login}\",{p.id},[{models.join(",")}]]")
+            continue
         }
-        if day >= today - SHOWN_DAYS and day < today {
-            // 1 January 1970 was a Thursday, and the week starts on Monday
-            hours[usize.wrap((day + 3) % 7 * 24 + p.merged / 3600000 % 24)] += 1
-        }
+        before += 1
         if not p.login.is_empty() {
             if let at = people.position(|q| q.login == p.login) {
                 people[at].merged += 1
@@ -235,7 +214,7 @@ pub fn numbers(pulls: List<Pull>, runs: List<Run>, today: i64) -> String {
             }
         }
         // one that names several models counts as an equal part of each
-        if day < today and not p.models.is_empty() {
+        if not p.models.is_empty() {
             if not parts.contains(day) {
                 parts.insert(day, Map<String, f64>())
             }
@@ -245,87 +224,44 @@ pub fn numbers(pulls: List<Pull>, runs: List<Run>, today: i64) -> String {
             }
         }
     }
-    people.sort_by(|a, b| if a.merged == b.merged { a.login.cmp(b.login) } else { b.merged.cmp(a.merged) })
-
-    var tested = Map<i64, List<i64>>()
-    var lately: List<i64> = []
-    var passed = 0i64
-    var failed = 0i64
-    for r in runs {
-        let day = r.started / DAY_MS
-        let recent = day >= week and day < today
-        if recent {
-            passed += if r.passed { 1 } else { 0 }
-            failed += if r.passed { 0 } else { 1 }
-        }
-        if r.passed and r.minutes >= SHORTEST_RUN {
-            add(mut tested, day, r.minutes)
-            if recent {
-                lately.push(r.minutes)
-            }
-        }
-    }
-
-    var days: List<String> = []
-    var speed: List<String> = []
-    for day in today - SHOWN_DAYS..today {
-        let merged = per_day.get(day) ?? 0
-        if day >= first {
-            days.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"merged\":{merged}\}")
-        }
-        if speed.is_empty() and merged < BUSY_DAY {
-            continue
-        }
-        if let w = waits.find(day) {
-            if let t = tested.find(day) {
-                speed.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"merge\":{tenth(w.copy(), 5)},\"ci\":{tenth(t.copy(), 5)}\}")
-            }
-        }
-    }
-    var models: List<String> = []
-    for day in first..today {
-        if let had = parts.find(day) {
-            var each: List<String> = []
-            for (m, n) in had {
-                each.push("\"{m}\":{n:.3}")
-            }
-            each.sort()
-            models.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"models\":\{{each.join(",")}\}\}")
-        }
-    }
     var who: List<String> = []
     for p in people {
         who.push("\{\"login\":\"{p.login}\",\"id\":{p.id},\"merged\":{p.merged}\}")
     }
-    var each_hour: List<String> = []
-    for h in hours {
-        each_hour.push("{h}")
+    var days: List<String> = []
+    for day in first..from {
+        if let had = parts.find(day) {
+            var shares: List<String> = []
+            for (m, n) in had {
+                shares.push("\"{m}\":{n:.3}")
+            }
+            shares.sort()
+            days.push("\{\"day\":\"{day_of(day * DAY_MS)}\",\"models\":\{{shares.join(",")}\}\}")
+        }
+    }
+    var tested: List<String> = []
+    for r in runs {
+        tested.push("[{r.id},{r.started / 1000},{if r.passed { 1 } else { 0 }},{r.minutes}]")
     }
     let lines = [
-        "\"updated\":\"{day_of(today * DAY_MS)}\"",
+        "\"counted\":{now / 1000}",
         "\"first\":\"{day_of(first * DAY_MS)}\"",
-        "\"merged\":{pulls.len()}",
-        "\"week\":\{\"merged\":{week_waits.len()},\"minutes\":{tenth(week_waits.copy(), 5)}\}",
-        "\"ci\":\{\"passed\":{passed},\"failed\":{failed},\"minutes\":{tenth(lately.copy(), 5)},\"slow\":{tenth(lately.copy(), 9)}\}",
-        "\"days\":[{days.join(",")}]",
-        "\"speed\":[{speed.join(",")}]",
-        "\"hours\":[{each_hour.join(",")}]",
-        "\"models\":[{models.join(",")}]",
-        "\"people\":[{who.join(",")}]",
+        "\"before\":\{\"merged\":{before},\"people\":[{who.join(",")}],\"models\":[{days.join(",")}]\}",
+        "\"pulls\":[\n{each.join(",\n")}\n]",
+        "\"runs\":[\n{tested.join(",\n")}\n]",
     ]
     return "\{\n{lines.join(",\n")}\n\}\n"
 }
 
 fn main() {
     let args = Args.parse()
-    let now = unsafe { Timestamp.now() }
-    let today = now.unix_ms / DAY_MS
+    let now = unsafe { Timestamp.now() }.unix_ms
     let pulls = merged_pulls()
-    let runs = ci_runs(today)
+    let runs = ci_runs(now / DAY_MS)
     if pulls.is_empty() or runs.is_empty() {
         die("github_stats: {pulls.len()} pull requests and {runs.len()} CI runs, so nothing is written")
     }
-    let text = numbers(pulls, runs, today)
+    let text = listed(pulls, runs, now)
     _ = json(text.copy())
     if let err(e) = write_text(args.out.copy(), text) {
         die("github_stats: writing {args.out}: {e}")
@@ -343,33 +279,28 @@ fn reads_the_models_a_pull_request_names() {
 }
 
 @test
-fn counts_whole_days_and_splits_a_pull_request_between_its_models() {
-    // Monday 28 December 2026, and the day after as today
-    let monday = 20815i64
-    let at = monday * DAY_MS
+fn lists_the_last_days_and_sums_the_ones_before() {
+    // Tuesday 29 December 2026
+    let today = 20816i64 * DAY_MS
+    let old = today - 29 * DAY_MS
     let pulls: List<Pull> = [
-        Pull { opened: at, merged: at + 10 * 60000, login: String("a"), id: 1, models: [String("x"), String("y")] },
-        Pull { opened: at, merged: at + 3600000 + 30 * 60000, login: String("b"), id: 2, models: [String("x")] },
-        Pull { opened: at, merged: at + 3600000 + 50 * 60000, login: String("b"), id: 2, models: [] },
-        Pull { opened: at, merged: at + 20 * 60000, login: String(), id: 0, models: [] },
-        Pull { opened: at, merged: at + DAY_MS + 60000, login: String("a"), id: 1, models: [String("y")] },
+        Pull { number: 1, opened: old, merged: old + 60000, login: String("a"), id: 1, models: [String("x"), String("y")] },
+        Pull { number: 2, opened: old, merged: old + 60000, login: String("a"), id: 1, models: [String("x")] },
+        Pull { number: 3, opened: old, merged: old + 60000, login: String(), id: 0, models: [] },
+        Pull { number: 4, opened: old, merged: today - 28 * DAY_MS, login: String("b"), id: 2, models: [String("y"), String("z")] },
+        Pull { number: 5, opened: today, merged: today + 60000, login: String(), id: 0, models: [] },
     ]
     let runs: List<Run> = [
-        Run { started: at, passed: true, minutes: 12 },
-        Run { started: at, passed: true, minutes: 1 },
-        Run { started: at, passed: false, minutes: 40 },
-        Run { started: at + DAY_MS, passed: false, minutes: 40 },
+        Run { id: 7, started: today, passed: true, minutes: 12 },
+        Run { id: 8, started: today, passed: false, minutes: 40 },
     ]
-    let v = json(numbers(pulls, runs, monday + 1))
-    assert(text_at(v, "/updated") == "2026-12-29" and text_at(v, "/first") == "2026-12-28", "the days")
-    assert(int_at(v, "/merged") == 5 and int_at(v, "/week/merged") == 4, "today's merge is in the total only")
-    assert(int_at(v, "/week/minutes") == 90, "the median")
-    assert(int_at(v, "/ci/passed") == 2 and int_at(v, "/ci/failed") == 1 and int_at(v, "/ci/minutes") == 12, "the short run counts as passed, not as a time")
-    assert(int_at(v, "/hours/0") == 2 and int_at(v, "/hours/1") == 2, "Monday's first two hours")
-    assert(text_at(v, "/people/0/login") == "a" and int_at(v, "/people/0/merged") == 2 and int_at(v, "/people/1/merged") == 2, "the people, without the bot")
-    let days = v.pointer(String("/models")) ?? Json.Null
-    assert(days.len() == 1, "one whole day of models")
-    let x = (v.pointer(String("/models/0/models/x")) ?? Json.Null).as_f64() ?? 0.0
-    let y = (v.pointer(String("/models/0/models/y")) ?? Json.Null).as_f64() ?? 0.0
+    let v = json(listed(pulls, runs, today + 3600000))
+    assert(text_at(v, "/first") == "2026-11-30" and int_at(v, "/counted") == today / 1000 + 3600, "the times")
+    assert(int_at(v, "/before/merged") == 3 and int_at(v, "/before/people/0/merged") == 2, "the older ones are summed")
+    let x = (v.pointer(String("/before/models/0/models/x")) ?? Json.Null).as_f64() ?? 0.0
+    let y = (v.pointer(String("/before/models/0/models/y")) ?? Json.Null).as_f64() ?? 0.0
     assert(x == 1.5 and y == 0.5, "x {x}, y {y}")
+    assert((v.pointer(String("/pulls")) ?? Json.Null).len() == 2, "two pull requests one by one")
+    assert(int_at(v, "/pulls/0/0") == 4 and text_at(v, "/pulls/0/3") == "b" and text_at(v, "/pulls/0/5/1") == "z", "the first of them")
+    assert(int_at(v, "/runs/0/2") == 1 and int_at(v, "/runs/1/2") == 0 and int_at(v, "/runs/1/3") == 40, "the runs")
 }

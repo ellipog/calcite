@@ -11,7 +11,7 @@ Ereignisabonnements, Änderungen und Abbruch des aktuellen Ereignisses sowie von
 
 ## event_subscribe
 
-Abonniert ein Ereignis für das Plugin. Der Host stellt nur Ereignisse mit mindestens einem Abonnenten zu. Ungenutzte Ereignisse verursachen daher keinen Aufwand. Einige Ereignisse erfordern neben `events` eine weitere Berechtigung und geben sonst `missing_capability` zurück. Erforderlich sind `action_audit` für `block_break_check`, `block_break_committed`, `item_pickup_committed` und `world_restore_result`, `protect_mining` für `player_break_check` bei einer Priorität unter `observe`, `mine_as_player` für `player_mined` und `player_break_result` sowie `virtual` für `virtual_menu`.
+Abonniert ein Ereignis für das Plugin. Der Host stellt nur Ereignisse mit mindestens einem Abonnenten zu. Ungenutzte Ereignisse verursachen daher keinen Aufwand. Einige Ereignisse erfordern neben `events` eine weitere Berechtigung und geben sonst `missing_capability` zurück. Erforderlich sind `action_audit` für `block_break_check`, `block_break_committed`, `item_pickup_committed` und `world_restore_result`, `protect_mining` für `player_break_check` bei einer Priorität unter `observe`, `mine_as_player` für `player_mined` und `player_break_result` sowie `virtual` für `virtual_menu`. `player_teleport_result` erfordert auch `world_write`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Ergebnis: [`enum:EventFlag`](types.md#eventflag). Die Bits von `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
+Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
