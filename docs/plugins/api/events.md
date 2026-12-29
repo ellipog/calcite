@@ -1533,3 +1533,31 @@ A projectile crossed into water or lava. Reports each entry along its movement, 
 | `pos` | `block_pos` | no | The first block of this run of liquid. |
 | `fluid` | `str` | no | minecraft:water or minecraft:lava. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
+
+## player_client_tick_end
+
+The server is handling a `client_tick_end` packet, before it clears the player's movement flags. A client may send several in one server tick or none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## player_sign_command
+
+Before each command on the clicked side of an enabled sign. Cancelling stops this command and the rest of the click. Only a plugin with `console` can change the command.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who clicked the sign. |
+| `world` | [`handle:world`](README.md#handles) | no | The sign's world. |
+| `pos` | `block_pos` | no | The sign's block position. |
+| `front` | `bool` | no | True for the front of the sign, false for the back. |
+| `command` | `str` | yes | The command with one leading `/` removed if present. |

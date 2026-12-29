@@ -1533,3 +1533,31 @@ Um projétil entrou na água ou na lava. O servidor registra cada entrada ao lon
 | `pos` | `block_pos` | não | O primeiro bloco do trecho de líquido em que o projétil entrou. |
 | `fluid` | `str` | não | `minecraft:water` ou `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva à qual o projétil pertence, se estiver disponível neste mundo. Opcional. |
+
+## player_client_tick_end
+
+O servidor está processando um pacote `client_tick_end` antes de zerar os indicadores de movimento do jogador. O cliente pode enviar vários em um tick do servidor ou nenhum.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## player_sign_command
+
+Disparado antes de cada comando do lado clicado de uma placa com comandos habilitados. Cancelar interrompe o comando e o restante das ações do clique. Só um plugin com `console` pode alterar o comando.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que clicou na placa. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da placa. |
+| `pos` | `block_pos` | não | A posição do bloco da placa. |
+| `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
+| `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |

@@ -1533,3 +1533,31 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 連続する液体の区間で最初に入ったブロック。 |
 | `fluid` | `str` | いいえ | `minecraft:water` または `minecraft:lava`。 |
 | `shooter` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体の所有者である生物エンティティ。このワールドで取得できる場合のみ。 省略できます。 |
+
+## player_client_tick_end
+
+サーバーが `client_tick_end` パケットを処理しており、プレイヤーの移動フラグをまだクリアしていません。サーバーの 1 ティックの間に、クライアントがこのパケットを複数回送ることも、一度も送らないこともあります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+
+## player_sign_command
+
+コマンドを実行できる看板のクリックされた面で、各コマンドを処理する前に発火します。キャンセルすると、そのコマンドと今回のクリックの残りの処理が止まります。コマンドを変更できるのは `console` を持つプラグインだけです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 看板をクリックしたプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 看板のあるワールド。 |
+| `pos` | `block_pos` | いいえ | 看板のブロック座標。 |
+| `front` | `bool` | いいえ | 看板の表面なら真、裏面なら偽。 |
+| `command` | `str` | はい | コマンド。先頭に `/` があれば 1 つ取り除きます。 |

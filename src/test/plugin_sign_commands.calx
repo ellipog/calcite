@@ -1,0 +1,235 @@
+/// Only the clicked sign side gets its commands, at the sign's permission level.
+/// Both plugin runtimes replay the same callbacks and resulting block changes.
+module test.plugin_sign_commands
+
+import plugin.abi_v1.{STATUS_CONFLICT}
+import plugin.isolation.{FaultKind}
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.pos.{BlockPos}
+
+const READER: str = #"
+import calcite.abi
+import calcite.{AbiError, BlockPos, EVENT_FLAG_CANCELLABLE, LOG_LEVEL_INFO, RegionCtx, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "sign_reader", api: "1.72")
+pub struct SignReader {
+    read: Read
+    ordinary: Ordinary
+}
+
+@on("command_preprocess")
+pub fn ordinary(token: u64, e: Event) ! AbiError {
+    if e.player("player") != none {
+        let ctx = RegionCtx { token: token }
+        try ctx.log(LOG_LEVEL_INFO, "sign duplicated as a player command")
+    }
+}
+
+@on("player_sign_command", priority: Priority.Early)
+pub fn read(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player")!
+    assert((try ctx.player_name(player)) == "Alex")
+    let world = try ctx.world_by_name("minecraft:overworld")
+    assert(e.get<u64>("world") == some(world.raw))
+    let pos = e.get<BlockPos>("pos")!
+    assert(pos.x == 0 and pos.y == -60 and pos.z == 2 and (try ctx.block_get(world, pos)) != 0)
+    assert((try ctx.event_flags()) == EVENT_FLAG_CANCELLABLE)
+    let attempt = to_bytes(Tag.String("setblock ~ ~ ~9 minecraft:iron_block"))
+    assert(abi.event_set_field(ctx.token, "command", attempt) == STATUS_MISSING_CAPABILITY)
+    let err(denied) = ctx.event_set_field("command", attempt) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_MISSING_CAPABILITY)
+    for key in ["player", "world", "pos", "front"] {
+        assert(abi.event_set_field(ctx.token, String(key), to_bytes(e.fields[key])) == STATUS_DENIED)
+    }
+    let bag = try ctx.player_inventory(player)
+    let held = try ctx.inventory_get(bag, 0)
+    let err(locked) = ctx.inventory_set(bag, 0, held) else fail AbiError { code: -1 }
+    assert(locked.code == STATUS_CONFLICT)
+    if e.fields["command"] == Tag.String("setblock ~ ~ ~5 minecraft:redstone_block") {
+        try Event.cancel(ctx, true)
+    }
+}
+"#
+
+const WRITER: str = #"
+import calcite.abi
+import calcite.{AbiError, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_OK}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "sign_writer", api: "1.72")
+pub struct SignWriter {
+    change: Change
+    see: See
+}
+
+@on("player_sign_command")
+pub fn change(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    assert((try ctx.event_flags()) == (EVENT_FLAG_CANCELLABLE | EVENT_FLAG_WRITABLE))
+    let Tag.String(line) = e.fields["command"] else fail AbiError { code: -1 }
+    if line == "setblock ~ ~ ~3 minecraft:iron_block" {
+        assert(abi.event_set_field(ctx.token, "command", [8, 0, 1, 255]) == STATUS_BAD_LAYOUT)
+        assert(abi.event_set_field(ctx.token, "command", []) == STATUS_BAD_ARGUMENT)
+        assert(abi.event_set_field(ctx.token, "command", to_bytes(Tag.Int(1))) == STATUS_BAD_ARGUMENT)
+        for bad in [String(), String("   "), String("say bad\ntext"), "x".repeat(32768)] {
+            assert(abi.event_set_field(ctx.token, "command", to_bytes(Tag.String(bad.copy()))) == STATUS_BAD_ARGUMENT)
+        }
+        let edited = to_bytes(Tag.String("setblock ~ ~ ~3 minecraft:emerald_block"))
+        assert(abi.event_set_field(ctx.token, "command", edited) == STATUS_OK)
+    } else if line == "setblock ~ ~ ~7 minecraft:gold_block" {
+        // No plugin has registered a command named /setblock.
+        try ctx.event_set_field("command", to_bytes(Tag.String("/{line}")))
+    } else if line == "setblock ~ ~ ~8 minecraft:copper_block" {
+        fail AbiError { code: STATUS_CONFLICT }
+    }
+}
+
+@on("player_sign_command", priority: Priority.Observe)
+pub fn see(ctx: RegionCtx, e: Event) ! AbiError {
+    let front = e.get<bool>("front")!
+    let Tag.String(line) = e.fields["command"] else fail AbiError { code: -1 }
+    assert(abi.event_cancel(ctx.token, false) == STATUS_DENIED)
+    assert(abi.event_set_field(ctx.token, "command", to_bytes(Tag.String("say late"))) == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "sign {front} {try ctx.event_cancelled()} {line}")
+}
+"#
+
+fn check_calls(notices: List<Notice>) {
+    var trace = List<String>()
+    var failed = 0
+    for notice in notices {
+        if let Notice.Faulted(f) = notice {
+            assert(f.plugin == "sign_writer" and f.kind == FaultKind.Failed and f.handler.ends_with("player_sign_command") and f.message.starts_with("returned {STATUS_CONFLICT} "), "{f.plugin} {f.handler} {f.message}")
+            failed += 1
+        }
+        if let Notice.Log(_, _, line) = notice {
+            if line.starts_with("sign ") { trace.push(line.copy()) }
+        }
+    }
+    assert(failed == 1, "expected one deliberate failure, got {failed}")
+    assert(trace == [
+        String("sign true false setblock ~ ~ ~2 minecraft:gold_block"),
+        String("sign true false setblock ~ ~ ~3 minecraft:emerald_block"),
+        String("sign false false setblock ~ ~ ~4 minecraft:diamond_block"),
+        String("sign false true setblock ~ ~ ~5 minecraft:redstone_block"),
+        String("sign true false /setblock ~ ~ ~7 minecraft:gold_block"),
+        String("sign true true setblock ~ ~ ~8 minecraft:copper_block"),
+    ], "sign command order {trace}")
+}
+
+fn click(rig: mut Rig, alex: usize, sequence: i32, front: bool, waxed: bool, allowed: bool, commands: List<String>) {
+    var lines = List<String>()
+    for command in commands {
+        lines.push("\{text:\"Go\",click_event:\{action:\"run_command\",command:\"{command}\"\}\}")
+    }
+    while lines.len() < 4 { lines.push(String("\"\"")) }
+    let side = if front { "front_text" } else { "back_text" }
+    let rotation = if front { 8 } else { 0 }
+    let wax = if waxed { 1 } else { 0 }
+    let ops = if allowed { 1 } else { 0 }
+    rig.console("setblock 0 -60 2 minecraft:air")
+    rig.console("setblock 0 -60 2 minecraft:oak_sign[rotation={rotation}]\{{side}:\{messages:[{lines.join(",")}]\},is_waxed:{wax}b,allow_op_features:{ops}b\}")
+    rig.send(alex, use_on(BlockPos { x: 0, y: -60, z: 2 }, sequence))
+    rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+fn expect(rig: mut Rig, z: i32, block: str) {
+    let actual = answer(mut rig, "execute if block 0 -60 {z} minecraft:{block}")
+    assert(actual.contains("Test passed"), "expected {block} at {z}, got {actual}")
+}
+
+fn record(dir: String) {
+    let wasm = exists("{dir}/plugins/sign_writer.wasm")
+    var rig = recorded_server(dir.copy(), ["sign_reader", "sign_writer"], load_vanilla_data(), join(dir.copy(), "world"), wasm)
+    let alex = rig.join("Alex")
+    // A sign without operator features never reaches a command handler.
+    click(mut rig, alex, 1, true, false, false, ["/setblock ~ ~ ~7 minecraft:redstone_block"])
+    expect(mut rig, 9, "air")
+    // No operator rights for Alex. The sign runs from its own centre, even waxed.
+    click(mut rig, alex, 2, true, true, true, ["/setblock ~ ~ ~2 minecraft:gold_block", "setblock ~ ~ ~3 minecraft:iron_block"])
+    expect(mut rig, 4, "gold_block")
+    expect(mut rig, 5, "emerald_block")
+    // The first line runs. Cancelling the second stops the third, but the wax is spent.
+    rig.console("item replace entity Alex hotbar.0 with minecraft:honeycomb 2")
+    click(mut rig, alex, 3, false, false, true, [
+        "/setblock ~ ~ ~4 minecraft:diamond_block",
+        "setblock ~ ~ ~5 minecraft:redstone_block",
+        "/setblock ~ ~ ~6 minecraft:lapis_block",
+    ])
+    expect(mut rig, 6, "diamond_block")
+    expect(mut rig, 7, "air")
+    expect(mut rig, 8, "air")
+    assert(answer(mut rig, "clear Alex minecraft:honeycomb 0").contains(" 1 "))
+    assert(answer(mut rig, "execute if block 0 -60 2 minecraft:oak_sign\{is_waxed:1b\}").contains("Test passed"))
+    rig.console("clear Alex minecraft:honeycomb")
+    // Neither an invalid command rewrite nor a failed handler may run the original.
+    click(mut rig, alex, 4, true, false, true, ["/setblock ~ ~ ~7 minecraft:gold_block"])
+    click(mut rig, alex, 5, true, false, true, ["/setblock ~ ~ ~8 minecraft:copper_block"])
+    for z in [9, 10, 11] { expect(mut rig, z, "air") }
+    if let d = mut rig.server.driver.value {
+        check_calls(d.host.take_notices())
+    } else { panic("missing plugin host") }
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/inputs", rig.server.take_log())!
+    if let driver = mut rig.server.driver.value { driver.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = exists("{dir}/plugins/sign_writer.wasm")
+    let host = plugin_host(dir.copy(), ["sign_reader", "sign_writer"], replays: true, wasm: wasm)
+    var server = open_server_on(load_vanilla_data(), Link.replay(read("{dir}/inputs")!)!, "{dir}/world-{workers}", true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    let d = mut server.driver.value else panic("missing replay host")
+    check_calls(d.host.take_notices())
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SIGNS_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_SIGNS_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_SIGN_COMMAND_FIXTURES")
+    let publish = "CALCITE_BUILD_SIGN_COMMAND_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["sign_reader", "sign_writer"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "sign_reader", String(READER), "\"events\", \"world_write\"", runtime == "wasm", "1.72"))
+            assert(build_plugin(dir.copy(), "sign_writer", String(WRITER), "\"events\", \"console\"", runtime == "wasm", "1.72"))
+            write_text("{dir}/plugins/capabilities.toml", "[plugins.sign_writer]\ngrant = [\"console\"]\n")!
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_sign_commands", "CALCITE_SIGNS_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_sign_commands", "CALCITE_SIGNS_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

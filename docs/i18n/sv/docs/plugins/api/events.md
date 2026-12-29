@@ -1533,3 +1533,31 @@ En projektil kom in i vatten eller lava. Varje gång projektilen kommer in i vä
 | `pos` | `block_pos` | nej | Det första blocket i den här sammanhängande sträckan med vätska. |
 | `fluid` | `str` | nej | `minecraft:water` eller `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som äger projektilen, om den finns tillgänglig i den här världen. Valfritt. |
+
+## player_client_tick_end
+
+Servern behandlar ett `client_tick_end`-paket innan den nollställer spelarens rörelseflaggor. Klienten kan skicka flera sådana paket under ett servertick eller inga alls.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## player_sign_command
+
+Utlöses före varje kommando på den sida som spelaren klickade på, om skylten får köra kommandon. Om du avbryter stoppas kommandot och resten av åtgärderna för klicket. Bara ett plugin med `console` kan ändra kommandot.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klickade på skylten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där skylten står. |
+| `pos` | `block_pos` | nej | Skyltens blockposition. |
+| `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
+| `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |

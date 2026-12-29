@@ -1533,3 +1533,31 @@ Ein Projektil ist in Wasser oder Lava eingetreten. Das Ereignis meldet jeden Ein
 | `pos` | `block_pos` | nein | Der erste Block dieses zusammenhängenden Flüssigkeitsabschnitts. |
 | `fluid` | `str` | nein | `minecraft:water` oder `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nein | Die lebende Entität, der das Projektil gehört, sofern in dieser Welt verfügbar. Optional. |
+
+## player_client_tick_end
+
+Der Server verarbeitet ein `client_tick_end`-Paket, bevor er die Bewegungsflags des Spielers zurücksetzt. Der Client kann in einem Server-Tick mehrere solcher Pakete senden oder auch keines.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+
+## player_sign_command
+
+Wird vor jedem Befehl auf der angeklickten Seite eines Schilds ausgelöst, wenn Befehle dort erlaubt sind. Ein Abbruch verhindert diesen Befehl und die restlichen Aktionen des Klicks. Nur ein Plugin mit `console` darf den Befehl ändern.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der auf das Schild geklickt hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Schilds. |
+| `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
+| `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
+| `command` | `str` | ja | Der Befehl ohne den ersten führenden `/`, falls vorhanden. |

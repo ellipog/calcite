@@ -1533,3 +1533,31 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 弹射物进入这段连续液体时经过的第一个方块。 |
 | `fluid` | `str` | 否 | `minecraft:water` 或 `minecraft:lava`。 |
 | `shooter` | [`handle:entity`](README.md#handles) | 否 | 拥有该弹射物的生物实体，仅在当前世界中可获取时提供。 可选。 |
+
+## player_client_tick_end
+
+服务器正在处理 `client_tick_end` 数据包，尚未清除玩家的移动标记。客户端在一个服务器刻内可以发送多个此类数据包，也可以一个都不发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## player_sign_command
+
+玩家点击允许执行命令的告示牌时，在处理该面上的每条命令前触发。取消会阻止当前命令及本次点击的后续操作。只有具备 `console` 权限的插件才能修改命令。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 点击告示牌的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 告示牌所在的世界。 |
+| `pos` | `block_pos` | 否 | 告示牌的方块位置。 |
+| `front` | `bool` | 否 | 正面为真，背面为假。 |
+| `command` | `str` | 是 | 命令文本。若以 `/` 开头，则移除第一个 `/`。 |

@@ -1533,3 +1533,31 @@ Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocis
 | `pos` | `block_pos` | nie | Pierwszy blok tego ciągłego odcinka cieczy. |
 | `fluid` | `str` | nie | `minecraft:water` lub `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nie | Żywy byt będący właścicielem pocisku, jeśli jest dostępny w tym świecie. Opcjonalne. |
+
+## player_client_tick_end
+
+Serwer przetwarza pakiet `client_tick_end`, zanim wyzeruje flagi ruchu gracza. W trakcie jednego ticku serwera klient może wysłać kilka takich pakietów albo nie wysłać żadnego.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+
+## player_sign_command
+
+Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli może ona wykonywać polecenia. Anulowanie zatrzymuje to polecenie i pozostałe działania przypisane do kliknięcia. Tylko wtyczka z uprawnieniem `console` może zmienić polecenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 98 | 1.72 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który kliknął tabliczkę. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się tabliczka. |
+| `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
+| `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
+| `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
