@@ -403,6 +403,23 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 ほかのプラグインのライブインスタンスは、`live_storage_read` と `live_storage_move` でこのストレージを使います。面を指定しない場合は 6 とし、`StorageKind` を渡します。保護されたブロックで実際に移動しようとすると（`simulate` が false）、オーナーを呼び出す前に `conflict` を返します。読み取りとシミュレーションでは返しません。応答の途中で 3 つ目のプラグインのストレージを調べることはできず、`not_found` になります。プラグイン自身のストレージも同じです。`not_found` は、ほかのプラグインのストレージに使えるティック内の時間を使い切ったことを示す場合もあるので、後のティックで再試行してください。オーナーは先に確認し、最後に書き込んでください。オーナーが移動してから失敗することがあり、取り消すトランザクションもないため、`live_storage_move` の `not_found` を、何も移動していない証拠にはできません。別のプラグインのストレージに到達できるのはプラグイン API 1.69 からです。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045`（1.69）であることを確認してください。
 
+ほかのプラグインのストレージを使うプラグインは、バイト列の代わりに `calcite.transfer` を使えます。`ItemStorage`、`FluidStorage`、`EnergyStorage` はブロックと面を指定し、`views`、`insert`、`extract` は型のある値を扱います。コンポーネントの順序は決まっていないので、バリアントは `same` で比べてください。液体をあるタンクから別のタンクへ移すには、先に両方をシミュレートします。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+最後の `insert` で入った量が取り出した量より少ない場合や、失敗した場合は、残りを戻すか保持するのはプラグインの役目です。
+
 ## メニュー {#menus}
 
 `live_menu_open(player, menu, title)` はメニューを開き、そのウィンドウ番号を返します。`menu` にはどのメニューの種類も使えます。`REGISTRY_MENU` の `generic_9x1` のようなバニラのものは、すべてのクライアントで使えます。プラグイン独自の種類には MOD を入れたクライアントが必要で、ほかのクライアントでは `unsupported` です。タイトルが空なら、サーバーは何も送りません。独自のペイロードで画面を開くプラグインのためです。

@@ -115,7 +115,7 @@ grant = ["registries"]
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
-定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。
+定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
 
 ### 会旋转的方块 {#blocks-that-turn}
 

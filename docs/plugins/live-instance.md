@@ -403,6 +403,23 @@ For another plugin's live instance to reach the plugin's resource storage, the b
 
 The live instances of other plugins reach the storage through `live_storage_read` and `live_storage_move`, with 6 as the side where they name none and a `StorageKind`. A real move (`simulate` false) on a guarded block gives `conflict` before the owner is asked; reads and simulate don't. An answer can't look into a third plugin's storage: that gives `not_found`, as does a storage of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' storage was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_storage_move` as proof that nothing moved, because an owner may move it and then fail; there is no transaction to undo it. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
+A plugin that reaches another plugin's storage can use `calcite.transfer` in place of the bytes. `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side, and `views`, `insert` and `extract` take and give typed values. Compare variants with `same`, as their components come in any order. To move a fluid from one tank to another, simulate both ends first:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep.
+
 ## Menus
 
 `live_menu_open(player, menu, title)` opens a menu and gives its window number. `menu` is any menu type: vanilla's, such as `generic_9x1` from `REGISTRY_MENU`, works for every client. A type of the plugin's own needs a client with the mod, and is `unsupported` for others. With an empty title the server sends nothing, for a plugin that opens the screen with a payload of its own.
