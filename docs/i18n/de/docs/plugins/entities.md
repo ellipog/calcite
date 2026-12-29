@@ -92,6 +92,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | `entity_remove_effect(entity, effect)` | Entfernt einen Statuseffekt. | `bad_argument`, wenn der angegebene Wert kein Statuseffekt ist. `out_of_region`. |
 | `entity_nbt_read(entity)` | Liefert die NBT-Daten der Entität wie bei `/data get entity`. | `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Führt die übergebenen NBT-Daten wie bei `/data merge entity` mit denen der Entität zusammen. | `denied` bei Spielern. `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag ergeben, `bad_argument`, wenn das Tag kein Compound ist. `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Entfernt beim Ausführen ein Feld. `CustomName` entfernt zum Beispiel den Namen. Punkte gehören zum Namen. Fehlt das Feld, passiert nichts. Beim nächsten Speichern kann die Entität einen Standardwert schreiben. Ohne `Item` verschwindet ein fallengelassener Gegenstand. | `denied` bei einem Spieler sowie für `id`, `UUID` oder `Pos`. `bad_argument` bei einem leeren Namen oder mehr als 65535 Byte. `out_of_region`. |
 
 Darf ein Aufruf keine Entitäten ändern, etwa bei einer Berechtigungsprüfung, geben Änderungsversuche `wrong_phase` zurück. In einem `"mob_ai"`-Aufruf kannst du von den bereits vorhandenen Entitäten nur den gerade handelnden Mob ändern ([Mob-KI](providers.md#mob-ai)).
 

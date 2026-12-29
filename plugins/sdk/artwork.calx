@@ -1,10 +1,12 @@
 /// Data pack definitions for armor trims, banners, decorated pots and paintings.
-/// Item references keep a registry key distinct from an inline definition.
+/// Registry keys stay distinct from inline definitions on items and placed banners.
 module artwork
 
-import calcite.{AbiError, LiveCtx}
-import items.{ItemEdit}
-import kit.{Ctx}
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, LiveCtx, RegionCtx, STATUS_BUDGET_EXCEEDED, World}
+import item_nbt.{item_size}
+import items.{ItemEdit, new_item}
+import kit.{Ctx, one_tag, to_bytes}
 import pack_entries.{bad_entry, json_component, json_field, json_optional, json_whole, pack_value, resource_key, tag_component, tag_field}
 import std.json.{Json}
 import std.nbt.{Tag}
@@ -301,8 +303,8 @@ fn dye(color: String) -> String ! AbiError {
     }
 }
 
-/// Replace the layers in order, after all of them pass validation.
-pub fn set_banner_layers(item: mut ItemEdit, layers: List<BannerLayer>) ! AbiError {
+// Both the item component and the block entity use this list, in the same order.
+fn layer_list(layers: List<BannerLayer>) -> Tag ! AbiError {
     var values = List<Tag>()
     for layer in layers {
         var fields = LinkedMap<String, Tag>()
@@ -310,11 +312,10 @@ pub fn set_banner_layers(item: mut ItemEdit, layers: List<BannerLayer>) ! AbiErr
         fields.insert("color", Tag.String(try dye(layer.color)))
         values.push(Tag.Compound(fields))
     }
-    try item.set("banner_patterns", Tag.List(values))
+    return Tag.List(values)
 }
 
-pub fn banner_layers<C: Ctx>(ctx: C, item: ItemEdit) -> List<BannerLayer>? ! AbiError {
-    let value = try item.component(ctx, "banner_patterns") else return none
+fn read_layers(value: Tag) -> List<BannerLayer> ! AbiError {
     let Tag.List(layers) = value else fail bad_entry()
     var out = List<BannerLayer>()
     for layer in layers {
@@ -323,7 +324,51 @@ pub fn banner_layers<C: Ctx>(ctx: C, item: ItemEdit) -> List<BannerLayer>? ! Abi
             color: try dye(try tag_text(layer, "color")),
         })
     }
-    return some(out)
+    return out
+}
+
+/// Replace the layers in order, after all of them pass validation.
+pub fn set_banner_layers(item: mut ItemEdit, layers: List<BannerLayer>) ! AbiError {
+    try item.set("banner_patterns", try layer_list(layers))
+}
+
+pub fn banner_layers<C: Ctx>(ctx: C, item: ItemEdit) -> List<BannerLayer>? ! AbiError {
+    let value = try item.component(ctx, "banner_patterns") else return none
+    return some(try read_layers(value))
+}
+
+fn banner_data(ctx: RegionCtx, world: World, pos: BlockPos) -> LinkedMap<String, Tag> ! AbiError {
+    let Tag.Compound(data) = try one_tag(try ctx.block_entity_nbt_read(world, pos)) else fail bad_entry()
+    if not data.contains("id") or data["id"] != Tag.String("minecraft:banner") { fail bad_entry() }
+    return data
+}
+
+/// The layers on a standing or wall banner, empty for a plain banner.
+pub fn placed_banner_layers<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> List<BannerLayer> ! AbiError {
+    let data = try banner_data(ctx.blocks_ctx(), world, pos)
+    let value = data.find("patterns") else return []
+    return try read_layers(value)
+}
+
+/// Queue a replacement of just the patterns. An empty list clears them.
+/// Like block_entity_nbt_merge, this requires world_write.
+pub fn set_placed_banner_layers<C: BlockCtx>(ctx: C, world: World, pos: BlockPos, layers: List<BannerLayer>) ! AbiError {
+    let region = ctx.blocks_ctx()
+    var current = try banner_data(region, world, pos)
+    let value = try layer_list(layers)
+    if not layers.is_empty() {
+        // The next read must fit too, including the name and position.
+        current.insert("patterns", value.copy())
+        if (try item_size(Tag.Compound(current))) > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        // Loading a banner keeps only the layers that read. Check the whole list
+        // with the same codec in strict mode first, including named pack entries.
+        var check = try new_item("white_banner")
+        try check.set("banner_patterns", value)
+        _ = try check.build(region)
+    }
+    var patch = LinkedMap<String, Tag>()
+    patch.insert("patterns", value)
+    try region.block_entity_nbt_merge(world, pos, to_bytes(Tag.Compound(patch)))
 }
 
 // Paintings and pottery take registry keys only. Building the item checks

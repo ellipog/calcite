@@ -541,6 +541,22 @@ Why a player moved. `player_move_block` only reports `walk` today.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportRelative
+
+Which parts of a teleport are relative when the event starts. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `x` | 1 | Move relative to the player's current X coordinate. |
+| `y` | 2 | Move relative to the player's current Y coordinate. |
+| `z` | 4 | Move relative to the player's current Z coordinate. |
+| `yaw` | 8 | Turn relative to the player's current yaw. |
+| `pitch` | 16 | Turn relative to the player's current pitch. |
+| `velocity_x` | 32 | Carry over velocity along X. |
+| `velocity_y` | 64 | Carry over velocity along Y. |
+| `velocity_z` | 128 | Carry over velocity along Z. |
+| `rotate_velocity` | 256 | Rotate the velocity with the change in yaw and pitch before carrying it over. |
+
 ### TeleportCause
 
 Why a player is being teleported outside respawn.
@@ -996,7 +1012,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
+| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`. |
 
 ### LiveActKind
 
@@ -1074,16 +1090,6 @@ What a fishing hook is doing.
 | `hooked` | 1 | The hook is attached to an entity. |
 | `bobbing` | 2 | The hook is bobbing. |
 
-### FishingHookProgress
-
-A change while a fishing hook bobs in water.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `lured` | 0 | A fish starts approaching the hook. |
-| `bite` | 1 | A fish bites. The angler can reel it in. |
-| `missed` | 2 | The bite expired before the angler reeled in. |
-
 ### LiveRaidStatus
 
 What has become of a raider's raid.
@@ -1095,6 +1101,31 @@ What has become of a raider's raid.
 | `victory` | 2 | The players won. |
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
+
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
+
+### FishingHookProgress
+
+A change while a fishing hook bobs in water. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
 
 ## Layouts
 
