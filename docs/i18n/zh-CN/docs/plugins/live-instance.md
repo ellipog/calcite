@@ -296,7 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | 读取红石信号，以及设置插件的方块发出的信号。 |
 | `live_tick_schedule`、`live_fluid_tick` | 为某处的方块或流体安排一个刻，方块最多提前 72,000 刻。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | 方块实体的保存数据，以及客户端收到的内容。 |
-| `live_sign_editor`, `live_sign_set_editor` | 查询、设置或解除已加载告示牌的编辑预留。预留不会打开界面，只保存在内存中。服务器仍会检查提交的文本。 |
+| `live_sign_editor`、`live_sign_editor_set` | 查询、设置或解除已加载告示牌的编辑预留。预留不会打开界面，只保存在内存中。服务器仍会检查提交的文本。玩家点击告示牌，或插件用 `raw_packets` 发送数据包时，会打开编辑界面。 |
 | `live_chunk_state`、`live_chunk_watchers` | 区块加载到什么程度，以及谁能看到它。 |
 | `live_chunk_pause` | 让一个区块停住，或继续运行。 |
 | `live_drops`、`live_tree` | 方块会掉落什么，以及树苗会长成什么。 |

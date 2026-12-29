@@ -296,7 +296,7 @@ As posições são três `i32` depois do handle do mundo. Os mundos vêm com a m
 | `live_signal`, `live_signal_set` | Leem um sinal de redstone, e definem os que um dos blocos do plugin dá. |
 | `live_tick_schedule`, `live_fluid_tick` | Agendam um tick do bloco ou do fluido de um lugar, o de um bloco com no máximo 72.000 ticks de antecedência. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Os dados salvos de uma entidade de bloco, e o que os clientes recebem dela. |
-| `live_sign_editor`, `live_sign_set_editor` | Consulte, reserve ou libere uma placa carregada para edição. A reserva não abre uma tela e só fica na memória. O servidor continua verificando o texto enviado. |
+| `live_sign_editor`, `live_sign_editor_set` | Consulte, reserve ou libere uma placa carregada para edição. A reserva não abre uma tela e só fica na memória. O servidor continua verificando o texto enviado. O editor abre quando o jogador clica na placa ou quando o plugin envia o pacote com `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Até que ponto um chunk está carregado, e quem o vê. |
 | `live_chunk_pause` | Faz um chunk ficar parado, ou continuar. |
 | `live_drops`, `live_tree` | O que um bloco soltaria, e no que uma muda cresceria. |

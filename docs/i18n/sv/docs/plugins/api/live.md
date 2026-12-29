@@ -2653,7 +2653,7 @@ Returnerar antalet. Kostnaden i hållbarhetspoäng.
 
 ## live_sign_editor
 
-Vem som får skicka text till en inläst skylt. Ger `not_found` om ingen redigerar eller skylten inte är inläst.
+Spelaren som har tur att redigera en inläst skylt. Servern kontrollerar fortfarande texten som skickas in. Ger `not_found` om ingen redigerar eller skylten inte är inläst.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2672,16 +2672,16 @@ int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int
 
 Resultat: [`layout:Uuid`](types.md#uuid). Redigerarens UUID.
 
-## live_sign_set_editor
+## live_sign_editor_set
 
-Reservera skylten för en spelare i närheten med byggrätt eller frigör den. För att reservera måste båda sidorna gå att redigera och vara utan vax. Skydd eller en annan redigerare ger `conflict`. Avslag ger `denied`.
+Reservera skylten för en spelare i närheten med byggrätt eller frigör den. För att reservera måste båda sidorna gå att redigera och vara utan vax. Skydd eller en annan redigerare ger `conflict`. Avslag ger `denied`. 0 frigör skylten oavsett vem som har den, så kontrollera först med `live_sign_editor` att det är din spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 480 | 1.89 | live | `live` | `live` | versionstålig |
 
 ```c
-int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 ```
 
 | Parameter | Typ | Beskrivning |

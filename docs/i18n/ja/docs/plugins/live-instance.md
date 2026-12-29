@@ -296,7 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | レッドストーン信号を読み取り、プラグインのブロックが出す信号を設定します。 |
 | `live_tick_schedule`、`live_fluid_tick` | その場所のブロックや液体のティックを予約します。ブロックは最大 72,000 ティック先までです。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | ブロックエンティティの保存データと、クライアントが受け取るもの。 |
-| `live_sign_editor`, `live_sign_set_editor` | 読み込み済みの看板の編集予約を確認、設定、解除する。予約で画面は開かず、予約はメモリ内にのみ保持される。送信したテキストには引き続きサーバーのチェックが適用される。 |
+| `live_sign_editor`、`live_sign_editor_set` | 読み込み済みの看板の編集予約を確認、設定、解除します。予約しても画面は開かず、予約はメモリ内にのみ保持されます。送信されたテキストには引き続きサーバーのチェックが適用されます。編集画面は、プレイヤーが看板をクリックするか、プラグインが `raw_packets` でパケットを送ると開きます。 |
 | `live_chunk_state`、`live_chunk_watchers` | チャンクがどこまで読み込まれているか、だれに見えているか。 |
 | `live_chunk_pause` | チャンクを止める、または再開する。 |
 | `live_drops`、`live_tree` | ブロックが何を落とすか、苗木が何に育つか。 |

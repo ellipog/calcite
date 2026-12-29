@@ -2653,7 +2653,7 @@ Retorna a quantidade. O custo em pontos de durabilidade.
 
 ## live_sign_editor
 
-Quem pode enviar texto para uma placa carregada. Retorna `not_found` se não houver editor ou a placa não estiver carregada.
+O jogador que tem a vez de editar uma placa carregada. O servidor continua verificando o texto que ele envia. Retorna `not_found` se não houver editor ou a placa não estiver carregada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2672,16 +2672,16 @@ int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int
 
 Resultado: [`layout:Uuid`](types.md#uuid). O UUID do editor.
 
-## live_sign_set_editor
+## live_sign_editor_set
 
-Reserva a placa para um jogador próximo que possa construir ou libera a placa. Para reservar, ambos os lados precisam ser editáveis e estar sem cera. Uma proteção ou outro editor resulta em `conflict`. Uma recusa resulta em `denied`.
+Reserva a placa para um jogador próximo que possa construir ou libera a placa. Para reservar, ambos os lados precisam ser editáveis e estar sem cera. Uma proteção ou outro editor resulta em `conflict`. Uma recusa resulta em `denied`. 0 libera a placa seja de quem for, então confira antes com `live_sign_editor` se é o seu jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
 | 480 | 1.89 | live | `live` | `live` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 ```
 
 | Parâmetro | Tipo | Descrição |

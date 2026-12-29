@@ -2653,7 +2653,7 @@ Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.
 
 ## live_sign_editor
 
-Wer Text für ein geladenes Schild einreichen darf. Ohne Bearbeiter oder geladenes Schild lautet das Ergebnis `not_found`.
+Der Spieler, der mit dem Bearbeiten eines geladenen Schilds an der Reihe ist. Der Server prüft seinen Text weiterhin. Ohne Bearbeiter oder geladenes Schild lautet das Ergebnis `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2672,16 +2672,16 @@ int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int
 
 Ergebnis: [`layout:Uuid`](types.md#uuid). Die UUID des Bearbeiters.
 
-## live_sign_set_editor
+## live_sign_editor_set
 
-Das Schild für einen nahen Spieler mit Baurecht reservieren oder freigeben. Zum Reservieren müssen beide Seiten bearbeitbar und ungewachst sein. Ein Schutz oder ein anderer Bearbeiter führt zu `conflict`, eine Ablehnung zu `denied`.
+Das Schild für einen nahen Spieler mit Baurecht reservieren oder freigeben. Zum Reservieren müssen beide Seiten bearbeitbar und ungewachst sein. Ein Schutz oder ein anderer Bearbeiter führt zu `conflict`, eine Ablehnung zu `denied`. 0 gibt das Schild frei, egal wer es hat. Prüfe daher vorher mit `live_sign_editor`, ob es dein Spieler ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 480 | 1.89 | live | `live` | `live` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 ```
 
 | Parameter | Typ | Beschreibung |

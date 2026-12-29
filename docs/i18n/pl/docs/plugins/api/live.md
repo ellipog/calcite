@@ -2653,7 +2653,7 @@ Zwraca liczbę elementów. Koszt w punktach wytrzymałości.
 
 ## live_sign_editor
 
-Kto może przesłać tekst na wczytaną tabliczkę. Zwraca `not_found`, gdy nikt nie edytuje tabliczki lub nie jest ona wczytana.
+Gracz, na którego przypada edycja wczytanej tabliczki. Serwer nadal sprawdza przesłany tekst. Zwraca `not_found`, gdy nikt nie edytuje tabliczki lub nie jest ona wczytana.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2672,16 +2672,16 @@ int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int
 
 Wynik: [`layout:Uuid`](types.md#uuid). UUID osoby edytującej.
 
-## live_sign_set_editor
+## live_sign_editor_set
 
-Rezerwuje tabliczkę dla pobliskiego gracza z prawem budowania lub ją zwalnia. Rezerwacja wymaga dwóch edytowalnych stron bez wosku. Ochrona lub inny edytujący daje `conflict`, a odmowa `denied`.
+Rezerwuje tabliczkę dla pobliskiego gracza z prawem budowania lub ją zwalnia. Rezerwacja wymaga dwóch edytowalnych stron bez wosku. Ochrona lub inny edytujący daje `conflict`, a odmowa `denied`. 0 zwalnia tabliczkę bez względu na to, kto ją ma, więc najpierw sprawdź przez `live_sign_editor`, czy to Twój gracz.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
 | 480 | 1.89 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 ```
 
 | Parametr | Typ | Opis |

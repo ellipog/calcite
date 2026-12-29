@@ -2653,7 +2653,7 @@ Returns the count. The durability cost in points.
 
 ## live_sign_editor
 
-Who may submit text for a loaded sign. Gives `not_found` for no editor or no loaded sign.
+The player who has the turn to edit a loaded sign. The server still checks the text they send. Gives `not_found` for no editor or no loaded sign.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2672,16 +2672,16 @@ int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int
 
 Result: [`layout:Uuid`](types.md#uuid). The editor's UUID.
 
-## live_sign_set_editor
+## live_sign_editor_set
 
-Reserve the sign for a nearby player who can build, or release it. Both sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A refusal gives `denied`.
+Reserve the sign for a player near enough to click it who may build there, or release it. Both sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A refusal gives `denied`. 0 releases the sign whoever has it, so check with `live_sign_editor` first that it's your player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 480 | 1.89 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 ```
 
 | Parameter | Type | Description |

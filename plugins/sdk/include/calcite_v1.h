@@ -2511,7 +2511,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
     int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
     int32_t (*live_sign_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*live_sign_set_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+    int32_t (*live_sign_editor_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4876,15 +4876,16 @@ CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t c
  * (ID 478)
  */
 CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
-/* Who may submit text for a loaded sign. Gives `not_found` for no editor or no loaded sign. (ID
- * 479)
+/* The player who has the turn to edit a loaded sign. The server still checks the text they send.
+ * Gives `not_found` for no editor or no loaded sign. (ID 479)
  */
 CALCITE_V1_IMPORT("live_sign_editor") int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* Reserve the sign for a nearby player who can build, or release it. Both sides must be editable
- * and unwaxed to reserve it. A guard or another editor gives `conflict`. A refusal gives `denied`.
- * (ID 480)
+/* Reserve the sign for a player near enough to click it who may build there, or release it. Both
+ * sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A
+ * refusal gives `denied`. 0 releases the sign whoever has it, so check with `live_sign_editor`
+ * first that it's your player. (ID 480)
  */
-CALCITE_V1_IMPORT("live_sign_set_editor") int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+CALCITE_V1_IMPORT("live_sign_editor_set") int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

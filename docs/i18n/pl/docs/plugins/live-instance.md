@@ -296,7 +296,7 @@ Po uchwycie świata podaj trzy współrzędne typu `i32`. Większość wywołań
 | `live_signal`, `live_signal_set` | Odczyt sygnału redstone i ustawianie sygnałów emitowanych przez blok wtyczki. |
 | `live_tick_schedule`, `live_fluid_tick` | Planowanie ticka bloku lub płynu we wskazanym miejscu. Tick bloku można zaplanować najwyżej 72 000 ticków naprzód. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Dostęp do zapisanych danych bytu blokowego i danych przekazywanych klientom. |
-| `live_sign_editor`, `live_sign_set_editor` | Odczytaj, ustaw lub usuń rezerwację edycji wczytanej tabliczki. Rezerwacja nie otwiera okna i istnieje tylko w pamięci. Serwer nadal sprawdza przesłany tekst. |
+| `live_sign_editor`, `live_sign_editor_set` | Odczytaj, ustaw lub usuń rezerwację edycji wczytanej tabliczki. Rezerwacja nie otwiera okna i istnieje tylko w pamięci. Serwer nadal sprawdza przesłany tekst. Edytor otwiera się, gdy gracz kliknie tabliczkę lub gdy wtyczka wyśle pakiet przez `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Sprawdzanie stopnia załadowania chunka i tego, którzy gracze go widzą. |
 | `live_chunk_pause` | Zatrzymuje chunk albo pozwala mu działać dalej. |
 | `live_drops`, `live_tree` | Sprawdzanie, co wypadłoby z bloku i jakie drzewo wyrosłoby z sadzonki. |

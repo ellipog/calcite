@@ -2653,7 +2653,7 @@ Devuelve la cantidad. El coste en puntos de durabilidad.
 
 ## live_sign_editor
 
-Quién puede enviar texto a un cartel cargado. Devuelve `not_found` si no hay editor o el cartel no está cargado.
+El jugador que tiene el turno para editar un cartel cargado. El servidor sigue comprobando el texto que envía. Devuelve `not_found` si no hay editor o el cartel no está cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2672,16 +2672,16 @@ int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int
 
 Resultado: [`layout:Uuid`](types.md#uuid). El UUID del editor.
 
-## live_sign_set_editor
+## live_sign_editor_set
 
-Reserva el cartel para un jugador cercano con permiso de construcción o lo libera. Para reservarlo, ambas caras deben ser editables y estar sin encerar. Una protección u otro editor da `conflict`. El rechazo da `denied`.
+Reserva el cartel para un jugador cercano con permiso de construcción o lo libera. Para reservarlo, ambas caras deben ser editables y estar sin encerar. Una protección u otro editor da `conflict`. El rechazo da `denied`. 0 libera el cartel lo tenga quien lo tenga, así que comprueba antes con `live_sign_editor` que es tu jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
 | 480 | 1.89 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
 ```
 
 | Parámetro | Tipo | Descripción |
