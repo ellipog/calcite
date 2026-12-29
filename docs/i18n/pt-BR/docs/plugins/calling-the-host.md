@@ -128,7 +128,7 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
 | `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
-| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `stale_handle` |
+| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `bad_argument` para um padrão acima de 6. `denied` dentro da própria verificação de um provedor de permissões. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).
