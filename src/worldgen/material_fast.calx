@@ -2,9 +2,12 @@
 module worldgen.material_fast
 
 import std.memory.{uninit}
+import worldgen.interval.{Thrown}
 import worldgen.noise_simd.{floor_i32}
 import worldgen.noise_vol.{stack_vol}
-import worldgen.terrain_fast.{aq_try_fast}
+import worldgen.sampler.{Context, Program, sample, sample_pt_aquifer}
+import worldgen.terrain.{Aquifer, Shape}
+import worldgen.terrain_fast.{aq_try_fast, aquifer_carved_pt}
 
 const SURF_MAX_SPANS: i32 = 128
 
@@ -71,6 +74,10 @@ struct SurfCtx {
     bio_covers_all: bool
     ore_ptrs: *const usize
     ore_meta: *const i32
+    ore_eval: *const i32
+    ore_xoro_ok: bool
+    ore_xlo: u64
+    ore_xhi: u64
     nv_meta: *const i32
     n3_ptrs: *const usize
     n3_col: *const i32
@@ -569,6 +576,150 @@ pub unsafe fn flush_surface_span_carved(
     }
 }
 
+unsafe fn flush_surface_span_carved_inline(
+    p: Program, ctx: mut Context, shape_opt: Shape?, aquifer: mut Aquifer,
+    barrier_ok: bool, barrier_su: u32, barrier_ncells: u32,
+    states: *u16, made: *u32, entries: *const u32, state_blocks: *const u32,
+    fluid_flag: u32,
+    level_min: i32, hi_y: i32, lo_y: i32, col_xz: usize,
+    air16: u16, skip_st: u32, has_fluid: i32,
+    carve_word: u64, carve_min_y: i32,
+    uncarvable: *const u32, n_uncarvable: usize,
+    dirt_block: u32, has_root: i32, solid_base: i32, carved_top_io: *i32,
+    marks_out: *i32, nmarks_io: *i32, paused_block_out: *u32,
+    has_aq_fast: i32, bx: i32, bz: i32,
+    aq_enabled: i32, aq_skip_above: i32, aq_pure: i32,
+    sea_level: i32, lava: u32, default_fluid: u32, fl_flags: i32, lava_guard: i32,
+    min_gx: i32, min_gy: i32, min_gz: i32, size_x: i32, size_y: i32, size_z: i32,
+    is_xoro: i32, xoro_lo: u64, xoro_hi: u64,
+    locations: *i64, locations_len: usize, cell_status: *const u64,
+    band_state: *const u8, band_hits: *u8, band_level: *const i32, band_fluid: *const u32,
+    near_index: *usize, near_raw: *u64, near_x: *i32, near_y: *i32, near_z: *i32, near_xz2: *i32,
+    aq_st: *i32
+) -> i32 ! Thrown {
+    unsafe {
+        var nm = nmarks_io.read_at(0usize)
+        var ct = carved_top_io.read_at(0usize)
+        var aq_res = [0, 0, 0, 0]
+        var at_y = hi_y
+        while at_y >= lo_y {
+            let at = usize.wrap(at_y - level_min)
+            let block = made.read_at(at)
+            made.write_at(at, 0xFFFFFFFFu32)
+            var carved = false
+            if carve_word != 0u64 {
+                let rb = at_y - carve_min_y
+                carved = ((carve_word >> u64.wrap(rb & 63)) & 1u64) != 0u64
+            }
+            var skip_solid = false
+            if carved {
+                var uncarv = false
+                if block != 0xFFFFFFFFu32 {
+                    let bid = state_blocks.read_at(usize(block))
+                    for k in 0..n_uncarvable {
+                        if uncarvable.read_at(k) == bid { uncarv = true; break }
+                    }
+                }
+                if not uncarv {
+                    if has_aq_fast != 0 {
+                        if let shape = shape_opt {
+                        loop {
+                            let rc = aquifer_carved_pt(
+                                mut ctx, barrier_ok, barrier_su, barrier_ncells,
+                                bx, at_y, bz,
+                                aq_enabled, aq_skip_above, aq_pure,
+                                sea_level, lava, default_fluid, fl_flags, lava_guard,
+                                min_gx, min_gy, min_gz, size_x, size_y, size_z,
+                                is_xoro, xoro_lo, xoro_hi,
+                                locations, locations_len, cell_status,
+                                band_state, band_hits, band_level, band_fluid,
+                                near_index, near_raw, near_x, near_y, near_z, near_xz2,
+                                aq_st, aq_res.as_mut_ptr()
+                            )
+                            if rc == 0 {
+                                let aq_block = u32.wrap(aq_res[0usize])
+                                if aq_block != 0xFFFFFFFFu32 {
+                                    if solid_base - at_y == 1 { ct = 1 }
+                                    states.write_at((at << 8usize) | col_xz, u16.wrap(aq_block))
+                                    if aq_block != 0u32 and aq_res[1usize] != 0 {
+                                        marks_out.write_at(usize.wrap(nm), at_y)
+                                        nm += 1
+                                    }
+                                    skip_solid = true
+                                }
+                                break
+                            }
+                            if rc == 1 {
+                                try aquifer.learn_for_carve(p, mut ctx, shape, usize.wrap(aq_res[0usize]), aq_res[1usize])
+                                continue
+                            }
+                            if rc == 2 {
+                                try aquifer.check_band_for_carve(p, mut ctx, shape, aq_res[0usize], aq_res[1usize], aq_res[2usize], usize.wrap(aq_res[3usize]))
+                                continue
+                            }
+                            var st_tmp: [i32; 14] = [0; 14]
+                            for si in 0..14usize { st_tmp[si] = aq_st.read_at(si) }
+                            aquifer.store_carved_state(st_tmp)
+                            let sub = try aquifer.carved(p, mut ctx, shape, bx, at_y, bz)
+                            let sched = aquifer.schedules()
+                            aquifer.load_carved_state(mut st_tmp)
+                            for si in 0..14usize { aq_st.write_at(si, st_tmp[si]) }
+                            if let aq_block = sub {
+                                if solid_base - at_y == 1 { ct = 1 }
+                                states.write_at((at << 8usize) | col_xz, u16.wrap(aq_block))
+                                if aq_block != 0u32 and sched {
+                                    marks_out.write_at(usize.wrap(nm), at_y)
+                                    nm += 1
+                                }
+                                skip_solid = true
+                            }
+                            break
+                        }
+                        } else {
+                            nmarks_io.write_at(0usize, nm)
+                            carved_top_io.write_at(0usize, ct)
+                            paused_block_out.write_at(0usize, block)
+                            return at_y
+                        }
+                    } else {
+                        nmarks_io.write_at(0usize, nm)
+                        carved_top_io.write_at(0usize, ct)
+                        paused_block_out.write_at(0usize, block)
+                        return at_y
+                    }
+                }
+            }
+            if not skip_solid {
+                if ct != 0 {
+                    if block != 0xFFFFFFFFu32 and state_blocks.read_at(usize(block)) == dirt_block and has_root != 0 {
+                        nmarks_io.write_at(0usize, nm)
+                        carved_top_io.write_at(0usize, ct)
+                        paused_block_out.write_at(0usize, block)
+                        return at_y
+                    }
+                    ct = 0
+                }
+                if block != skip_st {
+                    let idx = (at << 8usize) | col_xz
+                    if block != 0xFFFFFFFFu32 {
+                        states.write_at(idx, u16.wrap(block))
+                        if has_fluid != 0 and (entries.read_at(usize(block)) & fluid_flag) != 0u32 {
+                            marks_out.write_at(usize.wrap(nm), at_y)
+                            nm += 1
+                        }
+                    } else {
+                        states.write_at(idx, air16)
+                    }
+                }
+            }
+            at_y -= 1
+        }
+        nmarks_io.write_at(0usize, nm)
+        carved_top_io.write_at(0usize, ct)
+        return lo_y - 1
+    }
+}
+
 @inline
 fn surf_lcg_next(seed: mut u64, bits: i32) -> i32 {
     seed = seed.wrapping_mul(25214903917u64).wrapping_add(11u64) & 281474976710655u64
@@ -590,6 +741,17 @@ fn surf_pos_seed_xz(xz_seed: u64, y: i32) -> i64 {
 @inline
 fn surf_rotl64(x: u64, k: u64) -> u64 {
     return (x << k) | (x >> (64u64 - k))
+}
+
+@inline
+fn surf_xoro_float(s0: mut u64, s1: mut u64) -> f32 {
+    let lo = s0
+    var hi = s1
+    let res = surf_rotl64(lo.wrapping_add(hi), 17u64).wrapping_add(lo)
+    hi = hi ^ lo
+    s0 = surf_rotl64(lo, 49u64) ^ hi ^ (hi << 21u64)
+    s1 = surf_rotl64(hi, 28u64)
+    return f32.nearest(res >> 40u64) * 5.9604645e-8f32
 }
 
 @inline
@@ -1085,6 +1247,123 @@ unsafe fn surf_apply_bands(sc: SurfCtx, spans: *SurfSpan, n_spans: mut i32) -> i
 }
 
 @noinline
+unsafe fn surf_apply_ore_inline(p: Program, ctx: mut Context, sc: SurfCtx, k: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 ! Thrown {
+    unsafe {
+        let nv = sc.nv_meta
+        let rx = sc.bx - nv.read_at(0usize)
+        let rz = sc.bz - nv.read_at(2usize)
+        if nv.read_at(6usize) == 0 or rx < 0 or rz < 0 or rx >= nv.read_at(3usize) or rz >= nv.read_at(5usize) { return -4 }
+        let nv_y0 = nv.read_at(1usize)
+        let nv_y1 = nv_y0 + nv.read_at(4usize)
+        for i in 0..usize.wrap(n_spans) {
+            let sp = spans.read_at(i)
+            if sp.bot < nv_y0 or sp.top >= nv_y1 { return -4 }
+        }
+        let om = sc.ore_meta.add(usize(k) * 8usize)
+        if om.read_at(0usize) == 0 { return 0 }
+        let pv_y0 = om.read_at(2usize)
+        let pv_sy = om.read_at(5usize)
+        let pv_y1 = pv_y0 + pv_sy
+        let prx = sc.bx - om.read_at(1usize)
+        let prz = sc.bz - om.read_at(3usize)
+        if prx < 0 or prz < 0 or prx >= om.read_at(4usize) or prz >= om.read_at(6usize) { return 0 }
+        let dv = sc.ore_ptrs.read_at(usize(k)).to_ptr<f32>()
+        let col_dv = dv.add((usize.wrap(prz) * usize.wrap(om.read_at(4usize)) + usize.wrap(prx)) * usize.wrap(pv_sy))
+        if not sc.ore_xoro_ok {
+            for i in 0..usize.wrap(n_spans) {
+                let sp = spans.read_at(i)
+                let top = if sp.top < pv_y1 - 1 { sp.top } else { pv_y1 - 1 }
+                let bot = if sp.bot > pv_y0 { sp.bot } else { pv_y0 }
+                if top >= bot and surf_ore_any_pos(col_dv.add(usize.wrap(bot - pv_y0)), top - bot + 1) { return -4 }
+            }
+            return 0
+        }
+        if sc.pool_top + SURF_MAX_SPANS > sc.pool_cap { return -4 }
+        let out_buf = sc.pool.add(usize.wrap(sc.pool_top))
+        var n_out = 0
+        var any_col = false
+        let em = sc.ore_eval.add(usize(k) * 8usize)
+        let rich_s = usize(u32.wrap(em.read_at(0usize)))
+        let gap_s = usize(u32.wrap(em.read_at(1usize)))
+        let ore_st = u32.wrap(em.read_at(2usize))
+        let raw_st = u32.wrap(em.read_at(3usize))
+        let filler_st = u32.wrap(em.read_at(4usize))
+        let chance = f32.from_bits(u32.wrap(em.read_at(5usize)))
+        let gap_pt_ok = em.read_at(6usize) != 0
+        let gap_pt_nc = u32.wrap(em.read_at(7usize))
+        for i in 0..usize.wrap(n_spans) {
+            let sp = spans.read_at(i)
+            let top = if sp.top < pv_y1 - 1 { sp.top } else { pv_y1 - 1 }
+            let bot = if sp.bot > pv_y0 { sp.bot } else { pv_y0 }
+            var any_sp = false
+            if top >= bot and surf_ore_any_pos(col_dv.add(usize.wrap(bot - pv_y0)), top - bot + 1) {
+                var y = top
+                while y >= bot {
+                    let d = col_dv.read_at(usize.wrap(y - pv_y0))
+                    if d > 0.0f32 {
+                        var s0 = u64.wrap(surf_pos_seed_xz(sc.xz_seed, y)) ^ sc.ore_xlo
+                        var s1 = sc.ore_xhi
+                        if (s0 | s1) == 0u64 {
+                            s0 = u64.wrap(-7046029254386353131i64)
+                            s1 = 7640891576956012809u64
+                        }
+                        if surf_xoro_float(mut s0, mut s1) <= d {
+                            let richness = try sample(p, mut ctx, rich_s, sc.bx, y, sc.bz)
+                            var placed = filler_st
+                            if surf_xoro_float(mut s0, mut s1) < richness {
+                                var gap = 0.0f32
+                                if gap_pt_ok {
+                                    let (ok_g, gv) = sample_pt_aquifer(mut ctx, u32.wrap(gap_s), gap_pt_nc, sc.bx, y, sc.bz)
+                                    if ok_g {
+                                        gap = gv
+                                    } else {
+                                        gap = try sample(p, mut ctx, gap_s, sc.bx, y, sc.bz)
+                                    }
+                                } else {
+                                    gap = try sample(p, mut ctx, gap_s, sc.bx, y, sc.bz)
+                                }
+                                if gap < 0.0f32 {
+                                    placed = if surf_xoro_float(mut s0, mut s1) < chance { raw_st } else { ore_st }
+                                }
+                            }
+                            sc.made.write_at(usize.wrap(y - sc.base), placed)
+                            any_sp = true
+                        }
+                    }
+                    y -= 1
+                }
+            }
+            if not any_sp {
+                if n_out >= SURF_MAX_SPANS { return -4 }
+                out_buf.write_at(usize.wrap(n_out), sp)
+                n_out += 1
+            } else {
+                any_col = true
+                var uy = sp.top
+                while uy >= sp.bot {
+                    while uy >= sp.bot and sc.made.read_at(usize.wrap(uy - sc.base)) != 0xFFFFFFFFu32 {
+                        uy -= 1
+                    }
+                    if uy < sp.bot { break }
+                    let rtop = uy
+                    while uy >= sp.bot and sc.made.read_at(usize.wrap(uy - sc.base)) == 0xFFFFFFFFu32 {
+                        uy -= 1
+                    }
+                    if n_out >= SURF_MAX_SPANS { return -4 }
+                    out_buf.write_at(usize.wrap(n_out), SurfSpan { run: sp.run, top: rtop, bot: uy + 1 })
+                    n_out += 1
+                }
+            }
+        }
+        if any_col {
+            n_spans = n_out
+            if n_out > 0 { spans.copy_from(out_buf, usize.wrap(n_out)) }
+        }
+        return 0
+    }
+}
+
+@noinline
 unsafe fn surf_apply_ore(sc: SurfCtx, k: u32, spans: *SurfSpan, n_spans: i32) -> i32 {
     unsafe {
         let nv = sc.nv_meta
@@ -1328,6 +1607,148 @@ unsafe fn surf_apply_if_block(sc: SurfCtx, ci: u32, cop: u8, state: u32, spans: 
             return 0
         }
         return 1
+    }
+}
+
+@inline
+unsafe fn surf_apply_if_split_inline(p: Program, ctx: mut Context, sc: mut SurfCtx, ci: u32, then_r: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 ! Thrown {
+    unsafe {
+        let pmark = sc.pool_top
+        if pmark + 2 * SURF_MAX_SPANS > sc.pool_cap { return -4 }
+        let no_buf = sc.pool.add(usize.wrap(pmark))
+        let yes_tmp = sc.pool.add(usize.wrap(pmark + SURF_MAX_SPANS))
+        var n_yes = 0
+        var n_no = 0
+        var st = surf_split(sc, ci, spans, n_spans, yes_tmp, mut n_yes, no_buf, mut n_no)
+        if st < 0 { return st }
+        if n_yes == 0 { return 0 }
+        if n_no == 0 { return try surf_apply_rec_inline(p, mut ctx, mut sc, then_r, spans, mut n_spans) }
+        sc.pool_top = pmark + n_no
+        spans.copy_from(yes_tmp, usize.wrap(n_yes))
+        var ny = n_yes
+        st = try surf_apply_rec_inline(p, mut ctx, mut sc, then_r, spans, mut ny)
+        if st < 0 { sc.pool_top = pmark; return st }
+        if n_no + ny > SURF_MAX_SPANS { sc.pool_top = pmark; return -4 }
+        if ny > 0 {
+            let rem_buf = sc.pool.add(usize.wrap(sc.pool_top))
+            rem_buf.copy_from(spans, usize.wrap(ny))
+            spans.copy_from(no_buf, usize.wrap(n_no))
+            spans.add(usize.wrap(n_no)).copy_from(rem_buf, usize.wrap(ny))
+        } else {
+            spans.copy_from(no_buf, usize.wrap(n_no))
+        }
+        n_spans = n_no + ny
+        sc.pool_top = pmark
+        return 0
+    }
+}
+
+unsafe fn surf_apply_rec_inline(p: Program, ctx: mut Context, sc: mut SurfCtx, r_in: u32, spans: *SurfSpan, n_spans: mut i32) -> i32 ! Thrown {
+    if n_spans <= 0 { return 0 }
+    unsafe {
+        var ri = r_in
+        loop {
+            let ns = n_spans
+            if ns <= 0 { return 0 }
+            let riu = usize(ri)
+            let op = sc.r_op.read_at(riu)
+            if op == 2u8 {
+                let ci = sc.r_a.read_at(riu)
+                let then_r = sc.r_b.read_at(riu)
+                if sc.r_op.read_at(usize(then_r)) == 0u8 {
+                    let cop = sc.c_op.read_at(usize(ci))
+                    if cop == 3u8 or cop == 4u8 or cop == 5u8 or cop == 6u8 or cop == 7u8 or cop == 8u8 or cop == 9u8 {
+                        let st = surf_apply_if_block(sc, ci, cop, sc.r_a.read_at(usize(then_r)), spans, mut n_spans)
+                        if st <= 0 { return st }
+                    }
+                }
+                return try surf_apply_if_split_inline(p, mut ctx, mut sc, ci, then_r, spans, mut n_spans)
+            }
+            if op == 1u8 {
+                let off = usize(sc.r_a.read_at(riu))
+                let len = usize(sc.r_b.read_at(riu))
+                let kids = sc.seq_kids.add(off)
+                var tail_next = false
+                for k in 0..len {
+                    if n_spans == 0 { return 0 }
+                    var kid = kids.read_at(k)
+                    if n_spans == 1 {
+                        let s0 = spans.read_at(0usize)
+                        let s_lo = s0.bot
+                        let s_hi = s0.top
+                        var skip = false
+                        while sc.r_op.read_at(usize(kid)) == 2u8 {
+                            let ci = sc.r_a.read_at(usize(kid))
+                            let cu = usize(ci)
+                            let cop = sc.c_op.read_at(cu)
+                            if cop == 7u8 {
+                                let gi = sc.c_a.read_at(cu)
+                                let ptr = sc.t2d_ptrs.read_at(usize(gi))
+                                if ptr == 0usize { break }
+                                let v = f64(ptr.to_ptr<f32>().read_at(usize.wrap(sc.col_xz_idx)))
+                                if not (v >= sc.c_d0.read_at(cu) and v <= sc.c_d1.read_at(cu)) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 9u8 and sc.n_uniq == 1 and (sc.bio_covers_all or (s_lo >= sc.bio_lo and s_hi <= sc.bio_hi)) {
+                                if not biome_bit_set(sc.biome_sets.add(usize(sc.c_a.read_at(cu))), sc.uniq_biomes[0usize]) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 3u8 and sc.c_a.read_at(cu) == 0u32 {
+                                let level = sc.c_i0.read_at(cu) + sc.depth * sc.c_i1.read_at(cu)
+                                if s_hi < level { skip = true; break }
+                                if s_lo < level { break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 6u8 {
+                                let t = sc.c_i0.read_at(cu)
+                                let f = sc.c_i1.read_at(cu)
+                                let tf = if t + 1 > f { t + 1 } else { f }
+                                if s_lo >= tf { skip = true; break }
+                                if s_hi > t { break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 8u8 and sc.has_prelim {
+                                let level = floor_i32(f64(sc.prelim_grid.read_at(usize.wrap(sc.prelim_idx)))) + sc.depth - 8
+                                if s_hi < level { skip = true; break }
+                                if s_lo < level { break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 0u8 {
+                                if sc.depth > 0 { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else if cop == 1u8 {
+                                if not (sc.gx <= -4 or sc.gz >= 4) { skip = true; break }
+                                kid = sc.r_b.read_at(usize(kid))
+                            } else {
+                                break
+                            }
+                        }
+                        if skip { continue }
+                        if sc.r_op.read_at(usize(kid)) == 0u8 {
+                            surf_fill_u32(sc.made, sc.base, s_lo, s_hi, sc.r_a.read_at(usize(kid)))
+                            n_spans = 0
+                            return 0
+                        }
+                    }
+                    if k + 1usize == len {
+                        ri = kid
+                        tail_next = true
+                        break
+                    }
+                    let st = try surf_apply_rec_inline(p, mut ctx, mut sc, kid, spans, mut n_spans)
+                    if st < 0 or n_spans == 0 { return st }
+                }
+                if tail_next { continue }
+                return 0
+            }
+            if op == 0u8 {
+                let state = sc.r_a.read_at(riu)
+                for i in 0..usize.wrap(ns) {
+                    let sp = spans.read_at(i)
+                    surf_fill_u32(sc.made, sc.base, sp.bot, sp.top, state)
+                }
+                n_spans = 0
+                return 0
+            }
+            if op == 4u8 { return try surf_apply_ore_inline(p, mut ctx, sc, sc.r_a.read_at(riu), spans, mut n_spans) }
+            if op == 3u8 { return surf_apply_bands(sc, spans, mut n_spans) }
+            return 0
+        }
     }
 }
 
@@ -1625,6 +2046,10 @@ pub unsafe fn apply_surface_col(
             bio_covers_all: bio_covers_all,
             ore_ptrs: fs_d.read_at(18usize).to_ptr<usize>(),
             ore_meta: fs_d.read_at(19usize).to_ptr<i32>(),
+            ore_eval: 0usize.to_ptr<i32>(),
+            ore_xoro_ok: false,
+            ore_xlo: 0u64,
+            ore_xhi: 0u64,
             nv_meta: fs_d.read_at(20usize).to_ptr<i32>(),
             n3_ptrs: n3_ptrs,
             n3_col: n3_col,
@@ -1821,12 +2246,16 @@ unsafe fn surf_push_mark(out_marks: *u32, om_len: mut i32, level_min: i32, level
 }
 
 pub unsafe fn build_surface_chunk(
+    p: Program, ctx: mut Context, shape_opt: Shape?, aquifer: mut Aquifer,
+    barrier_ok: bool, barrier_su: u32, barrier_ncells: u32,
+    aq_ptrs: *const usize, aq_xoro: *const i64, aq_st: *i32,
+    ore_xoro_ok: bool, ore_xlo: u64, ore_xhi: u64,
     fs_d: *const usize,
     b_bits: *const i32, b_val: *const i32, b_longs: *const usize, b_pal: *const usize,
     b_nsec: i32, b_min_y: i32, b_height: i32,
     c_ptrs: *const usize, c_ints: *const i32,
     io_state: *i32, col_temp_v: f32
-) -> i32 {
+) -> i32 ! Thrown {
     unsafe {
         let states = c_ptrs.read_at(0usize).to_ptr<u16>()
         let made = c_ptrs.read_at(1usize).to_ptr<u32>()
@@ -1891,7 +2320,6 @@ pub unsafe fn build_surface_chunk(
         let c_sea = c_ints.read_at(26usize)
         let c_lava = u32.wrap(c_ints.read_at(27usize))
         let c_df = u32.wrap(c_ints.read_at(28usize))
-        let c_fw = c_ints.read_at(29usize)
         let c_lg = c_ints.read_at(30usize)
         let aq_mgx = c_ints.read_at(31usize)
         let aq_mgy = c_ints.read_at(32usize)
@@ -1902,6 +2330,20 @@ pub unsafe fn build_surface_chunk(
         let n3_count = c_ints.read_at(37usize)
         let zx_order = c_ints.read_at(38usize) != 0
         let n3_stack_count = c_ints.read_at(39usize)
+        let aq_is_xoro = c_ints.read_at(40usize)
+        let aq_fl_flags = c_ints.read_at(41usize)
+        let aq_locations = aq_ptrs.read_at(0usize).to_ptr<i64>()
+        let aq_locations_len = aq_ptrs.read_at(1usize)
+        let aq_cell_status = aq_ptrs.read_at(2usize).to_ptr<u64>()
+        let aq_band_hits = aq_ptrs.read_at(3usize).to_ptr<u8>()
+        let aq_near_index = aq_ptrs.read_at(4usize).to_ptr<usize>()
+        let aq_near_raw = aq_ptrs.read_at(5usize).to_ptr<u64>()
+        let aq_near_x = aq_ptrs.read_at(6usize).to_ptr<i32>()
+        let aq_near_y = aq_ptrs.read_at(7usize).to_ptr<i32>()
+        let aq_near_z = aq_ptrs.read_at(8usize).to_ptr<i32>()
+        let aq_near_xz2 = aq_ptrs.read_at(9usize).to_ptr<i32>()
+        let aq_xlo = u64.wrap(aq_xoro.read_at(0usize))
+        let aq_xhi = u64.wrap(aq_xoro.read_at(1usize))
 
         var run_top: [i32; 128] = uninit()
         var run_bot: [i32; 128] = uninit()
@@ -1971,6 +2413,10 @@ pub unsafe fn build_surface_chunk(
             bio_covers_all: false,
             ore_ptrs: fs_d.read_at(18usize).to_ptr<usize>(),
             ore_meta: fs_d.read_at(19usize).to_ptr<i32>(),
+            ore_eval: fs_d.read_at(21usize).to_ptr<i32>(),
+            ore_xoro_ok: ore_xoro_ok,
+            ore_xlo: ore_xlo,
+            ore_xhi: ore_xhi,
             nv_meta: fs_d.read_at(20usize).to_ptr<i32>(),
             n3_ptrs: n3_ptrs,
             n3_col: n3_col,
@@ -2076,7 +2522,7 @@ pub unsafe fn build_surface_chunk(
                     sc.bio_covers_all = bio_lo <= bio_hi and bio_lo <= col_min_bot and bio_hi >= col_max_top
                     sc.pool_top = 0
                     var ns = n_runs
-                    let st = surf_apply_rec(mut sc, root_r, spans.as_mut_ptr(), mut ns)
+                    let st = try surf_apply_rec_inline(p, mut ctx, mut sc, root_r, spans.as_mut_ptr(), mut ns)
                     if st == 0 { break }
                     for r in 0..usize.wrap(n_runs) {
                         let b_at = usize.wrap(run_bot[r] - level_min)
@@ -2224,7 +2670,9 @@ pub unsafe fn build_surface_chunk(
                             var rm_io = [rm_len]
                             var ct_io = [carved_top]
                             var pblock_out = [0xFFFFFFFFu32]
-                            let pause_y = flush_surface_span_carved(
+                            let pause_y = try flush_surface_span_carved_inline(
+                                p, mut ctx, shape_opt, mut aquifer,
+                                barrier_ok, barrier_su, barrier_ncells,
                                 states, made, entries, state_blocks, fluid_flag,
                                 level_min, at_y, chunk_lo, col_xz,
                                 air16, skip_st, tree_has_fluid,
@@ -2234,9 +2682,13 @@ pub unsafe fn build_surface_chunk(
                                 col_rule_marks, rm_io.as_mut_ptr(), pblock_out.as_mut_ptr(),
                                 has_aq_fast, bx, bz,
                                 aq_enabled, aq_skip_above, aq_pure,
-                                c_sea, c_lava, c_df, c_fw, c_lg,
+                                c_sea, c_lava, c_df, aq_fl_flags, c_lg,
                                 aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz,
-                                band_state, band_level, band_fluid
+                                aq_is_xoro, aq_xlo, aq_xhi,
+                                aq_locations, aq_locations_len, aq_cell_status,
+                                band_state, aq_band_hits, band_level, band_fluid,
+                                aq_near_index, aq_near_raw, aq_near_x, aq_near_y, aq_near_z, aq_near_xz2,
+                                aq_st
                             )
                             rm_len = rm_io[0usize]
                             carved_top = ct_io[0usize]

@@ -25,7 +25,7 @@ import worldgen.interval.{Thrown}
 import worldgen.noise.{Layer, Stack, Volume}
 import worldgen.normal.{NormalNoise, read_parameters}
 import worldgen.providers.{Anchor, GenContext, anchor_field}
-import worldgen.sampler.{Context, FlatSurfBufs, Program, fill, ore_positive_box, sample, sampler_can_throw, volume}
+import worldgen.sampler.{Context, FlatSurfBufs, Program, fill, ore_positive_box, prep_pt_for_aquifer, sample, sampler_can_throw, volume}
 import worldgen.secret.{Keyed, VEIN_RANDOM}
 import worldgen.temperature.{Temperatures}
 import worldgen.terrain.{Aquifer, Filled, Shape, StateReader, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, reprime_wg_heightmaps_below, update}
@@ -2147,6 +2147,7 @@ fn clear_flat_surf_bufs(b: mut FlatSurfBufs) {
     b.cond_map.clear()
     b.ore_ptrs.clear()
     b.ore_meta.clear()
+    b.ore_eval.clear()
     b.nv_meta.clear()
 }
 
@@ -2726,7 +2727,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
     var n3_col = List<i32>()
     var n3_lo = List<i32>()
     var n3_hi = List<i32>()
-    var fs_desc: [usize; 21] = [0usize; 21]
+    var fs_desc: [usize; 22] = [0usize; 22]
     var col_biomes = ctx.surf_col_biomes.take() ?? List<i32>()
     var col_rule_marks = ctx.surf_col_marks.take() ?? List<i32>()
     col_rule_marks.clear()
@@ -2738,12 +2739,14 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
     var c_lava = 0u32
     var c_df = 0u32
     var c_fw = 0
+    var c_fl_flags = 0
     var c_lg = 0
     if let sh = shape_opt {
         c_sea = sh.sea_level
         c_lava = sh.lava_state()
         c_df = sh.default_fluid
         c_fw = if sh.is_fluid_water() { 1 } else { 0 }
+        c_fl_flags = c_fw | (if sh.is_fluid_lava() { 2 } else { 0 })
         c_lg = sh.lava_guard_y()
     }
     let dummy_f32: [f32; 1] = [0.0f32]
@@ -2790,6 +2793,29 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         cur.preliminary_filled = true
                     }
                 }
+                if not c.ores.is_empty() {
+                    flat_surf.b.ore_eval.reserve(c.ores.len() * 8usize)
+                    for ok_i in 0..c.ores.len() {
+                        var gap_pt_ok = false
+                        var gap_pt_nc = 0u32
+                        if c.ores[ok_i].any_positive {
+                            let (gok, gnc) = prep_pt_for_aquifer(p, mut ctx, c.ores[ok_i].gap)
+                            gap_pt_ok = gok
+                            gap_pt_nc = gnc
+                        }
+                        flat_surf.b.ore_eval.push(i32.wrap(c.ores[ok_i].richness))
+                        flat_surf.b.ore_eval.push(i32.wrap(c.ores[ok_i].gap))
+                        flat_surf.b.ore_eval.push(i32.wrap(rules.ores[ok_i].ore))
+                        flat_surf.b.ore_eval.push(i32.wrap(rules.ores[ok_i].raw))
+                        flat_surf.b.ore_eval.push(i32.wrap(rules.ores[ok_i].filler))
+                        flat_surf.b.ore_eval.push(i32.wrap(rules.ores[ok_i].chance.to_bits()))
+                        flat_surf.b.ore_eval.push(if gap_pt_ok { 1 } else { 0 })
+                        flat_surf.b.ore_eval.push(i32.wrap(gap_pt_nc))
+                    }
+                }
+                let (ore_is_xoro, ore_xlo_i, ore_xhi_i) = c.ore_random.xoro_seeds()
+                let ore_xlo = u64.wrap(ore_xlo_i)
+                let ore_xhi = u64.wrap(ore_xhi_i)
                 for nid in 0..flat_surf.b.t2d_ptrs.len() {
                     if not cur.noise2_grids[nid].is_empty() {
                         flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
@@ -2817,6 +2843,7 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     fs_desc[18usize] = (if flat_surf.b.ore_ptrs.is_empty() { dummy_uz.as_ptr() } else { flat_surf.b.ore_ptrs.as_ptr() }).addr()
                     fs_desc[19usize] = (if flat_surf.b.ore_meta.is_empty() { dummy_i32.as_ptr() } else { flat_surf.b.ore_meta.as_ptr() }).addr()
                     fs_desc[20usize] = (if flat_surf.b.nv_meta.is_empty() { dummy_i32.as_ptr() } else { flat_surf.b.nv_meta.as_ptr() }).addr()
+                    fs_desc[21usize] = (if flat_surf.b.ore_eval.is_empty() { dummy_i32.as_ptr() } else { flat_surf.b.ore_eval.as_ptr() }).addr()
                 }
                 if col_biomes.len() < usize.wrap(f.height) {
                     col_biomes = [0; usize.wrap(f.height)]
@@ -2889,7 +2916,36 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     c_ptrs[26usize] = (n3_stack_raw.as_ptr()).addr()
                     c_ptrs[27usize] = if n3_stack_count > 0 { (ctx.surf_n3_buf.as_mut_ptr()).addr() } else { 0usize }
                 }
-                var c_ints: [i32; 40] = [
+                var aq_is_xoro = 0
+                var aq_xoro: [i64; 2] = [0; 2]
+                var aq_barrier_ok = false
+                var aq_barrier_su = 0u32
+                var aq_barrier_ncells = 0u32
+                var aq_ptrs: [usize; 10] = [0usize; 10]
+                var aq_st: [i32; 14] = [0; 14]
+                if has_aq_fast != 0 and carve_any_i != 0 {
+                    let (ax_ok, ax_lo, ax_hi, ab_s) = aquifer.fast_carved_meta()
+                    aq_is_xoro = if ax_ok { 1 } else { 0 }
+                    aq_xoro[0] = ax_lo
+                    aq_xoro[1] = ax_hi
+                    aq_barrier_su = u32.wrap(ab_s)
+                    let (bok, bnc) = prep_pt_for_aquifer(p, mut ctx, ab_s)
+                    aq_barrier_ok = bok
+                    aq_barrier_ncells = bnc
+                    let (lp, ll, csp, bhp, nip, nrp, nxp, nyp, nzp, nxzp) = aquifer.fast_carved_ptrs()
+                    aq_ptrs[0usize] = lp
+                    aq_ptrs[1usize] = ll
+                    aq_ptrs[2usize] = csp
+                    aq_ptrs[3usize] = bhp
+                    aq_ptrs[4usize] = nip
+                    aq_ptrs[5usize] = nrp
+                    aq_ptrs[6usize] = nxp
+                    aq_ptrs[7usize] = nyp
+                    aq_ptrs[8usize] = nzp
+                    aq_ptrs[9usize] = nxzp
+                    aquifer.load_carved_state(mut aq_st)
+                }
+                var c_ints: [i32; 42] = [
                     cx, cz, level_min, f.height,
                     noise_low, noise_height, w_low, w_high,
                     i32.wrap(root), if flat_surf.uses_biomes { 1 } else { 0 }, if tree_has_fluid { 1 } else { 0 }, i32.wrap(FLUID),
@@ -2900,7 +2956,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                     c_sea, i32.wrap(c_lava), i32.wrap(c_df), c_fw, c_lg,
                     aq_mgx, aq_mgy, aq_mgz, aq_sx, aq_sy, aq_sz, 0,
                     if zx_order { 1 } else { 0 },
-                    n3_stack_count
+                    n3_stack_count,
+                    aq_is_xoro,
+                    c_fl_flags
                 ]
                 var io_state: [i32; 17] = [0; 17]
                 let c_temp_v = 0.0f32
@@ -2921,8 +2979,12 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         c_ptrs[25usize] = if not n3_hi.is_empty() { (n3_hi.as_ptr()).addr() } else { 0usize }
                     }
                     c_ints[37usize] = i32.wrap(n3_ptrs.len())
-                    let st = unsafe {
+                    let st = try unsafe {
                         build_surface_chunk(
+                            p, mut ctx, shape_opt, mut aquifer,
+                            aq_barrier_ok, aq_barrier_su, aq_barrier_ncells,
+                            aq_ptrs.as_ptr(), aq_xoro.as_ptr(), aq_st.as_mut_ptr(),
+                            ore_is_xoro, ore_xlo, ore_xhi,
                             fs_desc.as_ptr(),
                             b_bits.as_ptr(), b_val.as_ptr(), b_longs.as_ptr(), b_pal.as_ptr(),
                             b_nsec, b_min_y, b_height,
@@ -2931,6 +2993,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         )
                     }
                     if st == 0 {
+                        if has_aq_fast != 0 and carve_any_i != 0 {
+                            aquifer.store_carved_state(aq_st)
+                        }
                         let om_n = usize.wrap(io_state[2])
                         for mi in 0..om_n {
                             let mv = out_marks[mi]
@@ -3000,6 +3065,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         }
                         flat_surf.b.t2d_ptrs[nid] = unsafe { (cur.noise2_grids[nid].as_ptr()).addr() }
                     } else if st == -200 {
+                        if has_aq_fast != 0 and carve_any_i != 0 {
+                            aquifer.store_carved_state(aq_st)
+                        }
                         let ci = io_state[0]
                         let px = ci >> 4
                         let pz = ci & 15
@@ -3106,7 +3174,13 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         io_state[8] = cur_y
                         io_state[9] = if ct { 1 } else { 0 }
                         io_state[11] = i32.wrap(rm_n)
+                        if has_aq_fast != 0 and carve_any_i != 0 {
+                            aquifer.load_carved_state(mut aq_st)
+                        }
                     } else {
+                        if has_aq_fast != 0 and carve_any_i != 0 {
+                            aquifer.store_carved_state(aq_st)
+                        }
                         // Rare single-column fallback (e.g. positive ore vein block or >64 runs):
                         // drain marks so far, handle ONLY this column in Calx, then resume C loop at `step_rem + 1`.
                         let om_n = usize.wrap(io_state[2])
@@ -3274,6 +3348,9 @@ fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, sh
                         if io_state[0] >= 256 {
                             fast_chunk_done = true
                             break
+                        }
+                        if has_aq_fast != 0 and carve_any_i != 0 {
+                            aquifer.load_carved_state(mut aq_st)
                         }
                     }
                 }
