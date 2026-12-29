@@ -116,6 +116,12 @@ Uppfångningar av det som en klient skickar körs på pluginens budget för klie
 
 Om en plugin fångar upp handskakningar kör Calcite uppfångningskedjan för högst 16 handskakningar per speltick, över alla motparter. När gränsen nås väntar återstående handskakningar och paketen som följer dem. I senare tickar körs väntande handskakningar i den ordning deras anslutningar godtogs. Utan uppfångning av handskakningar gäller inte den här gränsen.
 
+För virtuella värdar kan du använda `calcite.handshake` när du fångar upp handskakningen med `raw_packets` och har låst pluginen till rätt protokollversion. `server_hostname(ctx)` läser namnet före frågesträngen eller den första markören. `set_server_hostname(ctx, name)` ändrar bara det namnet och bevarar frågesträngen, markörerna, protokollet, porten och syftet med anslutningen. Klientens adress, identitet och session förblir oförändrade. Observatörer kan inte ändra namnet.
+
+`server_hostname` ger adressen som klienten anslöt till. Om domänen har en SRV-post är det postens mål, och `typed_host` från `connection_info` är namnet som spelaren skrev. `typed_host` ändras inte när du ändrar namnet. Stora och små bokstäver och en punkt i slutet är som klienten skickade dem, så bortse från båda när du jämför. `set_server_hostname` utgår från handskakningen som anropet tog emot den och ersätter ett tidigare `handshake_replace` i samma anrop.
+
+Namnet får inte vara tomt och får bara innehålla Unicode-bokstäver och -tal, `.`, `-` eller `_`. Hela fältet inklusive det befintliga suffixet får omfatta högst 1024 UTF-16-kodenheter. Ett ogiltigt nytt namn ger `bad_argument` och en felaktigt formaterad handskakning ger `bad_layout`.
+
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Prenumererar på en pakettyp, vid laddningen. Returnerar prenumerationen. | `unsupported` i inloggning. `bad_argument` för ett tillstånd eller en riktning som inte finns, ett id bortom tillståndets paket i den riktningen, eller en prioritet bortom `PRIORITY_OBSERVE`. `denied` för paketen ovan, och paketen som servern skickar som [förblir Calcites](#what-an-interception-may-change). `wrong_phase` efter laddningen. |
@@ -183,6 +189,28 @@ Från ett nätanrop går det till anropets egen anslutning, i anslutningens aktu
 | `stale_handle` | I ett nätanrop, en annan anslutning. Från en region eller den globala instansen, handtaget för den aktuella anslutningen, eller en spelare som har lämnat eller håller på att lämna. |
 | `bad_handle` | `connection` är inte ett anslutningshandtag. |
 | `budget_exceeded` | Anropets köade ändringar passerar 8 MiB. |
+
+### Rita på en karta {#drawing-on-a-map}
+
+Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det kräver `raw_packets` och protokoll 779. Kartans markeringar och sparade data bevaras. Senare uppdateringar från servern kan täcka teckningen. `filled_map(id)` skapar ett föremål för ett befintligt ID. `map_id(ctx, item)` läser det. Hämta skalan och låsstatusen med `live_map` i en liveinstans.
+
+Använd ett eget `Canvas` för varje vy som skiljer sig. `Canvas.new()` börjar genomskinlig. `Canvas.new(base)` tar 16 384 byte i radordning. `put` och `fill` visar bakgrunden när du anger `none`. Bytevärdena 0–3 ritar genomskinliga pixlar och 248–255 är ogiltiga. `draw` kontrollerar hela källan innan bilden beskärs till koordinaterna 0–127. `packed` kombinerar ett blocks `map_color` med en nyans från 0 till 3. Ge `Palette.from_rgb` dina 244 färger i ordning för bytevärdena 4–247. `nearest` kontrollerar högst 244 färger och returnerar 0 för alfa under 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` ger hela vyn. Skicka den först, även när ritytan har en bakgrund. `changes()` ger en rektangel som också innehåller pixlarna mellan ändringarna. Ritytan känner inte till den sparade kartans pixlar, så utan en bakgrund är de genomskinliga. Anropa `acknowledge(patch)` när alla avsedda sändningar av rektangeln har köats. Pixlar som ändras efter `changes()` väntar fortfarande på att skickas.
+
+En rityta ligger kvar i minnet bara i en liveinstans eller i en `Global` i en Wasm-plugin. Minnet i en vanlig native plugin töms efter varje anrop. Bygg upp ritytan på nytt där och skicka `snapshot()`.
 
 ## Kanaler för egna payloads {#custom-payload-channels}
 

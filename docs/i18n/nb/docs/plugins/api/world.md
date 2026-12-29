@@ -278,7 +278,7 @@ int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t di
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
-| `difficulty` | `i32` | 0 for peaceful, 1 for easy, 2 for normal eller 3 for hard. |
+| `difficulty` | `i32` | 0 for fredelig, 1 for lett, 2 for normal eller 3 for vanskelig. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -489,7 +489,7 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `boxes` | `bytes` | Little-endian, høyst 65 536 bokser og 8 MiB, eller ingenting for ikke å beskytte noe. Først antallene `u32` av bokser, grupper, hjørner og meldinger, gruppen `u32` ingen boks avviser, og antallet `u32` lister. Så 80 byte per boks: laveste x, y, z `i32`, høyeste x, y, z `i32`, begge inne i boksen, prioriteten `i32`, gruppen `u32` av medlemmer, indeksen `u32` til første hjørne i polygonet den er skåret til og antallet `u32` hjørner, 3 til 1 024, eller 0 for hele boksen, meldingen `u32` en avvist spiller får se, merket `u32` som `player_boxes_changed` forteller om, eller 0, og så tre `u64`-masker med én bit per årsak, `1 << årsak`: de nektede, de tillatte og de som nektes bare når de kommer utenfra, som ikke kan være 2, 3, eller 36 eller mer, så listen `u32` over mobbene boksens 33 og 52 gjelder, eller 0 for alle, listen `u16` over typene som alt i boksen gjelder for, en av de første 4 096, pluss 32 768 for alt unntatt dem, eller 0 for alt, og nummeret `u16` på boksene den er ett sted sammen med, eller 0. De to var 4 nullbyte før 1.40. Deretter hver gruppe, et antall `u32`, 4 nullbyte og spillernes UUID-er som to `i64`; hvert hjørne, x, z `i32`; hver melding, en lengde `u32` og UTF-8, høyst 65 535 byte i Modified UTF-8, eller fra 1.40, med den høyeste biten i lengden satt, høyst 64 KiB av en tekstkomponents NBT slik `player_send` tar den; og hver liste, et antall `u32` og ID-er skrevet som meldingene, av entitetstyper for mobs, og av blokker, entitetstyper og items, eller tagger med dem etter en `#`, for typer. Bruk `types` for å beskytte pluginens egne mobs mot angrep fra spillere. Som i 1.0 beskytter bokser uten `types` fortsatt objekter med `pickable` mot direkte slag og prosjektiler med `ACT_BREAK` og `ACT_PLACED_HURT`. Tagger og navn som `:bat` gir bare treff i `types`. Den gamle lista `mobs` bruker fortsatt bare ID-er for entitetstyper når mobs dukker opp. Bare lister som `types` bruker, teller med i grensen på 65 536 navn per kall, og hver delte liste telles én gang. Grupper, meldinger og lister telles fra 1, og 0 er ingen. |
+| `boxes` | `bytes` | Little-endian, høyst 65 536 bokser og 8 MiB, eller ingenting for ikke å beskytte noe. Først antallene `u32` av bokser, grupper, hjørner og meldinger, gruppen `u32` ingen boks avviser, og antallet `u32` lister. Så 80 byte per boks: laveste x, y, z `i32`, høyeste x, y, z `i32`, begge inne i boksen, prioriteten `i32`, gruppen `u32` av medlemmer, indeksen `u32` til første hjørne i polygonet den er skåret til og antallet `u32` hjørner, 3 til 1 024, eller 0 for hele boksen, meldingen `u32` en avvist spiller får se, merket `u32` som `player_boxes_changed` forteller om, eller 0, og så tre `u64`-masker med én bit per årsak, `1 << cause`: de nektede, de tillatte og de som nektes bare når de kommer utenfra, som ikke kan være 2, 3, eller 36 eller mer, så listen `u32` over mobbene boksens 33 og 52 gjelder, eller 0 for alle, listen `u16` over typene som alt i boksen gjelder for, en av de første 4 096, pluss 32 768 for alt unntatt dem, eller 0 for alt, og nummeret `u16` på boksene den er ett sted sammen med, eller 0. De to var 4 nullbyte før 1.40. Deretter hver gruppe, et antall `u32`, 4 nullbyte og spillernes UUID-er som to `i64`; hvert hjørne, x, z `i32`; hver melding, en lengde `u32` og UTF-8, høyst 65 535 byte i Modified UTF-8, eller fra 1.40, med den høyeste biten i lengden satt, høyst 64 KiB av en tekstkomponents NBT slik `player_send` tar den; og hver liste, et antall `u32` og ID-er skrevet som meldingene, av entitetstyper for mobs, og av blokker, entitetstyper og items, eller tagger med dem etter en `#`, for typer. Bruk `types` for å beskytte pluginens egne mobs mot angrep fra spillere. Som i 1.0 beskytter bokser uten `types` fortsatt objekter med `pickable` mot direkte slag og prosjektiler med `ACT_BREAK` og `ACT_PLACED_HURT`. Tagger og navn som `:bat` gir bare treff i `types`. Den gamle lista `mobs` bruker fortsatt bare ID-er for entitetstyper når mobs dukker opp. Bare lister som `types` bruker, teller med i grensen på 65 536 navn per kall, og hver delte liste telles én gang. Grupper, meldinger og lister telles fra 1, og 0 er ingen. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. Fra 1.60 også `speeds`, tre flyttall for aksene i stedet for `speed`, og `randomization`, som er `default`, `alternative` eller `alternative_with_speed`. |
+| `particle` | `bytes` | En navnløs binær NBT-compound: `type` og typens tilleggsvalg, som i `/particle`. Fra 1.900 også `speeds`, tre flyttall for aksene i stedet for `speed`, og `randomization`, som er `default`, `alternative` eller `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
 | `count` | `i32` | Antall. Med 0 vises én partikkel som beveger seg langs `spread` med farten `speed`. |
@@ -745,7 +745,7 @@ Leser én del av en innlastet verden, der det dette kallet og kallene før det h
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 585 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -764,7 +764,7 @@ Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. `
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.60 | server | `world_write` | `core` | versjonsuavhengig |
+| 586 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -783,7 +783,7 @@ Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 587 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -804,7 +804,7 @@ Leser én del av hvordan en chunk er akkurat nå, uten å laste den inn. `state`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 588 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -825,7 +825,7 @@ Blokkene, biomene eller lyset i en hel innlastet chunk i ett kall. Gir `not_foun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 589 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Resultat: `bytes`. Seksjonene i chunken fra den laveste. Hver begynner med en by
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -865,7 +865,7 @@ Lukker en verden som en plugin har åpnet, mens kallet venter. Med `whole_world`
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -884,7 +884,7 @@ Den neste chunken som venter på denne pluginen, i en verden den åpnet med `mad
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.60 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -898,7 +898,7 @@ Gir en chunk fra `terrain_next` blokkene og biomene sine, og lar genereringen av
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.60 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -919,7 +919,7 @@ Hva en loot table gir, trukket fra pluginens egen tilfeldighet, uten å legge de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 595 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -938,7 +938,7 @@ Leser en strukturmal slik filen har den: en fra datapakkene eller fra verdenens 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 596 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ Hva en strukturmal ville satt på et sted, uten å sette det. Chunker som ikke e
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 597 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ Leser én del av et kart. `view` har midten, `x` og `z`, `scale`, 0 til 4, `dime
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 598 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -994,7 +994,7 @@ Lager et kart eller endrer et, med en gang. Returnerer `not_found` for et kart s
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.60 | server | `world_write` | `core` | versjonsuavhengig |
+| 599 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1012,7 +1012,7 @@ Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. Det
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.60 | server | ingen | `core` | versjonsuavhengig |
+| 624 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1034,7 +1034,7 @@ Et stykke av en verden som en eldre versjon av Minecraft lagret, slik denne lagr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 625 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1054,7 +1054,7 @@ Laster inn flere chunker før kallet returnerer, slik `chunk_load` laster inn é
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.60 | server | `world_write` | `core` | versjonsuavhengig |
+| 626 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1073,7 +1073,7 @@ Flytter mappen til en verden som ikke er åpen, til pluginens datamappe, mens ka
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1092,7 +1092,7 @@ Sletter mappen til en verden som ikke er åpen, mens kallet venter. Navnet kan b
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1110,7 +1110,7 @@ Kopierer mappen til en verden til et nytt navn, mens kallet venter. Chunkene, sk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

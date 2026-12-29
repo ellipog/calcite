@@ -98,6 +98,7 @@ Se o dono do servidor tiver configurado `plugin-web-url`, todos os endereços co
 
 | Erro | Motivo |
 | --- | --- |
+| `bad_argument` | O caminho não pode ser um caminho de página: não começa com `/`, começa com `//`, tem uma parte `.` ou `..` no caminho (mesmo escapada), passa de 2048 bytes, ou tem um caractere de controle ou não ASCII ou um caractere proibido como um espaço ou uma barra invertida |
 | `not_found` | O caminho não está sob nenhuma das rotas do plugin |
 | `denied` | Não dá para saber o endereço: o servidor está atrás do encaminhamento do Velocity, o cliente enviou um host que não é um nome comum nem um endereço IP, ou só esta máquina alcança o endereço em `plugin-web-bind`. O dono precisa configurar `plugin-web-url` |
 

@@ -9,6 +9,10 @@ description: プレイヤーの検索、プレイヤーの位置の読み取り�
 
 死亡画面のプレイヤーはまだオンラインです。インベントリ、満腹度、経験値、進捗は読み取れますが、それらを変更する呼び出しやプレイヤーのエンティティを使う呼び出しは、リスポーンするまで `stale_handle` で失敗します。古いバージョンの Calcite では読み取りも失敗します。
 
+生きているプレイヤーの状態を取得するには、`calcite.player_history.{PlayerHistory}` をインポートし、リージョン、サーバー、またはライブのハンドラーで `try PlayerHistory.read(ctx, player)` を呼びます。死亡画面のスコア、睡眠時間、消耗度、既知の場合は前のゲームモード、エンドロールを見たかどうか、スカルクシュリーカーの警告情報を取得できます。最後に死亡した場所と指定したリスポーン地点はそれぞれ存在しないことがあります。ディメンション ID とブロックの位置だけでは、安全にリスポーンできるかどうかは分かりません。
+
+エンティティの複合タグ全体を一度読み取ります。`entity_nbt_read` と同じリージョンの制限と 1 MiB の上限があります。呼び出し中は結果を再利用してください。複合タグが手元にある場合は `PlayerHistory.from_nbt(tag)` を使います。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -71,6 +75,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`、`GAME_MODE_CREATIVE`、`GAME_MODE_ADVENTURE`、`GAME_MODE_SPECTATOR` のいずれか。 | `out_of_region`、`stale_handle`。 |
 | `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | コールバック開始時に確定していたレベル `level`、経験値バーの割合 `progress`、保存済みの合計値 `total`（`XpTotal`）を含む `ExperienceStatus`。`player_give_experience` による保留中の変更は含みません。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `player_enchantment_seed(player)` | エンチャントテーブルがこのプレイヤーへの候補を作るときに使うシード。コールバック開始時の値です。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | `minecraft:story/root` などの進捗をプレイヤーが達成したかどうか。存在する進捗が未達成の場合のみ `false` を返します。 | ID の形式が不正なら `bad_argument`、進捗が存在しない場合は `not_found`。スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `advancement_list()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
 | `advancement_load(id, json, keep)`、`advancement_remove(id)` | サーバーの実行中に進捗を追加し、ワールドに残したものを取り除きます。追加した進捗はすぐに使えるので、1 回の呼び出しで追加し、達成させ、取り除くこともでき、プレイヤーには通知が出ます。`keep` でワールドに残さない限り、`/reload` か再起動で消えます。`whole_world` と `world_write` を持つサーバースコープで使えます。 | ID が使われている場合は `conflict`、進捗でない場合は `bad_argument`、ほかのスコープでは `wrong_phase`。 |
@@ -80,25 +85,46 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
 
+1 チャンクなら `player_chunk_sent(player, chunk_x, chunk_z)` を使います。複数なら `player_sent_chunks(player)` を一度呼び、`contains(x, z)`、`contains_key(key)`、`next()` を使います。初回の送信を待つチャンクは、サーバーが既にエンティティを追跡していても含まれません。どちらもチャンクを読み込まず、クライアントの応答も待ちません。取得したスナップショットは変化しません。送り直しが必要なチャンクは、待っている間は送信済みになりません。ライブインスタンスの `chunk_watch` では、これから送るチャンクはまだ含まれません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+`next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | システムメッセージを送信します。`overlay` が true の場合はホットバーの上に 1 行表示します。`text` は NBT のテキストコンポーネントで、`Text.component` で作れます。`tell` がこれをラップしています。 | `text` が NBT でなければ `bad_layout`、テキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。退出中のプレイヤーは `stale_handle`。 |
 | `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールド、または死亡中、リスポーン中、退出中のプレイヤーは `stale_handle`。`"player_teleport"` ハンドラーの中では `denied` で、代わりにイベント自身の `to` を変更します。 |
+| `player_teleport_request(player, to)` | 目的地のチャンクが用意できたらプレイヤーをテレポートするよう依頼します。`player_teleport_result` の購読が必要です。同じリージョン内でも同期点まで待ちます。自身の呼び出し以外や未購読の場合は `wrong_phase`、このプレイヤーの保留中の依頼が 8 件、またはサーバー全体 (全プラグインの合計) で 256 件ある場合は `budget_exceeded` を返します。 | プレイヤーと目的地の検査は `player_teleport` と同じです。`world_write` が必要です。 |
 | `player_move_by(player, by)` | `/tp @s ~100 ~ ~` と同じように、プレイヤーを今いるワールドの中で一定の距離だけ移動します。クライアントはその時点の自分の位置に距離を足すので、`player_teleport` と違って、歩行や視点の動きが途切れません。見た目が同じ 2 つの場所の間で使います。`world_write` が必要です。 | `player_teleport` と同じエラー。距離のいずれかの成分が有限でない場合、または移動先が上記の範囲の外になる場合は `bad_argument`。 |
 | `player_teleport_cost(player, to, levels)` | 経験値レベルを `levels` 消費するテレポートをキューに入れます。`world_write` が必要です。ゼロなら `player_teleport` と同じです。有料の場合はレベルを再確認し、到着時のみ消費します。指定したワールド内では座標を変更できます。中止、移動先ワールドの変更、移動先チャンクの未読み込み、移動時のレベル不足では消費しません。 | `player_teleport` のエラーに加え、消費量が負なら `bad_argument`、要求時にレベルが不足していれば `denied`、経験値のスナップショットがなければ `wrong_phase`。 |
 | `player_teleport_cost_points(player, to, points)` | 経験値を `points` ポイント消費するテレポートをキューに入れます。ポイントの価値はどのレベルでも同じです。`total` ではなく、現在のレベルまでのポイントとバーの分を数えます。その他は `player_teleport_cost` と同じで、到着時のみ消費し、`world_write` が必要です。 | `player_teleport_cost` のエラー。要求時にポイントが不足していれば `denied`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_heal(player, amount)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーを現在の最大体力まで回復する。`world_write` が必要。変更は通常の体力パケットで通知される。`item_consumed` から呼び出せる。 | 負の値や有限でない値は `bad_argument`。死亡したプレイヤーは復活しない。 |
+| `player_spin_attack(player, ticks, damage, item)` | 呼び出しに成功すると、生存中のプレイヤーの回転攻撃を 1 から 1200 ティックの間開始します。新しい回転は、トライデントによるものも含めて前の回転を置き換え、0 ティックを指定すると回転を終了します。0 以上の有限な基本ダメージを指定します。NBT スタックを渡し、素手の場合は空のバイト列を渡します。コピーを使うので両手のアイテムの耐久値は減りません。このように渡した斧は盾を無効化しません。素手の回転でも、メインハンドの剣による範囲攻撃は起こることがあります。この呼び出しだけでは加速、浮き上がり、効果音は発生しません。衝突、時間切れ、または観戦者への変更で回転が終了します。`world_write` が必要です。 | 観戦者または乗り物に乗っているプレイヤーの場合は、0 ティックを除き `denied` です。値が不正な場合は `bad_argument`、NBT ではないバイト列の場合は `bad_layout` です。死亡または退出中のプレイヤーは `stale_handle`、ここにいないプレイヤーは `out_of_region`、エンティティがない場合は `unsupported` です。サーバーがまだスタックを読み取れない場合は `wrong_phase` です。呼び出しの失敗、リスポーン、ワールド移動で要求は破棄されます。 |
 | `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <player> <points> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_give_levels(player, levels)` | 呼び出しに成功すると、`/xp add <player> <levels> levels` と同じくレベルを与えます。バーの割合は変わりません。負の `levels` はレベルを減らし、下限はレベル 0 と空のバーです。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_set_experience(player, experience)` | レベル、バー、保存済みの合計値を置き換えます。以前に読んだ `ExperienceStatus` を渡すと、ミニゲームの後などにそのまま元へ戻せます。レベルアップの音は鳴りません。`world_write` が必要です。 | レベルが 0 から 238609311 の範囲外、進行度が 0 以上 1 未満でない、または合計が負なら `bad_argument`。 |
 | `player_show_experience(player, level, progress)` | カウントダウンなど、別のレベルとバーをそのプレイヤーのクライアントだけに表示します。経験値は変わりません。実際の経験値が次に送られるまで残ります。元に戻すには `player_experience` で読んだ値を表示します。 | レベルが負、または進行度が 0 から 1 の範囲外なら `bad_argument`。 |
+| `player_set_enchantment_seed(player, seed)` | 呼び出しに成功すると、そのシードを設定します。開いているテーブルは、次のティックで候補を作り直します。アイテム、シード、本棚が同じなら候補は常に同じです。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `out_of_region`。 |
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. 村人の将来の取引を確保し、同じ村人のメニューが開いていてクライアントがチャンネルを通知済みならプレビューを送ります。取引がなければ 0、あれば 1 の後にバニラ形式の取引データが続きます。確保した取引は保存され、レベルアップで解放されます。 `plugin.toml` に `protocol` がないと `unsupported` を返します。取引はプレビュー時の村人の位置で生成され、価格には評判や村の英雄の効果が反映されません。バニラの探検家の地図は取引レベルが解放されるまでリセットで再抽選できます。解放時に村人の現在地からバックグラウンドで目的地を探し、地図が完成すると取引が表示されます。目的地が見つからない場合は同じ取引セットから未使用の候補を試します。検索を遅らせるのはバニラと同じく探検家の地図の変更処理に破棄フィルターが続く場合だけです。別の形式のデータパックではティック中に検索することがあります。作成済みの地図を含む組はリセットしても変わりません。大きすぎるペイロードはエラーなしで省略されます。リセット後やレベルアップ後は再度要求してください。 | 取引画面が閉じているかチャンネルが未登録なら `not_found`、行商人なら `bad_argument`、チャンネルを使用できなければ `denied`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
-| `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。`player_admin` が必要です。 |
+| `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。`player_admin` が必要です。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
@@ -237,7 +263,7 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
 
-API 1.60 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+API 1.900 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
 
 | 呼び出し | 内容 | 失敗する場合 |
 | --- | --- | --- |
@@ -275,6 +301,10 @@ API 1.60 のマニフェストが必要です。変更は呼び出しが終わ�
 | `player_food(player)` | `FoodStatus`：満腹度 `food`（0 から 20）と隠し満腹度 `saturation`（0 から `food`）。この呼び出しでそれまでに行った変更も反映します。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 両方を設定し、クライアントに知らせます。疲労度は変わりません。`world_write` が必要です。 | これらの範囲の外は `bad_argument`。 |
 | `player_open_book(player, book)` | 署名済みの本を、プレイヤーに渡さずに画面に開きます。`book` は NBT のアイテムスタックです。ページをめくったことや本を閉じたことはクライアントから通知されないので、何かを確認するには[ダイアログ](virtual-objects.md)を使います。`virtual` が必要です。 | スタックが `written_book_content` を持つ `minecraft:written_book` でない場合、または 1 MiB を超える場合は `bad_argument`。 |
+
+`player_post_effects` はクライアントがワールドに適用するシェーダーを順に読み取る。`player_set_post_effects` には ID のリストを、`player_change_post_effect` には ID とフラグを渡す。どちらもリストが変わったかを返す。空のリストで全解除できる。通常、変更はティックの最後にクライアントへ届く。`player_resend_post_effects` は呼び出し成功時に再送を要求する。変更と再送には `world_write` が必要。
+
+無名の NBT 文字列リストを使う。ID は 1,024 個まで、名前空間の補完前後で各 1 MiB まで。完全な ID は最大 32,767 ASCII バイト。不正な NBT は `bad_layout`、無効な ID や上限を超えたリストは `bad_argument` になる。保存済みのリストが上限を超えると、読み取り、1 件の変更、再送は `budget_exceeded` になる。リスト全体の置換と消去はできる。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

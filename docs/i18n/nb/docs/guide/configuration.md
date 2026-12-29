@@ -113,6 +113,15 @@ Hvilke blokker en chunk skjuler, avhenger bare av blokkene i den. Derfor kan tr�
 
 Endringene trer i kraft neste gang serveren starter. Da viser den også hvilke lag som er på. Når anti-xray er på, har `/mspt` en egen linje for tidsbruken.
 
+En plugin kan bare endre disse fire innstillingene i `calcite.properties`. Den må be om `ore_settings` i `plugin.toml`, og du må gi den rettigheten i `plugins/capabilities.toml`, også med `require-trusted-plugins=false` eller en betrodd plugin. Bytt ut `oretools` med ID-en til pluginen.
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+Står rettigheten også under `deny`, blir den avslått. Start serveren på nytt for å ta i bruk rettigheten. Sjekk loggen for pluginens ID og gamle og nye verdier eller en skrivefeil. Lagrede endringer trer i kraft ved neste start. Bruk en eksisterende, skrivbar `calcite.properties` i UTF-8 på opptil 256 KiB. Definer hver nøkkel du skal endre, bare én gang og på én linje.
+
 ## Beskyttelse av seedet {#seed-cracking}
 
 Seedet til en verden bestemmer hvor du finner malm, strukturer og loot. Den som kjenner seedet eller finner det ut fra det klienten ser, kan kartlegge hele verdenen uten å være koblet til og gå rett til diamanter, festninger og eldgamle byer. Calcite har åpen kildekode, så alle kan se hvordan serveren lager en verden fra et seed.
@@ -193,7 +202,7 @@ Fra RCON krever både `update` og `upgrade` at `restart-into-from-rcon=true` er 
 
 Plugins kan vise virtuelle HUD-elementer til utvalgte spillere uten å endre poengtavlen i verdenen.
 
-Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](../plugins/registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. Fjerning eller erstatning av andre oppføringer enn pluginens egne oppskrifter, inkompatible endringer og endringer av nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](../plugins/registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. En plugin kan også erstatte, deaktivere eller gjenopprette egne items som bygger på vanilla-items. Andre endringer i eksisterende oppføringer, med unntak av pluginens egne oppskrifter, og endringer i nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
 
 Med `reconfigure` kan en plugin legge til, endre eller fjerne egne [oppskrifter](../plugins/registries.md#recipes) ved `/plugin reload`. Hvis bare oppskriftene endres, kan spillerne fortsette uten at klienten konfigureres på nytt.
 
@@ -216,7 +225,7 @@ Sett `require-trusted-plugins=true` for streng modus. Da avviser serveren ferdig
 
 Vil du kjøre `plugin.wasm` i stedet, legger du til plugin-ID-en i `wasm-plugins`. Skill flere ID-er med komma. Da brukes WASM selv om pluginen har en native-utgave eller mangler i `trusted-plugins`. Har du oppgitt ID-en og `plugin.wasm` mangler, lastes ikke pluginen inn. `wasm-plugins=*` velger WASM for alle plugins med `plugin.wasm`. Andre plugins lastes som før, og konsollen varsler én gang hvis de kjører native. Du kan kombinere `*` og ID-er. Plugins du har navngitt, må fortsatt ha `plugin.wasm`.
 
-En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `require-trusted-plugins=true` får en klarert plugin fortsatt alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
+En plugin som tvinges til å bruke WASM, beholder rettighetene sine. Med `require-trusted-plugins=true` får en klarert plugin fortsatt alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` og `protect_mining`, akkurat som når den kjører native. Alle virker i WASM. Datapacken i `data/` lastes bare for native-plugins og blir derfor utelatt. Det er også noen forskjeller i hvordan koden kjører:
 
 - `usize` og `isize` er 32 bit i stedet for 64.
 - `plugin-heap-mb` begrenser minnet til hver instans i stedet for minnet til ett kall. Minnet beholdes mellom kall og krymper aldri. Alle kall deler én instans. En terrengplugin har i tillegg opptil 16 instanser for trinnene i verdensgenereringen.
@@ -229,13 +238,13 @@ Wasmtime er et delt bibliotek, atskilt fra pluginmanifestet. Når den første WA
 
 Pluginpakker må ha unike navn på oppføringene og holde seg innenfor 512 MiB både på disk og utpakket. Hver utpakket oppføring kan være på høyst 128 MiB, men 256 MiB for `plugin.wasm` og 1 MiB for `plugin.toml`. En native plugin kan logge opptil 128 linjer og 64 KiB per kall, medregnet linjeskift inne i meldingene.
 
-Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. Et kall til en plugin som får panic eller går over `plugin-tick-budget-ms`, stoppes uten at serveren stopper, og etterlater en rapport i `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir pluginen slått av, og operatørene får beskjed i chatten. Med `plugin-fault-limit=0` slås ingen av, og `fault-limit` i `plugins/capabilities.toml` setter grensen for én enkelt plugin ([Feil](../plugins/capabilities-and-budgets.md#faults)). Er det pluginen som styrer tillatelsene som slås av, har bare operatører på nivå 4 tillatelsene fra plugins til serveren startes på nytt. Sett `plugin-permission-fallback=true` for å følge standardverdien til hver tillatelse i stedet. Da kan spillere få noen de var nektet.
+Pluginene leses parallelt når serveren starter, og lastes i den rekkefølgen avhengighetene krever. Konsollen viser hvor lang tid hver av dem brukte. Et kall til en plugin som får panic eller går over `plugin-tick-budget-ms`, stoppes uten at serveren stopper, og etterlater en rapport i `crash-reports/plugin-<time>-<id>.txt`. Etter `plugin-fault-limit` slike feil innenfor `plugin-fault-window-seconds` blir pluginen slått av, og operatørene får beskjed i chatten. Med `plugin-fault-limit=0` slås ingen av, og `fault-limit` i `plugins/capabilities.toml` setter grensen for én enkelt plugin ([Feil](../plugins/capabilities-and-budgets.md#faults)). Hvis pluginen som styrer tillatelsene, slås av, beholder bare operatører på nivå 4 de tilgjengelige plugintillatelsene til serveren starter på nytt eller en annen plugin tar over. Med `plugin-permission-fallback=true` gjelder standardverdien for hver tillatelse. Da kan spillere få tillatelser de tidligere ble nektet. Det samme gjelder hvis `permissions` i `plugins/overrides.toml` angir en gyldig plugin-ID, men ingen plugin tar ansvar for tillatelsene. Hvis dette skjer ved oppstart, skriver Calcite en advarsel i loggen. Start serveren på nytt etter at du har rettet valget. Calcite sjekker valget ved oppstart og når en plugin overtar, beholder eller gir fra seg ansvaret ved ny innlasting.
 
-Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O. På Linux regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. Windows og macOS oppgir ikke hvor lenge det varte, så der regnes den med. Hvis serveren stopper et kall for å holde sin egen tick-frist før budsjettet til pluginen er brukt opp, forkastes virkningene av kallet, men det regnes ikke som en feil. `plugin-worldgen-budget-ms` (500 som standard) er budsjettet for hvert trinn når en plugin genererer en chunk.
+Budsjettene måler CPU-tiden kallene bruker på tråden sin. Tid maskinen bruker på annet arbeid, for eksempel ved overbelastning eller veksling til disk, belastes ikke pluginen. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes budsjettet likevel som overskredet. Slik fanges også plugins som sover eller venter på en lås eller I/O. På Linux og Windows regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. På Windows regnes den med hvis tråden også sov eller ventet på noe omtrent samtidig, og på macOS regnes den alltid med, fordi de ikke oppgir hvor lenge det varte. Hvis serveren stopper et kall for å holde sin egen tick-frist før budsjettet til pluginen er brukt opp, forkastes virkningene av kallet, men det regnes ikke som en feil. `plugin-worldgen-budget-ms` (500 som standard) er budsjettet for hvert trinn når en plugin genererer en chunk.
 
 `plugin-terrain-tickets` begrenser det samlede antallet ventende og aktive [terrengforespørsler](../plugins/api/world.md#terrain_request) for alle plugins. Standardverdien er 16, og minsteverdien er 1. Hver tillatelse venter i opptil 100 tick på at chunken skal bli ferdig lastet. Når chunken er ferdig lastet, styrer `plugin-terrain-ready-ticks` (standard 100, minst 1) hvor lenge tillatelsen holdes aktiv: verdier på 100 eller lavere begrenser den gjenværende tiden uten å forlenge den, mens verdier over 100 holder den ferdig lastede chunken i så mange tick. Kort varighet passer for bakgrunnsgenerering, men serveren kan laste ut chunken før pluginen får lest den. Høyere verdier lar serveren generere eller holde flere chunker lastet samtidig, og kan øke minnebruken og størrelsen på verdenen.
 
-Som standard (`require-trusted-plugins=false`) får plugins de kjente rettighetene som står i `plugin.toml`, med mindre de står i `deny`, og utvidede rettigheter skrives til oppstartsloggen. Med `require-trusted-plugins=true` gis utvidede rettigheter i `plugins/capabilities.toml`. Filen kan også trekke tilbake rettigheter eller gi en plugin egne budsjetter. Hvis filen finnes, men ikke kan leses eller tolkes, lastes ingen plugins før den er rettet:
+Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra `ore_settings` og dem som står under `deny`. Calcite logger tildelte utvidede rettigheter ved oppstart. Med `require-trusted-plugins=true` gis utvidede rettigheter i `plugins/capabilities.toml`. Filen kan også trekke tilbake rettigheter eller gi en plugin egne budsjetter. Hvis filen finnes, men ikke kan leses eller tolkes, lastes ingen plugins før den er rettet:
 
 ```toml
 [plugins.homes]
@@ -247,7 +256,7 @@ heap-mb = 512
 
 Alle plugins kan kalle tjenestene en annen plugin tilbyr. Tjenesten kjører som en del av kallet. Grensen per tjenestekall er den laveste av tjenestens eget tick-budsjett og tiden den som kaller har igjen, minus 1 ms. Den som kaller, belastes høyst denne grensen. Bruker tjenesten mer enn 2 ms CPU-tid utover grensen (18 ms for WebAssembly på Windows), føres feilen på tjenesten. Det samme gjelder hvis den bruker mer enn fire ganger grensen i faktisk tid og minst 50 ms. Her regnes også tiden i underliggende tjenester med. Grensen for faktisk tid begrenses av det den som kaller har igjen av sitt firedoble budsjett etter tidligere tjenestekall, men ligger aldri mindre enn 2 ms over grensen per kall. Har den som kaller brukt opp tiden, avvises tjenestekallet. Ticken venter til tjenesten stopper. En WebAssembly-tjeneste stoppes omtrent 1 ms etter grensen, eller 16 ms på Windows, der klokka går i trinn på 15,6 ms. En native-tjeneste stopper når den går tom for drivstoff. Jo lengre tid den bruker per enhet drivstoff, desto senere stopper den. En tjeneste som overskrider grensen kraftig, for eksempel fordi den sover, forsinker ticken ved hvert kall til feilene deaktiverer den. Standardgrensen er fem feil på ett minutt.
 
-Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek, og logger utvidede rettigheter som gis automatisk når `require-trusted-plugins=false`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. I streng modus (`require-trusted-plugins=true`) får plugins utenfor listen bare de 9 grunnleggende rettighetene eller det som gis eksplisitt i `plugins/capabilities.toml`, mens plugins på listen får alle rettigheter de ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`. Disse må du gi eksplisitt i `plugins/capabilities.toml`.
+Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rekker å undersøke det. Native-kode kjører direkte i serverprosessen uten sandbox, også for plugins som ikke står på listen. Calcite varsler når det laster inn et slikt bibliotek, og logger utvidede rettigheter som gis automatisk når `require-trusted-plugins=false`. Legg bare til en ID i `trusted-plugins` hvis du stoler på programfilen. I streng modus (`require-trusted-plugins=true`) får plugins utenfor listen bare de 9 grunnleggende rettighetene eller det som gis eksplisitt i `plugins/capabilities.toml`, mens plugins på listen får alle rettigheter de ber om unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` og `protect_mining`. Disse må du gi eksplisitt i `plugins/capabilities.toml`.
 
 Under utvikling legger du bare til ID-er med kildekode du stoler på, i `trusted-source-plugins` (kommaseparert). Det tillater bygg med `--safe-only` uten å gi ekstra rettigheter fra hosten eller tillate ferdigbygde biblioteker. Det er ingen sandbox: Selv en hjelpemodul kan skrive filer eller stoppe serveren. Kildekode som bruker `unsafe`, `extern`, C (`[c]`) eller ekstra avhengigheter, krever `trusted-plugins` i stedet.
 
@@ -331,6 +340,41 @@ Plugins med rettigheten `web` kan ha nettsider, for eksempel et kart, på adress
 - **Belastning:** Sidene har sin egen tråd, så besøkende gjør ikke spillet tregere, men de deler båndbredden til serveren. Alle sidene har til sammen høyst 1000 tilkoblinger og 64 MiB minne til det som venter på å bli sendt. På Linux og macOS bruker hver tilkobling to fildeskriptorer. Calcite hever sin egen grense for dem, men det er plass til færre tilkoblinger der `ulimit -Hn` er under 2512.
 - **Omstart:** Når `crash-keep-players` er på, holder sidene seg oppe gjennom et krasj og en hot restart på Linux og macOS. Ellers blir åpne sider brutt, og nettleserne må koble til på nytt.
 - **Windows:** Sider på porten til spillet kan måtte vente på en tick som tar lang tid. Med `plugin-web-bind` slipper de det.
+
+### KI-agenter {#ai-agents}
+
+Med `agent-tools=true` kan KI-agenter som Claude Code og Codex bruke serveren over MCP, hver med sin egen nøkkel. Det er av som standard.
+
+1. Sett `agent-tools=true` og start på nytt. Loggen sier hvor agentene kobler til: `http://localhost:25585/mcp`, eller på `management-server-port` hvis du har satt en.
+2. Skriv `agents add <name> <level>` i konsollen. Nøkkelen skrives til `agents/<name>.key`.
+3. Gi agenten adressen, og nøkkelen som bearer-token: `Authorization: Bearer <key>`.
+
+Nivået er `look`, `play` eller `full`. Hvert nivå har også verktøyene til nivåene før.
+
+- **`look`** viser hvordan det går med serveren og hvem som er på, ticktider, minne og hva hver plugin koster, loggen og innstillingene, og blokkene, entitetene og et kart over et område. Det endrer ingenting.
+- **`play`** har også sin egen spiller, som heter `AI-<name>`, og som blir med, ser seg rundt, går, chatter, bryter og setter ut blokker, bruker gjenstander, slåss, åpner beholdere og lager ting. Den trenger ingen Minecraft-konto og sjekkes ikke mot hvitelisten, men du kan sparke den ut og utestenge den. Den tar ingen spillers plass, og ingen må vente på at den sover. Høyst 8 spiller samtidig. Den drar når agenten ikke har brukt den på 10 minutter, og når serveren starter på nytt eller går tilbake til et øyeblikk. Spilleren ser ikke gjennom vegger, men verktøyene i `look` gjør det.
+- **`full`** kjører kommandoer slik konsollen gjør, endrer innstillinger og kjører ticks. Gi det bare til en agent du ville latt bruke konsollen. Operatører får vite hva kommandoene gjør. Agenten kan ikke bruke `/agents`. Som over RCON kan den bare oppdatere Calcite og endre plugins med `restart-into-from-rcon=true`. Den kan også [lagre et øyeblikk](#moments) av serveren og gå tilbake til det.
+
+- **Hvem som kan koble til:** Bare programmer på denne maskinen. Skal andre slippe til, setter du `management-server-host` til en adresse de når, og `management-server-tls-keystore` til sertifikatet ditt. Uten TLS kan ikke agenter koble til der.
+- **Når administrasjonsserveren er på:** Agentene bruker adressen og porten dens. Sett `management-server-port`, for 0 velger en ny ved hver oppstart.
+- **Logg:** Det hver agent gjør, står i `logs/agents/<name>.log`.
+- **Hemmeligheter:** Agenter ser aldri passord eller nøkler. Tekst som spillere har skrevet, er merket som deres, så en agent kan skille den fra din. Resten av loggen og innstillingene ser de, for eksempel IP-adressene til spillerne og seeden til verdenen.
+- **Fjerne en:** `agents remove <name>`. Nøkkelen slutter å virke med en gang.
+
+### Øyeblikk {#moments}
+
+`/moment save <name>` lagrer hele serveren slik den er nå: alle dimensjoner, spillerne og det plugins lagrer. `/moment back <name>` setter serveren tilbake dit mens spillerne fortsatt er koblet til. De ser en lasteskjerm. Det er for å prøve noe og angre det, og krever tillatelsesnivå 4 eller konsollen.
+
+- **Etterpå:** Spillet er fryst til `/tick unfreeze`. Bruk `/moment back <name> run` for å la det gå med en gang.
+- **Dette blir som det er nå:** Calcite, plugins og deres `config.toml`, innstillingene, operatører, hvitelisten, utestengelser og agenter.
+- **Angre:** Serveren slik den var før, beholdes som øyeblikket `before-going-back`. Neste gang du går tilbake, erstattes det.
+- **Dette kan ikke angres:** Det en plugin gjorde over nettet, og filer en native plugin har for seg selv. `save_moment` og `list_moments` forteller en agent hvilke plugins som kan ha gjort det.
+- **Dette begynner på nytt:** Hva en mob var ute etter, en åpen kiste eller en halvt ødelagt blokk, som etter en omstart.
+- **Plass:** Øyeblikkene ligger i mappen `moments`, høyst 10, og `before-going-back` i tillegg. Filer som ikke er endret, deles mellom dem der disken kan det. 1 GB må være ledig etterpå.
+- **Når det blir avslått:** En lagringsplugin har serverens verden, inndata tas opp, disken er for full, eller en mappe som må flyttes, har en lenke i seg eller er en egen disk. Å gå tilbake blir også avslått hvis øyeblikket er fra en annen verden eller Minecraft-versjon, eller hvis en plugin som laget terrenget, mangler.
+- **På Windows, og med `hot-restart=false`:** Serveren stopper og starter igjen for å gå tilbake, så spillerne må koble til på nytt. Med `crash-guard=false` kan den ikke det.
+
+Øyeblikk er ikke sikkerhetskopier, siden de ligger på samme disk som verdenen.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

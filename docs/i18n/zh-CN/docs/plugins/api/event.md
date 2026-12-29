@@ -11,7 +11,7 @@ description: 订阅服务器事件，更改或取消事件，并定义插件自�
 
 ## event_subscribe
 
-让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。有些事件除 `events` 外还需要另一项能力，没有时返回 `missing_capability`：`block_break_check`、`block_break_committed`、`item_pickup_committed` 和 `world_restore_result` 需要 `action_audit`，以 `observe` 之前的优先级订阅 `player_break_check` 需要 `protect_mining`，`player_mined` 和 `player_break_result` 需要 `mine_as_player`，`virtual_menu` 需要 `virtual`。
+让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。有些事件除 `events` 外还需要另一项能力，没有时返回 `missing_capability`：`block_break_check`、`block_break_committed`、`item_pickup_committed` 和 `world_restore_result` 需要 `action_audit`，以 `observe` 之前的优先级订阅 `player_break_check` 需要 `protect_mining`，`player_mined` 和 `player_break_result` 需要 `mine_as_player`，`virtual_menu` 需要 `virtual`。 `player_teleport_result` 还需要 `world_write`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 ## event_cancel
 
-取消当前事件或撤销取消。取消后会保持该状态，除非后续处理程序撤销。在 `observe` 处理程序中，或事件不可取消时（例如不可取消的 `block_break`），返回 `denied`。无论事件最终是否取消，处理程序的操作都会在它返回时提交。`player_break_check` 或 `block_break_check` 中的否决不可撤销，尝试撤销会返回 `denied`。
+取消当前事件或撤销取消。取消后会保持该状态，除非后续处理程序撤销。在 `observe` 处理程序中，或事件不可取消时（例如不可取消的 `block_break`），返回 `denied`。无论事件最终是否取消，处理程序的操作都会在它返回时提交。`player_break_check`、`block_break_check` 或 `player_sign_command` 中的否决不可撤销，尝试撤销会返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 ## event_subscribe_filtered
 
-只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit` 和 `portal_use`，其他事件返回 `bad_argument`。对于 `projectile_hit`，筛选器查看的是弹射物，而不是它击中的东西。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
+只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`entity_land`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit`、`projectile_enter_liquid` 和 `portal_use`，其他事件返回 `bad_argument`。对于这两个弹射物事件，过滤器都检查弹射物本身。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.60 | region, global, net, server, live | `events` | `core` | 不绑定协议版本 |
+| 657 | 1.900 | region, global, net, server, live | `events` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

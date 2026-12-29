@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Przypisanie do konkretnego wymiaru ma pierwszeństwo przed przypisaniem do `*`. Jeśli wskazana wtyczka nie zarejestrowała się do obsługi danego celu, serwer odnotuje to w dzienniku i zignoruje przypisanie.
+Przypisanie do konkretnego wymiaru ma pierwszeństwo przed przypisaniem do `*`. Jeśli wskazana wtyczka nie zarejestrowała się do obsługi danego celu, serwer odnotuje to w dzienniku i zignoruje przypisanie. Jest jeden wyjątek. Jeśli `permissions` zawiera poprawny identyfikator, ale żadna wtyczka nie przejmuje obsługi uprawnień, Calcite stosuje te same ograniczenia co po wyłączeniu dostawcy. Jeśli zdarzy się to przy uruchamianiu serwera, Calcite zapisze ostrzeżenie w dzienniku. Po poprawieniu przypisania uruchom serwer ponownie. Jeśli zgłoszą się inne wtyczki, o wyborze nadal decyduje priorytet. Calcite sprawdza ten wpis przy starcie i wtedy, gdy ponownie wczytywana wtyczka przejmuje, zachowuje lub oddaje tę funkcję.
 
 Rejestracja `"worldgen"`, która zastąpiła już część chunków świata, ma pierwszeństwo przed rejestracją o wyższym priorytecie. Jeśli `plugins/overrides.toml` wybiera tam inną wtyczkę, serwer nie uruchomi się, dopóki lista generatorów tego świata nie zostanie wyczyszczona. Zobacz [Generowanie świata](worldgen.md).
 
@@ -92,7 +92,7 @@ Tylko uwierzytelniony most lokalny bez sesji czatu Java może wysyłać kanałem
 
 Dostawca `"permissions"` odpowiada na każde wywołanie `permission_check` pochodzące z wtyczek i poleceń wersji Vanilla. Operacja 0 (`check`) otrzymuje uchwyt gracza jako `u64` w kolejności little-endian, a po nim nazwę węzła uprawnień w UTF-8. Zwraca jeden bajt. Wartość 1 oznacza przyznanie uprawnienia, 0 oznacza odmowę, a 2 pozostawia decyzję ustawieniu domyślnemu węzła.
 
-Podczas sprawdzania uprawnień dostawca może odczytać dane tylko tego gracza, którego dotyczy sprawdzenie. Funkcje `player_location` i `player_game_mode` zwracają dane tego gracza, a dla uchwytów innych graczy zwracają `stale_handle`. Region przechowuje wynik w pamięci podręcznej do końca ticka. Jeśli dostawca zużył już 90% budżetu na tick lub sprawdzenie się nie powiodło, odmawia dostępu bez względu na wartość domyślną węzła. Gdy serwer wyłączy dostawcę z powodu awarii, uprawnienia przysługują wyłącznie operatorom poziomu 4, dopóki inna wtyczka nie przejmie ich obsługi lub serwer nie zostanie uruchomiony ponownie. Węzła o wartości domyślnej `nobody` nie otrzymuje nikt. Jeśli ustawisz `plugin-permission-fallback=true` w pliku `calcite.properties`, po wyłączeniu dostawcy będą obowiązywać wartości domyślne.
+Podczas sprawdzania uprawnień dostawca może odczytać dane tylko tego gracza, którego dotyczy sprawdzenie. Funkcje `player_location` i `player_game_mode` zwracają dane tego gracza, a dla uchwytów innych graczy zwracają `stale_handle`. Region przechowuje wynik w pamięci podręcznej do końca ticka. Jeśli dostawca zużył już 90% budżetu na tick lub sprawdzenie się nie powiodło, odmawia dostępu bez względu na wartość domyślną węzła. Po wyłączeniu dostawcy lub w razie braku zgłoszeń mimo poprawnego przypisania tylko operatorzy poziomu 4 zachowują dostępne uprawnienia do czasu ponownego uruchomienia serwera lub przejęcia tej funkcji przez inną wtyczkę. Przy ustawieniu `plugin-permission-fallback=true` w pliku `calcite.properties` obowiązują wartości domyślne. Nikt nie otrzyma węzła o wartości domyślnej `nobody`.
 
 ## Sztuczna inteligencja mobów {#mob-ai}
 
@@ -456,6 +456,8 @@ Dostawca `"physics"` uruchamia `move` podczas ruchu moba objętego rejestracją 
 Dla dostawcy 8 serwer wywołuje operację 0 (`roll`) po wylosowaniu łupów z tabeli objętej rejestracją wtyczki. Zarejestruj się dla jednej tabeli, podając jej pełny identyfikator, np. `minecraft:gameplay/piglin_bartering` lub `minecraft:entities/blaze`. Funkcje opakowujące działają w kolejności malejącego priorytetu, a przy remisie według kolejności ładowania. Po nich działa wybrana wtyczka zastępująca.
 
 Serwer losuje łupy z tabeli przed wywołaniem dostawcy, więc rejestracja nigdy nie zmienia samego losowania w wersji Vanilla. Możesz przekazać operację dalej raz, z oryginalnymi danymi wejściowymi. Funkcja `provider_call_next` przechodzi do kolejnej warstwy lub do logiki Vanilla, a `provider_call_vanilla` zwraca już wylosowane stosy przedmiotów.
+
+Po dodaniu `import calcite.loot_roll.{LootRoll}` użyj `try LootRoll.read(op, input)` w funkcji `@override` lub `try LootRoll.from_input(input)` dla całego bufora z `invocation_input`. W migawce zarówno zapisane narzędzie `tool`, jak i każda rola bytu są opcjonalne. Może na przykład brakować `attacking_player`, a jego profil `player` też jest opcjonalny. Nieznane pola są pomijane. Niewłaściwa operacja, błędne pola lub dodatkowe bajty na końcu powodują błąd `bad_layout`. Przekaż dalej oryginalne bajty bez zmian.
 
 Dane wejściowe zaczynają się od identyfikatora operacji typu `u32` zapisanego w kolejności little-endian. Po nim następuje nienazwany znacznik NBT typu compound. Jeśli dane pole nie dotyczy danego losowania, serwer je pomija.
 

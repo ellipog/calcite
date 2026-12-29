@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## registry_register
 
-プラグインの読み込み時にエントリを登録します。ワールドには名前空間付き ID が保存されます。`reconfigure` を有効にすると、同じプラグインがアイテムを再宣言し、ハンドルを維持したまま、互換性の範囲内でデフォルト値、`swings`、`breaks_blocks` を変更できます。
+プラグインの読み込み時にエントリを登録します。ワールドには名前空間付き ID が保存されます。`reconfigure` を有効にすると、同じプラグインがアイテムを再宣言し、ハンドルを維持したまま、互換性の範囲内でデフォルト値、`swings`、`breaks_blocks` を変更できます。バニラのアイテムをベースにした場合は、`reloadable:1b` で定義を置き換え、`{retired:1b}` で保存済みのスタック用に ID を確保できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 ## recipe_stream
 
-MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:example に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phaseを返します。
+Mod クライアント向けに、現在有効なレシピ一覧のレシピをエンコードします。読み込み済みデータパックのレシピと、対応するバニラのストリームコーデックが表現できるプラグイン宣言のレシピを含みます。独自のクラフトシリアライザーは `calcite:example` に検証済みの shaped または shapeless の表示例を指定できます。プレイヤー専用のレシピも含まれます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外されます。レシピの準備ができる前は `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, s
 
 ## recipe_holders_stream
 
-MOD クライアント向けに有効なレシピをエンコードします。対応するデータパック、プラグイン宣言、player_only のレシピを含みます。独自のクラフトシリアライザーは recipe_register を通じて calcite:example に検証済みの shaped または shapeless 表示例を指定できます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外します。準備前は wrong_phaseを返します。
+有効なレシピを、含まれているレシピ型とともにバニラのレシピホルダーとしてエンコードします。独自のクラフトシリアライザーは `calcite:example` に検証済みの shaped または shapeless の表示例を指定できます。プレイヤー専用のレシピも含まれます。材料にコンポーネント条件があるレシピと表示例のない独自 matcher は除外されます。レシピの準備ができる前は `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 518 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 518 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -124,7 +124,7 @@ int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_c
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 519 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 519 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -142,7 +142,7 @@ int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 540 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 540 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -161,7 +161,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 541 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 541 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -179,7 +179,7 @@ int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 542 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 542 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -197,7 +197,7 @@ int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 543 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 543 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -211,7 +211,7 @@ int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 544 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 544 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -229,7 +229,7 @@ int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t nam
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 545 | 1.60 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 545 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -249,7 +249,7 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 645 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 645 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -269,7 +269,7 @@ int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 646 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 646 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -287,7 +287,7 @@ int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 700 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 700 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -306,7 +306,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 701 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 701 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -324,7 +324,7 @@ int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 702 | 1.60 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 702 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -338,7 +338,7 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 703 | 1.60 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
+| 703 | 1.900 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -357,7 +357,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 704 | 1.60 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
+| 704 | 1.900 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

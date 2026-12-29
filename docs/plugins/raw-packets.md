@@ -116,6 +116,12 @@ Interceptions of what a client sends run on the plugin's budget for clients, as 
 
 If a plugin intercepts handshakes, Calcite runs the interception chain for at most 16 handshakes per gameplay tick, across all peers. Once the limit is reached, remaining handshakes and their following packets wait. On later ticks, waiting handshakes run in the order their connections were accepted. With no handshake interception, this limit does not apply.
 
+For virtual hosts, use `calcite.handshake` during a handshake interception with `raw_packets` and the matching protocol pin. `server_hostname(ctx)` reads the name before the query or first marker. `set_server_hostname(ctx, name)` changes only that name, preserving the query, markers, protocol, port and intention. It leaves the peer address, identity and session alone. Observers cannot change the name.
+
+`server_hostname` gives the address the client connected to. If the domain has an SRV record, that is the record's target, and `typed_host` from `connection_info` is the name the player typed. Changing the name doesn't change `typed_host`. Names keep the letter case and any dot at the end that the client sent, so ignore both when you compare them. `set_server_hostname` starts from the handshake as the call received it and replaces an earlier `handshake_replace` in the same call.
+
+Use a nonempty name containing only Unicode letters and numbers, `.`, `-` or `_`. The whole field, including the existing suffix, must fit in 1024 UTF-16 code units. An invalid replacement returns `bad_argument` and a malformed handshake returns `bad_layout`.
+
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` in login. `bad_argument` for a state or direction that doesn't exist, an ID past the state's packets going that way, or a priority past `PRIORITY_OBSERVE`. `denied` for the packets above, and the packets the server sends that [stay Calcite's](#what-an-interception-may-change). `wrong_phase` after load. |
@@ -183,6 +189,28 @@ From a net call, it goes to the call's own connection, in the connection's curre
 | `stale_handle` | In a net call, another connection. From a region or the global instance, the current-connection handle, or a player who has left or is leaving. |
 | `bad_handle` | `connection` isn't a connection handle. |
 | `budget_exceeded` | The call's queued changes pass 8 MiB. |
+
+### Drawing on a map
+
+Use `calcite.maps` to send one connection a rectangle of pixels. Sending needs `raw_packets` and protocol 779. Decorations and saved map data stay intact. Later server updates can cover the drawing. `filled_map(id)` makes an item for an existing ID. `map_id(ctx, item)` reads it. Take the scale and lock flag from `live_map` in a live instance.
+
+Keep a `Canvas` for each distinct view. `Canvas.new()` starts transparent. `Canvas.new(base)` takes 16,384 bytes in row order. `put` and `fill` take `none` to reveal the base. Bytes 0–3 draw transparent and 248–255 are invalid. `draw` checks the whole source before clipping to coordinates 0–127. `packed` combines a block’s `map_color` with a shade from 0 to 3. For RGB matching, pass your 244 colors for bytes 4–247 in order to `Palette.from_rgb`. `nearest` checks up to 244 colors and returns 0 for alpha below 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` gives a full view. Send it first, also when the canvas has a base. `changes()` gives one rectangle with the pixels between changes too. The canvas doesn't know the saved map's pixels, so without a base those are transparent. Call `acknowledge(patch)` once all intended sends of that patch are queued. Pixels changed after `changes()` stay pending.
+
+A canvas stays in memory only in a live instance or in a Wasm plugin's `Global`. An ordinary native plugin's memory is cleared after each call. Build the canvas again there and send `snapshot()`.
 
 ## Custom payload channels
 

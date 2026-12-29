@@ -249,7 +249,7 @@ W razie powodzenia zwraca 0.
 
 ## live_chunk_state
 
-Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów.
+Stopień wczytania chunka. Bit 1 oznacza pełne wczytanie, 2 przetwarzanie ticków bloków, a 4 przetwarzanie ticków bytów. Bit 8 oznacza, że dowolna wtyczka wstrzymała go przez `live_chunk_pause`, od wersji 1.63. Może być ustawiony także dla niewczytanego chunka, więc aby sprawdzić, czy chunk jest wczytany, użyj bitu 1, a nie porównania wyniku z 0.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ W razie powodzenia zwraca 0.
 
 ## live_container
 
-Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`.
+Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`. Działa też dla bloku innej wtyczki z polami `container` i `container_shared` w definicji: odpowiada instancja tamtej wtyczki, tak jak lejowi. Zwraca liczbę slotów. Dla pojemnika należącego do tej samej wtyczki, a także dla pojemnika innej wtyczki w czasie, gdy ta wtyczka sama odpowiada na takie wywołanie, zwraca `not_found`. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `abi_version()` wynosi co najmniej `0x10040` (1.64).
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Wynik: `bytes`. Dla każdego zajętego slotu kolejno jego numer i długość sto
 
 ## live_container_set
 
-Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni.
+Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni. Zwraca `not_found` także wtedy, gdy wtyczka, do której należy pojemnik, nie zdołała przyjąć stosu, choć mogła go najpierw zapisać.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,268 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Z. |
 
 Wynik: `u32`. Wynik 0 oznacza, że nigdzie w tym świecie ochrona nie ogranicza zmian wprowadzanych przez wtyczkę, więc do następnego wywołania wtyczki nie trzeba sprawdzać innych pozycji. Wynik 1 oznacza, że ograniczenia obowiązują gdzie indziej w tym świecie, a 2, że obowiązują na tej pozycji.
+
+## live_chunk_pause
+
+Wstrzymuje chunk albo go wznawia od początku następnego ticku świata. Wstrzymany chunk pozostaje załadowany, a gracze nadal go widzą, mogą po nim chodzić i go zmieniać. Jego byty, byty blokowe, zaplanowane ticki i losowe ticki stoją jednak w miejscu, tak jak poza odległością symulacji. Nic w nim poza graczami nie jest popychane, ani przez zderzenia, ani przez eksplozje. To, co na czymś jedzie, działa dalej albo stoi razem z tym, co je wiezie, ale gracze zawsze działają dalej i mogą zsiąść. Moby nie pojawiają się w nim ani naturalnie, ani jako patrole, fantomy, koty, oblężenia czy wędrowni handlarze. Moby, które już w nim są, nie znikają, ale nadal wliczają się do limitów mobów. Po wznowieniu do zaplanowanych ticków i do końca czasu odnowienia lejów zostaje tyle samo czasu, co przed wstrzymaniem, także wtedy, gdy chunk został w tym czasie zapisany lub zwolniony, a tick zaplanowany podczas wstrzymania odczekuje całe opóźnienie. Działa to także dla chunka, który nie jest jeszcze załadowany. Wtyczka może wstrzymać najwyżej 65,536 chunków w każdym świecie, załadowanych lub nie, a przy kolejnym otrzymuje `budget_exceeded`. Chunk rusza dalej, gdy żadna wtyczka go nie wstrzymuje. Obszary chronione przez `world_guards_set` nie blokują wstrzymania. Wstrzymania nie są zapisywane. Pozostają, gdy zawiedzie wywołanie wtyczki i gdy zostanie ona przeładowana, więc przy `stop` wznów to, czego nowa wersja może już nie chcieć wstrzymywać. Kończą się po wyłączeniu lub usunięciu wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 449 | 1.63 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunka. |
+| `on` | `bool` | `true` wstrzymuje chunk, `false` go wznawia. |
+
+W razie powodzenia zwraca 0.
+
+## live_storage_read
+
+Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju, instancja bloku nie odpowiada, wywołanie sięgnęłoby do magazynu trzeciej wtyczki, identyfikatory zasobów są nieznane lub wyczerpał się czas w ticku na magazyny innych wtyczek. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+
+Wynik: `bytes`. Kolejne widoki dostępne przez tę stronę: długość widoku jako `u32`, długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`, wszystkie w formacie little-endian.
+
+## live_storage_move
+
+Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, oraz `not_found`, gdy nie ma takiego magazynu, instancja bloku zawiedzie, wywołanie sięgnęłoby do magazynu trzeciej wtyczki lub wyczerpał się czas w ticku. Właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+| `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
+
+Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.
+
+## live_entity_swing_animation
+
+Żywa istota od razu wykonuje wymach. Obowiązują reguły `live_entity_swing` z wybraną animacją i czasem podstawowym.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję. |
+| `hand` | `u32` | 0 dla głównej ręki, 1 dla drugiej. |
+| `kind` | `u32` | 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. |
+| `duration` | `i32` | Podstawowy czas w tickach, co najmniej zero. |
+| `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
+
+W razie powodzenia zwraca 0.
+
+## live_entity_get
+
+Odczytuje jedną z właściwości liczbowych bytu, które ustawia `live_entity_set`. Na razie jest to tylko `fishing_max_distance`, a każda inna zwraca `unsupported`. Zwraca `bad_argument` dla bytu bez tej właściwości i dla właściwości, która nie istnieje, oraz `stale_handle` dla bytu, którego już nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Wybór wartości. |
+
+Wynik: `f64`. Wartość. Jeśli właściwość ma typ logiczny, 0 lub 1.
+
+## live_entity_hurt_animation
+
+Od razu wyświetla animację trafienia. Odbiorców i kierunek określa się jak w `entity_hurt_animation`. Byt nie otrzymuje obrażeń ani odrzutu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję, który ma wyglądać na trafiony. |
+| `yaw` | `f32` | Kierunek trafienia w stopniach, zgodnie z ruchem wskazówek zegara, licząc od przodu. Wartość musi być skończona. Wpływa tylko na kamerę trafionego gracza. |
+| `viewer` | [`handle:player`](README.md#handles) | Jeden odbiorca, także sam trafiony gracz. Po pominięciu tego parametru animację widzą wszyscy gracze śledzący byt z wyjątkiem trafionego. Może to być uchwyt null. |
+| `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
+
+W razie powodzenia zwraca 0.
+
+## live_minecart_explode
+
+Natychmiast detonuje wagonik z TNT. Zwraca true, jeśli doszło do wybuchu. Wagonik określa siłę wybuchu. Wagonik z zapalonym lontem oszczędza tory i podtrzymujące je bloki. Przy wyłączonym `tnt_explodes` nie dochodzi do wybuchu i usuwany jest tylko wagonik z zapalonym lontem. Daje `conflict`, gdy odmówi reguła ochrony, wagonik już wybucha, w tym ticku należy do innego regionu albo jego własny ruch lub siła nie są skończone. Daje `not_found` w chunku, który nie jest w pełni wczytany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | Komu przypisać obrażenia, lub 0 dla tego, kto podpalił lont. Może to być uchwyt null. |
+| `speed` | `f64` | Prędkość w blokach na tick. Większa prędkość daje silniejszy wybuch, najwyżej do 5. Podaj -1, aby użyć własnej prędkości poziomej wagonika. Inna wartość ujemna lub nieskończona daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_raider
+
+Odczytuje bieżący najazd wczytanego najeźdźcy. Oczekująca zmiana może dać `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Wiedźma, złosadnik lub dewastator. |
+
+Wynik: [`layout:LiveRaider`](types.md#liveraider). Świat najeźdźcy i jego udział w najeździe.
+
+## live_raider_join
+
+Dodaje najeźdźcę do ostatniej fali najazdu, tak jak robi to gra przy rekrutacji. Nigdy nie zostaje on dowódcą fali. Zwraca false, jeśli najazd już go uwzględnia. Daje `not_found`, gdy nie ma takiego najazdu albo chunk najeźdźcy lub środka najazdu nie jest w pełni wczytany. Daje `conflict`, gdy odmówi reguła ochrony, najeźdźcę uwzględnia inny najazd, najazd się skończył, nie jest aktywny lub nie jest najbliższy w promieniu 96 bloków, reguła `raids` jest wyłączona, najeźdźca jest w innym świecie, nie może być rekrutowany lub jest bezczynny od ponad 2400 ticków albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym znajdują się najeźdźca i najazd. |
+| `raid` | `i32` | Identyfikator najazdu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_raider_leave
+
+Wycofuje najeźdźcę z najazdu, nie przypisując nikomu zasługi. Zwraca false, jeśli żaden najazd go nie uwzględniał. Daje `not_found`, gdy jego chunk nie jest w pełni wczytany, a `conflict`, gdy odmówi reguła ochrony na pozycji najeźdźcy lub w centrum najazdu albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `may_rejoin` | `bool` | Czy można go ponownie zrekrutować. Przy wartości true pobliski najazd może go odzyskać w ciągu sekundy. Dotyczy to też najeźdźcy poza najazdem. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_hook
+
+Znajduje haczyk gracza w tym świecie. Zwraca `not_found`, jeśli gracz nie zarzucił wędki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Wędkarz. |
+
+Wynik: [`handle:entity`](README.md#handles). Haczyk z tego rzutu.
+
+## live_hook_pull
+
+Przyciąga zdobycz do wędkarza bez zwijania żyłki. Zwraca false, jeśli nic nie jest zaczepione. Żyłka dłuższa niż jej największa długość zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_retrieve
+
+Zwija żyłkę i zwraca koszt wytrzymałości bez zużycia wędki. Brak wędki zwraca `conflict`. Żyłka dłuższa niż jej największa długość kończy się bez zdobyczy i zwraca 0.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+| `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
+
+Zwraca liczbę elementów. Koszt w punktach wytrzymałości.

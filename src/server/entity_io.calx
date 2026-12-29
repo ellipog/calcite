@@ -21,7 +21,7 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.entities.{EntityChunk, write_entities}
 import storage.region.{Compression, External, Stored}
-import storage.regions.{ChunkRead, encode_tag, encode_tag_cached, unpack_root}
+import storage.regions.{ChunkRead, SYNCS_AT_ONCE, encode_tag, encode_tag_cached, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
 import storage.store.{FILES_HANDED_ON, RecordKind, RecordStore, StoreId, take_late}
 import world.poi.{POI_PROVIDER_READ_FAILED, PoiSource}
@@ -864,12 +864,36 @@ impl EntityIoState {
         return true
     }
 
-    // `write_all` a region at a time: one more region of what's ready is written, whether there was one.
-    fn write_more(mut self) -> bool {
+    // `write_all` a step at a time: one more region of what's ready is written, or for `ask`, a full save,
+    // several that are synced together. Whether there was one.
+    fn write_more(mut self, ask: Ask) -> bool {
         if self.flush_one_pending_region() { return true }
         if not self.finish_wrote or not self.writes.has_ready(self.gated, self.durable) { return false }
-        self.finish_wrote = self.write_one_region()
+        self.finish_wrote = if self.goes_together(ask) { self.write_regions() } else { self.write_one_region() }
         return self.finish_wrote
+    }
+
+    // Whether several regions go at the same time: where each is synced as it's written, that takes about as
+    // long as one. Only for a full save, which waits for all of them, and with no read waiting. All else
+    // goes a region at a time, so that what players wait for is read in between.
+    fn goes_together(self, ask: Ask) -> bool {
+        let Ask.Sync(_) = ask else return false
+        return self.inbox_reads + self.deferred_reads == 0 and not self.deterministic_saves and not self.keeps and self.storage.syncs_together()
+    }
+
+    // As `write_one_region`, of up to `SYNCS_AT_ONCE` regions, so a read that comes waits about as long. Where
+    // one can't be written, the others are saved and only that one's chunks reported, as when they go one
+    // after another: the store has tried it again by itself.
+    fn write_regions(mut self) -> bool {
+        if not self.journal_pending() { return false }
+        var regions = List<PendingEntityWrite>()
+        for _ in 0..SYNCS_AT_ONCE {
+            let region = self.writes.take_ready_region(true, self.gated, self.durable)
+            if region.is_empty() { break }
+            regions.extend(region)
+        }
+        if not regions.is_empty() { self.flush_batch(regions) }
+        return true
     }
 
     // Has all that's ready written, then `ask` answered, with reads in between (CAL-1902).
@@ -881,8 +905,9 @@ impl EntityIoState {
     }
 
     // One step of what `finish` was handed: the reads that wait, up to `READS_BETWEEN` chunks of them,
-    // then a region, and so on till there's no more to write. So a read waits for a region at most, and
-    // reads that keep coming don't keep the writes from the disk.
+    // then a region, and so on till there's no more to write. So a read waits for a region at most, or for
+    // as long as those of a full save that go together take, and reads that keep coming don't keep the
+    // writes from the disk.
     fn finish_step(mut self, ask: own Ask) {
         if self.finish_reads < READS_BETWEEN {
             let read = self.answer_read()
@@ -893,7 +918,7 @@ impl EntityIoState {
             }
         }
         self.finish_reads = 0
-        if self.write_more() or self.sync_more(ask) {
+        if self.write_more(ask) or self.sync_more(ask) {
             self.finishing = some(ask)
             return
         }
@@ -2203,8 +2228,8 @@ fn times_of(batch: List<PendingEntityWrite>) -> List<(ChunkPos, Instant)> {
 fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, failed_writes: mut Set<i64>, deterministic_saves: bool, from: i32, times: List<(ChunkPos, Instant)> = []) {
     var logged = List<Entry>()
     let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000).max(from) }
-    // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
-    // every chunk of it at once, as a region file's write does.
+    // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): with Anvil, every
+    // chunk of a region file that can't be written, or of the whole write without `sync-chunk-writes`.
     let result = storage.write(writes, now, mut logged, times)
     var failed_set = Set<i64>()
     for (pos, e) in result.failed {
@@ -2797,13 +2822,20 @@ impl EntityJobs {
     }
 
     pub fn sync_checked(mut self) -> bool {
+        var reply = self.sync_probe() else return true
+        return reply.wait() ?? false
+    }
+
+    /// As `sync_checked`, without waiting: what says whether it worked once it has, or none where there's
+    /// nothing to wait for.
+    pub fn sync_probe(mut self) -> Receiver<bool>? {
         self.flush_write_group()
         if self.storage != none {
-            return true
+            return none
         }
-        var reply = Receiver<bool>()
+        let reply = Receiver<bool>()
         self.to_asks.send(Ask.Sync(reply.sender()))
-        return reply.wait() ?? false
+        return some(reply)
     }
 
     /// Has the thread, if it's started, write all it's been handed, and waits till it has, for a hot

@@ -5,7 +5,7 @@ description: 插件申请的能力、每次调用获得的时间和内存，以�
 
 # 能力与预算
 
-插件在 `plugin.toml` 中申请能力。默认情况下（`require-trusted-plugins=false`），只要未被 `plugins/capabilities.toml` 的 `deny` 拒绝，插件就会获得所声明的能力；设为 `require-trusted-plugins=true` 时，高权限能力需要管理员显式授予。对插件的每次调用都在时间预算和内存上限之内运行。发生 panic 或超出预算的调用算作故障，故障过于频繁的插件会被禁用，直到服务器重启。
+插件在 `plugin.toml` 中申请能力。对插件的每次调用都在时间预算和内存上限之内运行。发生 panic 或超出预算的调用算作故障，故障过于频繁的插件会被禁用，直到服务器重启。
 
 ## 能力 {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
+默认情况下（`require-trusted-plugins=false`），Calcite 会授予 `plugin.toml` 中声明的已知能力，但 [`ore_settings`](data-and-config.md#server-ore-settings) 和 `plugins/capabilities.toml` 的 `deny` 中列出的能力除外。即使是受信任的插件，也必须由服主显式授予 `ore_settings`。对此能力，`deny` 优先于 `grant`。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，35 项能力中有 9 项申请即授予，其余 26 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，37 项能力中有 9 项申请即授予，其余 28 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
+
+插件因故障被停用后，其 `reserved_loot` 规则仍然有效。如果插件缺失、加载失败或未获授权，相应的容器将失去保护。
 
 ### 插件可以打开哪些端口 {#which-ports-a-plugin-may-open}
 
@@ -71,7 +73,7 @@ certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |
 | 其他插件对它的[服务](services.md#time)的调用，或它对[其他插件的事件](events.md#a-plugins-own-events)的处理函数 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
-| 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 每次调用 60 秒，与 tick 预算分开计算 |
+| 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 除 tick 预算外，每次调用 5 秒，或 `crash-hang-seconds` 或 `max-tick-time` 的五分之一（取较短者）。实例的 `start` 有双倍时间。 |
 | `on_load`、`on_unload`、`on_reload`，以及 `"server_started"`、`"server_stopping"` 和 `"restart_handoff"` 处理函数 | 5 秒，或该插件的 `load-budget-ms` |
 | 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用 | 服务器启动和停止时，文件中每个 Java 插件 60 秒，最多 5 分钟。重载时，若有玩家在线，它们合计 15 秒或更短 |
 
@@ -137,7 +139,7 @@ heap-mb = 512
 - 它用完燃料或超出预算；
 - 它的 `on_call` 返回负状态码，但服务的调用和其他插件事件的处理函数除外，它们的状态码会返回给调用方。
 
-除负状态码外，其余情况都会写入 `crash-reports/plugin-<时间>-<id>.txt`，格式与原版的崩溃报告相同。
+除负状态码外，其余情况都会写入 `crash-reports/plugin-<time>-<id>.txt`，格式与原版的崩溃报告相同。
 
 故障只影响插件的那一次调用，它的下一次调用照常运行。在 panic、trap 或因超出预算被停止的调用之后，WebAssembly 插件的下一次调用会使用新的实例：
 
@@ -152,7 +154,7 @@ heap-mb = 512
 
 当协议转换插件在处理某一帧时发生故障，日志行和报告还会说明它当时在处理什么：数据包、玩家以及数据包正文的大小，例如 `in play/minecraft:container_set_content to Steve, 214312 bytes`。来自旧版客户端的数据包以其在该客户端协议中的编号表示。
 
-在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。负责权限的插件被禁用期间，只有 4 级管理员拥有插件权限，除非设置了 `plugin-permission-fallback=true`。
+在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。负责权限的插件被停用后，在服务器重启或其他插件接管之前，只有 4 级管理员保留原本开放的插件权限。设为 `plugin-permission-fallback=true` 可改用各项权限的默认值，玩家可能因此获得原本被拒绝的权限。如果 `plugins/overrides.toml` 中的 `permissions` 指定了有效的插件 ID，但没有插件接管权限，也适用这条规则。如果启动时出现这种情况，Calcite 会在日志中记录警告。更正指定的插件 ID 后，请重启服务器。Calcite 在启动时检查此设置，重载的插件接管、继续管理或放弃权限管理时也会检查。
 
 将 `plugin-fault-limit` 设为 `0`，插件就不会因故障而被禁用，例如所有旧版本玩家都依赖的协议转换插件。若只针对一个插件，请在 `plugins/capabilities.toml` 的 `[plugins.<id>]` 下设置 `fault-limit`（0 到 1000）。对该插件而言，它会取代服务器的上限。
 

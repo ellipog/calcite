@@ -101,13 +101,31 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 Resultat: `str`. Tilstanden, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`.
 
+## game_event_info
+
+Leser rekkevidden og vibrasjonsfrekvensen til en innebygd spillhendelse. En hendelse fra en plugin gir `unsupported`. En ukjent oppføring eller en oppføring fra et annet register gir `bad_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | En oppføring i registeret for spillhendelser. |
+
+Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Hendelsens rekkevidde og frekvens.
+
 ## registry_names
 
 ID-ene i et register, også dem fra datapakker og plugins, eller ID-ene til taggene slik datapakkene definerer dem nå. `not_found` hvis serveren ikke har registeret. Oppskrifter har `recipe_names`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 524 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +144,7 @@ Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis re
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 539 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +163,7 @@ En oppføring i et register som datapakker definerer, for eksempel en fortryllel
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 549 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +182,7 @@ Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 580 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +196,7 @@ Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 581 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +210,7 @@ Hva som gjelder for alle entiteter av en type, enten den er vanillas eller en pl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 664 | 1.60 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 664 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);

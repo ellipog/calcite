@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-针对某个维度的指定优先于 `*` 的指定。如果指定的插件没有相应声明，会记录日志并忽略该指定。
+针对某个维度的指定优先于 `*` 的指定。如果指定的插件没有相应声明，会记录日志并忽略该指定。有一种例外。如果 `permissions` 指定的插件 ID 有效，但没有插件接管权限，Calcite 会采用与权限插件被停用时相同的限制。如果启动时出现这种情况，Calcite 会在日志中记录警告。更正指定的插件 ID 后，请重启服务器。如果有其他插件接管权限，仍按优先级选择。Calcite 在启动时检查此设置，重载的插件接管、继续管理或放弃权限管理时也会检查。
 
 已替换过某个世界部分区块的 `"worldgen"` 声明，优先于优先级更高的其他声明。如果 `plugins/overrides.toml` 在那里指定了其他插件，则在清除该世界的生成器列表之前，服务端不会启动。见[世界生成](worldgen.md)。
 
@@ -92,7 +92,7 @@ permissions = "ranks"
 
 `"permissions"` 提供者负责答复每一次 `permission_check`，无论来自插件还是原版命令。操作 0（`check`）先收到以小端序 `u64` 表示的玩家句柄，然后是 UTF-8 编码的节点。它返回一个字节：1 表示授予，0 表示拒绝，2 表示无意见，此时使用该节点的默认值。
 
-检查期间，提供者只能读取被检查的玩家：`player_location` 和 `player_game_mode` 只对该玩家作答，其他玩家的句柄为 `stale_handle`。检查结果会在该区域中缓存到本游戏刻结束。如果提供者已用掉本游戏刻预算的 90%，或检查失败，则拒绝该节点，而不使用其默认值。提供者因故障被禁用后，节点不会恢复为默认值：在其他插件接管权限或服务器重启之前，只有 4 级管理员拥有这些节点。默认值为 `nobody` 的节点仍然没有人拥有。在 `calcite.properties` 中设置 `plugin-permission-fallback=true` 后，则改用默认值。
+检查期间，提供者只能读取被检查的玩家：`player_location` 和 `player_game_mode` 只对该玩家作答，其他玩家的句柄为 `stale_handle`。检查结果会在该区域中缓存到本游戏刻结束。如果提供者已用掉本游戏刻预算的 90%，或检查失败，则拒绝该节点，而不使用其默认值。如果权限提供者被停用，或指定的插件 ID 有效但没有插件接管权限，则在服务器重启或其他插件接管之前，只有 4 级管理员保留原本开放的节点。在 `calcite.properties` 中设置 `plugin-permission-fallback=true` 可改用各节点的默认值。默认值为 `nobody` 的节点仍不授予任何人。
 
 ## 生物 AI {#mob-ai}
 
@@ -456,6 +456,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 服务器抽取完插件声明的战利品表后，会调用提供者 8 的操作 0 (`roll`)。请用完整 ID 声明一张表，例如 `minecraft:gameplay/piglin_bartering` 或 `minecraft:entities/blaze`。包装层按优先级从高到低运行，同优先级按加载顺序，最后调用选中的替换层。
 
 服务器先抽取再询问，因此声明不会改变原版的随机抽取。只能用原始输入委托一次。`provider_call_next` 调用下一层或返回原版结果，`provider_call_vanilla` 返回已经抽取的物品。
+
+添加 `import calcite.loot_roll.{LootRoll}` 后，在 `@override` 处理函数中使用 `try LootRoll.read(op, input)`，读取 `invocation_input` 的完整缓冲区时使用 `try LootRoll.from_input(input)`。快照中的已保存工具 `tool` 和各角色对应的实体都是可选的。例如，`attacking_player` 可能不存在，即使存在也可能没有 `player` 资料。读取时会忽略未知字段。操作 ID 错误、字段格式不正确或末尾有多余字节时会返回 `bad_layout`。委托时请原样传递输入字节。
 
 输入为小端 `u32` 操作 ID，后跟不含名称字段的 NBT 复合标签。本次抽取没有的字段会省略。
 

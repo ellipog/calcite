@@ -7,7 +7,7 @@
 
 Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Calx](https://calxlang.com) geschrieben. Du kannst mit dem ganz normalen Minecraft-Client beitreten. Calcite liest und schreibt dieselben Welten, Datenpakete und `server.properties` wie Vanilla, der offizielle Server von Mojang.
 
-[Download](https://calcitemc.com/de/download) · [Dokumentation](https://calcitemc.com/de/docs) · [Plugin-Store](https://calcitemc.com/de/plugins) · [Discord](https://calcitemc.com/discord)
+[Download](https://calcitemc.com/de/download) · [Dokumentation](https://calcitemc.com/de/docs) · [Plugin-Store](https://calcitemc.com/de/plugins) · [Statistik](https://calcitemc.com/de/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · Deutsch · [Polski](README.pl.md)
 

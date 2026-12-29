@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Eine Zuordnung für eine konkrete Dimension hat Vorrang vor der Zuordnung für `*`. Nennt die Zuordnung ein Plugin ohne passende Registrierung, protokolliert der Server das und ignoriert sie.
+Eine Zuordnung für eine konkrete Dimension hat Vorrang vor der Zuordnung für `*`. Nennt die Zuordnung ein Plugin ohne passende Registrierung, protokolliert der Server das und ignoriert sie. Es gibt eine Ausnahme. Nennt `permissions` eine gültige ID und übernimmt kein Plugin die Berechtigungen, verwendet Calcite dieselben Einschränkungen wie bei einem deaktivierten Anbieter. Trifft das beim Start zu, schreibt Calcite eine Warnung ins Log. Starte den Server nach der Korrektur der Zuordnung neu. Melden sich andere Plugins, entscheidet weiterhin die Priorität. Calcite prüft die Zuordnung beim Start und wenn ein Plugin beim Neuladen diese Aufgabe übernimmt, behält oder abgibt.
 
 Eine `"worldgen"`-Registrierung, die schon einen Teil der Chunks einer Welt ersetzt hat, gilt weiter, auch wenn eine andere eine höhere Priorität hat. Wählt eine Zuordnung dort ein anderes Plugin, startet der Server erst, wenn die Liste der Generatoren dieser Welt geleert ist. Siehe [Weltgenerierung](worldgen.md).
 
@@ -92,7 +92,7 @@ Nur eine authentifizierte lokale Bridge ohne Java-Chatsitzung darf über `calcit
 
 Ein Provider für `"permissions"` beantwortet jede Anfrage über `permission_check`, sowohl von Plugins als auch von Vanilla-Befehlen. Operation 0 (`check`) erhält das Spieler-Handle als `u64` in Little-Endian-Reihenfolge, gefolgt vom Recht als UTF-8-Text. Das Ergebnis ist ein Byte. 1 gewährt das Recht, 0 verweigert es und 2 überlässt die Entscheidung dem Standardwert.
 
-Während einer Prüfung darf der Provider nur den betroffenen Spieler abfragen. `player_location` und `player_game_mode` liefern Daten zu diesem Spieler. Handles anderer Spieler ergeben `stale_handle`. Die Region speichert das Ergebnis bis zum Tick-Ende zwischen. Hat der Provider 90 % seines Tick-Budgets verbraucht oder schlägt die Prüfung fehl, wird das Recht verweigert. Wird der Provider wegen Fehlern deaktiviert, gelten die Standardwerte zunächst nicht. Bis ein anderes Plugin die Rechteprüfung übernimmt oder der Server neu startet, haben nur Operatoren der Stufe 4 diese Rechte. Ein Recht mit dem Standardwert `nobody` erhält niemand. Mit `plugin-permission-fallback=true` in `calcite.properties` gelten stattdessen die Standardwerte.
+Während einer Prüfung darf der Provider nur den betroffenen Spieler abfragen. `player_location` und `player_game_mode` liefern Daten zu diesem Spieler. Handles anderer Spieler ergeben `stale_handle`. Die Region speichert das Ergebnis bis zum Tick-Ende zwischen. Hat der Provider 90 % seines Tick-Budgets verbraucht oder schlägt die Prüfung fehl, wird das Recht verweigert. Wird der Anbieter deaktiviert oder ist trotz gültiger Zuordnung kein Anbieter registriert, behalten nur Operatoren der Stufe 4 die sonst verfügbaren Rechte, bis der Server neu startet oder ein anderes Plugin übernimmt. Mit `plugin-permission-fallback=true` in `calcite.properties` gelten die Standardwerte. Ein Recht mit dem Standardwert `nobody` erhält niemand.
 
 ## Mob-KI {#mob-ai}
 
@@ -456,6 +456,8 @@ Der Provider `"physics"` ruft `move` während der Eigenbewegung eines registrier
 Provider 8, Operation 0 (`roll`), läuft, nachdem der Server eine registrierte Beutetabelle ausgewürfelt hat. Registriere eine einzelne Tabelle mit ihrer vollständigen ID, etwa `minecraft:gameplay/piglin_bartering` oder `minecraft:entities/blaze`. Die Wrapper laufen nach absteigender Priorität und bei Gleichstand in Ladereihenfolge. Anschließend folgt der vorrangige Ersatz.
 
 Die ursprüngliche Vanilla-Auswahl steht bereits vor dem Aufruf fest und ändert sich durch die Registrierung nicht. Reiche den Aufruf einmal mit der ursprünglichen Eingabe weiter. Mit `provider_call_next` erreichst du die nächste Schicht oder Vanilla. Mit `provider_call_vanilla` erhältst du die bereits ausgewürfelten Gegenstandsstapel.
+
+Nach `import calcite.loot_roll.{LootRoll}` verwendest du `try LootRoll.read(op, input)` in einem `@override`-Handler oder `try LootRoll.from_input(input)` für den gesamten Puffer aus `invocation_input`. In der Momentaufnahme sind das gespeicherte Werkzeug `tool` und jede Entitätsrolle optional. So kann `attacking_player` fehlen, und auch das zugehörige Profil `player` ist optional. Unbekannte Felder werden ignoriert. Eine falsche Operation, fehlerhafte Felder oder zusätzliche Bytes am Ende führen zu `bad_layout`. Reiche die ursprünglichen Bytes unverändert weiter.
 
 Die Eingabe beginnt mit der Operations-ID als `u32` in Little-Endian-Reihenfolge. Darauf folgt ein unbenanntes NBT-Compound. Nicht vorhandene Felder entfallen.
 

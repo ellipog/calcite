@@ -489,7 +489,7 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `boxes` | `bytes` | 小端序，最多 65,536 个区域框、8 MiB；不保护任何内容时为空。首先是区域框、组、顶点和消息的数量（各为 `u32`），任何区域框都不拒绝的组 `u32`，以及列表的数量 `u32`。然后每个区域框 80 字节：最小 x、y、z `i32`，最大 x、y、z `i32`（两端都在框内），优先级 `i32`，成员所在的组 `u32`，将其裁剪成的多边形的第一个顶点的索引 `u32` 和顶点数 `u32`（3 到 1,024，0 表示整个框），向被拒绝的玩家显示的消息 `u32`，由 `player_boxes_changed` 告知的标签 `u32`（没有则为 0），然后是三个 `u64` 掩码，每个原因一位，即 `1 << 原因`：依次为禁止的、允许的，以及仅当来自框外时禁止的（不能是 2、3 或 36 及以上），再后是其 33 和 52 所针对的生物列表 `u32`（0 表示所有生物）、其全部规则所针对的类型列表 `u16`（前 4,096 个列表之一，加 32,768 表示针对除此之外的所有类型，0 表示一切），以及与之视为同一个地方的区域框的编号 `u16`（没有则为 0）。后两项在 1.40 之前为 4 个零字节。接着是每个组：数量 `u32`、4 个零字节和玩家的 UUID（各为两个 `i64`）；每个顶点：x、z `i32`；每条消息：长度 `u32` 和 UTF-8，按 Modified UTF-8 最多 65,535 字节，或自 1.40 起，将长度的最高位置 1，后接 `player_send` 所接受格式的文本组件 NBT，最多 64 KiB；以及每个列表：数量 `u32` 和以与消息相同的格式写入的 ID，生物列表中为实体类型，类型列表中为方块、实体类型和物品，或在 `#` 之后写它们的标签。要保护插件自定义的生物免受玩家攻击，请设置 `types`。与 1.0 一样，未设置 `types` 的区域框仍可通过 `ACT_BREAK` 和 `ACT_PLACED_HURT` 保护启用了 `pickable` 的物体免受直接攻击和弹射物伤害。标签和 `:bat` 这样的名称只在 `types` 中匹配。原有的 `mobs` 列表仍然只在生物生成时匹配实体类型 ID。每次调用最多允许 65,536 个名称，只统计 `types` 引用的列表，共用的列表只计一次。组、消息和列表从 1 开始编号，0 表示没有。 |
+| `boxes` | `bytes` | 小端序，最多 65,536 个区域框、8 MiB；不保护任何内容时为空。首先是区域框、组、顶点和消息的数量（各为 `u32`），任何区域框都不拒绝的组 `u32`，以及列表的数量 `u32`。然后每个区域框 80 字节：最小 x、y、z `i32`，最大 x、y、z `i32`（两端都在框内），优先级 `i32`，成员所在的组 `u32`，将其裁剪成的多边形的第一个顶点的索引 `u32` 和顶点数 `u32`（3 到 1,024，0 表示整个框），向被拒绝的玩家显示的消息 `u32`，由 `player_boxes_changed` 告知的标签 `u32`（没有则为 0），然后是三个 `u64` 掩码，每个原因一位，即 `1 << cause`：依次为禁止的、允许的，以及仅当来自框外时禁止的（不能是 2、3 或 36 及以上），再后是其 33 和 52 所针对的生物列表 `u32`（0 表示所有生物）、其全部规则所针对的类型列表 `u16`（前 4,096 个列表之一，加 32,768 表示针对除此之外的所有类型，0 表示一切），以及与之视为同一个地方的区域框的编号 `u16`（没有则为 0）。后两项在 1.40 之前为 4 个零字节。接着是每个组：数量 `u32`、4 个零字节和玩家的 UUID（各为两个 `i64`）；每个顶点：x、z `i32`；每条消息：长度 `u32` 和 UTF-8，按 Modified UTF-8 最多 65,535 字节，或自 1.40 起，将长度的最高位置 1，后接 `player_send` 所接受格式的文本组件 NBT，最多 64 KiB；以及每个列表：数量 `u32` 和以与消息相同的格式写入的 ID，生物列表中为实体类型，类型列表中为方块、实体类型和物品，或在 `#` 之后写它们的标签。要保护插件自定义的生物免受玩家攻击，请设置 `types`。与 1.0 一样，未设置 `types` 的区域框仍可通过 `ACT_BREAK` 和 `ACT_PLACED_HURT` 保护启用了 `pickable` 的物体免受直接攻击和弹射物伤害。标签和 `:bat` 这样的名称只在 `types` 中匹配。原有的 `mobs` 列表仍然只在生物生成时匹配实体类型 ID。每次调用最多允许 65,536 个名称，只统计 `types` 引用的列表，共用的列表只计一次。组、消息和列表从 1 开始编号，0 表示没有。 |
 
 成功时返回 0。
 
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。自 1.60 起还可包含 `speeds`（三个浮点数，分别用于各坐标轴，取代 `speed`）和 `randomization`（`default`、`alternative` 或 `alternative_with_speed`）。 |
+| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。自 1.900 起还可包含 `speeds`（三个浮点数，分别用于各坐标轴，取代 `speed`）和 `randomization`（`default`、`alternative` 或 `alternative_with_speed`）。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
 | `count` | `i32` | 粒子数量。为 0 时显示一个粒子，它以 `speed` 的速度沿 `spread` 方向移动。 |
@@ -745,7 +745,7 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 585 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -764,7 +764,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.60 | server | `world_write` | `core` | 不绑定协议版本 |
+| 586 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -783,7 +783,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 587 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -804,7 +804,7 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 588 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -825,7 +825,7 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 589 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -865,7 +865,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -884,7 +884,7 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.60 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -898,7 +898,7 @@ int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.60 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -919,7 +919,7 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 595 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -938,7 +938,7 @@ int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 596 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +956,7 @@ int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 597 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +975,7 @@ int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* te
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 598 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -994,7 +994,7 @@ int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.60 | server | `world_write` | `core` | 不绑定协议版本 |
+| 599 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1012,7 +1012,7 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.60 | server | 无 | `core` | 不绑定协议版本 |
+| 624 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1034,7 +1034,7 @@ int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.60 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 625 | 1.900 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1054,7 +1054,7 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.60 | server | `world_write` | `core` | 不绑定协议版本 |
+| 626 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1073,7 +1073,7 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1092,7 +1092,7 @@ int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1110,7 +1110,7 @@ int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.60 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+| 683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

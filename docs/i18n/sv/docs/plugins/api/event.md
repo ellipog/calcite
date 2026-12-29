@@ -11,7 +11,7 @@ Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som 
 
 ## event_subscribe
 
-Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting. Vissa händelser kräver en behörighet utöver `events`, och returnerar `missing_capability` utan den: `action_audit` för `block_break_check`, `block_break_committed`, `item_pickup_committed` och `world_restore_result`, `protect_mining` för `player_break_check` med en prioritet under `observe`, `mine_as_player` för `player_mined` och `player_break_result`, och `virtual` för `virtual_menu`.
+Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting. Vissa händelser kräver en behörighet utöver `events`, och returnerar `missing_capability` utan den: `action_audit` för `block_break_check`, `block_break_committed`, `item_pickup_committed` och `world_restore_result`, `protect_mining` för `player_break_check` med en prioritet under `observe`, `mine_as_player` för `player_mined` och `player_break_result`, och `virtual` för `virtual_menu`. `player_teleport_result` kräver även `world_write`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
 
 ## event_cancel
 
-Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check` eller `block_break_check` kan inte återkallas, och att försöka returnerar `denied`.
+Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check`, `block_break_check` eller `player_sign_command` kan inte återkallas, och att försöka returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
 
 ## event_subscribe_filtered
 
-Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` och `portal_use`, och ger `bad_argument` för andra händelser. För `projectile_hit` tittar filtret på projektilen, inte på det den träffar. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
+Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` och `portal_use`, och ger `bad_argument` för andra händelser. För båda projektilhändelserna gäller filtret själva projektilen. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ Säger på vilka av de sex nivåerna i `EventLevel` pluginen hör en inbyggd hä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.60 | region, global, net, server, live | `events` | `core` | versionstålig |
+| 657 | 1.900 | region, global, net, server, live | `events` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

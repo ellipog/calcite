@@ -409,13 +409,77 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Ergebnis: `bool`. Ob die Entität dem Filter entspricht.
 
+## entity_swing
+
+Merkt bei erfolgreichem Aufruf einen Armschwung vor. Nur für Lebewesen. Die Angriffsstärke bleibt erhalten. In der ersten Hälfte eines früheren Schwungs, oder wenn sich der Gegenstand in der Hand des Spielers nicht schwingen lässt, geschieht nichts.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, Mob oder Rüstungsständer. |
+| `hand` | `u32` | 0 für die Haupthand, 1 für die Nebenhand. |
+| `kind` | `u32` | 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. |
+| `duration` | `i32` | Grunddauer in Ticks, mindestens null. Ein Schwung lässt sich nicht vorzeitig beenden. |
+| `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## entity_hurt_animation
+
+Bei erfolgreichem Aufruf wird eine Trefferanimation vorgemerkt. Die Entität erleidet weder Schaden noch Rückstoß. Nur Spieler, die sie verfolgen, sehen die Animation. Der betroffene Spieler kann sie auch selbst sehen, wenn er ausdrücklich ausgewählt wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Spieler, Mob oder Rüstungsständer, der getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. Er wirkt nur auf die Kamera des betroffenen Spielers. |
+| `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+| `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
+
+Gibt bei Erfolg 0 zurück.
+
+## projectile_hit_entity
+
+Reiht den Treffer eines Projektils auf eine Entität ein. Auch nach erfolgreicher Anfrage kann `projectile_hit` den Treffer verhindern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Ein Pfeil, ein geworfener Gegenstand, ein Angelhaken, ein Feuerball oder ein anderes fliegendes Projektil. |
+| `target` | [`handle:entity`](README.md#handles) | Eine andere Entität in derselben Welt. |
+| `use_point` | `bool` | Verwendet `at` für das Spielereignis beim Aufprall. Andernfalls gilt die Position des Projektils bei der Verarbeitung des Treffers. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Ein Punkt mit endlichen Koordinaten in der Welt. Wird ignoriert, wenn `use_point` falsch ist. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## entity_body
 
 Der jetzige Stand einer Entität, auch eines Spielers, soweit er nicht in ihren gespeicherten Daten steht, als NBT-Compound: `number`, ihre ID in Paketen, `box`, ihr Kollisionsquader als sechs Doubles, `eyes`, ihre Augenhöhe, `pose`, `vehicle` und `passengers` als UUIDs, `flags`, eine Liste dessen, was davon zutrifft: `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` und `blocking`, `ticks`, wie lange sie lebt, und, falls vorhanden, `target`, `killer`, `hand` und `using` für den benutzten Gegenstand sowie `last_damage`. Die Anleitung zu Entitäten führt alle Schlüssel auf.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | net, server | keine | `core` | versionsunabhängig |
+| 550 | 1.900 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +497,7 @@ Ein Attribut einer Entität, auch eines Spielers, als NBT-Compound: `base`, `val
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | net, server | keine | `core` | versionsunabhängig |
+| 551 | 1.900 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -452,7 +516,7 @@ Erfasst Momentaufnahmen aller geladenen Entitäten einer Welt: zuerst die Spiele
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | net, server | keine | `core` | versionsunabhängig |
+| 552 | 1.900 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -470,7 +534,7 @@ Tut sofort etwas mit einer Entität, auch einem Spieler. Der nächste Aufruf lie
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | net, server | `world_write` | `core` | versionsunabhängig |
+| 553 | 1.900 | net, server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -490,7 +554,7 @@ Tut sofort etwas in einer Welt, wie `entity_act` mit einer Entität: `explode` u
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.60 | server | `world_write` | `core` | versionsunabhängig |
+| 554 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

@@ -21,7 +21,7 @@ const FRAME_DIRECTION_CLOSED: u64 = 2
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
-    return 0x1003c
+    return 0x10384
 }
 
 /// A native translator's state, owned by one claimed connection. The SDK calls the
@@ -1126,7 +1126,10 @@ extern "C" fn calcite_v1_inventory_set(ctx: u64, inventory: u64, slot: u32, item
 /// `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
 /// `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory
 /// in `projectile_prepare`, `projectile_launch`, `projectile_fired` and
-/// `player_advancement_awarded`, including services and custom events they call.
+/// `player_advancement_awarded`, and in `item_damage` and `item_mend` while the player finishes
+/// eating or drinking, including services and custom events they call. In `item_damage` and
+/// `item_mend`, the stack is there before the item wears or is repaired, and one put in that item's
+/// own slot is left as it is.
 pub fn inventory_set(ctx: u64, inventory: u64, slot: u32, item: List<u8>) -> i32 {
     return unsafe { calcite_v1_inventory_set(ctx, inventory, slot, item.as_ptr(), item.len()) }
 }
@@ -1192,7 +1195,8 @@ extern "C" fn calcite_v1_event_subscribe(ctx: u64, event: u32, priority: u32, ou
 /// `missing_capability` without it: `action_audit` for `block_break_check`,
 /// `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
 /// for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
-/// `player_break_result`, and `virtual` for `virtual_menu`.
+/// `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
+/// `world_write`.
 pub fn event_subscribe(ctx: u64, event: u32, priority: u32, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_event_subscribe(ctx, event, priority, cell.as_mut_ptr()) }
@@ -1209,8 +1213,8 @@ extern "C" fn calcite_v1_event_cancel(ctx: u64, cancelled: u32) -> i32
 /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
 /// uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
 /// such as a `block_break` that can't be. What a handler does is committed when it returns, whether
-/// or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot
-/// be revoked, and trying returns `denied`.
+/// or not the event ends up cancelled. A veto in `player_break_check`, `block_break_check` or
+/// `player_sign_command` cannot be revoked, and trying returns `denied`.
 pub fn event_cancel(ctx: u64, cancelled: bool) -> i32 {
     return unsafe { calcite_v1_event_cancel(ctx, wire_bool(cancelled)) }
 }
@@ -1501,7 +1505,8 @@ extern "C" fn calcite_v1_registry_register(ctx: u64, registry: u32, name_ptr: *c
 
 /// Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
 /// same plugin may redeclare an item with compatible changes to its defaults, `swings` or
-/// `breaks_blocks` and keep the handle.
+/// `breaks_blocks` and keep the handle. For an item with a vanilla base, use `reloadable:1b` to
+/// replace its definition or `{retired:1b}` to reserve its ID for saved stacks.
 pub fn registry_register(ctx: u64, registry: u32, name: String, definition: List<u8>, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_registry_register(ctx, registry, name.as_ptr(), name.len(), definition.as_ptr(), definition.len(), cell.as_mut_ptr()) }
@@ -3035,7 +3040,7 @@ extern "C" fn calcite_v1_connection_info(ctx: u64, connection: u64, out_ptr: *u8
 /// disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
 /// the client connected), `typed_host` (String, what the player typed, which differs from `host`
 /// when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
-/// `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.37, `transferred` (Byte),
+/// `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.900, `transferred` (Byte),
 /// whether another server sent the client here, `brand` (String), what the client calls itself,
 /// missing until it says so, `channels` (List of String), the custom payload channels the client
 /// announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
@@ -4570,7 +4575,9 @@ pub fn live_block_entity_write(ctx: u64, world: u64, x: i32, y: i32, z: i32, sav
 @import_module("calcite_v1", "live_chunk_state")
 extern "C" fn calcite_v1_live_chunk_state(ctx: u64, world: u64, chunk_x: i32, chunk_z: i32) -> i32
 
-/// How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick.
+/// How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any
+/// plugin paused it with `live_chunk_pause`, since 1.63. Bit 8 can be set on a chunk that isn't
+/// loaded, so to know whether one is, test bit 1 and not whether the result is 0.
 pub fn live_chunk_state(ctx: u64, world: u64, chunk_x: i32, chunk_z: i32) -> i32 {
     return unsafe { calcite_v1_live_chunk_state(ctx, world, chunk_x, chunk_z) }
 }
@@ -5247,8 +5254,13 @@ pub fn live_menu_close(ctx: u64, player: u64) -> i32 {
 @import_module("calcite_v1", "live_container")
 extern "C" fn calcite_v1_live_container(ctx: u64, world: u64, x: i32, y: i32, z: i32) -> i32
 
-/// The container of the block at a position, such as a chest, with both halves of a double one.
-/// Gives `not_found` where there's none.
+/// The container of the block at a position, such as a chest, with both halves of a double one, or
+/// another plugin's block whose definition has `container` and `container_shared`, which that
+/// plugin's live instance answers for as it does a hopper. Gives the number of slots, or
+/// `not_found` where there's none, for a container of the plugin's own, and for another plugin's
+/// while this one answers such a call itself. Reaching another plugin's containers is from plugin
+/// API 1.64; a caller that supports older servers should check first that `abi_version()` is at
+/// least `0x10040` (1.64).
 pub fn live_container(ctx: u64, world: u64, x: i32, y: i32, z: i32) -> i32 {
     return unsafe { calcite_v1_live_container(ctx, world, x, y, z) }
 }
@@ -5276,7 +5288,8 @@ pub fn live_container_read(ctx: u64, world: u64, x: i32, y: i32, z: i32, out: mu
 extern "C" fn calcite_v1_live_container_set(ctx: u64, world: u64, x: i32, y: i32, z: i32, slot: u32, stack_ptr: *const u8, stack_len: usize) -> i32
 
 /// Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards
-/// it, or either half of a double chest.
+/// it, or either half of a double chest. `not_found` too where the plugin whose container it is
+/// failed to take the stack, though it may already have stored it first.
 pub fn live_container_set(ctx: u64, world: u64, x: i32, y: i32, z: i32, slot: u32, stack: List<u8>) -> i32 {
     return unsafe { calcite_v1_live_container_set(ctx, world, x, y, z, slot, stack.as_ptr(), stack.len()) }
 }
@@ -6469,11 +6482,11 @@ pub fn entity_filter(ctx: u64, spec: List<u8>, out: mut u64) -> i32 {
 extern "C" fn calcite_v1_event_subscribe_filtered(ctx: u64, event: u32, priority: u32, filter: u64, out: *u64) -> i32
 
 /// Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
-/// for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`,
-/// `effect_apply`, `projectile_hit` and `portal_use`, and returns `bad_argument` for other events.
-/// For `projectile_hit` the filter looks at the projectile, not at what it hits. A plugin can
-/// subscribe to an event once at each priority, with a filter or without: a second time returns
-/// `conflict`.
+/// for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
+/// `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and
+/// `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter
+/// looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each
+/// priority, with a filter or without: a second time returns `conflict`.
 pub fn event_subscribe_filtered(ctx: u64, event: u32, priority: u32, filter: u64, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_event_subscribe_filtered(ctx, event, priority, filter, cell.as_mut_ptr()) }
@@ -6602,6 +6615,514 @@ extern "C" fn calcite_v1_player_item_transaction(ctx: u64, player: u64, sequence
 /// discard the plan silently. Check player_item_sequence later.
 pub fn player_item_transaction(ctx: u64, player: u64, sequence: i64, request: List<u8>) -> i32 {
     return unsafe { calcite_v1_player_item_transaction(ctx, player, sequence, request.as_ptr(), request.len()) }
+}
+
+/// The raw import of `player_enchantment_seed`.
+@import_module("calcite_v1", "player_enchantment_seed")
+extern "C" fn calcite_v1_player_enchantment_seed(ctx: u64, player: u64, out: *i32) -> i32
+
+/// Reads the seed an enchanting table makes a player's offers from. It changes each time they
+/// enchant. Pending changes are excluded.
+pub fn player_enchantment_seed(ctx: u64, player: u64, out: mut i32) -> i32 {
+    var cell: [i32; 1] = [0]
+    let status = unsafe { calcite_v1_player_enchantment_seed(ctx, player, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `player_set_enchantment_seed`.
+@import_module("calcite_v1", "player_set_enchantment_seed")
+extern "C" fn calcite_v1_player_set_enchantment_seed(ctx: u64, player: u64, seed: i32) -> i32
+
+/// Sets the seed an enchanting table makes a player's offers from, after a successful call. A table
+/// they have open makes its offers again on the next tick. The same item, seed and bookshelves
+/// always give the same offers. The seed they had already changes nothing.
+pub fn player_set_enchantment_seed(ctx: u64, player: u64, seed: i32) -> i32 {
+    return unsafe { calcite_v1_player_set_enchantment_seed(ctx, player, seed) }
+}
+
+/// The raw import of `live_chunk_pause`.
+@import_module("calcite_v1", "live_chunk_pause")
+extern "C" fn calcite_v1_live_chunk_pause(ctx: u64, world: u64, chunk_x: i32, chunk_z: i32, on: u32) -> i32
+
+/// Pauses a chunk, or resumes it, from the start of the world's next tick. A paused chunk stays
+/// loaded and players still see it, walk in it and change it, but its entities, block entities,
+/// scheduled ticks and random ticks stand still, as beyond the simulation distance. Nothing in it
+/// but players is pushed, by what bumps into it or by an explosion. What rides something goes on or
+/// stands still with what carries it, but players always go on, and can get off. No mobs spawn in
+/// it naturally or as patrols, phantoms, cats, sieges or wandering traders. Its own mobs don't
+/// despawn, but still count towards the mob caps. Once it's resumed, its scheduled ticks and its
+/// hoppers' cooldowns have as long left as they had, also if it was saved or unloaded meanwhile,
+/// and a tick scheduled meanwhile waits its whole delay. It works for a chunk that isn't loaded yet
+/// too. A plugin can have at most 65,536 chunks of a world paused, loaded or not, and one more
+/// returns `budget_exceeded`. A chunk goes on once no plugin has it paused. Guards set with
+/// `world_guards_set` don't stop a pause. Pauses aren't saved. They stay when a call of the plugin
+/// fails and when it's reloaded, so resume at `stop` what the new version may not want paused. They
+/// end when the plugin is disabled or removed.
+pub fn live_chunk_pause(ctx: u64, world: u64, chunk_x: i32, chunk_z: i32, on: bool) -> i32 {
+    return unsafe { calcite_v1_live_chunk_pause(ctx, world, chunk_x, chunk_z, wire_bool(on)) }
+}
+
+/// The raw import of `ore_setting`.
+@import_module("calcite_v1", "ore_setting")
+extern "C" fn calcite_v1_ore_setting(ctx: u64, key_ptr: *const u8, key_len: usize, value_ptr: *const u8, value_len: usize) -> i32
+
+/// Queues one setting from a command handler. A successful command with no failure reply saves its
+/// changes together off the tick. Check the server log for the old and new values or a write
+/// failure. Returns `wrong_phase` outside a command or in a `live` one, `denied` when writes are
+/// off, inputs are being recorded or replayed, or the server is shutting down or restarting,
+/// `conflict` for a repeated key or a pending write, `bad_argument` for an invalid key or value and
+/// `not_found` for an unknown block.
+pub fn ore_setting(ctx: u64, key: String, value: String) -> i32 {
+    return unsafe { calcite_v1_ore_setting(ctx, key.as_ptr(), key.len(), value.as_ptr(), value.len()) }
+}
+
+/// The raw import of `live_storage_read`.
+@import_module("calcite_v1", "live_storage_read")
+extern "C" fn calcite_v1_live_storage_read(ctx: u64, world: u64, x: i32, y: i32, z: i32, side: u32, kind: u32, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API
+/// reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`,
+/// and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an
+/// item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of
+/// that kind there, the block's instance doesn't answer, a third plugin's storage would be reached,
+/// the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was
+/// used up. Gives each view the side reaches, in order, with its length before it as a
+/// little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount
+/// and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy;
+/// otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has
+/// components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to
+/// a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching
+/// another plugin's storage is from plugin API 1.69; a caller that supports older servers should
+/// check first that `abi_version()` is at least `0x10045` (1.69).
+pub fn live_storage_read(ctx: u64, world: u64, x: i32, y: i32, z: i32, side: u32, kind: u32, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_live_storage_read(ctx, world, x, y, z, side, kind, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `live_storage_move`.
+@import_module("calcite_v1", "live_storage_move")
+extern "C" fn calcite_v1_live_storage_move(ctx: u64, world: u64, x: i32, y: i32, z: i32, side: u32, kind: u32, variant_ptr: *const u8, variant_len: usize, amount: i64, take: u32, simulate: u32, out: *i64) -> i32
+
+/// Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's
+/// Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only
+/// when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is
+/// what the storage holds. `variant` is empty for energy; for an item or a fluid it's the
+/// resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless
+/// binary NBT compound. Only the same resource and components move. `amount` is the most to move:
+/// item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false
+/// puts in. With `simulate` true nothing changes and the answer is only how much would move, as
+/// `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would
+/// move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a
+/// malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards
+/// the block and a real move is asked, and `not_found` where there is no such storage, the block's
+/// instance fails, a third plugin's storage would be reached, or the time allowed in the tick was
+/// used up. An owner may move the resource and then fail; there is no transaction to undo it. A
+/// plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is
+/// from plugin API 1.69; a caller that supports older servers should check first that
+/// `abi_version()` is at least `0x10045` (1.69).
+pub fn live_storage_move(ctx: u64, world: u64, x: i32, y: i32, z: i32, side: u32, kind: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool, out: mut i64) -> i32 {
+    var cell: [i64; 1] = [0]
+    let status = unsafe { calcite_v1_live_storage_move(ctx, world, x, y, z, side, kind, variant.as_ptr(), variant.len(), amount, wire_bool(take), wire_bool(simulate), cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `task_current`.
+@import_module("calcite_v1", "task_current")
+extern "C" fn calcite_v1_task_current(ctx: u64, out: *u64) -> i32
+
+/// Returns the task running this callback. Other calls give `not_found`.
+pub fn task_current(ctx: u64, out: mut u64) -> i32 {
+    var cell: [u64; 1] = [0]
+    let status = unsafe { calcite_v1_task_current(ctx, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `task_queued`.
+@import_module("calcite_v1", "task_queued")
+extern "C" fn calcite_v1_task_queued(ctx: u64, task: u64, out: *u32) -> i32
+
+/// Checks whether this plugin's task is queued in this call's view. A stale or foreign task gives
+/// false.
+pub fn task_queued(ctx: u64, task: u64, out: mut bool) -> i32 {
+    var cell: [u32; 1] = [0]
+    let status = unsafe { calcite_v1_task_queued(ctx, task, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0] != 0
+    }
+    return status
+}
+
+/// The raw import of `task_pending`.
+@import_module("calcite_v1", "task_pending")
+extern "C" fn calcite_v1_task_pending(ctx: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Lists this plugin's visible tasks, including changes in this call. Captures are private to the
+/// callback.
+pub fn task_pending(ctx: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_task_pending(ctx, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `task_cancel_all`.
+@import_module("calcite_v1", "task_cancel_all")
+extern "C" fn calcite_v1_task_cancel_all(ctx: u64, out: *u32) -> i32
+
+/// Cancels this plugin's visible pending runs, whoever they follow, and the timers of `@every` too.
+/// The current callback continues. A failed call discards the cancellations.
+pub fn task_cancel_all(ctx: u64, out: mut u32) -> i32 {
+    var cell: [u32; 1] = [0]
+    let status = unsafe { calcite_v1_task_cancel_all(ctx, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `player_post_effects`.
+@import_module("calcite_v1", "player_post_effects")
+extern "C" fn calcite_v1_player_post_effects(ctx: u64, player: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Lists the player's post effects in order, including changes staged by this call.
+pub fn player_post_effects(ctx: u64, player: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_player_post_effects(ctx, player, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `player_set_post_effects`.
+@import_module("calcite_v1", "player_set_post_effects")
+extern "C" fn calcite_v1_player_set_post_effects(ctx: u64, player: u64, effects_ptr: *const u8, effects_len: usize, out: *u32) -> i32
+
+/// Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty list
+/// clears all effects.
+pub fn player_set_post_effects(ctx: u64, player: u64, effects: List<u8>, out: mut bool) -> i32 {
+    var cell: [u32; 1] = [0]
+    let status = unsafe { calcite_v1_player_set_post_effects(ctx, player, effects.as_ptr(), effects.len(), cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0] != 0
+    }
+    return status
+}
+
+/// The raw import of `player_change_post_effect`.
+@import_module("calcite_v1", "player_change_post_effect")
+extern "C" fn calcite_v1_player_change_post_effect(ctx: u64, player: u64, effect_ptr: *const u8, effect_len: usize, add: u32, out: *u32) -> i32
+
+/// Appends a missing post effect or removes the first match.
+pub fn player_change_post_effect(ctx: u64, player: u64, effect: String, add: bool, out: mut bool) -> i32 {
+    var cell: [u32; 1] = [0]
+    let status = unsafe { calcite_v1_player_change_post_effect(ctx, player, effect.as_ptr(), effect.len(), wire_bool(add), cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0] != 0
+    }
+    return status
+}
+
+/// The raw import of `player_resend_post_effects`.
+@import_module("calcite_v1", "player_resend_post_effects")
+extern "C" fn calcite_v1_player_resend_post_effects(ctx: u64, player: u64) -> i32
+
+/// Sends the current list again when this call succeeds, even if it has not changed.
+pub fn player_resend_post_effects(ctx: u64, player: u64) -> i32 {
+    return unsafe { calcite_v1_player_resend_post_effects(ctx, player) }
+}
+
+/// The raw import of `entity_swing`.
+@import_module("calcite_v1", "entity_swing")
+extern "C" fn calcite_v1_entity_swing(ctx: u64, entity: u64, hand: u32, kind: u32, duration: i32, to_self: u32) -> i32
+
+/// Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack
+/// strength alone. Nothing happens during the first half of an earlier swing, or if the item in a
+/// player's hand doesn't swing.
+pub fn entity_swing(ctx: u64, entity: u64, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {
+    return unsafe { calcite_v1_entity_swing(ctx, entity, hand, kind, duration, wire_bool(to_self)) }
+}
+
+/// The raw import of `live_entity_swing_animation`.
+@import_module("calcite_v1", "live_entity_swing_animation")
+extern "C" fn calcite_v1_live_entity_swing_animation(ctx: u64, entity: u64, hand: u32, kind: u32, duration: i32, to_self: u32) -> i32
+
+/// Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, with the animation
+/// and base duration you choose.
+pub fn live_entity_swing_animation(ctx: u64, entity: u64, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {
+    return unsafe { calcite_v1_live_entity_swing_animation(ctx, entity, hand, kind, duration, wire_bool(to_self)) }
+}
+
+/// The raw import of `player_chunk_sent`.
+@import_module("calcite_v1", "player_chunk_sent")
+extern "C" fn calcite_v1_player_chunk_sent(ctx: u64, player: u64, chunk_x: i32, chunk_z: i32, out: *u32) -> i32
+
+/// Checks the sender for one chunk in the player's world. Never loads it. Returns `stale_handle`
+/// for a player who has left or who died and isn't in a world, `out_of_region` for one in another
+/// region, `wrong_phase` while their client is being reconfigured or they are changing worlds,
+/// `not_found` while their view is withheld during recording or replay, and `unsupported` in a call
+/// that can't reach their connection.
+pub fn player_chunk_sent(ctx: u64, player: u64, chunk_x: i32, chunk_z: i32, out: mut bool) -> i32 {
+    var cell: [u32; 1] = [0]
+    let status = unsafe { calcite_v1_player_chunk_sent(ctx, player, chunk_x, chunk_z, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0] != 0
+    }
+    return status
+}
+
+/// The raw import of `player_sent_chunks`.
+@import_module("calcite_v1", "player_sent_chunks")
+extern "C" fn calcite_v1_player_sent_chunks(ctx: u64, player: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Copies the chunks the server has sent to the player and still counts as sent. Requires a call
+/// with the player at hand. Returns `stale_handle` for a player who has left or who died and isn't
+/// in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being
+/// reconfigured or they are changing worlds, `not_found` while their view is withheld during
+/// recording or replay, and `unsupported` in a call that can't reach their connection.
+pub fn player_sent_chunks(ctx: u64, player: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_player_sent_chunks(ctx, player, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `live_entity_get`.
+@import_module("calcite_v1", "live_entity_get")
+extern "C" fn calcite_v1_live_entity_get(ctx: u64, entity: u64, what: u32, out: *f64) -> i32
+
+/// Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only
+/// `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity
+/// that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an
+/// entity that's gone.
+pub fn live_entity_get(ctx: u64, entity: u64, what: u32, out: mut f64) -> i32 {
+    var cell: [f64; 1] = [0.0]
+    let status = unsafe { calcite_v1_live_entity_get(ctx, entity, what, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `entity_hurt_animation`.
+@import_module("calcite_v1", "entity_hurt_animation")
+extern "C" fn calcite_v1_entity_hurt_animation(ctx: u64, entity: u64, yaw: f32, viewer: u64, to_self: u32) -> i32
+
+/// Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
+/// players tracking the entity see it, unless the player is shown their own animation.
+pub fn entity_hurt_animation(ctx: u64, entity: u64, yaw: f32, viewer: u64, to_self: bool) -> i32 {
+    return unsafe { calcite_v1_entity_hurt_animation(ctx, entity, yaw, viewer, wire_bool(to_self)) }
+}
+
+/// The raw import of `live_entity_hurt_animation`.
+@import_module("calcite_v1", "live_entity_hurt_animation")
+extern "C" fn calcite_v1_live_entity_hurt_animation(ctx: u64, entity: u64, yaw: f32, viewer: u64, to_self: u32) -> i32
+
+/// Shows a hurt animation immediately, with the same audience and direction as
+/// `entity_hurt_animation`. The entity takes no damage or knockback.
+pub fn live_entity_hurt_animation(ctx: u64, entity: u64, yaw: f32, viewer: u64, to_self: bool) -> i32 {
+    return unsafe { calcite_v1_live_entity_hurt_animation(ctx, entity, yaw, viewer, wire_bool(to_self)) }
+}
+
+/// The raw import of `game_event_info`.
+@import_module("calcite_v1", "game_event_info")
+extern "C" fn calcite_v1_game_event_info(ctx: u64, event: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+/// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+pub fn game_event_info(ctx: u64, event: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 8 {
+        out.reserve(8)
+    }
+    var n = unsafe { calcite_v1_game_event_info(ctx, event, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `permission_list`.
+@import_module("calcite_v1", "permission_list")
+extern "C" fn calcite_v1_permission_list(ctx: u64, in_namespaces: u32, after_ptr: *const u8, after_len: usize, limit: u32, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes
+/// come first, then namespaces, each in name order. A name registered as both appears twice. Read
+/// all pages in one callback. This never checks a player or asks a provider. While plugins load,
+/// the list has only what has been registered so far.
+pub fn permission_list(ctx: u64, in_namespaces: bool, after: String, limit: u32, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_permission_list(ctx, wire_bool(in_namespaces), after.as_ptr(), after.len(), limit, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `live_minecart_explode`.
+@import_module("calcite_v1", "live_minecart_explode")
+extern "C" fn calcite_v1_live_minecart_explode(ctx: u64, cart: u64, igniter: u64, speed: f64) -> i32
+
+/// Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast
+/// power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed
+/// cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already
+/// going off, another region owns it this tick, or its own motion or power isn't finite. Gives
+/// `not_found` in a chunk that isn't fully loaded.
+pub fn live_minecart_explode(ctx: u64, cart: u64, igniter: u64, speed: f64) -> i32 {
+    return unsafe { calcite_v1_live_minecart_explode(ctx, cart, igniter, speed) }
+}
+
+/// The raw import of `live_raider`.
+@import_module("calcite_v1", "live_raider")
+extern "C" fn calcite_v1_live_raider(ctx: u64, entity: u64, out_ptr: *u8, out_cap: usize) -> i32
+
+/// Reads the current raid of a loaded raider. A pending change can give `conflict`.
+pub fn live_raider(ctx: u64, entity: u64, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 32 {
+        out.reserve(32)
+    }
+    var n = unsafe { calcite_v1_live_raider(ctx, entity, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `live_raider_join`.
+@import_module("calcite_v1", "live_raider_join")
+extern "C" fn calcite_v1_live_raider_join(ctx: u64, entity: u64, world: u64, raid: i32) -> i32
+
+/// Puts a raider in the last wave of a raid, as the game does when it recruits one. It never
+/// becomes the wave's leader. Returns false if the raid already counts it. Gives `not_found` if
+/// there is no such raid, or if the chunk of the raider or of the raid's center isn't fully loaded.
+/// Gives `conflict` if a guard refuses, another raid counts the raider, the raid is over, inactive
+/// or not the nearest within 96 blocks, the `raids` rule is off, the raider is in another world,
+/// may not be recruited or has been idle for over 2,400 ticks, or a region turn is using it.
+pub fn live_raider_join(ctx: u64, entity: u64, world: u64, raid: i32) -> i32 {
+    return unsafe { calcite_v1_live_raider_join(ctx, entity, world, raid) }
+}
+
+/// The raw import of `live_raider_leave`.
+@import_module("calcite_v1", "live_raider_leave")
+extern "C" fn calcite_v1_live_raider_leave(ctx: u64, entity: u64, may_rejoin: u32) -> i32
+
+/// Takes a raider out of its raid, with credit to nobody. Returns false if no raid counted it.
+/// Gives `not_found` if its chunk isn't fully loaded, and `conflict` if a guard at the raider or
+/// the raid's center refuses or a region turn is using it.
+pub fn live_raider_leave(ctx: u64, entity: u64, may_rejoin: bool) -> i32 {
+    return unsafe { calcite_v1_live_raider_leave(ctx, entity, wire_bool(may_rejoin)) }
+}
+
+/// The raw import of `player_spin_attack`.
+@import_module("calcite_v1", "player_spin_attack")
+extern "C" fn calcite_v1_player_spin_attack(ctx: u64, player: u64, ticks: i32, damage: f32, item_ptr: *const u8, item_len: usize) -> i32
+
+/// Starts a player's spin attack after a successful call, or ends it. A trident's push, lift and
+/// sound are separate. Returns `denied` for a spectator or a riding player.
+pub fn player_spin_attack(ctx: u64, player: u64, ticks: i32, damage: f32, item: List<u8>) -> i32 {
+    return unsafe { calcite_v1_player_spin_attack(ctx, player, ticks, damage, item.as_ptr(), item.len()) }
+}
+
+/// The raw import of `projectile_hit_entity`.
+@import_module("calcite_v1", "projectile_hit_entity")
+extern "C" fn calcite_v1_projectile_hit_entity(ctx: u64, projectile: u64, target: u64, use_point: u32, at_ptr: *const u8, at_len: usize) -> i32
+
+/// Queues an entity hit for a projectile. A successful request can still be cancelled in
+/// `projectile_hit`.
+pub fn projectile_hit_entity(ctx: u64, projectile: u64, target: u64, use_point: bool, at: List<u8>) -> i32 {
+    return unsafe { calcite_v1_projectile_hit_entity(ctx, projectile, target, wire_bool(use_point), at.as_ptr(), at.len()) }
+}
+
+/// The raw import of `live_player_hook`.
+@import_module("calcite_v1", "live_player_hook")
+extern "C" fn calcite_v1_live_player_hook(ctx: u64, player: u64, out: *u64) -> i32
+
+/// Finds the player's current fishing hook in this world. Gives `not_found` if the player has no
+/// line out.
+pub fn live_player_hook(ctx: u64, player: u64, out: mut u64) -> i32 {
+    var cell: [u64; 1] = [0]
+    let status = unsafe { calcite_v1_live_player_hook(ctx, player, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `live_hook_pull`.
+@import_module("calcite_v1", "live_hook_pull")
+extern "C" fn calcite_v1_live_hook_pull(ctx: u64, hook: u64) -> i32
+
+/// Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked.
+/// A line past its longest length gives `conflict`.
+pub fn live_hook_pull(ctx: u64, hook: u64) -> i32 {
+    return unsafe { calcite_v1_live_hook_pull(ctx, hook) }
+}
+
+/// The raw import of `live_hook_retrieve`.
+@import_module("calcite_v1", "live_hook_retrieve")
+extern "C" fn calcite_v1_live_hook_retrieve(ctx: u64, hook: u64, hand: u32) -> i32
+
+/// Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A
+/// missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+pub fn live_hook_retrieve(ctx: u64, hook: u64, hand: u32) -> i32 {
+    return unsafe { calcite_v1_live_hook_retrieve(ctx, hook, hand) }
+}
+
+/// The raw import of `player_teleport_request`.
+@import_module("calcite_v1", "player_teleport_request")
+extern "C" fn calcite_v1_player_teleport_request(ctx: u64, player: u64, to_ptr: *const u8, to_len: usize, out: *i64) -> i32
+
+/// Ask to teleport a player once the destination chunks are ready. Requires a
+/// `player_teleport_result` subscription. The request waits at the barrier even within one region.
+/// Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded`
+/// with 8 trips waiting for this player or 256 on the server, all plugins counted.
+pub fn player_teleport_request(ctx: u64, player: u64, to: List<u8>, out: mut i64) -> i32 {
+    var cell: [i64; 1] = [0]
+    let status = unsafe { calcite_v1_player_teleport_request(ctx, player, to.as_ptr(), to.len(), cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
 }
 
 /// The raw import of `command_add`.

@@ -52,7 +52,7 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_grant_items` eller `player_item_transaction` i samme kall. `stale_handle`, `out_of_region`. |
 
-Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`.
+Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`. Øyeblikksbildene for `reserved_loot` er skrivebeskyttet.
 
 ## Egendefinerte items {#custom-items}
 
@@ -106,6 +106,10 @@ Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall ba
 `change` leser endringen og `component` den gjeldende verdien. `unset` skjuler en standardverdi, `reset` gjenoppretter den, og `copy_component` kopierer én beregnet verdi. Bruk `set` for lagrede komponenter som kodeken godtar. Reglene i `Tool` avgjør fart og utbytte hver for seg i rekkefølge. `modifier` erstatter ett par av attributt og ID. `on_consume` legger til en effekt.
 
 `put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre plugins på serveren kan lese private komponenter. Klienten får dem ikke.
+
+Bind en stabel med `edit.bind_to(ctx, owner)`, der `owner` er spillerens UUID. Les bindingen med `edit.bound_to(ctx)` eller fjern den med `edit.unbind(ctx)`. Lagre den endrede stabelen. UUID-en er synlig i `minecraft:custom_data` under `calcite:soulbound`. Eldre servere uten støtte behandler den som vanlige data.
+
+Eieren kan flytte og utstyre seg med gjenstanden, men kan ikke kaste den eller legge den i en kiste. En bundet blokk kan ikke plasseres. En bundet båt, gruvevogn, et rustningsstativ eller maleri kan det, og blir en vanlig gjenstand når det ødelegges. Eieren beholder den ved død, selv med forsvinningsforbannelsen. Begrensningen gjelder også poser og bokser som inneholder den. Trakter kan ikke flytte den. Den kan fortsatt bli slitt eller brukt opp. Operatører og programtillegg med skrivetilgang kan erstatte eller fjerne den.
 
 ### Lore per spiller {#lore-per-viewer}
 
@@ -267,7 +271,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt.
+Den ber om `commands`, `events`, `persistence`, `virtual` og `world_write`. På siden [Hendelser](events.md#blocks-items-and-inventories) kan du lese mer om fasene og om hvordan `"inventory_click"` kan stoppe et klikk først. Et nytt klikk som ble sendt før klienten så resultatet av det første, går ikke videre til pluginen. Serveren sender i stedet vinduet på nytt. I en reservert meny som bare tillater uttak, kan flere skiftklikk mottatt i samme tick nå forskjellige plasser som ennå er uendret. Med `reserved_loot_deposits = true` gjelder unntaket også for uttak fra reserverte menyer som tillater innskudd. Det gjelder aldri for innskudd. Hvert klikk må godkjennes for seg.
 
 Skal spillere kunne legge items i et slikt vindu, kaller du `inventory_set_virtual_interactive` etter `inventory_track_virtual`. For de to øverste radene i en kiste er både `put` og `take` `(1u64 << 18) - 1`, og alle andre plasser er fortsatt knapper. Items flyttes der som i en kiste, og `"virtual_menu"` kommer etter hvert klikk med plassene slik klikket etterlot dem. Det som ligger i de plassene, er pluginens, så lagre det ved hvert klikk. Når vinduet lukkes, får spillerne bare tilbake det markøren holder, og `closed` har plassene en gang til.
 
@@ -332,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Et vellykket kall forbereder bare planen. Hvis kommandoen mislykkes, bruken avbrytes eller det skrives noe annet til spillerens inventar, kan planen fortsatt forkastes uten varsel. En teleportering alene forkaster den ikke. Ved vellykket bruk gjelder ventetiden den opprinnelige gjenstanden.
 
 Begynn med `player_item_sequence(player)` pluss én. Ha bare én uavklart forespørsel per programtillegg og spiller. Sjekk nummeret i et senere kall og bruk samme nummer når du prøver samme forespørsel på nytt. Serveren lagrer kvitteringen sammen med inventaret. Et krasj før lagring eller gjenoppretting av en sikkerhetskopi kan rulle tilbake begge. Vanilla fjerner kvitteringene ved lagring. Programtilleggets data, kommandoer og eksterne betalinger er uavhengige.
+
+### Planlegg en delvis overføring {#planning-a-partial-transfer}
+
+Send uendrede øyeblikksbilder fra `inventory_get` for én og samme spiller til `StoragePlan.of`. Velg ulike plasser fra 0 til 35 i den rekkefølgen du vil bruke dem. Hopp over reserverte plasser. Eksemplet prøver å få plass til 80 epler på bare tre plasser.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` fyller først opp like stabler og bruker deretter tomme plasser. Den laveste verdien av gjenstandens `max_stack_size` og den valgfrie grensen per plass (1 til 99, standard 99) gjelder. `remove` tar ut like gjenstander i oppgitt rekkefølge. Begge bruker det forespurte antallet, ser bort fra antallet i eksemplaret og returnerer antallet som ble flyttet. Private data, antall i nøstede stabler og inaktive fortryllelser må stemme overens. `stack(slot)` leser det planlagte resultatet.
+
+Planen endrer ingenting i inventaret. Uten endringer returnerer `transaction()` verdien `none`. Bygg ellers forespørselen og send den med `player_item_transaction` for samme spiller. Bare endrede plasser sammenlignes med øyeblikksbildet. Hvert øyeblikksbilde kan være på opptil 262144 byte. Grensen ovenfor gjelder fortsatt hele forespørselen.
 
 ## Menyer over hva som helst {#menus-over-anything}
 

@@ -95,6 +95,31 @@ Metodene pakker inn SDK-funksjonene `load`, `save` og `forget`. De tar en hvilke
 
 Øk `version` når feltene endres, for eksempel `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Før en eldre post leses, sendes den til `@migrate`-funksjonen `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Med `@was("old")` kan et felt som har fått nytt navn, fortsatt lese det gamle. En post med nyere versjon enn pluginen kan ikke leses. `of` logger årsaken og gir feilen `bad_layout`.
 
+## Varige data etter nøkkel {#persistent-data-by-key}
+
+Bruk `calcite.persistent_data` når nøklene varierer under kjøring. `PersistentData.new()` lager en tom beholder. `load(ctx, per)` og `save(ctx, per)` bruker én lagret post per programtillegg og eier, adskilt fra `@save`. Send inn en `Per` fra `calcite.kit`. Dette krever `persistence` og har en grense på 1 MiB per post. I den globale instansen bruker `load_player` og `save_player` en UUID og fungerer også for frakoblede spillere.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Bruk stier som `craft/rank` med små ASCII-bokstaver, sifre, `_`, `-`, `.` eller `/`. På gjenstander erstatter `write_item` de gyldige stiene i navnerommet til programtillegget ditt i `custom_data`. Andre nøkler beholdes. Nøkler programtillegget ditt satte på gjenstanden etter `from_item`, også med `put_data`, blir fjernet. Bygg den [redigerte gjenstanden](inventories.md) før du skriver den til en plass. Klienter kan se disse dataene. Behold verdiene som avgjør utfallet, på serveren.
+
+`set` og `get<T>` bruker `Nbt`, også for lister og nøstede beholdere. Bruk `set_string` og `get_string` for strenger, `set_tag` og `tag` for tabeller og andre rå tagger. `keys()` gir et øyeblikksbilde. `has` sjekker om stien finnes, og `has_type` sjekker lagret `DataKind`. Mangler stien, får du `none` eller standardverdien du ga til `get_or`. Feil type, selv om bare bredden på et heltall er forskjellig, gir `bad_layout`. Inne i en `@nbt`-post utvides et mindre heltall, som ellers.
+
+`copy_to(mut target, false)` beholder eksisterende verdier. Send inn `true` for å overskrive verdier med samme nøkkel. `bytes()` koder én navnløs NBT-sammensetning med relative stier. `read_bytes(bytes)` erstatter innholdet, og `read_bytes(bytes, false)` slår sammen dataene og bruker de innleste verdiene ved konflikt. Grensen er 64 nøstede beholdere og 2 MiB for både kodede data og beregnet minnebruk. Hvis importen mislykkes, er innholdet uendret.
+
 ## Datakall {#data-calls}
 
 Disse virker i en region og i den globale instansen og krever `persistence`.
@@ -120,6 +145,38 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 | `config_read()` | Henter teksten i `config.toml` for denne ticken. Regional eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurasjon hvis filen ikke finnes, ellers legges manglende nøkler til. Filen skrives når innlastingen lykkes. Kalles av `@config`. Bare i den globale instansen ved innlasting. | `bad_argument` hvis `toml` ikke er TOML. `io_error` hvis den eksisterende filen ikke kan leses. Skrivefeil logges. `wrong_phase` etter innlasting. |
 
+## Deler av konfigurasjonen {#config-sections}
+
+Bruk `calcite.configuration` for nøstede innstillinger eller nøkler som først blir kjent når programmet kjører. Stier følger reglene for anførselstegn i TOML. `quote` gjør et hvilket som helst navn til én del av stien, også når det inneholder et punktum eller et anførselstegn. Bare når innstillingen mangler, brukes verdien 3. Ugyldig sti, feil type eller en verdi utenfor intervallet gir en feil.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
+
+## Serverens innstillinger for å skjule malm {#server-ore-settings}
+
+Be om `commands` og `ore_settings` i `plugin.toml` (`api_version = "1.68"`), og be eieren om å [gi rettigheten uttrykkelig](../guide/configuration.md#anti-xray). La bare administratorer bruke kommandoen. Bruk `try ctx.ore_setting("hide-ores", "true")` i en kommandobehandler for en region, den globale instansen eller serveren. Oppgi hver nøkkel høyst én gang per kommando.
+
+`hide-ores` og `hide-ores-raycast` tar `true` eller `false`. `hide-ores-decoys` tar `false`, `veins`, `true` (samme som `veins`) eller `full`. `hide-ores-extra-blocks` tar opptil 64 registrerte blokk-ID-er skilt med komma, som `vault,trial_spawner`. En tom streng tømmer listen. Grensen er 4096 byte med navnerom.
+
+Et vellykket kall legger endringen i kø. Hvis behandleren fullfører uten feil eller feilsvar, lagrer Calcite endringene samlet utenfor tick-tråden til neste start. Sjekk loggen for gamle og nye verdier eller en skrivefeil.
+
+En gjentatt nøkkel eller en pågående skriving gir `conflict`. En ugyldig nøkkel eller verdi gir `bad_argument`, en ukjent blokk gir `not_found` og kall utenfor en kommando, også ved kommandoforslag, gir `wrong_phase`. Under opptak, avspilling og avslutning eller når skriving er slått av, får du `denied`. Serveren avviser innstillinger styrt av miljøvariabler og tvetydige oppføringer i filen.
+
 ## Datamappen {#the-data-folder}
 
 En plugin som var en Java-plugin, har filene sine i `plugins/<Name>/` og leser og skriver dem midt i koden sin. Den kan fortsette med begge deler. `data_folder` i `plugin.toml` navngir én mappe i `plugins/`, og kallene under virker i den og svarer med én gang, også i `on_load`:
@@ -141,7 +198,7 @@ Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter.
 | Kall | Hva det gjør |
 | --- | --- |
 | `data_folder_read(path)` | Leser en hel fil på opptil 16 MiB. |
-| `data_folder_read_part(path, from, length)` | Leser opptil 16 MiB av en fil fra en byte og utover, siden 1.60. Færre byte, eller ingen, ved slutten. For en fil over 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Leser opptil 16 MiB av en fil fra en byte og utover, siden 1.900. Færre byte, eller ingen, ved slutten. For en fil over 16 MiB. |
 | `data_folder_write(path, data)` | Erstatter eller lager en fil på opptil 16 MiB. Innholdet skrives ved siden av filen og får så navnet dens, slik at et serverkrasj etterlater enten den gamle filen eller den nye. |
 | `data_folder_append(path, data)` | Legger til på slutten av en fil, eller lager den. |
 | `data_folder_stat(path)` | En `DataFolderStat`: fil eller mappe, størrelse og når den sist ble endret. |
@@ -161,7 +218,7 @@ De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ 
 | `io_error` | Alt annet: full disk, en mappe der det skal være en fil, en mappe som ikke er tom, eller en fil over 16 MiB som leses hel. |
 | `budget_exceeded` | Pluginen har gjort 4096 kall eller flyttet 64 MiB i denne ticken, eller ticken har ventet 15 sekunder på filene og [chunkene](calling-the-host.md) til pluginene, alle til sammen. Det er mindre når `crash-hang-seconds` eller `max-tick-time` er under 25 sekunder. I `on_load` og `on_unload`, og i hver tick for en plugin med [`hold_tick`](capabilities-and-budgets.md), er grensen 65 536 kall og 1 GiB. Innlasting og avslutning har ingen tidsgrense mens serveren starter og stopper. |
 
-Siden 1.60 sier `world_folder_stat(path)` og `world_folder_list(path)` det samme om serverens verdensmappe, for en plugin som leter etter verdener der: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` før noe er lagret i dem. De gir navn, størrelser og tidspunkter, aldri det som står i en fil, og utenfor `dimensions` bare det som ligger rett i verdensmappen.
+Siden 1.900 sier `world_folder_stat(path)` og `world_folder_list(path)` det samme om serverens verdensmappe, for en plugin som leter etter verdener der: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` før noe er lagret i dem. De gir navn, størrelser og tidspunkter, aldri det som står i en fil, og utenfor `dimensions` bare det som ligger rett i verdensmappen.
 
 Med rettigheten `world_files` ser en plugin, for eksempel en som tar sikkerhetskopier, hele verdensmappen og kan lese den: `world_file_open(path)` gir et tall, `world_file_read(file, from, length, wait)` deler av filen, og `world_file_close(file)` slipper den. Det den leser, er en kopi serveren lager, så en regionfil er hel uansett hvor lang tid pluginen bruker og hva som lagres imens ([D3000](../../../../decisions/D3000.md)). Til kopien er der, gir en lesing `pending`, eller venter på den med `wait`, som holder ticken igjen. Hver fil er hel for seg. For en sikkerhetskopi der alle filene er fra samme øyeblikk, bruk `save-off` og `save-all flush` før og `save-on` etter. En plugin har høyst 16 filer åpne. Kopiene tar til sammen høyst 1 GiB, bortsett fra én som er åpen alene, og lar alltid 1 GiB av disken være ledig. Verdenens hemmelighet for `seed-protection`, `worldgen_secret.dat`, vises ikke: den som har den, kan regne ut hvor malmen er. Ta selv vare på en kopi av den sammen med sikkerhetskopiene. Et opptak har hvor mange byte som ble lest og sjekksummen deres, ikke innholdet, så en avspilling som kommer til en lesing, er ikke lenger lik derfra.
 
@@ -171,7 +228,7 @@ Det et kall skriver, blir værende selv om kallet deretter mislykkes. Mens en [o
 
 Hvis mappen heter det samme som pluginens egen ID, uansett store og små bokstaver, leses det ingen datapack fra `plugins/<id>/data/`.
 
-Siden 1.60 gir den samme tillatelsen en plugin SQLite-databaser i datamappen, som `homes.db` den hadde på Paper, med [databasekallene](api/database.md). De er for kode som har med sin egen databasedriver. En plugin skrevet for Calcite er bedre tjent med [`async_sql`](async-io.md). De følger mappens regler for stier og grensene for byte og tid, men telles ikke blant kallene. En setning som fortsatt kjører når tiden i ticken er brukt opp, ender med `interrupted` fra SQLite, og en i `on_load` eller `on_unload` mens serveren starter eller stopper, har 10 minutter. Et kall med `later` holder ticken igjen i høyst 5 ms, som alle plugins deler, og fortsetter så utenfor den. SQLite skriver filen selv, så det en ny versjon endrer mens den lastes inn eller er på prøve, holdes ikke i minnet: Det står i filen med en gang, også hvis den versjonen ikke overtar. Databasene til den gamle versjonen lukkes når den nye overtar.
+Siden 1.900 gir den samme tillatelsen en plugin SQLite-databaser i datamappen, som `homes.db` den hadde på Paper, med [databasekallene](api/database.md). De er for kode som har med sin egen databasedriver. En plugin skrevet for Calcite er bedre tjent med [`async_sql`](async-io.md). De følger mappens regler for stier og grensene for byte og tid, men telles ikke blant kallene. En setning som fortsatt kjører når tiden i ticken er brukt opp, ender med `interrupted` fra SQLite, og en i `on_load` eller `on_unload` mens serveren starter eller stopper, har 10 minutter. Et kall med `later` holder ticken igjen i høyst 5 ms, som alle plugins deler, og fortsetter så utenfor den. SQLite skriver filen selv, så det en ny versjon endrer mens den lastes inn eller er på prøve, holdes ikke i minnet: Det står i filen med en gang, også hvis den versjonen ikke overtar. Databasene til den gamle versjonen lukkes når den nye overtar.
 
 | Kall | Hva det gjør |
 | --- | --- |

@@ -52,7 +52,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
 | `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
-これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。
+これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。 `reserved_loot` のスナップショットは読み取り専用です。
 
 ## カスタムアイテム {#custom-items}
 
@@ -106,6 +106,10 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 `change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
 
 `put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
+
+`edit.bind_to(ctx, owner)` で個別のスタックをプレイヤーの UUID に紐付けます。`edit.bound_to(ctx)` で確認し、`edit.unbind(ctx)` で解除できます。編集したスタックを保存してください。UUID は `minecraft:custom_data` の `calcite:soulbound` に表示されます。未対応の古いサーバーでは通常のデータとして扱われます。
+
+所有者はアイテムを移動したり装備したりできますが、捨てたりチェストに預けたりはできません。バインドしたブロックは設置できません。ボート、トロッコ、防具立て、絵画はバインドしていても設置でき、壊すと普通のアイテムになります。消滅の呪いがあっても死亡時に保持されます。中に入れたバンドルや箱にも制限がかかり、ホッパーでも移動できません。消費や耐久値の減少は防ぎません。管理者や書き込み権限のあるプラグインは交換や削除が可能です。
 
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
@@ -267,7 +271,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。
+このプラグインは `commands`、`events`、`persistence`、`virtual`、`world_write` を要求します。フェーズの詳細と、`"inventory_click"` で先にクリックを止める方法は、[イベント](events.md#blocks-items-and-inventories)で説明しています。1 回目のクリックの結果がクライアントに届く前に送られた 2 回目のクリックは、プラグインに渡されません：サーバーは代わりに画面を再送します。 取り出し専用の予約済みメニューでは、同じティックで受信した連続の Shift クリックも、まだ変更されていない別々のスロットが対象なら処理できます。`reserved_loot_deposits = true` を設定すると、預け入れもできる予約済みメニューでの取り出しにもこの例外が適用されます。預け入れには適用されません。クリックごとに承認が必要です。
 
 このような画面にプレイヤーがアイテムを入れられるようにするには、`inventory_track_virtual` の後に `inventory_set_virtual_interactive` を呼び出します。チェストの上 2 行なら `put` も `take` も `(1u64 << 18) - 1` で、ほかのスロットはボタンのままです。アイテムはチェストと同じように動き、クリックのたびに、その結果のスロットとともに `"virtual_menu"` が届きます。これらのスロットのアイテムはプラグインのものなので、クリックのたびに保存してください。画面を閉じたときプレイヤーに戻るのはカーソル上のものだけで、`closed` にはもう一度スロットの内容が入ります。
 
@@ -332,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 呼び出しが成功しても、取引はまだ予約段階です。その後のコマンドの失敗、使用のキャンセル、プレイヤーのインベントリへの別の書き込みによって、通知なく破棄されることがあります。テレポートだけで破棄されることはありません。使用が成功すると元のアイテムにクールダウンがかかります。
 
 `player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組み合わせごとに未確定のリクエストは 1 件だけにしてください。後の呼び出しで番号を確認し、同じリクエストを再試行するときは同じ番号を使います。サーバーは取引記録をインベントリと一緒に保存します。保存前のクラッシュやバックアップの復元で両方が元に戻ることがあります。バニラは保存時に取引記録を破棄します。プラグインのデータ、コマンド、外部決済は別扱いです。
+
+### 一部だけ移す計画を立てる {#planning-a-partial-transfer}
+
+同じプレイヤーの `inventory_get` の結果をそのまま `StoragePlan.of` に渡します。0 から 35 のスロットから使う順に重複なく選び、予約したスロットは除きます。次の例では 3 スロットだけにリンゴを 80 個入れようとします。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` は一致するスタックを先に埋めてから空きスロットを使います。アイテムの `max_stack_size` と任意のスロット上限（1 から 99、既定値 99）の小さい方が上限です。`remove` は指定した順に一致するアイテムを取り出します。どちらも見本の個数は無視し、指定した個数のうち移せた数を返します。非公開データ、入れ子のアイテムの個数、無効なエンチャントも一致する必要があります。`stack(slot)` で計画後の状態を読めます。
+
+計画を立てても所持品は変わりません。変更がなければ `transaction()` は `none` を返します。変更があればリクエストを組み立て、同じプレイヤーについて `player_item_transaction` に渡します。変更のあるスロットだけがスナップショットと照合されます。各スナップショットの上限は 262144 バイトです。リクエスト全体にも前述の上限が適用されます。
 
 ## 何にでも開けるメニュー {#menus-over-anything}
 

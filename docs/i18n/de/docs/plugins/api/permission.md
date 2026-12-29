@@ -86,13 +86,33 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 Gibt 1 für ja und 0 für nein zurück.
 
+## permission_list
+
+Listet die von Plugins registrierten Berechtigungen auf, auch wenn sie noch nie geprüft wurden. Zuerst kommen die explizit registrierten Knoten, dann die Namensräume, jeweils nach Namen sortiert. Ein Name, der als beides registriert ist, erscheint zweimal. Lies alle Seiten im selben Callback. Die Funktion prüft keine Spielerberechtigungen und fragt keinen Berechtigungsanbieter ab. Während die Plugins laden, enthält die Liste nur, was bis dahin registriert wurde.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Beginne mit false. Gib für die nächste Seite an, ob die letzte Zeile einen Namensraum enthielt. |
+| `after` | `str` | Beginne mit einer leeren Zeichenkette. Übergib für die nächste Seite den zuletzt zurückgegebenen Namen. Er selbst wird dabei ausgelassen. Ein nicht leerer Name muss ein gültiger Berechtigungsknoten sein. |
+| `limit` | `u32` | Höchstzahl der zurückgegebenen Zeilen, von 1 bis 128. Bei einem ungültigen Grenzwert oder Namen gibt die Funktion `bad_argument` zurück. |
+
+Ergebnis: `bytes`. Zwei `u32`-Werte in Little-Endian-Reihenfolge geben die Gesamtzahl beider Arten und die Zeilenzahl dieser Seite an. Jede Zeile beginnt mit einem `u16` in Little-Endian-Reihenfolge, der Zahl der Bytes im Rest der Zeile. Es folgen ein Byte für die Art (0 für einen Knoten, 1 für einen Namensraum), ein Byte für den deklarierten Wert von `PermissionDefault` und zwei `u16`-Werte in Little-Endian-Reihenfolge für die Bytelängen des Namens und der ID des registrierenden Plugins. Danach folgen die beiden UTF-8-Zeichenketten in derselben Reihenfolge. Überspringe, was in einer Zeile danach noch kommt, und Zeilen einer anderen Art, denn spätere Versionen können beides ergänzen. Eine leere Seite kennzeichnet das Ende der Liste.
+
 ## player_set_permissions
 
 Gibt einem Spieler Berechtigungsknoten oder entzieht sie ihm, unabhängig von seiner Stufe, den Standards der Knoten und dem Berechtigungsprovider, wie die Attachments von Bukkit. Die angegebenen Knoten sind ab jetzt alles, was das Plugin zu diesem Spieler sagt. Ein leeres Compound nimmt alles Frühere zurück. Sagen mehrere Plugins etwas zu einem Knoten, entscheidet das, das zuletzt aufgerufen hat. Es gilt, bis der Spieler geht oder das Plugin deaktiviert oder neu geladen wird. Es zählt auch für die Befehle von Minecraft, unter den Namen aus Paper: `minecraft.command.op` lässt jemanden, der kein Operator ist, `/op` ausführen und sich damit selbst zu einem machen. Bei `require-trusted-plugins=true` braucht das Geben von Minecraft-Befehlen auch `session_op`, das Entziehen nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.60 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
+| 507 | 1.900 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +131,7 @@ Lässt den Server das Plugin fragen, ob ein Spieler einen Berechtigungsknoten ha
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.60 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
+| 650 | 1.900 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +149,7 @@ Die von Plugins registrierten und von ihren Befehlen verlangten Berechtigungskno
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.60 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 652 | 1.900 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +167,7 @@ Registriert nach dem Laden des Plugins einen Berechtigungsknoten oder ändert de
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.60 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 656 | 1.900 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

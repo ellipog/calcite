@@ -249,7 +249,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_chunk_state
 
-Até que ponto um chunk está carregado. Bits: 1 totalmente carregado, 2 seus blocos executam ticks, 4 suas entidades executam ticks.
+Até que ponto um chunk está carregado. Bits: 1 totalmente carregado, 2 seus blocos executam ticks, 4 suas entidades executam ticks. O bit 8 indica que algum plugin o pausou com `live_chunk_pause`, desde a 1.63. Ele também pode estar ativo em um chunk não carregado, então, para saber se está carregado, veja o bit 1, e não se o resultado é 0.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_container
 
-O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum.
+O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum. Também vale para um bloco de outro plugin cuja definição tem `container` e `container_shared`: a instância desse plugin responde, como responde a um funil. Dá o número de slots. Dá `not_found` para um contêiner do próprio plugin e para o de outro enquanto este plugin responde a uma chamada dessas. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; quem chama e oferece suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10040` (1.64).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Para cada slot com uma pilha, seu número e o tamanho da pil
 
 ## live_container_set
 
-Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo.
+Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo. Também dá `not_found` quando o plugin dono do contêiner não conseguiu receber a pilha, embora possa tê-la guardado antes de falhar.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2385,3 +2385,268 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `u32`. 0 se nenhuma proteção impede o plugin de mudar algo no mundo, e então não é preciso perguntar por outras posições antes da próxima chamada; 1 se alguma impede, mas não aqui; 2 se alguma impede aqui.
+
+## live_chunk_pause
+
+Pausa um chunk, ou o retoma, a partir do início do próximo tick do mundo. Um chunk pausado continua carregado, e os jogadores ainda podem vê-lo, andar nele e alterá-lo, mas suas entidades, entidades de bloco, ticks agendados e ticks aleatórios ficam parados, como além da distância de simulação. Nada nele, exceto jogadores, é empurrado, nem por colisões nem por explosões. O que está montado em algo continua ou para junto com o que o carrega, mas os jogadores sempre continuam e podem descer. Nenhum mob surge nele, nem naturalmente nem como patrulhas, phantoms, gatos, cercos ou vendedores ambulantes. Os mobs que já estão nele não desaparecem, mas ainda contam para os limites de mobs. Ao ser retomado, seus ticks agendados e os tempos de espera de seus funis têm o mesmo tempo restante de antes, mesmo que ele tenha sido salvo ou descarregado nesse meio-tempo, e um tick agendado durante a pausa espera todo o seu atraso. Também funciona com um chunk que ainda não foi carregado. Um plugin pode manter pausados até 65.536 chunks de cada mundo, carregados ou não, e mais um dá `budget_exceeded`. Um chunk continua quando nenhum plugin o mantém pausado. As proteções de `world_guards_set` não impedem uma pausa. As pausas não são salvas. Elas continuam quando uma chamada do plugin falha e quando ele é recarregado, então retome em `stop` o que a nova versão talvez não queira pausado. Elas terminam quando o plugin é desativado ou removido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 449 | 1.63 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk. |
+| `chunk_z` | `i32` | A coordenada Z do chunk. |
+| `on` | `bool` | `true` para pausá-lo, `false` para retomá-lo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_storage_read
+
+Lê por um lado o armazenamento de recursos de outros plugins em uma posição, como a Transfer API do Fabric lê um `Storage<T>`. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_read`. Dá `not_found` quando não há armazenamento desse tipo ali, a instância do bloco não responde, o armazenamento de um terceiro plugin seria acessado, os IDs dos recursos não são conhecidos ou o tempo do tick para armazenamentos de outros plugins acabou. O armazenamento do próprio plugin e os blocos vanilla também dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | O lado: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste, ou 6 para nenhum. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+
+Resultado: `bytes`. Cada visão que o lado alcança, em ordem: seu tamanho como `u32` little-endian, o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian.
+
+## live_storage_move
+
+Coloca um recurso no armazenamento de outros plugins em uma posição, ou o retira dele, como `Storage.insert` e `Storage.extract` da Transfer API do Fabric. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_move`. Só o mesmo recurso com os mesmos componentes é movido. Com `simulate` verdadeiro nada muda e a resposta é apenas quanto seria movido. Dá `bad_argument` para uma quantidade negativa, um lado acima de 6, um tipo ou recurso desconhecido, uma variante malformada ou uma variante vazia para um item ou fluido; `conflict` quando um movimento real é pedido e outro plugin protege o bloco; e `not_found` quando não há esse armazenamento, a instância do bloco falha, o armazenamento de um terceiro plugin seria acessado ou o tempo do tick acabou. Um dono pode mover o recurso e falhar depois; não há transação para desfazer isso. O armazenamento do próprio plugin e os blocos vanilla dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | O lado: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste, ou 6 para nenhum. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+| `variant` | `bytes` | A variante do recurso: vazia para energia; para um item ou fluido, o ID em tempo de execução como `u32` little-endian e, se houver componentes, um composto NBT binário sem nome. |
+| `amount` | `i64` | A quantidade máxima a mover: unidades de itens, droplets de fluido ou unidades de energia. |
+| `take` | `bool` | Se é retirado; caso contrário, é colocado. |
+| `simulate` | `bool` | Se apenas informa quanto seria movido. |
+
+Resultado: `i64`. A quantidade movida, ou que seria movida com `simulate`: unidades de itens, droplets de fluido ou unidades de energia.
+
+## live_entity_swing_animation
+
+Move o braço de um ser vivo na hora. Segue as regras de `live_entity_swing` com a animação e a duração básica que você escolher.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura ou um suporte de armaduras. |
+| `hand` | `u32` | 0 para a mão principal e 1 para a secundária. |
+| `kind` | `u32` | 0 sem animação, 1 para um golpe e 2 para uma estocada. |
+| `duration` | `i32` | Duração básica em ticks, no mínimo zero. |
+| `to_self` | `bool` | Enviar a animação também ao jogador que move o braço. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_get
+
+Lê um dos números de uma entidade que `live_entity_set` define. Por enquanto só `fishing_max_distance`, e qualquer outro devolve `unsupported`. Devolve `bad_argument` para uma entidade que não tem esse número e para um número que não existe, e `stale_handle` para uma entidade que já não está lá.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Qual. |
+
+Resultado: `f64`. O número, 0 ou 1 para um que é verdadeiro ou falso.
+
+## live_entity_hurt_animation
+
+Exibe a animação de impacto imediatamente. Os destinatários e a direção seguem as regras de `entity_hurt_animation`. Não causa dano nem empurra a entidade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O jogador, mob ou suporte de armadura que vai parecer ter sido atingido. |
+| `yaw` | `f32` | Direção do impacto em graus, no sentido horário a partir da frente. O valor precisa ser finito. Só a câmera do jogador atingido usa esse valor. |
+| `viewer` | [`handle:player`](README.md#handles) | Um destinatário, que pode ser o próprio jogador atingido. Quando omitido, todos os jogadores que acompanham a entidade veem o impacto, exceto o atingido. Pode ser um identificador nulo. |
+| `to_self` | `bool` | Mostrar também ao jogador atingido, além do destinatário ou dos jogadores que acompanham a entidade. É ignorado para outras entidades. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_minecart_explode
+
+Detona imediatamente um carrinho com TNT. Retorna true se houver uma explosão. O carrinho determina a potência. Um carrinho com o pavio aceso preserva os trilhos e os blocos que os sustentam. Com `tnt_explodes` desativado, não há explosão e só são removidos carrinhos com o pavio aceso. Resulta em `conflict` se uma regra de proteção recusar, se o carrinho já estiver explodindo, se ele pertencer a outra região neste tick ou se o próprio movimento ou a potência dele não forem finitos. Resulta em `not_found` em um chunk que não está totalmente carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Um carrinho com TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | A quem o dano é atribuído, ou 0 para quem acendeu o pavio. Pode ser um identificador nulo. |
+| `speed` | `f64` | A velocidade em blocos por tick. Mais velocidade dá uma explosão mais forte, até 5. Passe -1 para usar a velocidade horizontal do próprio carrinho. Outro valor negativo, ou um que não seja finito, resulta em `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_raider
+
+Lê a invasão atual de um invasor carregado. Uma mudança pendente pode resultar em `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Uma bruxa, um illager ou um devastador. |
+
+Resultado: [`layout:LiveRaider`](types.md#liveraider). O mundo do invasor e sua participação na invasão.
+
+## live_raider_join
+
+Coloca um invasor na última onda de uma invasão, como o jogo faz ao recrutar. Ele nunca se torna o líder da onda. Retorna false se a invasão já contar com ele. Resulta em `not_found` se a invasão não existir ou se o chunk do invasor ou do centro da invasão não estiver totalmente carregado. Resulta em `conflict` se uma regra de proteção recusar, se outra invasão contar com o invasor, se a invasão tiver acabado, não estiver ativa ou não for a mais próxima em um raio de 96 blocos, se a regra `raids` estiver desativada, se o invasor estiver em outro mundo, não puder ser recrutado ou estiver inativo há mais de 2.400 ticks, ou se uma região o estiver usando.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um invasor vivo. |
+| `world` | [`handle:world`](README.md#handles) | O mundo ao qual pertencem o invasor e a invasão. |
+| `raid` | `i32` | O ID da invasão. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_raider_leave
+
+Tira um invasor da invasão sem dar o crédito a ninguém. Retorna false se nenhuma invasão contava com ele. Resulta em `not_found` se o chunk dele não estiver totalmente carregado e em `conflict` se uma regra de proteção na posição do invasor ou no centro da invasão recusar ou se uma região o estiver usando.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um invasor vivo. |
+| `may_rejoin` | `bool` | Se ele pode ser recrutado de novo. Com true, uma invasão próxima pode pegá-lo de volta em até um segundo. Também vale para um invasor fora de uma invasão. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_player_hook
+
+Procura o anzol atual do jogador neste mundo. Retorna `not_found` se a linha não foi lançada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O pescador. |
+
+Resultado: [`handle:entity`](README.md#handles). O anzol deste lançamento.
+
+## live_hook_pull
+
+Puxa a captura em direção ao pescador sem recolher a linha. Retorna false se nada estiver preso. Uma linha além do comprimento máximo retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol ativo do pescador. Uma proteção ou uma captura inacessível retorna `conflict`. Um anzol que já não existe retorna `stale_handle` e outra entidade retorna `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_hook_retrieve
+
+Recolhe o anzol e retorna o custo de durabilidade sem desgastar a vara. Se faltar a vara, retorna `conflict`. Uma linha além do comprimento máximo termina sem captura e retorna 0.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol ativo do pescador. Uma proteção ou uma captura inacessível retorna `conflict`. Um anzol que já não existe retorna `stale_handle` e outra entidade retorna `bad_argument`. |
+| `hand` | `u32` | A mão que segura a vara, 0 para a principal ou 1 para a secundária. |
+
+Retorna a quantidade. O custo em pontos de durabilidade.

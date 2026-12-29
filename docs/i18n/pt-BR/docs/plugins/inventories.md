@@ -52,7 +52,7 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 | `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
 
-Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`.
+Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`. Os instantâneos de `reserved_loot` são somente leitura.
 
 ## Itens personalizados {#custom-items}
 
@@ -106,6 +106,10 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 `change` consulta a alteração e `component` o valor efetivo. `unset` oculta o padrão, `reset` o restaura e `copy_component` copia um valor resolvido. Use `set` para qualquer componente persistente aceito pelo codec. As regras de `Tool` determinam velocidade e drops separadamente, em ordem. `modifier` substitui um par de atributo e ID. `on_consume` acrescenta um efeito.
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.
+
+Vincule uma pilha com `edit.bind_to(ctx, owner)`, em que `owner` é o UUID do jogador. Consulte o vínculo com `edit.bound_to(ctx)` ou remova-o com `edit.unbind(ctx)`. Salve a pilha editada. O UUID fica visível em `minecraft:custom_data` na chave `calcite:soulbound`. Servidores antigos sem esse recurso o tratam como um dado comum.
+
+O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-lo em um baú. Um bloco vinculado não pode ser colocado. Um barco, carrinho, suporte de armadura ou quadro vinculado pode, e vira um item comum ao ser quebrado. Ele mantém o item ao morrer, mesmo com a maldição do desaparecimento. A restrição também vale para trouxas e caixas que contenham o item. Funis não podem movê-lo. O item ainda pode se desgastar ou ser consumido. Operadores e plugins com permissão de escrita podem substituí-lo ou removê-lo.
 
 ### Lore por jogador {#lore-per-viewer}
 
@@ -267,7 +271,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela.
+O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela. Em menus reservados que só permitem retiradas, uma sequência de cliques com Shift recebidos no mesmo tick pode atingir slots distintos ainda intactos. Com `reserved_loot_deposits = true`, essa exceção também vale para retiradas em menus reservados que aceitam depósitos. Ela nunca se aplica aos depósitos. Cada clique precisa de aprovação própria.
 
 Para que os jogadores possam guardar itens em uma tela assim, chame `inventory_set_virtual_interactive` depois de `inventory_track_virtual`. Para as duas primeiras linhas de um baú, `put` e `take` são ambos `(1u64 << 18) - 1`, e os outros slots continuam sendo botões. Os itens se movem como em um baú, e `"virtual_menu"` vem depois de cada clique com os slots como ele os deixou. Os itens nesses slots são do plugin, então salve-os a cada clique. Ao fechar a tela, os jogadores só recebem de volta o que está no cursor, e `closed` traz os slots mais uma vez.
 
@@ -332,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 O sucesso da chamada apenas prepara o plano. Se o comando falhar, o uso for cancelado ou houver qualquer outra escrita no inventário desse jogador, o plano ainda poderá ser descartado sem aviso. Um teleporte por si só não o descarta. Quando o uso é concluído, a recarga vale para o item original.
 
 Comece com `player_item_sequence(player)` mais um. Mantenha apenas um pedido pendente por plugin e jogador. Confira o número em outra chamada e use o mesmo número se repetir o pedido. O servidor salva o recibo com o inventário. Uma falha antes de salvar ou a restauração de um backup pode reverter os dois. O Vanilla descarta os recibos ao salvar. Os dados do plugin, os comandos e os pagamentos externos são independentes.
+
+### Planejar uma transferência parcial {#planning-a-partial-transfer}
+
+Passe a `StoragePlan.of` os dados exatos de `inventory_get` de um único jogador. Escolha espaços distintos de 0 a 35 na ordem de uso. Deixe os reservados de fora. Este exemplo tenta guardar 80 maçãs em apenas três espaços.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` completa as pilhas correspondentes antes de usar espaços vazios. Vale o menor valor entre `max_stack_size` do item e o limite opcional por espaço (de 1 a 99, padrão 99). `remove` retira os itens correspondentes na ordem indicada. Ambos usam a quantidade pedida, ignoram a quantidade da amostra e devolvem quanto moveram. Os dados privados, as quantidades dos itens internos e os encantamentos inativos precisam coincidir. `stack(slot)` lê o resultado planejado.
+
+O plano não altera o inventário. Se nada mudou, `transaction()` devolve `none`. Caso contrário, monte a solicitação e envie-a com `player_item_transaction` para o mesmo jogador. Só os espaços alterados são comparados com o estado inicial. Cada cópia do inventário selecionado admite até 262144 bytes. A solicitação completa continua sujeita ao limite acima.
 
 ## Menus sobre qualquer coisa {#menus-over-anything}
 

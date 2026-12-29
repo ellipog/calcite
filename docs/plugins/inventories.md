@@ -52,7 +52,7 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
 
-These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`.
+These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`. The snapshots for `reserved_loot` are read-only.
 
 ## Custom items
 
@@ -106,6 +106,10 @@ In one region callback, pass the current slot from `inventory_get` to `spend`. O
 `change` inspects the patch. `component` reads the effective value. `unset` masks a default, `reset` restores it, and `copy_component` transfers one resolved value. Use `set` for any saved component its codec accepts. `Tool` rules resolve speed and drops separately in order. `modifier` replaces one attribute and ID pair. `on_consume` appends an effect.
 
 `put_data` and `put_tag` store namespaced, client-visible `custom_data`. Never trust it for charges or ownership. A private component stays on the server and is readable by other server plugins.
+
+Bind an individual stack with `edit.bind_to(ctx, owner)`, where `owner` is the player's UUID. Read it with `edit.bound_to(ctx)` or remove it with `edit.unbind(ctx)`. Save the edited stack. The UUID is visible in `minecraft:custom_data` under `calcite:soulbound`. Use a server with binding support. Older servers treat it as ordinary data.
+
+The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. A bound boat, minecart, armor stand or painting can, and becomes an ordinary item when broken. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
 
 ### Lore per viewer
 
@@ -267,7 +271,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead.
+It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead. On a reserved take-only menu, a burst of shift-clicks received in one tick can still reach distinct, untouched slots. This exception also applies to withdrawals from reserved two-way menus with `reserved_loot_deposits = true`. It never applies to deposits. Each click needs its own approval.
 
 To let players keep items in such a screen, call `inventory_set_virtual_interactive` after `inventory_track_virtual`. For the first two rows of a chest, `put` and `take` are both `(1u64 << 18) - 1`, and every other slot stays a button. Items move there as in a chest, and `"virtual_menu"` comes after each click with the slots as it left them. The items in those slots are the plugin's, so save them at each click. Closing the screen gives players back only what's on the cursor, and `closed` has the slots once more.
 
@@ -332,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Success only stages the plan. A command failure, cancellation or any other write to this player's inventory can still discard it without notice. A teleport alone does not. On a successful use, the cooldown applies to the original item.
 
 Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Check the number in a later call and retry the same request with the same number. The server saves the receipt with the inventory. A crash before saving or a backup restore can roll both back. Vanilla drops the receipts when saving. Plugin data, commands and external payments are separate.
+
+### Planning a partial transfer
+
+Use `StoragePlan.of` with exact `inventory_get` snapshots from a single player. Choose distinct slots 0 to 35 in the order to use them. Leave reserved slots out. This example tries to fit 80 apples into just three slots.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` fills matching stacks before empty slots. The lower of the item's `max_stack_size` and the optional slot limit (1 to 99, default 99) wins. `remove` takes matching items in slot order. Both use the requested quantity, ignore the sample's count and return how many they moved. Private data, nested counts and inactive enchantments must match. `stack(slot)` reads the planned result.
+
+The plan changes no inventory. `transaction()` returns `none` if nothing changed. Otherwise, build the request and submit it with `player_item_transaction` for the same player. Only changed slots are checked against the snapshot. Each snapshot can have up to 262144 bytes. The complete request must still fit the limit above.
 
 ## Menus over anything
 

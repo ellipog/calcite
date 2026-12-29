@@ -1,0 +1,171 @@
+/// What plugins keep goes back with a moment (CAL-3709): a native plugin and a WebAssembly one each keep a
+/// count in their records, their database with a write-ahead log, their files and their `data_folder`. Going
+/// back gives all four the moment's count, going back again what they were before, and a new start too.
+module test.plugin_moments
+
+import calcite.{main as server_main}
+import plugin.wasm_sidecar.{locate}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, read_text, temp_dir, write_text}
+import std.path.{join}
+import std.process.{exit}
+import test.support.moment_server.{Agent, start_with_agent}
+import test.support.plugin_fixture.{live_fixture}
+import test.support.server_console.{Console, clear_folder}
+
+const SERVER: str = "agent-tools=true\ncrash-guard=true\n"
+const CAPS: str = "\"commands\", \"persistence\", \"sqlite\", \"files\", \"data_folder\""
+
+const HOARD: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{Owner, command, io, plugin, save}
+import calcite.kit
+import calcite.kit.{FileOp, IoResult, SqlValue, Text}
+
+@plugin(id: "HOARD")
+pub struct Hoard {
+    kept: Kept
+    done: Done
+    rows: Rows
+    file: Filed
+    more: More
+    tell: Tell
+}
+
+@save(per: Owner.Global)
+pub struct Kept {
+    pub count: i64 = 0
+}
+
+@io
+pub fn done(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if not r.ok { try kit.log(ctx, LOG_LEVEL_INFO, "HOARD failed: {r.error}") }
+}
+
+@io
+pub fn rows(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    let row = r.rows[0].copy()
+    if let SqlValue.Text(who) = row[0] {
+        if let SqlValue.Int(n) = row[1] { try kit.log(ctx, LOG_LEVEL_INFO, "HOARD {who} has {n} rows") }
+    }
+}
+
+@io
+pub fn filed(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    try kit.log(ctx, LOG_LEVEL_INFO, "HOARD filed {r.data.len()}")
+}
+
+fn adds(ctx: GlobalCtx) ! AbiError {
+    var kept = try Kept.of(ctx)
+    kept.count += 1
+    try kept.put(ctx)
+    for statement in ["PRAGMA journal_mode = WAL", "CREATE TABLE IF NOT EXISTS hoard(x)", "INSERT INTO hoard VALUES (1)"] {
+        _ = try kit.sql(ctx, String(statement), [], Done.callback())
+    }
+    _ = try kit.file(ctx, FileOp.Append, String("hoard.txt"), [120u8], Done.callback())
+    try ctx.data_folder_append("hoard.txt", [120u8])
+}
+
+fn tells(ctx: GlobalCtx, who: String) -> String ! AbiError {
+    let kept = try Kept.of(ctx)
+    let folder = try ctx.data_folder_read("hoard.txt")
+    _ = try kit.file(ctx, FileOp.Read, String("hoard.txt"), [], Filed.callback())
+    _ = try kit.sql(ctx, String("SELECT ?, count(*) FROM hoard"), [SqlValue.Text(who.copy())], Rows.callback())
+    return "HOARD has {kept.count} kept and {folder.len()} in its folder"
+}
+
+@command("HOARDadd")
+pub fn more(ctx: GlobalCtx) -> Text ! Text {
+    return match adds(ctx) {
+        ok => Text.plain("HOARD added one"),
+        err(e) => fail Text.plain("HOARD add: {e.code}"),
+    }
+}
+
+@command("HOARDtell")
+pub fn tell(ctx: GlobalCtx, who: String) -> Text ! Text {
+    return match tells(ctx, who) {
+        ok(said) => Text.plain(said),
+        err(e) => fail Text.plain("HOARD tell: {e.code}"),
+    }
+}
+"#
+
+const IDS: [str; 2] = ["hoard", "nest"]
+const FOLDERS: [str; 2] = ["HoardFiles", "NestFiles"]
+
+// Both plugins must have counted `want` everywhere. `who` is new each time, as the log keeps the old answers.
+fn count(console: mut Console, agent: Agent, who: str, want: i64) {
+    for id in IDS {
+        let from = console.lines.len()
+        let said = agent.runs(console, "{id}tell {who}")
+        if not said.contains("{id} has {want} kept and {want} in its folder") { console.give_up("{who}: {id} said {said}, not {want}") }
+        answered(mut console, from, "{id} {who} has ", "{want} rows")
+        answered(mut console, from, "{id} filed ", "{want}")
+    }
+}
+
+// Reads on till the server logs `what`, which has to end in `want`.
+fn answered(console: mut Console, from: usize, what: String, want: String) {
+    var at = from
+    loop {
+        while at == console.lines.len() {
+            let line = console.server.read_line(60000) else console.give_up("the server never said {what}")
+            console.lines.push(line)
+        }
+        if console.lines[at].contains(what) {
+            if not console.lines[at].trim().ends_with("{what}{want}") { console.give_up("it isn't {want}: {console.lines[at]}") }
+            return
+        }
+        at += 1
+    }
+}
+
+fn add(console: Console, agent: Agent) {
+    for id in IDS { _ = agent.runs(console, "{id}add") }
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let built = live_fixture("plugin_moments", IDS[0], HOARD.replace("HOARD", IDS[0]), CAPS, [(IDS[1], HOARD.replace("HOARD", IDS[1]), CAPS)], folders: [(IDS[0], String(FOLDERS[0])), (IDS[1], String(FOLDERS[1]))]) else return
+    let startup = temp_dir()!
+    copy_dir_all(join(built.copy(), "plugins"), join(startup.copy(), "plugins"))!
+    clear_folder(built)
+    // As Java plugins leave them.
+    for folder in FOLDERS { make_dir_all(join(startup.copy(), "plugins/{folder}"))! }
+    var notes: List<String> = []
+    let wasmtime = match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(at) => at,
+        err(_) => panic("no Wasmtime for the WebAssembly plugin"),
+    }
+    let (started, agent) = start_with_agent(startup, SERVER, wasmtime)
+    var console = started
+    add(console, agent)
+    add(console, agent)
+    count(mut console, agent, "first", 2)
+    _ = agent.must(console, "save_moment", String(#"{"name":"two"}"#), #""name":"two""#)
+    // The server runs on with its plugins, whose databases were let go of for the copy.
+    add(console, agent)
+    count(mut console, agent, "on", 3)
+    agent.goes_back(console, "two", "is back at the moment two")
+    count(mut console, agent, "back", 2)
+    // It counts on from the moment.
+    add(console, agent)
+    add(console, agent)
+    count(mut console, agent, "again", 4)
+    agent.goes_back(console, "before-going-back", "is back at the moment before-going-back")
+    count(mut console, agent, "before", 3)
+    let settings = join(startup.copy(), "calcite.properties")
+    write_text(settings.copy(), "{read_text(settings)!!}hot-restart=false\n")!
+    agent.goes_back(console, "two", "is back at the moment two")
+    count(mut console, agent, "started", 2)
+    console.stop()
+    clear_folder(startup)
+    println("ok")
+}

@@ -5,7 +5,9 @@
 /// packet, the newest object showing where two share a position, and every other packet as it was.
 /// Then fake entities (CAL-2075): their specs read and refused, the pool their network IDs come
 /// from, the limit on those a player is shown, and one connection's view of them, a real entity
-/// sent with a fake one's ID moving the fake one to an ID of its own.
+/// sent with a fake one's ID moving the fake one to an ID of its own; and fake players, each with a
+/// name and a skin, whose profiles a client is told to let go once they're gone, and what any of
+/// them that's living holds and wears.
 module test.virtual_objects
 
 import java.uuid.{Uuid}
@@ -16,19 +18,20 @@ import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, SCOPE_GLOBAL, STATUS_BAD_ARGUMEN
 import plugin.loader.{Notice}
 import plugin.notices.{entries}
 import plugin.service_host.{ServiceHost, World}
-import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, read_spec_with, write_entity_spec}
+import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeAnimation, FakeBlock, FakeEntity, FakePlace, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, Step, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, read_spec_given, read_spec_with, read_step, write_entity_spec}
 import plugin.virtual_dialog.{Control, Dialog, Input, MAX_INPUTS, MAX_OPTIONS, MAX_PARTS, NumberInput, answer_bytes, read_answer, wire_dialog}
 import protocol.common.{ClientboundShowDialog, DialogHolder}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetObjective, ClientboundSetScore, ClientboundTabList, ObjectiveBody, ScoreValue}
-import protocol.play.{ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, NumberFormat, PlayerEntry, PlayerInfo, TeamBody, TeamParams, UPDATE_LISTED}
+import protocol.play.{ADD_PLAYER, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, NumberFormat, PlayerEntry, PlayerInfo, TeamBody, TeamParams, UPDATE_LISTED}
 import chat.component.{Component}
 import protocol.state.{State}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
-import server.fake_entities.{FakeEntities, ShownEntity}
+import server.chunks.{ChunkSender}
+import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, fake_uuid, steps_between}
 import server.i18n.{Locale}
 import server.log.{Level, Look}
 import std.bytes.{put_i32_be}
@@ -41,11 +44,14 @@ import world.biome_palette.{BIOME_ENTRIES}
 import world.block_flags.{AIR, FLUID}
 import world.chunk.{BlockStates, Section}
 import world.entity_data.{marker_data}
+import world.item.{SentStack, WornSlot}
 import world.pos.{BlockPos}
 
 const MIN_Y: i32 = -64
 const SECTIONS: i32 = 24
 const STONE: u32 = 1
+// A skin as `player_skin` gives one.
+const SKIN: str = "\{value:\"eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJtZXRhZGF0YSI6eyJtb2RlbCI6InNsaW0ifX19fQ==\",signature:\"AQIDBA==\"\}"
 
 fn check(okay: bool, why: String) {
     if not okay {
@@ -172,7 +178,7 @@ fn table_ops() {
     t.commit("p", Draft.of([Staged.Show(a, alex)]))
     _ = t.take_ops()
     let three = spec("minecraft:overworld", [block(0, 0, 0, STONE), block(0, 1, 0, STONE), block(0, 2, 0, STONE)])
-    t.commit("p", Draft.of([Staged.Update(a, three.copy()), Staged.Hide(a, steve)]))
+    t.commit("p", Draft.of([Staged.Update(a, three.copy(), none), Staged.Hide(a, steve)]))
     let changed = t.take_ops()
     check(changed.len() == 2, "an update and a hide didn't make two ops")
     match changed[0] {
@@ -992,6 +998,15 @@ pub fn main() {
     allocator()
     entity_caps()
     entity_view()
+    entity_steps()
+    step_view()
+    look_specs()
+    look_view()
+    animations()
+    player_specs()
+    player_view()
+    equipment_specs()
+    equipment_view()
     total_cap()
     total_told()
     total_kept()
@@ -1389,6 +1404,176 @@ fn entity_specs() {
     check(status(VIRTUAL_KIND_HOLOGRAM, nested_line(509), 100) == STATUS_BAD_ARGUMENT, "a line too deep to read back carried was made")
 }
 
+// A fake player's spec, with `more` fields.
+fn player_spec(more: String) -> String {
+    return "\{world:\"overworld\",type:\"player\",pos:[0.5d,64.0d,0.5d]{more}\}"
+}
+
+// A fake player has a name, and a skin as `player_skin` gives one, and no other type has either.
+fn player_specs() {
+    let npc = entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"Shop Keeper\",skin:{SKIN}")), 100, none)!)
+    let skin = npc.skin ?? panic("a fake player's skin wasn't read")
+    check(npc.type_name == "minecraft:player" and npc.name == "Shop Keeper" and npc.range == 512, "a fake player's name or range read wrong: {npc.name} {npc.range}")
+    check(skin.name == "textures" and skin.signature == some(String("AQIDBA==")), "a fake player's skin read wrong")
+    check(entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"Guard\",skin:\{\}")), 100, none)!).skin == none, "an empty skin isn't the default one")
+    // 16 characters fit, counted as Java does.
+    check(status(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"abcdefghijklmnop\"")), 100) == 0, "a name of 16 characters was refused")
+    let refused: List<String> = [
+        "",
+        ",name:\"\"",
+        ",name:7",
+        ",name:\"abcdefghijklmnopq\"",
+        ",name:\"Guard\",skin:\"Steve\"",
+        ",name:\"Guard\",skin:\{value:\"nonsense\"\}",
+        ",name:\"Guard\",skin:\{signature:\"AQIDBA==\"\}",
+        ",skin:{SKIN}",
+    ]
+    for more in refused {
+        check(status(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(more.copy())), 100) == STATUS_BAD_ARGUMENT, "a fake player with {more} isn't a bad argument")
+    }
+    check(status(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"zombie\",pos:[0.0d,0.0d,0.0d],name:\"Guard\"\}"), 100) == STATUS_BAD_ARGUMENT, "a zombie took a player's name")
+    check(status(VIRTUAL_KIND_HOLOGRAM, spec_bytes("\{world:\"overworld\",pos:[0.0d,0.0d,0.0d],name:\"Guard\"\}"), 100) == STATUS_BAD_ARGUMENT, "a hologram took a player's name")
+    // An update keeps the name and skin it doesn't give; another type has neither, and one that
+    // becomes a player needs a name.
+    let before = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(player_spec(",name:\"Guard\",skin:{SKIN}")), 100, none)!
+    let renamed = entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{name:\"Baker\"\}")), 100, some(before.copy()))!)
+    check(renamed.name == "Baker" and renamed.skin == some(skin.copy()), "a new name lost the skin")
+    let pig = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{type:\"pig\"\}")), 100, some(before.copy()))!
+    check(entity_of(pig).name.is_empty() and entity_of(pig).skin == none, "a pig kept a player's name or skin")
+    check(match read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{type:\"player\"\}")), 100, some(pig.copy())) { ok(_) => false, err(e) => e == STATUS_BAD_ARGUMENT }, "a pig became a player with no name")
+    // What a hot restart carries reads back as it was.
+    var carried = before.copy()
+    if let e = mut carried.entity { e.eid = FAKE_FIRST + 3 }
+    var w = Writer.new()
+    write_entity_spec(mut w, carried)
+    var r = Reader.new(w.into_bytes())
+    check(read_carried_entity_spec(mut r)! == carried and r.left() == 0, "a carried fake player doesn't read back")
+}
+
+// What a fake entity's spec, a zombie's or over `before`, reads as with `fields` and the items' codecs.
+fn dressed(fields: str, before: Spec?) -> Spec ! i32 {
+    let given = if before == none { "\{world:\"overworld\",type:\"zombie\",pos:[0.0d,0.0d,0.0d],{fields}\}" } else { "\{{fields}\}" }
+    return try read_spec_with(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(given), 100, before, some(item_codecs()))
+}
+
+fn refusal(fields: str, before: Spec?) -> i32 {
+    return match dressed(fields, before) { ok(_) => 0, err(e) => e }
+}
+
+fn slots_of(s: Spec) -> List<String> {
+    var out = List<String>()
+    for (slot, item) in entity_of(s).equipment {
+        let PluginTag.Compound(stack) = item else panic("{slot} holds no stack")
+        let PluginTag.String(id) = stack.find("id") else panic("{slot} holds no item")
+        out.push("{slot} {id}")
+    }
+    out.sort()
+    return out
+}
+
+// What a living fake entity holds and wears: stacks as `item_make` gives them, by the slots' names.
+fn equipment_specs() {
+    let armed = dressed("equipment:\{mainhand:\{id:\"minecraft:diamond_sword\",count:1\},head:\{id:\"minecraft:iron_helmet\",count:1\}\}", none)!
+    check(slots_of(armed) == ["head minecraft:iron_helmet", "mainhand minecraft:diamond_sword"], "a zombie's equipment read wrong: {slots_of(armed)}")
+    let refused: List<str> = [
+        "equipment:7",
+        "equipment:\{hand:\{id:\"minecraft:stone\",count:1\}\}",
+        "equipment:\{mainhand:\"minecraft:stone\"\}",
+        "equipment:\{mainhand:\{count:1\}\}",
+        "equipment:\{mainhand:\{id:\"minecraft:no_such_item\",count:1\}\}",
+        "equipment:\{mainhand:\{id:\"minecraft:stone\",count:100\}\}",
+        // Neither an arrow nor a display can wear anything.
+        "type:\"arrow\",equipment:\{\}",
+    ]
+    for fields in refused {
+        check(refusal(fields, some(armed.copy())) == STATUS_BAD_ARGUMENT, "{fields} isn't a bad argument: {refusal(fields, some(armed.copy()))}")
+    }
+    check(status(VIRTUAL_KIND_HOLOGRAM, spec_bytes("\{world:\"overworld\",pos:[0.0d,0.0d,0.0d],equipment:\{\}\}"), 100) == STATUS_BAD_ARGUMENT, "a hologram took equipment")
+    check(match read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(String("\{equipment:\{mainhand:\{id:\"minecraft:stone\",count:1\}\}\}")), 100, some(armed.copy())) { ok(_) => false, err(e) => e == STATUS_WRONG_PHASE }, "a stack was taken with no codecs to read it")
+    // An update changes the slots it gives, an empty stack emptying one, and keeps the rest.
+    let changed = dressed("equipment:\{mainhand:\{\},feet:\{\},offhand:\{id:\"minecraft:shield\",count:1\}\}", some(armed.copy()))!
+    check(slots_of(changed) == ["head minecraft:iron_helmet", "offhand minecraft:shield"], "changed equipment read wrong: {slots_of(changed)}")
+    check(slots_of(dressed("pos:[1.0d,0.0d,0.0d]", some(changed.copy()))!) == slots_of(changed), "a move changed the equipment")
+    check(slots_of(dressed("type:\"skeleton\"", some(changed.copy()))!).is_empty(), "another type kept the equipment")
+    // What a hot restart carries reads back as it was, with no codecs.
+    var carried = changed.copy()
+    if let e = mut carried.entity { e.eid = FAKE_FIRST + 4 }
+    var w = Writer.new()
+    write_entity_spec(mut w, carried)
+    var r = Reader.new(w.into_bytes())
+    check(read_carried_entity_spec(mut r)! == carried and r.left() == 0, "a carried fake entity's equipment doesn't read back")
+}
+
+fn stack_of(item: i32) -> SentStack {
+    var r = Reader.new([1u8, u8.wrap(item), 0u8, 0u8])
+    return SentStack.read(mut r)!
+}
+
+// Only the slots that changed are sent, one emptied as nothing.
+fn equipment_view() {
+    var before = FakeLook { data: marker_data() }
+    before.worn = [WornSlot { slot: 0, stack: stack_of(1) }, WornSlot { slot: 2, stack: stack_of(2) }, WornSlot { slot: 5, stack: stack_of(3) }]
+    check(before.worn_since(before.copy()).is_empty(), "the same equipment is sent again")
+    var after = before.copy()
+    after.worn = [WornSlot { slot: 1, stack: stack_of(4) }, WornSlot { slot: 2, stack: stack_of(5) }, WornSlot { slot: 5, stack: stack_of(3) }]
+    let changed = after.worn_since(before)
+    check(changed == [WornSlot { slot: 0, stack: SentStack.empty() }, WornSlot { slot: 1, stack: stack_of(4) }, WornSlot { slot: 2, stack: stack_of(5) }], "the wrong slots are sent as changed")
+}
+
+fn shown_player(eid: i32, name: str, x: f64) -> ShownEntity {
+    var s = shown_zombie(eid, x, 0.0)
+    s.look = Shared(FakeLook { data: marker_data(), profile: some(FakeProfile { name: String(name) }) })
+    return s
+}
+
+// A client is told of a fake player's profile alone, unlisted, by the UUID it's spawned with, and
+// to let it go once, however the player goes; never of anything else's.
+fn player_view() {
+    let guard = shown_player(FAKE_FIRST, "Guard", 0.0)
+    let info = guard.player_info() ?? panic("a fake player has no profile to send")
+    check(info.actions == ADD_PLAYER and info.entries.len() == 1 and info.entries[0].id == fake_uuid(FAKE_FIRST) and info.entries[0].name == "Guard" and info.entries[0].properties.is_empty(), "a fake player's profile is sent wrong")
+    var body = Reader.new(guard.add_body())
+    check(body.uuid()! == fake_uuid(FAKE_FIRST), "a fake player is spawned with another UUID than its profile's")
+    check(shown_zombie(FAKE_FIRST, 0.0, 0.0).player_info() == none, "a zombie has a profile")
+    check(not guard.respawns_as(shown_player(FAKE_FIRST, "Guard", 5.0)) and guard.respawns_as(shown_player(FAKE_FIRST, "Baker", 0.0)) and guard.respawns_as(shown_zombie(FAKE_FIRST, 0.0, 0.0)) and shown_zombie(FAKE_FIRST, 0.0, 0.0).respawns_as(guard), "another profile isn't told apart")
+    let gone: List<Uuid> = [fake_uuid(FAKE_FIRST)]
+    var v = FakeEntities {}
+    v.put(1, guard.copy())
+    v.put(2, shown_zombie(FAKE_FIRST + 1, 0.0, 0.0))
+    check(v.take_left().is_empty() and not v.is_settled(), "a profile was taken back before its player was spawned")
+    v.set_spawned(1, true)
+    v.set_spawned(2, true)
+    check(v.take_left().is_empty(), "a spawned player's profile was taken back")
+    // Moved, it stays spawned and its client keeps the profile.
+    var moved = shown_player(FAKE_FIRST, "Guard", 3.0)
+    moved.spawned = true
+    v.put(1, moved)
+    check(v.take_left().is_empty(), "a moved player's profile was taken back")
+    // Out of range, in a chunk let go, in a world let go, met by a real entity's ID, put again
+    // as another, and no longer shown.
+    v.set_spawned(1, false)
+    check(v.take_left() == gone and v.take_left().is_empty(), "a player out of range left its profile, or it was taken back twice")
+    v.set_spawned(1, true)
+    _ = v.forget_chunk(0, 0, 0)
+    check(v.take_left() == gone, "a chunk let go left a player's profile")
+    v.set_spawned(1, true)
+    v.forget_all()
+    v.forget_all()
+    check(v.take_left() == gone, "a world let go left a player's profile, or it was taken back twice")
+    v.set_spawned(1, true)
+    _ = v.move_off(FAKE_FIRST, 0)
+    check(v.take_left() == gone, "a player moved off its ID left its profile")
+    v.set_spawned(1, true)
+    v.put(1, shown_player(FAKE_FIRST, "Baker", 0.0))
+    check(v.take_left() == gone, "a renamed player left its old profile")
+    v.set_spawned(1, true)
+    _ = v.remove(2)
+    _ = v.remove(1)
+    check(v.is_empty() and not v.is_settled() and v.take_left() == gone and v.is_settled(), "a player no longer shown left its profile")
+    v.leave(FAKE_FIRST)
+    check(not v.is_settled() and v.take_left() == gone, "a profile a hot restart carried wasn't taken back")
+}
+
 // A hologram spec whose one line is `levels` compounds, one in the next.
 fn nested_line(levels: usize) -> List<u8> {
     var line = PluginTag.Compound(LinkedMap<String, PluginTag>())
@@ -1476,7 +1661,7 @@ fn allocator() {
     // An update keeps its ID, whatever the spec it's given says.
     var other = zombie.copy()
     if let x = mut other.entity { x.eid = 5 }
-    t.commit("p", Draft.of([Staged.Update(e, other)]))
+    t.commit("p", Draft.of([Staged.Update(e, other, none)]))
     check(eid_in(t, "p", e) == FAKE_FIRST, "an update changed an object's ID")
     // A hot restart carries the pool, and what's destroyed but not yet removed is held till its
     // players settle.
@@ -1599,7 +1784,230 @@ fn entity_caps() {
 }
 
 fn shown_zombie(eid: i32, x: f64, z: f64) -> ShownEntity {
-    return ShownEntity { dim: some(0), x: x, y: 64.0, z: z, yaw: 90.0f32, pitch: 0.0f32, type_id: 7, spawn_data: 0, range: 128, eid: eid, wire: eid, data: marker_data() }
+    return ShownEntity { dim: some(0), x: x, y: 64.0, z: z, yaw: 90.0f32, pitch: 0.0f32, type_id: 7, spawn_data: 0, range: 128, eid: eid, wire: eid, look: Shared(FakeLook { data: marker_data() }) }
+}
+
+// The step `text`, a spec, holds.
+fn step_of(text: str) -> Step? {
+    return read_step(spec_bytes(text))
+}
+
+// An update of a fake entity's place or rotation alone is staged as a step, with what the same call
+// changes before and after it, counting 1 and 1 for each viewer whatever the entity's size, and is
+// told as a move.
+fn entity_steps() {
+    check(step_of("\{pos:[1.5d,64.0d,-2.0d]\}") == some(Step { pos: some((1.5, 64.0, -2.0)) }) and step_of("\{rotation:[90.0f,-5.0f]\}") == some(Step { rotation: some((90.0f32, -5.0f32)) }) and step_of("\{rotation:[90.0f,-5.0f],pos:[1.5d,64.0d,-2.0d]\}") == some(Step { pos: some((1.5, 64.0, -2.0)), rotation: some((90.0f32, -5.0f32)) }), "a step doesn't read")
+    // Anything else is left to the whole spec's reading, which refuses what's wrong with it.
+    for text in ["\{\}", "\{pos:[1.0d,64.0d]\}", "\{pos:[1,64,1]\}", "\{pos:[3.1e7d,64.0d,0.0d]\}", "\{rotation:[1.0d,2.0d]\}", "\{pos:[1.0d,64.0d,1.0d],range:5\}", "\{world:\"overworld\"\}"] {
+        check(step_of(text) == none, "{text} was read as a step")
+    }
+    var cut = spec_bytes("\{pos:[1.5d,64.0d,-2.0d]\}")
+    cut.push(0u8)
+    check(read_step(cut) == none, "a step with bytes after it was read")
+
+    let steve = Uuid.new(1, 1)
+    let alex = Uuid.new(2, 2)
+    var t = VirtualTable {}
+    var d = Draft {}
+    let heavy = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"text_display\",pos:[0.0d,0.0d,0.0d],nbt:\{text:{component(4)}\}\}"), 100, none)!
+    let id = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_ENTITY, heavy)!
+    let wall = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_BLOCK, row(1, 0))!
+    // One made in the same call.
+    t.stage_step(mut d, id, step_of("\{pos:[1.0d,2.0d,3.0d]\}")!)!
+    check(entity_of(t.before_update("p", d, id)!.1).place() == FakePlace { x: 1.0, y: 2.0, z: 3.0, yaw: 0.0f32, pitch: 0.0f32 }, "a new fake entity's step isn't seen by its call")
+    t.stage_show("p", mut d, id, steve, true)!
+    t.stage_show("p", mut d, id, alex, true)!
+    check(t.entity_world("p", d, id)! == some(String("minecraft:overworld")) and t.entity_world("p", d, wall)! == none, "an object's world as a fake entity is wrong")
+    t.commit("p", d)
+    _ = t.take_ops()
+    check(t.entity_world("p", Draft {}, id)! == some(String("minecraft:overworld")) and t.entity_world("p", Draft {}, wall)! == none, "a kept object's world as a fake entity is wrong")
+    check(match t.entity_world("q", Draft {}, id) { ok(_) => false, err(s) => s == STATUS_BAD_HANDLE }, "another plugin's fake entity could be moved")
+
+    // A place, a value and a rotation in one call: each told as it was made, and all kept.
+    let bytes = t.total_bytes()
+    var e = Draft {}
+    t.stage_step(mut e, id, step_of("\{pos:[4.0d,5.0d,6.0d]\}")!)!
+    let (kind, before) = t.before_update("p", e, id)!
+    t.stage_update("p", mut e, id, read_spec(kind, spec_bytes("\{invisible:1b\}"), 100, some(before))!)!
+    t.stage_step(mut e, id, step_of("\{rotation:[90.0f,10.0f]\}")!)!
+    check(entity_of(t.before_update("p", e, id)!.1).place() == FakePlace { x: 4.0, y: 5.0, z: 6.0, yaw: 90.0f32, pitch: 10.0f32 }, "a call doesn't see its own steps")
+    t.commit("p", e)
+    let ops = t.take_ops()
+    check(ops.len() == 3 and ops[0] == VirtualOp.Move(id, FakePlace { x: 4.0, y: 5.0, z: 6.0, yaw: 0.0f32, pitch: 0.0f32 }) and ops[2] == VirtualOp.Move(id, FakePlace { x: 4.0, y: 5.0, z: 6.0, yaw: 90.0f32, pitch: 10.0f32 }), "a call's steps are told wrong")
+    let kept = entity_of(t.before_update("p", Draft {}, id)!.1)
+    check(kept.invisible and kept.eid == FAKE_FIRST and kept.place() == FakePlace { x: 4.0, y: 5.0, z: 6.0, yaw: 90.0f32, pitch: 10.0f32 }, "a call's steps and update aren't both kept")
+    check(t.total_bytes() == bytes and t.recount() == bytes, "a step changed what the objects take")
+
+    // Two calls at once, each seeing only its own changes: a step puts nothing else back.
+    var showing = Draft {}
+    var moving = Draft {}
+    let (_, hidden) = t.before_update("p", showing, id)!
+    t.stage_step(mut moving, id, step_of("\{pos:[5.0d,5.0d,6.0d]\}")!)!
+    t.stage_update("p", mut showing, id, read_spec(kind, spec_bytes("\{invisible:0b\}"), 100, some(hidden))!)!
+    t.commit("p", showing)
+    t.commit("p", moving)
+    let both = entity_of(t.before_update("p", Draft {}, id)!.1)
+    check(not both.invisible and both.x == 5.0, "a step put back what another call changed")
+    _ = t.take_ops()
+
+    // The same with the update kept last, which moves it only as far as it says itself.
+    var hiding = Draft {}
+    var walking = Draft {}
+    let (_, there) = t.before_update("p", hiding, id)!
+    var given = Step {}
+    let hid = read_spec_given(kind, spec_bytes("\{invisible:1b,rotation:[45.0f,0.0f]\}"), 100, some(there), none, mut given)!
+    check(given == Step { rotation: some((45.0f32, 0.0f32)) }, "what an update gives of the place is read wrong")
+    t.stage_update("p", mut hiding, id, hid, some(given))!
+    t.stage_step(mut walking, id, step_of("\{pos:[6.0d,5.0d,6.0d],rotation:[90.0f,20.0f]\}")!)!
+    t.commit("p", walking)
+    t.commit("p", hiding)
+    let after = entity_of(t.before_update("p", Draft {}, id)!.1)
+    check(after.invisible and after.eid == FAKE_FIRST and after.place() == FakePlace { x: 6.0, y: 5.0, z: 6.0, yaw: 45.0f32, pitch: 0.0f32 }, "an update put back where another call moved it: {after.x} {after.yaw}")
+    match t.take_ops()[1].copy() {
+        VirtualOp.Change(_, sent, _) => check(entity_of(sent).x == 6.0, "an update's sent where it was before: {entity_of(sent).x}"),
+        _ => panic("an update isn't told as one"),
+    }
+
+    // Each takes 3 of a call's room here, however heavy the entity: every change a call may make.
+    var many = Draft {}
+    for _ in 0..MAX_STAGED { t.stage_step(mut many, id, Step { rotation: some((1.0f32, 0.0f32)) })! }
+    check(match t.stage_step(mut many, id, Step { rotation: some((1.0f32, 0.0f32)) }) { ok => false, err(s) => s == STATUS_DENIED }, "a step past a call's changes was staged")
+    // Shown to no one, there's nothing to tell.
+    t.commit("p", Draft.of([Staged.Hide(id, steve), Staged.Hide(id, alex)]))
+    _ = t.take_ops()
+    t.commit("p", Draft.of([Staged.Move(id, Step { pos: some((7.0, 8.0, 9.0)) })]))
+    check(t.take_ops().is_empty() and entity_of(t.before_update("p", Draft {}, id)!.1).x == 7.0, "a step no one sees was told, or wasn't kept")
+}
+
+fn spot(x: f64) -> FakePlace {
+    return FakePlace { x: x, y: 64.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32 }
+}
+
+// A step is counted from where the client has the entity, rounded as it rounds it, so slow steps
+// add up; and the objects to spawn or remove are found again only among those changed, till the
+// player moves a block.
+fn step_view() {
+    check(steps_between(spot(0.0), spot(1.5)) == some((6144i16, 0i16, 0i16)) and steps_between(spot(1.5), spot(1.5)) == some((0i16, 0i16, 0i16)), "a step's length is wrong")
+    check(steps_between(spot(0.0), spot(-8.0)) == some((-32768i16, 0i16, 0i16)) and steps_between(spot(0.0), spot(8.0)) == none, "a step of 8 blocks is told wrong")
+    var gone = 0
+    var x = 0.0
+    for _ in 0..1000 {
+        let (dx, _, _) = steps_between(spot(x), spot(x + 0.0001))!
+        gone += i32(dx)
+        x += 0.0001
+    }
+    check(gone == 410, "a thousand short steps add up to {gone} 4096ths")
+
+    var v = FakeEntities {}
+    v.put(1, shown_zombie(FAKE_FIRST, 0.0, 0.0))
+    v.put(2, shown_zombie(FAKE_FIRST + 1, 500.0, 0.0))
+    check(v.step(1, spot(1.0)) == none and v.get(1)!.x == 1.0 and v.step(9, spot(1.0)) == none, "one not spawned was stepped, or isn't where it went")
+    v.set_spawned(1, true)
+    check(v.step(1, spot(2.0)) == some((FAKE_FIRST, spot(1.0))), "a step isn't told from where the client had it")
+    let nothing = ChunkSender()
+    let key = (0usize, 0, 64, 0, 10, 0u64)
+    check(v.turned(key, 0.0, 0.0, nothing) == [1u64], "one spawned in a chunk the client doesn't have wasn't found")
+    check(v.turned(key, 0.0, 0.0, nothing).is_empty(), "objects were checked again with nothing changed")
+    _ = v.step(1, spot(3.0))
+    check(v.turned(key, 0.0, 0.0, nothing) == [1u64], "a changed object wasn't checked again")
+    check(v.turned((0usize, 1, 64, 0, 10, 0u64), 1.0, 0.0, nothing) == [1u64], "the objects weren't checked again once the player moved a block")
+}
+
+// `look_range` as a spec gives it: for living types alone, 0 to 64, kept over other updates and a hot
+// restart, and gone with the type.
+fn look_specs() {
+    let zombie = made(VIRTUAL_KIND_FAKE_ENTITY, "\{world:\"overworld\",type:\"zombie\",pos:[0.0d,64.0d,0.0d],look_range:8\}")
+    check(entity_of(zombie).look_range == 8 and entity_of(made(VIRTUAL_KIND_FAKE_ENTITY, "\{world:\"overworld\",type:\"zombie\",pos:[0.0d,64.0d,0.0d]\}")).look_range == 0, "a look range reads wrong")
+    for text in ["\{look_range:-1\}", "\{look_range:65\}", "\{look_range:8.0d\}", "\{type:\"arrow\",look_range:8\}"] {
+        check(match read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(text), 100, some(zombie.copy())) { ok(_) => false, err(s) => s == STATUS_BAD_ARGUMENT }, "{text} was read")
+    }
+    check(match read_spec(VIRTUAL_KIND_HOLOGRAM, spec_bytes("\{world:\"overworld\",pos:[0.0d,64.0d,0.0d],lines:[],look_range:8\}"), 100, none) { ok(_) => false, err(s) => s == STATUS_BAD_ARGUMENT }, "a hologram looks at players")
+    check(entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{invisible:1b\}"), 100, some(zombie.copy()))!).look_range == 8, "another update changed the look range")
+    check(entity_of(read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{type:\"pig\"\}"), 100, some(zombie.copy()))!).look_range == 0, "another type kept the look range")
+    var carried = zombie.copy()
+    if let e = mut carried.entity { e.eid = FAKE_FIRST + 4 }
+    var w = Writer.new()
+    write_entity_spec(mut w, carried)
+    var r = Reader.new(w.into_bytes())
+    check(read_carried_entity_spec(mut r)! == carried and r.left() == 0, "a carried fake entity's look range doesn't read back")
+}
+
+// An `animation` is staged with a step and told after it, for living types alone, with the stack in
+// the hand it swings. It's no field: a create, and an update of any other field, refuses it.
+fn animations() {
+    check(step_of("\{animation:\"swing_main_hand\"\}") == some(Step { animation: some(FakeAnimation.SwingMainHand) }) and step_of("\{animation:\"swing_off_hand\"\}") == some(Step { animation: some(FakeAnimation.SwingOffHand) }) and step_of("\{animation:\"hurt\"\}") == some(Step { animation: some(FakeAnimation.Hurt) }), "an animation doesn't read")
+    check(step_of("\{animation:\"swing_main_hand\",rotation:[90.0f,-5.0f],pos:[1.5d,64.0d,-2.0d]\}") == some(Step { pos: some((1.5, 64.0, -2.0)), rotation: some((90.0f32, -5.0f32)), animation: some(FakeAnimation.SwingMainHand) }), "an animation doesn't read with a step")
+    let zombie = dressed("equipment:\{mainhand:\{id:\"stone\"\}\}", none)!
+    for text in ["\{animation:\"jump\"\}", "\{animation:1\}", "\{animation:\"hurt\",invisible:1b\}"] {
+        check(step_of(text) == none and match read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes(text), 100, some(zombie.copy())) { ok(_) => false, err(s) => s == STATUS_BAD_ARGUMENT }, "{text} was read")
+    }
+    check(refusal("animation:\"hurt\"", none) == STATUS_BAD_ARGUMENT, "a fake entity was made with an animation")
+
+    let steve = Uuid.new(1, 1)
+    var t = VirtualTable {}
+    var d = Draft {}
+    let id = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_ENTITY, zombie.copy())!
+    let arrow = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_ENTITY, made(VIRTUAL_KIND_FAKE_ENTITY, "\{world:\"overworld\",type:\"arrow\",pos:[0.0d,64.0d,0.0d]\}"))!
+    check(match t.stage_step(mut d, arrow, Step { animation: some(FakeAnimation.Hurt) }) { ok => false, err(s) => s == STATUS_BAD_ARGUMENT }, "a new arrow was hurt")
+    t.commit("p", d)
+    // Shown to no one, there's nothing to tell.
+    var e = Draft {}
+    check(match t.stage_step(mut e, arrow, Step { animation: some(FakeAnimation.Hurt) }) { ok => false, err(s) => s == STATUS_BAD_ARGUMENT }, "an arrow was hurt")
+    t.stage_step(mut e, id, Step { animation: some(FakeAnimation.Hurt) })!
+    t.stage_show("p", mut e, id, steve, true)!
+    t.commit("p", e)
+    check(t.take_ops().len() == 1, "an animation is told to no one")
+    let kept = entity_of(t.before_update("p", Draft {}, id)!.1)
+    var f = Draft {}
+    t.stage_step(mut f, id, Step { animation: some(FakeAnimation.SwingOffHand) })!
+    t.stage_step(mut f, id, Step { rotation: some((90.0f32, 0.0f32)), animation: some(FakeAnimation.SwingMainHand) })!
+    t.stage_step(mut f, id, Step { animation: some(FakeAnimation.Hurt) })!
+    t.commit("p", f)
+    let turned = FakePlace { x: 0.0, y: 0.0, z: 0.0, yaw: 90.0f32, pitch: 0.0f32 }
+    let held = kept.equipment[String("mainhand")].copy()
+    check(t.take_ops() == [VirtualOp.Animate(id, FakeAnimation.SwingOffHand, none), VirtualOp.Move(id, turned), VirtualOp.Animate(id, FakeAnimation.SwingMainHand, some(held)), VirtualOp.Animate(id, FakeAnimation.Hurt, none)], "animations are told wrong")
+    var same = entity_of(t.before_update("p", Draft {}, id)!.1)
+    check(same.place() == turned, "an animation's step isn't kept")
+    same.yaw = kept.yaw
+    check(same == kept, "an animation is kept")
+}
+
+// Which way one that looks at the player is turned, and that it's worked out again only as
+// something moved, and only then.
+fn look_view() {
+    var z = shown_zombie(FAKE_FIRST, 0.0, 0.0)
+    z.look_range = 8
+    z.eyes = 1.5
+    // East, south, west and north of it, then above it and below, and past its range. An angle's
+    // rounded down to a 256th of a turn, so one a hair short of it is the one before.
+    let around = [z.look_at(4.0, 65.5, 0.0)!, z.look_at(0.0, 65.5, 4.0)!, z.look_at(-4.0, 65.5, 0.0)!, z.look_at(0.0, 65.5, -4.0)!]
+    check(around == [(-64i8, 0i8), (-1i8, 0i8), (63i8, 0i8), (-128i8, 0i8)], "it's turned the wrong way: {around}")
+    let over = [z.look_at(4.0, 69.5, 0.0)!, z.look_at(4.0, 61.5, 0.0)!, z.look_at(0.0, 70.5, 0.0)!]
+    check(over == [(-64i8, -32i8), (-64i8, 31i8), (-64i8, -64i8)], "it looks up or down wrong: {over}")
+    check(z.look_at(8.0, 65.5, 0.0) != none and z.look_at(8.1, 65.5, 0.0) == none and z.look_at(6.0, 71.5, 0.0) == none, "its look range is wrong")
+    var v = FakeEntities {}
+    v.put(1, z.copy())
+    // Amid the angles that are sent as -59, so a hair either way turns nothing.
+    let near = (4.0, 65.5, 0.55)
+    check(v.look_turns(near).is_empty(), "one not spawned is turned")
+    v.set_spawned(1, true)
+    check(v.look_turns(near) == [(FAKE_FIRST, -59i8, 0i8)] and v.look_turns(near).is_empty(), "it's turned more or less than once")
+    check(v.look_turns((4.0, 65.5, 0.56)).is_empty(), "it's turned by less than a client is told")
+    // A step keeps it turned, and one sent whole doesn't.
+    _ = v.step(1, FakePlace { x: 0.0, y: 64.0, z: 0.01, yaw: 90.0f32, pitch: 0.0f32 })
+    check(v.look_turns(near).is_empty(), "a short step turned it")
+    _ = v.step(1, FakePlace { x: 0.0, y: 64.0, z: 0.0, yaw: 80.0f32, pitch: 0.0f32 })
+    check(v.look_turns(near) == [(FAKE_FIRST, -59i8, 0i8)], "it isn't turned back to the player after a turn of its own")
+    check(v.look_turns((40.0, 65.5, 0.0)) == [(FAKE_FIRST, 56i8, 0i8)], "it isn't turned back the way it faces")
+    check(v.look_turns(near).len() == 1, "it isn't turned to a player back in range")
+    v.set_spawned(1, false)
+    v.set_spawned(1, true)
+    check(v.look_turns(near).len() == 1, "one spawned again isn't turned")
+    // One that no longer looks is turned back once.
+    var still = v.get(1)!
+    still.look_range = 0
+    v.put(1, still)
+    check(v.look_turns(near) == [(FAKE_FIRST, 56i8, 0i8)] and v.look_turns((3.0, 65.5, 0.0)).is_empty(), "one that no longer looks isn't turned back once")
 }
 
 // One connection's fake entities, and test (c) at its root: a real entity sent with a fake one's

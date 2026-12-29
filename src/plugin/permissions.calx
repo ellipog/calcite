@@ -4,10 +4,10 @@
 /// `permissions` provider answers checks instead, granting, denying or leaving a node to its
 /// default. Each region caches answers until the next tick or a change to permissions.
 ///
-/// Once such a plugin is disabled for its faults, what it denied is unknown, so its going can't be
-/// taken for a grant: operators of level 4 keep what plugins let any player or operator have, and
-/// no one else has it, until another plugin claims the provider or the server restarts. With
-/// `plugin-permission-fallback` the defaults decide instead (CAL-2799).
+/// If the provider is disabled or a valid pin has no claimant, what that plugin would deny is
+/// unknown. Until a provider takes over, only level 4 operators keep otherwise open nodes.
+/// A `nobody` node stays closed. With `plugin-permission-fallback` the defaults decide instead
+/// (CAL-2799).
 ///
 /// What a plugin says of one player with `player_set_permissions` comes before all of that, and counts for
 /// Minecraft's own commands too, whose nodes are `minecraft.command.` and their names (D2927). Such a plugin
@@ -23,6 +23,7 @@ import plugin.abi_v1.{
     PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4,
     STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_OK,
 }
+import std.bytes.{put_u16_le, put_u32_le, set_u32_le}
 
 /// What a permission provider says about a node.
 pub enum Answer {
@@ -157,7 +158,7 @@ pub struct Permissions {
     nodes: SortedMap<String, Node>
     namespaces: SortedMap<String, Node>
     changes: u64
-    // Whether the plugin that answered checks was disabled, and nothing answers in its place.
+    // Whether a disabled or missing provider restricts open nodes to level 4 operators.
     lost: bool = false
     // What plugins say of single players with `player_set_permissions`, by the player's handle, each
     // plugin's in the order they last said it (D2592).
@@ -195,8 +196,8 @@ impl Permissions {
         return self.changes
     }
 
-    /// Whether the plugin that answered checks was disabled and only operators of level 4 have
-    /// what plugins register. It counts as a change.
+    /// Restrict open nodes while the expected provider is absent, or restore the defaults
+    /// when a provider takes over. Invalidate cached answers in either case.
     pub fn lose_provider(mut self, lost: bool) {
         self.lost = lost
         self.changes += 1
@@ -508,6 +509,30 @@ impl Permissions {
         return out
     }
 
+    /// One page of declarations, nodes first, then namespaces. Neither a provider nor a
+    /// player's permissions affect the defaults the plugins registered.
+    pub fn page(self, in_namespaces: bool, after: String, limit: u32, out: mut List<u8>) -> i32 {
+        if limit == 0 or limit > 128 or (not after.is_empty() and not valid_node(after)) {
+            return STATUS_BAD_ARGUMENT
+        }
+        let total = self.nodes.len() + self.namespaces.len()
+        if total > usize(u32.MAX) { return STATUS_BUDGET_EXCEEDED }
+        out.clear()
+        put_u32_le(mut out, u32.wrap(total))
+        put_u32_le(mut out, 0)
+        var count = 0u32
+        if in_namespaces {
+            count = rows_after(self.namespaces, 1, after, limit, mut out)
+        } else {
+            count = rows_after(self.nodes, 0, after, limit, mut out)
+            if count < limit {
+                count += rows_after(self.namespaces, 1, "", limit - count, mut out)
+            }
+        }
+        set_u32_le(mut out, 4, count)
+        return STATUS_OK
+    }
+
     /// `permission_check`: whether the player has `node`, by what a plugin said of just that player
     /// if one did, else by `provider` if one is claimed and has an opinion, else by its default and
     /// their operator level.
@@ -544,6 +569,25 @@ impl Permissions {
         cache.remember(player, node, has)
         return has
     }
+}
+
+// Seek to the cursor in the tree. A range includes its lower bound, the last row already read.
+fn rows_after(nodes: SortedMap<String, Node>, kind: u8, after: String, limit: u32, out: mut List<u8>) -> u32 {
+    var count = 0u32
+    for (name, n) in nodes.range(after..) {
+        if name == after { continue }
+        // The row's length first, so that a later version can add to its end.
+        put_u16_le(mut out, u16.wrap(6 + name.len() + n.plugin.len()))
+        out.push(kind)
+        out.push(u8.wrap(n.granted_to))
+        put_u16_le(mut out, u16.wrap(name.len()))
+        put_u16_le(mut out, u16.wrap(n.plugin.len()))
+        out.extend(name.to_bytes())
+        out.extend(n.plugin.to_bytes())
+        count += 1
+        if count == limit { break }
+    }
+    return count
 }
 
 fn drop_owned(nodes: mut SortedMap<String, Node>, plugin: String) {

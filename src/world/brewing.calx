@@ -17,6 +17,7 @@ import world.container_loot.{items_of}
 import world.crafting.{crafting_remainder}
 import world.drops.{DropLevel, spill_stack}
 import world.furnace.{asked_of, container_params, cook_fields}
+import world.item_binding.{bound}
 import world.plugin_asks.{WorkAsk}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams, context_int, potion_effects_hold, resolvable_float}
@@ -131,11 +132,12 @@ fn batch_inputs(slots: List<Tag?>) -> Tag {
 /// another reagent, stops; not brewing, able to and with fuel, a brew begins, using one of its
 /// fuel. Each `setChanged`, its chunk to save and the comparators by it told. Then, where the
 /// bottles it holds aren't those it last showed, it shows them, its `has_bottle` set with flags 2.
-pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, kept: own BrewingState, first: bool, watched: bool, decision: BrewDecision?, policy_epoch: u64 = 0) -> BrewingState ! Thrown {
+/// The second result says the stand can wait for a slot or block change.
+pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, kept: own BrewingState, first: bool, watched: bool, decision: BrewDecision?, policy_epoch: u64 = 0) -> (BrewingState, bool) ! Thrown {
     // A new ticker's block entity was just made or loaded, with nothing kept.
     var keep = if first { BrewingState() } else { kept }
-    let saved = level.block_entity_tag(x, y, z) else return keep
-    let Tag.Compound(tags) = saved else return keep
+    let saved = level.block_entity_tag(x, y, z) else return (keep, false)
+    let Tag.Compound(tags) = saved else return (keep, false)
     var brew_time = int_or(tags, "BrewTime", 0)
     var total_brew = int_or(tags, "total_brew_time", 400)
     var fuel = int_or(tags, "Fuel", 0)
@@ -150,7 +152,7 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         if brew_time > 0 or count_of(slots[3].copy()) > 0 or count_of(slots[4].copy()) > 0 {
             level.unimplemented(String("A brewing stand's brewing where the world has no recipes"))
         }
-        return try shown_bottles(f, mut level, state, x, y, z, slots, keep)
+        return try shown_bottles(f, mut level, state, x, y, z, slots, keep, brew_time == 0)
     }
     if keep.refused != none {
         let paused = if let (epoch, policy, inputs) = keep.refused {
@@ -158,7 +160,7 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         } else {
             false
         }
-        if paused { return try shown_bottles(f, mut level, state, x, y, z, slots, keep) }
+        if paused { return try shown_bottles(f, mut level, state, x, y, z, slots, keep, false) }
         keep.refused = none
     }
     let block = f.block(state)
@@ -166,7 +168,8 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     var stacks_changed = false
     var changed = false
     let fuel_stack = slots[4].copy()
-    if fuel <= 0 {
+    let protected_fuel = if let stack = fuel_stack { bound(stack) } else { false }
+    if fuel <= 0 and not protected_fuel {
         if let s = fuel_stack {
             if let Tag.Compound(c) = shared.value.items.component(s.copy(), String("minecraft:brewing_fuel")) {
                 // Each in the stand's loot context, as it is when it's asked: its speed once its
@@ -184,7 +187,7 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                     fuel = if refused_fuel { 0 } else { said.int("power", uses).max(0) }
                     takes = said.flag("consume", true) and not refused_fuel
                 }
-                if refused_fuel { return try shown_bottles(f, mut level, state, x, y, z, slots, keep) }
+                if refused_fuel { return try shown_bottles(f, mut level, state, x, y, z, slots, keep, false) }
                 total_fuel = fuel
                 var now_tags = tags.copy()
                 now_tags.insert(String("Fuel"), Tag.Int(fuel))
@@ -262,7 +265,7 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         level.touch_block_entity(x, y, z)
         try update_output_signal(f, mut level, block, x, y, z)
     }
-    return try shown_bottles(f, mut level, state, x, y, z, slots, keep)
+    return try shown_bottles(f, mut level, state, x, y, z, slots, keep, not changed and brew_time == 0)
 }
 
 // `kept` with what plugins say of what the stand holds, where one has a mix that leaves that to it
@@ -339,7 +342,7 @@ fn mix_for(loot: Loot, bottle: Tag?, reagent: Tag?, said: List<MixAnswer>) -> us
 
 // The bottles the brewing stand at x, y, z shows, `has_bottle_0` to `_2`, set with flags 2 where
 // which of `slots` hold one isn't what it last was, `keep.last`, as it first ticks too.
-fn shown_bottles<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, slots: List<Tag?>, kept: own BrewingState) -> BrewingState ! Thrown {
+fn shown_bottles<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, slots: List<Tag?>, kept: own BrewingState, quiet: bool) -> (BrewingState, bool) ! Thrown {
     var keep = kept
     let block = f.block(state)
     var bits = List<bool>()
@@ -355,8 +358,13 @@ fn shown_bottles<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32
             }
             _ = level.set_block_limited(x, y, z, shown, 2, UPDATE_LIMIT)
         }
+        // An update can cause another write before this tick returns.
+        return (keep, false)
     }
-    return keep
+    // Without either input there is no fuel context to draw, no recipe to
+    // try and no timer left. Bottles already on display need no work.
+    let idle = quiet and slots[3] == none and slots[4] == none and keep.refused == none
+    return (keep, idle)
 }
 
 /// Whether `stack`'s item is a brewing reagent, as the property set `BREWING_REAGENTS` holds it:
@@ -397,6 +405,12 @@ fn brews(loot: Loot, i: usize, bottle: Tag?, reagent: Tag?) -> bool {
 // `brewing_for`'s; what it finds kept as the hint, `lastRecipe`. A plugin's mix comes before any
 // recipe, and is no hint.
 fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?, said: List<MixAnswer>) -> Brews? {
+    if let held = bottle {
+        if bound(held) { return none }
+    }
+    if let ingredient = reagent {
+        if bound(ingredient) { return none }
+    }
     var found: usize? = none
     if not loot.mixes.is_empty() and count_of(reagent.copy()) > 0 {
         if let i = mix_for(loot, bottle.copy(), reagent.copy(), said) { return some(Brews.Mix(i)) }
@@ -417,6 +431,7 @@ fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?, sa
         found = brewing_for(loot, bottle, reagent)
     }
     let r = found else return none
+    if bound(loot.brewing[r].output) { return none }
     hint = some(loot.brewing[r].id.copy())
     return some(Brews.Recipe(r))
 }
@@ -474,6 +489,14 @@ fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?, said: List<MixA
 // reagent used up, what its item leaves taking its place, else dropped; then the level event
 // 1035 for everyone.
 fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32, hint: mut String?, edits: JavaHashMap<String, Tag>?, said: List<MixAnswer>) {
+    // Validate the whole batch before changing a bottle or spending the reagent.
+    if let results = edits {
+        for dest in 0usize..3 {
+            if let stack = results.find("{dest}") {
+                if bound(stack) { return }
+            }
+        }
+    }
     let reagent = slots[3].copy()
     for dest in 0usize..3 {
         if let by = cached_brewing(loot, slots[dest].copy(), reagent.copy(), mut hint, said) {

@@ -5,7 +5,7 @@ description: Hvilke rettigheter pluginen ber om, hvor mye tid og minne hvert kal
 
 # Rettigheter og budsjetter
 
-En plugin ber om rettigheter i `plugin.toml`. Som standard (`require-trusted-plugins=false`) får plugins rettighetene de oppgir, med mindre de står i `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` krever utvidede rettigheter eksplisitt godkjenning. Hvert kall til pluginen har et tidsbudsjett og en minnegrense. Panikk og overskridelser av budsjettet teller som feil. En plugin med for mange feil slås av til serveren starter på nytt.
+En plugin ber om rettigheter i `plugin.toml`. Hvert kall til pluginen har et tidsbudsjett og en minnegrense. Panikk og overskridelser av budsjettet teller som feil. En plugin med for mange feil slås av til serveren starter på nytt.
 
 ## Rettigheter {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) gis alle kjente rettigheter som står i `plugin.toml`, med mindre de står under `deny` i `plugins/capabilities.toml`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
+Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings) og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi `ore_settings` uttrykkelig, også til betrodde plugins. For denne rettigheten går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 35 rettigheter på forespørsel, mens de andre 26 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 37 rettigheter på forespørsel, mens de andre 28 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
+
+Hvis en feil deaktiverer en plugin, gjelder fortsatt reglene for `reserved_loot`. Hvis pluginen mangler, ikke kan lastes eller mangler tillatelse, står beholderne ubeskyttet.
 
 ### Hvilke porter en plugin kan åpne {#which-ports-a-plugin-may-open}
 
@@ -71,7 +73,7 @@ Etter det godtar pluginen dette sertifikatet fra den verten og porten, og ingen 
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
 | En annen plugin kaller en av [tjenestene](services.md#time), eller pluginen håndterer en [hendelse fra en annen plugin](events.md#a-plugins-own-events) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
-| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 60 s for hvert kall, utenom tick-budsjettet |
+| Alle kall til en plugin med en [live-instans](live-instance.md#limits), unntatt kallene i de to radene over, verdensgenerering, rå pakkerammer, `on_load` og `on_unload` | 5 s for hvert kall, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` hvis det er mindre, utenom tick-budsjettet. Dobbelt så lenge for instansens `start`. |
 | `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"`, `"server_stopping"` og `"restart_handoff"` | 5 s, eller pluginens `load-budget-ms` |
 | De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s når serveren starter og stopper, for hver Java-plugin i filen, og høyst 5 minutter. Ved omlasting deler de 15 s, eller mindre, mens spillere er på. |
 
@@ -152,7 +154,7 @@ En [live-instans](live-instance.md#faults) som stoppes, mister minnet og starter
 
 Når en protokolloversetter feiler på en ramme, sier linjen i loggen og rapporten også hva den holdt på med: pakken, spilleren og størrelsen på innholdet i pakken, for eksempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. En pakke fra en eldre klient oppgis med nummeret den har i den klientens protokoll.
 
-Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig. Mens pluginen som styrer tillatelsene er slått av, har bare operatører på nivå 4 tillatelsene fra plugins, med mindre `plugin-permission-fallback=true` er satt.
+Etter `plugin-fault-limit` feil (normalt 5) innen `plugin-fault-window-seconds` sekunder (normalt 60) slås pluginen av. Den får ingen flere kall, heapen frigjøres og det gis beskjed i terminalen, i loggen og til operatørene i chatten. Pluginen forblir avslått til serveren starter på nytt, siden `/plugin reload` bare godtar plugins som kjører. Pågår det verdensgenerering i pluginen, slås den av når arbeidet er ferdig. Hvis pluginen som styrer tillatelsene, slås av, beholder bare operatører på nivå 4 de tilgjengelige plugintillatelsene til serveren starter på nytt eller en annen plugin tar over. Med `plugin-permission-fallback=true` gjelder standardverdien for hver tillatelse. Da kan spillere få tillatelser de tidligere ble nektet. Det samme gjelder hvis `permissions` i `plugins/overrides.toml` angir en gyldig plugin-ID, men ingen plugin tar ansvar for tillatelsene. Hvis dette skjer ved oppstart, skriver Calcite en advarsel i loggen. Start serveren på nytt etter at du har rettet valget. Calcite sjekker valget ved oppstart og når en plugin overtar, beholder eller gir fra seg ansvaret ved ny innlasting.
 
 Sett `plugin-fault-limit=0` for aldri å slå av en plugin på grunn av feil, for eksempel en oversetter som alle spillere på en eldre versjon er avhengige av. For én enkelt plugin setter du `fault-limit` (0 til 1 000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gjelder da i stedet for serverens grense.
 

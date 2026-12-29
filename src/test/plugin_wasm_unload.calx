@@ -1,0 +1,81 @@
+/// How long Wasmtime takes to put a large compiled plugin away (CAL-2835). On macOS it took back what debuggers unwind
+/// by function for function, and the system's library looks through all of them for each: a server with one large
+/// converted plugin took up to 51 s to stop. `Api.engine_new` leaves that out there.
+module test.plugin_wasm_unload
+
+import plugin.wasm_capi.{Wasmtime}
+import plugin.wasm_sidecar.{locate}
+import std.env.{variable}
+import std.time.{Instant}
+
+/// As many functions as a large converted plugin has.
+const FUNCTIONS: u32 = 60000
+/// Far more than it takes, which is less than 1 ms, and far less than it took before: 4.9 s on an M4.
+const MOST_MS: u64 = 1500
+
+// `n` as WebAssembly writes a number.
+fn number(n: u32, out: mut List<u8>) {
+    var left = n
+    loop {
+        let low = u8.wrap(left & 0x7f)
+        left = left >> 7
+        if left == 0 {
+            out.push(low)
+            return
+        }
+        out.push(low | 0x80)
+    }
+}
+
+fn section(id: u8, body: List<u8>, out: mut List<u8>) {
+    out.push(id)
+    number(u32.wrap(body.len()), mut out)
+    out.extend(body)
+}
+
+/// A module of `functions` functions that each add a number to what they're given.
+fn many(functions: u32) -> List<u8> {
+    var out: List<u8> = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+    section(1, [1, 0x60, 1, 0x7f, 1, 0x7f], mut out)
+    var kinds = List<u8>()
+    number(functions, mut kinds)
+    for _ in 0..functions { kinds.push(0) }
+    section(3, kinds, mut out)
+    var code = List<u8>()
+    number(functions, mut code)
+    for i in 0..functions {
+        var body: List<u8> = [0, 0x20, 0, 0x41]
+        number(i & 0x3f, mut body)
+        body.push(0x6a)
+        body.push(0x0b)
+        number(u32.wrap(body.len()), mut code)
+        code.extend(body)
+    }
+    section(10, code, mut out)
+    return out
+}
+
+pub fn main() {
+    var notes = List<String>()
+    let library = match locate(none, true, "cache", mut notes) {
+        ok(p) => p,
+        err(_) => {
+            assert(variable("CI") == none, "no Wasmtime sidecar")
+            println("no Wasmtime sidecar, so the test is skipped")
+            return
+        },
+    }
+    let took = unsafe {
+        let wasmtime = Wasmtime.open(library)!
+        let engine = wasmtime.api.engine_new(true)
+        let compiled = wasmtime.api.compile(engine, many(FUNCTIONS))!
+        let start = Instant.now()
+        wasmtime.api.delete_module(compiled)
+        let ms = Instant.now().nanos_since(start) / 1000000
+        wasmtime.api.delete_engine(engine)
+        ms
+    }
+    println("{FUNCTIONS} functions put away in {took} ms")
+    assert(took < MOST_MS, "it took {took} ms")
+    println("ok")
+}

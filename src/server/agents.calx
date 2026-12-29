@@ -1,0 +1,275 @@
+/// The AI agents that may use this server over MCP (CAL-3518): each has a name, a level and a key
+/// of its own, which the server's owner makes and removes with `/agents`. `agents/keys.json` keeps
+/// each key's SHA-256 alone. The key itself is written once, to `agents/<name>.key`, a file only
+/// the server's user can read, so it's never in the console, the chat or a log.
+///
+/// What each agent does goes to `logs/agents/<name>.log`, a line of JSON before a tool runs and
+/// another once it has answered.
+module server.agents
+
+import server.properties.{new_secret}
+import std.bytes.{hex}
+import std.fs.{FsError, append_text, create_new, make_dir_all, metadata, read_text, remove_file, rename, rename_synced}
+import std.hash.{sha256}
+import std.json.{Json, parse}
+import std.time.{Timestamp}
+
+/// The folder the keys are in, in the server's own.
+pub const AGENTS_DIR: str = "agents"
+/// The folder of the agents' logs, in the server's own.
+pub const AGENT_LOGS: str = "logs/agents"
+/// What every agent's key starts with, before 40 letters and digits.
+pub const KEY_START: str = "agent_"
+/// The most agents a server has.
+pub const AGENTS_MAX: usize = 64
+// The most bytes an agent's log has before it's moved to `<name>.log.1`, over the one there.
+const LOG_MAX: u64 = 8388608
+
+/// What an agent may do, each level all the one before it may.
+pub enum AgentLevel {
+    /// Reads how the server and its worlds are doing, and changes nothing.
+    Look
+    /// Plays as a player of its own.
+    Play
+    /// Runs commands and changes settings and plugins.
+    Full
+}
+
+impl AgentLevel {
+    /// Its name, as `/agents` takes it.
+    pub fn name(self) -> str {
+        return match self {
+            AgentLevel.Look => "look",
+            AgentLevel.Play => "play",
+            AgentLevel.Full => "full",
+        }
+    }
+
+    /// The level named `text`.
+    pub fn of(text: String) -> AgentLevel? {
+        return match text {
+            "look" => some(AgentLevel.Look),
+            "play" => some(AgentLevel.Play),
+            "full" => some(AgentLevel.Full),
+            _ => none,
+        }
+    }
+
+    fn rank(self) -> i32 {
+        return match self {
+            AgentLevel.Look => 0,
+            AgentLevel.Play => 1,
+            AgentLevel.Full => 2,
+        }
+    }
+
+    /// Whether an agent of this level may use what needs `needed`.
+    pub fn allows(self, needed: AgentLevel) -> bool {
+        return self.rank() >= needed.rank()
+    }
+}
+
+/// An agent: its key is known only by its SHA-256, in hex.
+pub struct Agent {
+    pub name: String
+    pub level: AgentLevel
+    pub digest: String
+    /// When the key was made, in milliseconds since 1970.
+    pub made: i64
+}
+
+/// Why an agent wasn't added or removed.
+pub enum AgentProblem {
+    BadName
+    Taken
+    Unknown
+    TooMany
+    Disk(String)
+}
+
+/// The server's agents, and the folder `agents/keys.json` is in.
+pub struct Agents {
+    pub dir: String
+    pub list: List<Agent>
+}
+
+impl Agents {
+    /// The agents kept in the folder `dir`, none where it isn't there, or why its file can't be
+    /// read. A file that can't is left alone, as writing it anew would drop every key.
+    pub fn load(dir: String) -> Agents ! String {
+        let path = "{dir}/keys.json"
+        let text = match read_text(path.copy()) {
+            ok(some(t)) => t,
+            ok(none) => fail "{path}: not UTF-8",
+            err(FsError.NotFound) => return Agents { dir: dir.copy(), list: [] },
+            err(e) => fail "{path}: {e}",
+        }
+        let doc = match parse(text) {
+            ok(d) => d,
+            err(e) => fail "{path}: {e}",
+        }
+        let Json.Array(items) = doc.get(String("agents")) ?? Json.Null else fail "{path}: no agents"
+        var out = Agents { dir: dir.copy(), list: [] }
+        for item in items {
+            let agent = agent_of(item) else fail "{path}: an agent that can't be read"
+            if out.named(agent.name) != none { fail "{path}: {agent.name} twice" }
+            out.list.push(agent)
+        }
+        return out
+    }
+
+    /// The agent named `name`.
+    pub fn named(self, name: String) -> Agent? {
+        for a in self.list {
+            if a.name == name { return some(a.copy()) }
+        }
+        return none
+    }
+
+    /// Adds an agent with a new key, and gives the file the key is in.
+    pub fn add(mut self, name: String, level: AgentLevel, now: i64) -> String ! AgentProblem {
+        if not name_ok(name) { fail AgentProblem.BadName }
+        if self.named(name) != none { fail AgentProblem.Taken }
+        if self.list.len() >= AGENTS_MAX { fail AgentProblem.TooMany }
+        if let err(e) = make_dir_all(self.dir.copy()) { fail AgentProblem.Disk("{self.dir}: {e}") }
+        let key = "{KEY_START}{new_secret()}"
+        let path = "{self.dir}/{name}.key"
+        // Left by a crash before `keys.json` had it, or by a removal, so it opens nothing.
+        match remove_file(path.copy()) {
+            ok => {},
+            err(FsError.NotFound) => {},
+            err(e) => fail AgentProblem.Disk("{path}: {e}"),
+        }
+        try written_new(path, "{key}\n")
+        self.list.push(Agent { name: name.copy(), level: level, digest: hex(sha256(key.to_bytes())), made: now })
+        if let err(e) = self.save() {
+            _ = self.list.pop()
+            if let err(_) = remove_file(path.copy()) {}
+            fail e
+        }
+        return path
+    }
+
+    /// Removes the agent named `name`: its key opens nothing from then on. Its log stays.
+    pub fn remove(mut self, name: String) ! AgentProblem {
+        var at: usize? = none
+        for i in 0..self.list.len() {
+            if self.list[i].name == name { at = some(i) }
+        }
+        let i = at else fail AgentProblem.Unknown
+        let gone = self.list.remove(i)
+        if let err(e) = self.save() {
+            self.list.insert(i, gone)
+            fail e
+        }
+        // The key opens nothing now, so a file left behind harms nobody, but the name couldn't be
+        // used again.
+        match remove_file("{self.dir}/{name}.key") {
+            ok => {},
+            err(FsError.NotFound) => {},
+            err(e) => fail AgentProblem.Disk("{self.dir}/{name}.key: {e}"),
+        }
+    }
+
+    // Writes `keys.json` beside itself and moves it over the old one, so there's always a whole one.
+    fn save(self) ! AgentProblem {
+        var items: List<Json> = []
+        for a in self.list {
+            items.push(parse(#"{"name":#{Json.Str(a.name.copy())},"level":"#{a.level.name()}","sha256":"#{a.digest}","made":#{a.made}}"#)!)
+        }
+        let path = "{self.dir}/keys.json"
+        let beside = "{path}.new"
+        match remove_file(beside.copy()) {
+            ok => {},
+            err(FsError.NotFound) => {},
+            err(e) => fail AgentProblem.Disk("{beside}: {e}"),
+        }
+        try written_new(beside, "{parse(#"{"agents":#{Json.Array(items)}}"#)!}\n")
+        if let err(e) = rename_synced(beside, path.copy()) { fail AgentProblem.Disk("{path}: {e}") }
+    }
+}
+
+// Writes `text` to a new file only the server's user can read, on the disk once it returns.
+fn written_new(path: String, text: String) ! AgentProblem {
+    let file = match create_new(path.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => fail AgentProblem.Disk("{path}: {e}"),
+    }
+    var why: String? = none
+    if let err(e) = file.write_parts([(0u64, text.to_bytes())], true) { why = some("{e}") }
+    if let err(e) = file.close() {
+        if why == none { why = some("{e}") }
+    }
+    if let w = why {
+        if let err(_) = remove_file(path.copy()) {}
+        fail AgentProblem.Disk("{path}: {w}")
+    }
+}
+
+fn agent_of(item: Json) -> Agent? {
+    let name = (item.get(String("name")) ?? Json.Null).as_str() else return none
+    let level = AgentLevel.of((item.get(String("level")) ?? Json.Null).as_str() ?? String()) else return none
+    let digest = (item.get(String("sha256")) ?? Json.Null).as_str() else return none
+    let made = (item.get(String("made")) ?? Json.Null).as_i64() ?? 0
+    if not name_ok(name) or digest.len() != 64 { return none }
+    return some(Agent { name: name, level: level, digest: digest, made: made })
+}
+
+/// Whether an agent may be named `name`: 1 to 32 lower case letters, digits, `-` and `_`, and none
+/// of the names Windows keeps for devices, as it names files.
+pub fn name_ok(name: String) -> bool {
+    if name.is_empty() or name.len() > 32 { return false }
+    for b in name.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'-' or b == b'_') { return false }
+    }
+    if name == "con" or name == "prn" or name == "aux" or name == "nul" { return false }
+    return not (name.len() == 4 and (name.starts_with("com") or name.starts_with("lpt")))
+}
+
+/// The agent of `list` whose key is `key`. Every digest is compared whole, so how long it takes
+/// says nothing of how near a wrong key was.
+pub fn agent_with(list: List<Agent>, key: String) -> Agent? {
+    if not key.starts_with(KEY_START) { return none }
+    let given = hex(sha256(key.to_bytes())).to_bytes()
+    var found: Agent? = none
+    for a in list {
+        let kept = a.digest.to_bytes()
+        var diff: u8 = if kept.len() == given.len() { 0 } else { 1 }
+        for i in 0..kept.len().min(given.len()) {
+            diff = diff | (kept[i] ^ given[i])
+        }
+        if diff == 0 { found = some(a.copy()) }
+    }
+    return found
+}
+
+// --- What each did ---
+
+/// Adds the JSON object `entry` to the log of the agent `name` in the folder `dir`, with the time.
+pub fn log_agent(dir: String, name: String, now: Timestamp, entry: Json) ! String {
+    if let err(e) = make_dir_all(dir.copy()) { fail "{dir}: {e}" }
+    let path = "{dir}/{name}.log"
+    if let ok(m) = metadata(path.copy()) {
+        if m.size >= LOG_MAX {
+            if let err(e) = rename(path.copy(), "{path}.1") { fail "{path}: {e}" }
+        }
+    }
+    let Json.Object(members) = entry else panic("an agent's log takes objects")
+    var line = parse(#"{"at":"#{now.iso(0)}"}"#)!
+    if let Json.Object(all) = mut line {
+        for (k, v) in members { all.insert(k.copy(), v.copy()) }
+    }
+    if let err(e) = append_text(path.copy(), "{line}\n") { fail "{path}: {e}" }
+}
+
+@test
+fn names_and_levels() {
+    for good in ["claude", "a", "build-bot_2", "com10", "0123456789abcdef0123456789abcdef"] { assert(name_ok(good), good) }
+    for bad in ["", "Claude", "a b", "../x", "a.b", "con", "nul", "com1", "lpt9", "æ", "0123456789abcdef0123456789abcdef0"] { assert(not name_ok(bad), bad) }
+    let all = [AgentLevel.Look, AgentLevel.Play, AgentLevel.Full]
+    for i in 0..all.len() {
+        assert(AgentLevel.of(String(all[i].name())) == some(all[i]))
+        for j in 0..all.len() { assert(all[i].allows(all[j]) == (i >= j)) }
+    }
+    assert(AgentLevel.of("Full") == none and AgentLevel.of("") == none)
+}

@@ -79,7 +79,7 @@ Ustawienie `reconfigure` pozwala wtyczce dodawać, zmieniać i usuwać własne [
 
 Stara wersja wykonuje `on_unload`, zanim nowa wywoła `on_load`. Jeśli rejestracje lub usługi eksportowane przez nową wersję są niezgodne z dotychczasowymi albo wątki robocze nie mogą przełączyć się na nowe rejestry, stara wersja wznawia pracę z własnymi rejestracjami i usługami.
 
-Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` zmiana w synchronizowanych rejestrach wymaga użycia `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów i [zgodne zmiany przedmiotów](registries.md#items-on-vanilla-clients) bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostaną bez zmian. Usuwanie lub zastępowanie wpisów innych niż własne receptury wtyczki, niezgodne zmiany oraz zmiany funkcji przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania lub odtwarzania serwer odmawia ponownego wczytania wtyczek.
+Przy domyślnym ustawieniu `plugin-reload-registry-policy=refuse` zmiana w synchronizowanych rejestrach wymaga użycia `/restart`. Ustaw `reconfigure`, aby zezwolić na dodawanie wpisów i [zgodne zmiany przedmiotów](registries.md#items-on-vanilla-clients) bez rozłączania graczy. Istniejące identyfikatory, zakresy stanów bloków i uchwyty pozostaną bez zmian. Wtyczka może też zastępować, wycofywać i przywracać własne przedmioty oparte na przedmiotach z vanilla. Pozostałe zmiany istniejących wpisów, z wyjątkiem własnych receptur wtyczki, oraz zmiany funkcji przechwytujących ruch sieciowy nadal wymagają `/restart`. Podczas nagrywania lub odtwarzania serwer odmawia ponownego wczytania wtyczek.
 
 ## Biblioteki natywne {#native-libraries}
 

@@ -40,11 +40,13 @@ export const CAPABILITIES = {
 	mine_from_origin: 'owner',
 	mining_observer: 'owner',
 	visibility_control: 'owner',
+	reserved_loot: 'owner',
 	whole_world: 'trusted',
 	data_folder: 'trusted',
 	hold_tick: 'trusted',
 	web: 'trusted',
 	live: 'trusted',
+	ore_settings: 'owner',
 	tcp_listen: 'owner',
 	world_files: 'trusted',
 } as const;

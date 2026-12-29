@@ -86,13 +86,33 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
+## permission_list
+
+Enumera los permisos registrados por los plugins, incluso antes de que se consulten por primera vez. Primero aparecen los nodos explícitos y luego los espacios de nombres, cada grupo ordenado por nombre. Un nombre registrado de ambas formas aparece dos veces. Lee todas las páginas en un mismo callback. La función no comprueba los permisos de ningún jugador ni consulta a ningún proveedor. Mientras se cargan los plugins, la lista solo contiene lo registrado hasta ese momento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Empieza con false. Para la página siguiente, indica si la última fila era un espacio de nombres. |
+| `after` | `str` | Empieza con una cadena vacía. Para la página siguiente, pasa el último nombre recibido. La lectura comienza después de ese nombre. Si la cadena no está vacía, debe ser un nodo de permiso válido. |
+| `limit` | `u32` | Número máximo de filas que se devuelven, de 1 a 128. Si el límite o el nombre no son válidos, la función devuelve `bad_argument`. |
+
+Resultado: `bytes`. Dos valores `u32` en orden little-endian indican el total de ambos tipos y el número de filas de esta página. Cada fila empieza con un `u16` en orden little-endian, el número de bytes del resto de la fila. Después vienen un byte para el tipo (0 para un nodo, 1 para un espacio de nombres), un byte para el valor declarado de `PermissionDefault` y dos valores `u16` en orden little-endian con las longitudes en bytes del nombre y del ID del plugin que lo registró. A continuación aparecen las dos cadenas UTF-8 en ese orden. Omite lo que una fila tenga después y las filas de otro tipo, ya que las versiones posteriores pueden añadir ambas cosas. Una página vacía indica el fin de la lista.
+
 ## player_set_permissions
 
 Da permisos a un jugador o se los quita, digan lo que digan su nivel, los valores por defecto y el proveedor de permisos, como hacen los adjuntos de Bukkit. Los permisos indicados son todo lo que el plugin dice de ese jugador desde ahora: un compuesto vacío retira lo que dijo antes. Si varios plugins dicen algo del mismo permiso, decide el último que llamó. Vale hasta que el jugador se va o el plugin se desactiva o se recarga. También cuenta para los comandos de Minecraft, con los nombres que tienen en Paper: `minecraft.command.op` permite que alguien que no es operador ejecute `/op` y se haga operador. Con `require-trusted-plugins=true`, dar los comandos de Minecraft requiere además `session_op`, y quitarlos no.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.60 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 507 | 1.900 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -111,7 +131,7 @@ Hace que el servidor pregunte al plugin si un jugador tiene un nodo de permiso d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 650 | 1.60 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 650 | 1.900 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -129,7 +149,7 @@ Los nodos de permiso que registraron los plugins y los que necesitan sus comando
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 652 | 1.60 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 652 | 1.900 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +167,7 @@ Registra un nodo de permiso cuando el plugin ya se ha cargado, o cambia el valor
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 656 | 1.60 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 656 | 1.900 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

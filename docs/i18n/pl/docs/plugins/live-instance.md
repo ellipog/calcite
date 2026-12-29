@@ -212,6 +212,12 @@ Serwer wywołuje `level_tick` kolejno dla każdego świata, zaraz po przetworzen
 
 Nie każdy załadowany chunk jest przetwarzany w każdym ticku. Funkcja `live_chunk_state` zwraca maskę bitową. Bit 1 oznacza w pełni załadowany chunk, bit 2 oznacza przetwarzanie bloków, a bit 4 przetwarzanie bytów. Przed wykonaniem pracy przez byt blokowy sprawdź bit 2, tak jak robi to podstawowa wersja gry.
 
+`live_chunk_pause` zatrzymuje chunk, na przykład czekającą arenę albo działkę, na której nikogo nie ma. Gracze nadal go widzą, mogą po nim chodzić i go zmieniać, a także zsiąść z tego, co pod nimi stoi. Jego byty, byty blokowe, zaplanowane ticki i losowe ticki stoją. Moby nie pojawiają się w nim ani naturalnie, ani jako patrole, fantomy, koty, oblężenia czy wędrowni handlarze. Moby, które już w nim są, nie znikają, ale nadal wliczają się do limitów mobów. Działa to od następnego ticku świata, a w tym czasie `live_chunk_state` zawiera bit 8, niezależnie od tego, która wtyczka go wstrzymała. Ten bit może być ustawiony także dla niezaładowanego chunka, więc aby sprawdzić, czy chunk jest załadowany, użyj bitu 1, a nie porównania wyniku z 0. Aby nic w chunku nie wykonało ani jednego ticku, wstrzymaj go przed załadowaniem.
+
+We wstrzymanym chunku nic poza graczami nie jest popychane, ani przez zderzenia, ani przez eksplozje. Mob zachowuje czas odporności po trafieniu, więc po jednym trafieniu kolejne o tej samej sile nic nie robią, dopóki chunk nie ruszy dalej. Upuszczonego tam przedmiotu nie da się do tego czasu podnieść. Klienty same dalej poruszają spadającymi przedmiotami i strzałami, więc gracze mogą widzieć, jak lecą dalej. Wtyczka może wstrzymać najwyżej 65 536 chunków w każdym świecie, załadowanych lub nie. Przy kolejnym `live_chunk_pause` zwraca `budget_exceeded`.
+
+Gdy chunk rusza dalej, jego zaplanowanym tickom i lejom zostaje tyle czasu, ile miały, więc redstone zachowuje kolejność i odstępy. To, co jest zapisane jako czas gry, biegnie dalej, na przykład czas odnowienia generatorów prób i skarbców. Ochrona ustawiona przez inne wtyczki nie blokuje wstrzymania. Wstrzymania pozostają, gdy wywołanie zawiedzie i instancja zacznie od nowa, a także po przeładowaniu, więc przy `stop` wznów to, czego nowa wersja może już nie chcieć wstrzymywać. Nie są zapisywane, więc ustaw je ponownie przy `start`.
+
 ### Chunki {#chunks}
 
 Wywołania `chunk_load` i `chunk_unload` dotyczą wyłącznie chunków zawierających byty blokowe wtyczki. Przy `chunk_load` odczytaj każdy z tych bytów za pomocą `live_block_entity_read`. Ustaw ponownie dane, których serwer nie zapisuje, czyli sygnały z `live_signal_set` i bryły określające kolizje i obrys z `live_block_boxes`. Przy `chunk_unload` zapisz zmiany i usuń dane bytów blokowych z pamięci instancji. W trakcie tego wywołania nadal możesz odczytywać i zapisywać byty blokowe, choć próba odczytu bloków chunka zwraca już `not_found`.
@@ -291,6 +297,7 @@ Po uchwycie świata podaj trzy współrzędne typu `i32`. Większość wywołań
 | `live_tick_schedule`, `live_fluid_tick` | Planowanie ticka bloku lub płynu we wskazanym miejscu. Tick bloku można zaplanować najwyżej 72 000 ticków naprzód. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Dostęp do zapisanych danych bytu blokowego i danych przekazywanych klientom. |
 | `live_chunk_state`, `live_chunk_watchers` | Sprawdzanie stopnia załadowania chunka i tego, którzy gracze go widzą. |
+| `live_chunk_pause` | Zatrzymuje chunk albo pozwala mu działać dalej. |
 | `live_drops`, `live_tree` | Sprawdzanie, co wypadłoby z bloku i jakie drzewo wyrosłoby z sadzonki. |
 | `live_block_projectile` | Wywołuje reakcję bloku z podstawowej wersji gry na trafienie pociskiem. |
 | `live_block_placed` | Wykonuje czynności związane z postawieniem bloku, na przykład umieszcza drugą połowę łóżka. Wywołaj po `live_block_set`. |
@@ -322,19 +329,26 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | --- | --- |
 | `live_entities`, `live_entity` | Odczyt bytów z danego obszaru według rodzajów `LIVE_ENTITIES_*` lub jednego bytu w postaci struktury `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
+| `live_player_hook`, `live_hook_pull` | Znajdź haczyk gracza i pociągnij żyłkę bez jej zwijania. Pusty haczyk daje false. |
+| `live_hook_retrieve` | Zwiń żyłkę wędką w ręce 0 lub 1. Wywołanie obsługuje zdobycz i zwraca koszt wytrzymałości. Samodzielnie zastosuj ewentualne zużycie. Wywołanie nigdy nie zarzuca wędki ponownie. Nie odtwarza dźwięku. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
+| `live_entity_get` | Odczytuje jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`. Na razie jest to tylko `LIVE_FIELD_FISHING_MAX_DISTANCE`, czyli jak daleko od właściciela może być haczyk wędki. Większość pozostałych podają `live_entity` i `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
 | `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
+| `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Przed użyciem identyfikatora najazdu sprawdź `raid_status`. Przed dołączeniem do innego najazdu opuść obecny. Przekaż false do `live_raider_leave`, aby pobliski najazd nie odzyskał najeźdźcy. Ochrona na pozycji najeźdźcy lub w centrum najazdu może zablokować zmianę. |
 | `live_entity_stack`, `live_entity_stack_set` | Dostęp do stosu, który byt trzyma, nosi lub sam reprezentuje. Slot wskazuje `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Przekazywanie klientom synchronizowanych wartości, danych potrzebnych, gdy byt staje się widoczny, własnego pakietu moda tworzącego byt oraz synchronizowanych wartości dla bytów spoza wtyczki. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
 | `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` przyjmuje te same argumenty co `entity_swing` i działa od razu. W pierwszej połowie wymachu nie można rozpocząć kolejnego. Może go też zablokować przedmiot w ręce gracza. `live_entity_swing` nadal stosuje uderzenie trwające sześć ticków.
 
 Własny typ bytu [zarejestruj](registries.md#what-can-be-registered) podczas ładowania wtyczki. Stan bytu przechowuj tak jak stan bytu blokowego. W pamięci trzymaj strukturę, a dane, które mają przetrwać, zapisuj za pomocą `live_entity_keep`. Przy `entity_unload` jest już za późno na zapis. Zapisuj dane na bieżąco przy każdej zmianie albo w odpowiedzi na `entity_save` zwróć dane NBT do zachowania. Serwer wysyła to wywołanie tuż przed zapisem lub odczytem bytu.
 
@@ -378,12 +392,36 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | --- | --- |
 | `live_container`, `live_container_read`, `live_container_set` | Sprawdzanie liczby slotów oraz odczyt i ustawianie ich zawartości w skrzyni, piecu lub innym pojemniku we wskazanym miejscu. |
 | `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
+| `live_storage_read`, `live_storage_move` | Dostęp przez podaną stronę do magazynu zasobów innej wtyczki, odczytywanego tak jak `Storage<T>` w Transfer API Fabrica: widoki przedmiotów, płynów lub energii, wkładanie i wyjmowanie do podanej ilości albo samo sprawdzenie, ile zostałoby przeniesione. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
 | `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
 
-Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem.
+Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem. Instancja live innej wtyczki też do niego dotrze tylko wtedy, gdy definicja ma również `container_shared: 1b`; bez tego klucza jej wywołania zwracają `not_found`, a instancja nie jest pytana, choć leje nadal działają.
+
+Instancje innych wtyczek też mają dostęp do bloku przez funkcje `live_container`. Ich wywołania wyglądają jak wywołania leja, a gdy nie pytają przez żadną stronę, strona ma wartość 6. Podczas odpowiadania instancja nie może zaglądać do pojemników trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy pojemniku należącym do samej wtyczki. Właściciele powinni najpierw sprawdzić, a na końcu zapisać: wywołujący nie może przyjąć `not_found` ze `live_container_set` za dowód, że stosu nie włożono, bo właściciel może go zapisać i potem zawieść. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; starszy serwer zwraca tam `not_found`, więc wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `ctx.abi_version()` wynosi co najmniej `0x10040` (1.64). `not_found` może też oznaczać, że czas dozwolony w tym ticku na pojemniki innych wtyczek został wyczerpany, więc spróbuj ponownie w późniejszym ticku.
+
+Aby instancja innej wtyczki miała dostęp do magazynu zasobów tej wtyczki, definicja bloku musi mieć `storage: 1b`, a instancja musi odpowiadać na dwa wywołania, `storage_read` i `storage_move`, tak jak Transfer API Fabrica odczytuje `Storage<T>` oraz wkłada i wyjmuje zasoby. Rodzaj to `StorageKind`: przedmiot, płyn lub energia. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. Widok to długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wszystkie liczby są w formacie little-endian. Ilości to liczba przedmiotów, jednostki droplet płynu (81000 na wiadro) lub jednostki energii. `storage_read` nie zwraca niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwraca bajt 1 i każdy widok dostępny przez tę stronę, poprzedzony jego długością jako `u32`. `storage_move` otrzymuje rodzaj, największą ilość, `take`, `simulate` i wariant, a zwraca ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Przy `simulate` niczego nie zmienia. Blok bez `storage` daje `not_found` i nie jest pytany. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy.
+
+Instancje innych wtyczek mają dostęp do magazynu przez `live_storage_read` i `live_storage_move`. Gdy nie podają strony, używają wartości 6, a rodzaj określają przez `StorageKind`. Rzeczywiste przeniesienie (`simulate` ma wartość false) w chronionym bloku daje `conflict`, zanim właściciel zostanie zapytany. Odczyt i symulacja nie. Podczas odpowiadania instancja nie może zaglądać do magazynu trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy magazynie należącym do samej wtyczki. `not_found` może też oznaczać, że wyczerpał się czas w ticku na magazyny innych wtyczek, więc spróbuj ponownie w późniejszym ticku. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: wywołujący nie może uznać `not_found` z `live_storage_move` za dowód, że nic nie zostało przeniesione, bo właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Dostęp do magazynu innej wtyczki jest możliwy od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045` (1.69).
+
+Wtyczka, która korzysta z magazynu innej wtyczki, może użyć `calcite.transfer` zamiast bajtów. `ItemStorage`, `FluidStorage` i `EnergyStorage` wskazują blok i stronę, a `views`, `insert` i `extract` działają na wartościach z typem. Porównuj warianty przez `same`, bo ich komponenty przychodzą w dowolnej kolejności. Aby przenieść płyn z jednego zbiornika do drugiego, najpierw zasymuluj oba końce:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować.
 
 ## Menu {#menus}
 
@@ -424,6 +462,7 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_light`, `live_biome` | Odczyt poziomu oświetlenia i biomu w danym miejscu. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Wysyłanie pobliskim graczom dźwięków, cząsteczek, zdarzeń świata i pęknięć na blokach. |
 | `live_game_event`, `live_explode` | Powiadamianie czujników sculku i wywoływanie eksplozji. |
+| `live_minecart_explode` | Detonuje wagonik z TNT. Obrażenia przypisuje się `igniter`, a przy `none` temu, kto podpalił lont. `speed` podaje się w blokach na tick, a `-1.0` oznacza własną prędkość poziomą wagonika. Przy wyłączonym `tnt_explodes` wywołanie zwraca false i usuwa tylko wagoniki z zapalonym lontem. Obsługa obrażeń może się wykonać, ale nie wystąpi zagnieżdżone zdarzenie `explosion`. |
 | `live_loot` | Losuje łup z tabeli łupów. |
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
@@ -462,6 +501,36 @@ Katalog `data/` wtyczki to [paczka danych](registries.md#in-a-data-pack) z jej r
 
 Odczytaj potrzebne dane przy `start`, a następnie ponownie przy `reload`. Nie rób tego w każdym ticku. W obu wywołaniach możesz czytać własne pliki wtyczki, których podstawowa wersja gry nie używa, na przykład receptury dla maszyn wtyczki. Jeśli pod daną nazwą nic nie ma, funkcja zwraca `not_found`. Taki błąd łatwo przeoczyć w dzienniku, więc napisz test, który wyszuka każdy tag, dźwięk i postęp wymieniony w kodzie.
 
+W module `calcite.pack_entries` funkcja `pack_files(ctx, "recipe")` wymienia każdy wybrany plik raz, w kolejności identyfikatorów, również w podfolderach. Przekaż pełny identyfikator, np. `probe:recipe/turning/cog.json`, do `ctx.live_resource`, aby odczytać plik z paczki o najwyższym priorytecie, która go zawiera.
+
+`pack_keys(ctx, "recipe")` zwraca prawidłowe klucze wpisów JSON w tej samej kolejności bez odczytywania treści plików. W przykładzie otrzymasz `probe:turning/cog`. Z kolei `pack_keys(ctx, "recipe/turning")` zwraca `probe:cog`. Użyj go w `pack_value(ctx, "recipe/turning", "probe:cog")`. Usuwana jest tylko końcówka `.json`. Pusty folder daje pustą listę.
+
+### Warianty zwierząt {#animal-variants}
+
+Użyj `calcite.variants` dla kotów, kur, krów, żab, świń, wilków i łodzików zombie. Żaby i łodziki zombie mają tylko warianty wyglądu. Dla wilków `Assets.Wolf` przechowuje tekstury dzikiego, oswojonego i rozgniewanego wilka. Zapisz pierwszy wynik JSON pod ścieżką `Animal.Pig.skin_path("farm:reed")`, a drugi pod `Animal.Pig.sound_path("farm:reed")`. Umieść teksturę w paczce zasobów.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Aby określić naturalne pojawianie się zwierząt, dodaj wpisy `SpawnRule` do `spawn_conditions`. Reguła bez warunku obowiązuje wszędzie. Przy tworzeniu JSON pominięty wymagany zestaw dla młodych jest kopiowany od dorosłych. Jawnie pusty zestaw dźwięków dla młodych pozostaje pusty. Krowy korzystają z jednego zestawu dźwięków. `SkinVariant.read` i `SoundVariant.read` odczytują JSON. Ich metody `live` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Przy odczycie oba zestawy muszą być obecne, jeśli wymaga tego format.
+
 ## Zwykłe API {#the-ordinary-api}
 
 Podczas wywołania live działają też funkcje zakresu regionalnego i globalnego, które nie zależą od konkretnego regionu. Są to między innymi `log`, `id_resolve`, `player_send`, `data_read` i `data_write`, `task_schedule`, `message_send`, `async_file` oraz `custom_payload_send`. Można ich użyć dla dowolnego gracza niezależnie od jego położenia. Wymagają tych samych uprawnień co w innych zakresach. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. W razie błędu serwer je odrzuca.
@@ -473,6 +542,7 @@ Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Polecenie zlecone przez `command_run_console` również wykonuje się po zakończeniu wywołania, więc jego skutków nie da się odczytać w tym samym wywołaniu.
 

@@ -5,7 +5,7 @@ description: プラグインが要求する権限、各呼び出しに与えら�
 
 # 権限と予算
 
-プラグインは `plugin.toml` で権限を要求します。デフォルト（`require-trusted-plugins=false`）では、`plugins/capabilities.toml` の `deny` で拒否されない限り宣言された権限がそのまま付与されます。`require-trusted-plugins=true` にすると昇格権限には明示的な許可が必要になります。プラグインへの各呼び出しは、時間の予算とメモリの上限の中で実行されます。パニックしたり予算を超えたりした呼び出しは障害になり、障害が多すぎるプラグインはサーバーが再起動するまで無効化されます。
+プラグインは `plugin.toml` で権限を要求します。プラグインへの各呼び出しは、時間の予算とメモリの上限の中で実行されます。パニックしたり予算を超えたりした呼び出しは障害になり、障害が多すぎるプラグインはサーバーが再起動するまで無効化されます。
 
 ## 権限 {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に記載された既知の権限は `plugins/capabilities.toml` の `deny` に含まれない限り付与されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
+デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に宣言された既知の権限のうち、[`ore_settings`](data-and-config.md#server-ore-settings) と `plugins/capabilities.toml` の `deny` に指定した権限を除くすべてが付与されます。信頼されたプラグインでも `ore_settings` はサーバー所有者が明示的に付与する必要があります。この権限では `grant` より `deny` が優先されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 35 個の権限のうち 9 個が要求で付与され、残り 26 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 37 個の権限のうち 9 個が要求で付与され、残り 28 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 10 個は引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
+
+障害でプラグインが無効になっても `reserved_loot` のルールは有効です。プラグインがない場合や、読み込みに失敗した場合、権限がない場合、対象のコンテナは保護されません。
 
 ### プラグインが開けるポート {#which-ports-a-plugin-may-open}
 
@@ -71,7 +73,7 @@ SHA-256 は Calcite に調べさせることができます。プラグインの
 | サーバーが送るパケットに対する生のネットワークフックの呼び出し | ティック予算。そのティックでサーバーが送るパケットに対するプラグインの呼び出しで分け合い、ほかの呼び出しとは別です ([生のパケット](raw-packets.md#budget)) |
 | ほかのプラグインからの[サービス](services.md#time)の呼び出しと、[ほかのプラグインのイベント](events.md#a-plugins-own-events)のハンドラー | 呼び出しごとにティック予算。そのティックの自分の呼び出しとは別で、呼び出し元の残りから 1 ms を引いた分を超えません |
 | 前のレイヤーから呼び出しを渡された `"mob_ai"` の[レイヤー](providers.md#wraps) | そのティックのほかの呼び出しと同じく、プラグインのティック予算の残り。呼び出し元の残りから 1 ms を引いた分を超えません。その時間は呼び出し元には数えられません。 |
-| 上の 2 行の呼び出し、ワールド生成、生のパケットのフレーム、`on_load`、`on_unload` を除く、[live インスタンス](live-instance.md#limits)を持つプラグインのすべての呼び出し | ティック予算とは別に、呼び出しごとに 60 秒 |
+| 上の 2 行の呼び出し、ワールド生成、生のパケットのフレーム、`on_load`、`on_unload` を除く、[live インスタンス](live-instance.md#limits)を持つプラグインのすべての呼び出し | ティック予算とは別に、呼び出しごとに 5 秒、または `crash-hang-seconds` や `max-tick-time` の 5 分の 1（短い方）。インスタンスの `start` はその 2 倍です。 |
 | `on_load`、`on_unload`、`on_reload` と、`"server_started"`、`"server_stopping"`、`"restart_handoff"` のハンドラー | 5 秒。プラグインに `load-budget-ms` があればその時間 |
 | [`hold_tick`](#plugins-that-may-be-slow) を持つプラグインの同じ呼び出し | サーバーの起動時と停止時は、ファイルに含まれる Java プラグイン 1 つにつき 60 秒、最長 5 分。リロードでは、プレイヤーがいる間は合わせて 15 秒以下 |
 
@@ -137,7 +139,7 @@ C や Rust など、ほかの言語で書かれたネイティブプラグイン
 - 燃料が尽きた場合、または予算を超えた場合
 - `on_call` が負のステータスを返した場合。ただし、サービスの呼び出しと、ほかのプラグインのイベントのハンドラーは除きます。これらのステータスは呼び出し元に返ります。
 
-負のステータス以外の障害では、`crash-reports/plugin-<時刻>-<id>.txt` がバニラのクラッシュレポートと同じ形式で書き出されます。
+負のステータス以外の障害では、`crash-reports/plugin-<time>-<id>.txt` がバニラのクラッシュレポートと同じ形式で書き出されます。
 
 障害で失われるのはその 1 回の呼び出しだけで、プラグインの次の呼び出しは通常どおり実行されます。パニック、トラップ、予算超過で止められた呼び出しの後は、WebAssembly プラグインの次の呼び出しに新しいインスタンスが使われます。このとき残るものと失われるものは次のとおりです。
 
@@ -152,7 +154,7 @@ C や Rust など、ほかの言語で書かれたネイティブプラグイン
 
 プロトコル変換プラグインがフレームの処理中に障害を起こすと、ログの行とレポートには、処理していた内容も示されます。パケット、プレイヤー、パケット本体のサイズで、たとえば `in play/minecraft:container_set_content to Steve, 214312 bytes` のようになります。古いクライアントからのパケットは、そのクライアントのプロトコルでの番号で示されます。
 
-`plugin-fault-window-seconds` (既定 60) 以内に障害が `plugin-fault-limit` 回 (既定 5) 起きると、プラグインは無効化されます。以降は呼び出されず、ヒープは解放され、ターミナル、ログ、チャットの OP に通知されます。`/plugin reload` は実行中のプラグインしか受け付けないので、サーバーが再起動するまで無効化されたままです。ワールド生成が進行中のプラグインは、それが片付いてから無効化されます。権限を管理するプラグインが無効化されている間、プラグインの権限を持つのはレベル 4 の OP だけです。ただし `plugin-permission-fallback=true` にしている場合を除きます。
+`plugin-fault-window-seconds` (既定 60) 以内に障害が `plugin-fault-limit` 回 (既定 5) 起きると、プラグインは無効化されます。以降は呼び出されず、ヒープは解放され、ターミナル、ログ、チャットの OP に通知されます。`/plugin reload` は実行中のプラグインしか受け付けないので、サーバーが再起動するまで無効化されたままです。ワールド生成が進行中のプラグインは、それが片付いてから無効化されます。権限を管理するプラグインが無効になると、サーバーが再起動するか別のプラグインが引き継ぐまで、従来使えたプラグインの権限を保持するのはレベル 4 の OP だけです。`plugin-permission-fallback=true` にすると各権限の既定値が適用され、以前は拒否されていた権限がプレイヤーに付与される場合があります。`plugins/overrides.toml` の `permissions` に有効なプラグイン ID を指定しても、どのプラグインも権限を管理しない場合は同じルールが適用されます。起動時にこの状態になると、Calcite はログに警告を記録します。指定を修正したらサーバーを再起動してください。Calcite は起動時と、権限管理を引き受ける、継続する、または手放すプラグインの再読み込み時にこの指定を確認します。
 
 障害が起きてもプラグインを無効化しないようにするには、`plugin-fault-limit=0` を設定します。たとえば、古いバージョンのプレイヤー全員が頼っている変換プラグインに向いています。1 つのプラグインだけに設定するには、`plugins/capabilities.toml` の `[plugins.<id>]` に `fault-limit` (0～1000) を書きます。そのプラグインでは、サーバーの上限の代わりにこの値が使われます。
 

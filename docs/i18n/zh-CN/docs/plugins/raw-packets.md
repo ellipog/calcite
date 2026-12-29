@@ -116,6 +116,12 @@ protocol = [779]
 
 如果有插件拦截握手，Calcite 每个游戏刻最多对 16 个握手运行拦截链，所有客户端共用此上限。达到上限后，其余握手及其后续数据包将等待。之后的游戏刻会按连接被接受的顺序处理等待中的握手。没有握手拦截时，不受此上限限制。
 
+要选择虚拟主机，请锁定对应的协议版本，并在拥有 `raw_packets` 权限的握手拦截回调中使用 `calcite.handshake`。`server_hostname(ctx)` 读取查询字符串或首个标记之前的主机名。`set_server_hostname(ctx, name)` 只修改该名称，保留查询字符串、标记、协议、端口和连接意图。客户端地址、身份和会话均保持不变。观察者不能更改主机名。
+
+`server_hostname` 返回客户端所连接的地址。如果域名有 SRV 记录，该地址就是记录的目标，而玩家输入的名称是 `connection_info` 中的 `typed_host`。修改主机名不会改变 `typed_host`。名称的大小写和末尾的点保持客户端发送时的样子，比较时请忽略这两者。`set_server_hostname` 以该调用收到的握手为基础，并会取代同一调用中较早的 `handshake_replace`。
+
+名称不能为空，只能包含 Unicode 字母、数字以及 `.`、`-` 或 `_`。整个字段连同原有后缀最多可占 1024 个 UTF-16 代码单元。新名称无效时返回 `bad_argument`，握手格式有误时返回 `bad_layout`。
+
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | 在加载时订阅一种数据包。返回该订阅。 | 在登录中返回 `unsupported`。不存在的状态或方向、超出该状态在该方向上的数据包范围的 ID，或超出 `PRIORITY_OBSERVE` 的优先级返回 `bad_argument`。上面列出的数据包，以及[仍由 Calcite 处理](#what-an-interception-may-change)的服务器发送的数据包返回 `denied`。加载之后调用返回 `wrong_phase`。 |
@@ -183,6 +189,28 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | `stale_handle` | 在 net 调用中，其他连接。在区域或全局实例中，当前连接句柄，或已离开或正在离开的玩家。 |
 | `bad_handle` | `connection` 不是连接句柄。 |
 | `budget_exceeded` | 调用排队的更改超过 8 MiB。 |
+
+### 在地图上绘制 {#drawing-on-a-map}
+
+用 `calcite.maps` 向指定连接发送一块矩形像素区域。发送需要 `raw_packets` 和协议 779。标记和已保存的地图数据保持不变。后续服务器更新可能覆盖绘制内容。`filled_map(id)` 用现有 ID 创建物品，`map_id(ctx, item)` 读取其 ID。通过实时实例中的 `live_map` 获取缩放级别和锁定状态。
+
+为不同的视图分别保留一个 `Canvas`。`Canvas.new()` 初始为透明。`Canvas.new(base)` 接受按行排列的 16,384 个字节。给 `put` 或 `fill` 传入 `none` 可以显示底图。字节 0–3 绘制透明色，248–255 无效。`draw` 会先校验全部输入，再裁剪到 0–127 的坐标范围。`packed` 将方块的 `map_color` 和 0–3 的明暗级别组合起来。请按字节 4–247 的顺序向 `Palette.from_rgb` 传入自己的 244 种颜色。`nearest` 最多检查 244 种颜色，透明度通道小于 128 时返回 0。
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` 返回完整视图。即使画布有底图，也请先发送它。`changes()` 返回一个矩形，其中也包含改动之间的像素。画布不知道已保存地图的像素，因此没有底图时这些像素是透明的。该矩形的所有预定发送都已入队后，再调用 `acknowledge(patch)`。`changes()` 之后改动的像素仍待发送。
+
+画布只有在实时实例或 Wasm 插件的 `Global` 中才会留在内存里。普通原生插件的内存在每次调用后都会清空。在那里请重新构建画布并发送 `snapshot()`。
 
 ## 自定义负载通道 {#custom-payload-channels}
 

@@ -308,7 +308,7 @@ int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* d
 
 ## frame_emit
 
-`connection_translate` で取得した接続に生フレームを送出します。`clientbound` は `connection_set_encryption`・`connection_set_compression` と呼び出し順を保ってクライアントへ直接送信され、`serverbound` は `frame` を再入せずに Calcite の受信ハンドラへ直接渡されます。`global` スコープからの呼び出しはネットワークスレッドで適用されます。未取得接続または `PRIORITY_OBSERVE` では `denied`、`closed`・認証プロバイダー呼び出し・`accepted` での `serverbound` では `wrong_phase`、不正な方向・ID・サイズでは `bad_argument`、切断済みなら `stale_handle`、8 MiB 超では `budget_exceeded` を返します。
+`connection_translate` で取得した接続に生フレームを送出します。`clientbound` は `connection_set_encryption`・`connection_set_compression` と呼び出し順を保ってクライアントへ直接送信され、`serverbound` は `frame` を再入せずに Calcite の受信ハンドラへ直接渡されます。`global` スコープからの呼び出しはネットワークスレッドで適用されます。未取得接続または `PRIORITY_OBSERVE` では `denied`、`closed`・認証プロバイダー呼び出し・`accepted` での `serverbound` では `wrong_phase`、方向が不正、パケット ID が `0x7FFFFFFF` を超える、または本体が 2 MiB を超える場合は `bad_argument`、切断済みなら `stale_handle`、8 MiB 超では `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.60 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
+`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.900 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -422,7 +422,7 @@ int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, cons
 
 ## connection_set_encryption
 
-`connection_translate` で取得した接続で AES-128-CFB8 暗号化を有効にします（`frame_emit` との呼び出し順を保持）。26.4 未満の対称鍵は 16 バイト、26.4 以降の分離鍵は 64 バイト (`in_key`, `in_iv`, `out_key`, `out_iv`) を渡します。未取得接続は `denied`、不正な長さは `bad_argument`、login 外または暗号化済みは `wrong_phase` を返します。
+`connection_translate` で取得した接続で AES-128-CFB8 暗号化を有効にします（`frame_emit` との呼び出し順を保持）。26.4 未満の対称暗号化では 16 バイト（`in_key = in_iv = out_key = out_iv = secret`）、26.4 以降の分離鍵暗号化では 64 バイト（`in_key[16] || in_iv[16] || out_key[16] || out_iv[16]`）を渡します。未取得接続は `denied`、それ以外の長さは `bad_argument`、login 外または暗号化がすでに有効な場合は `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection,
 
 ## connection_login_complete
 
-`connection_translate` と `TRANSLATE_FLAG_OWN_LOGIN` で取得した接続のログインを完了します。26.4.1 ログインパケットを送らずに Calcite の通常の入室検査（`pre_auth`、BAN、ホワイトリスト、人数上限、`player_login` イベント、重複ログイン処理）を実行し、既定では即座に configuration へ移行します（`enter_configuration` が 0 の場合は `login_acknowledged` 待ち）。`own_login` 未取得や `PRIORITY_OBSERVE` では `denied`、login 外・`closed`・開始済みでは `wrong_phase`、不正なプロフィールは `bad_argument` を返します。
+`connection_translate` と `TRANSLATE_FLAG_OWN_LOGIN` で取得した接続のログインを完了します。26.4.1 ログインパケットを送らずに Calcite の通常の入室検査（`pre_auth`、BAN、ホワイトリスト、人数上限、`player_login` イベント、重複ログイン処理）を実行し、既定では即座に configuration へ移行します（`enter_configuration` が 0 の場合は `ProtocolSwitching` で `login_acknowledged` を待ちます）。`own_login` 未取得や `PRIORITY_OBSERVE` では `denied`、login 外・`closed`・開始済みでは `wrong_phase`、不正なプロフィール複合体は `bad_argument` を返します（1 MiB 超、無効なユーザー名、プロパティが 16 個超、またはプロパティの `name`/`value`/`signature` が 64/32767/1024 UTF-16 コード単位超）。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, 
 
 ## registry_remap_fallback
 
-現在の接続のレジストリに対して多対一の送信フォールバック対応を設定します（例: 新ブロックを石へマップ）。そのレジストリの既存の全単射・フォールバック対応を置き換えます。`block` では `(server_block_state_id, client_block_state_id)`、それ以外では `(server_id, client_id)` の組を渡します。空配列は有効なフォールバックのみを解除し、全単射の `registry_remap` は維持します。`PRIORITY_OBSERVE` では `denied`、ハンドシェイク以外のパケットフック・`closed`・`accepted`・認証プロバイダー呼び出しでは `wrong_phase`、不正な引数は `bad_argument`、別接続は `stale_handle` を返します。
+現在の接続のレジストリに対して多対一の送信フォールバック対応を設定します（例: 新ブロックを石へマップ）。そのレジストリの既存の全単射・フォールバック対応を置き換えます。`block` では `(server_block_state_id, client_block_state_id)`、それ以外では `(server_id, client_id)` の組を渡します。空配列は有効なフォールバックのみを解除し、全単射の `registry_remap` は維持します。`PRIORITY_OBSERVE` では `denied`、ハンドシェイク以外のパケットフック・`closed`・`accepted`・認証プロバイダー呼び出しでは `wrong_phase`、未知のレジストリ、8 で割り切れない長さ、サーバー ID の重複、範囲外のクライアント ID は `bad_argument`、別接続は `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -654,7 +654,7 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.60 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 504 | 1.900 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.60 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 505 | 1.900 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.60 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.60 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.60 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.60 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 644 | 1.900 | net, region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.60 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 663 | 1.900 | global, server, live | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

@@ -95,6 +95,31 @@ They're wrappers for the SDK's `load`, `save` and `forget`, which take any type 
 
 When the fields change, raise `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. A record stored at an older version is passed to the `@migrate` function `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` before it's read. A renamed field can keep reading its old name with `@was("old")`. A record stored at a newer version than the plugin's isn't read: `of` logs why and fails with `bad_layout`.
 
+## Persistent data by key
+
+Use `calcite.persistent_data` when the keys vary at runtime. `PersistentData.new()` starts empty. `load(ctx, per)` and `save(ctx, per)` use one saved record per plugin and owner, separate from `@save`. Pass a `Per` from `calcite.kit`. The `persistence` capability and the 1 MiB record limit apply. In the global instance, `load_player` and `save_player` use a UUID and work offline too.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` or `/`. On items, `write_item` replaces the valid paths in your plugin’s namespace in `custom_data`. Other keys survive. Keys your plugin put on the item after `from_item`, with `put_data` too, are removed. Build the [edited item](inventories.md) before writing it to a slot. Clients can see this data. Keep authoritative values on the server.
+
+`set` and `get<T>` use `Nbt`, including lists and nested containers. Use `set_string` and `get_string` for strings, `set_tag` and `tag` for arrays and other raw tags. `keys()` returns a snapshot. `has` checks presence and `has_type` checks the stored `DataKind`. A missing path gives `none` or the fallback passed to `get_or`. A wrong type, even a different integer width, gives `bad_layout`. Inside an `@nbt` record a smaller integer is widened, as everywhere else.
+
+`copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
+
 ## Data calls
 
 These work in a region and the global instance, and need `persistence`.
@@ -120,6 +145,38 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
 
+## Config sections
+
+Use `calcite.configuration` for nested settings or keys known only at runtime. Paths follow TOML quoting rules. `quote` makes any name one part of a path, even one with a dot or a quote in it. Only a missing setting gets the fallback of 3. A bad path, wrong type or value outside the range fails.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
+
+## Server ore settings
+
+Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.68"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.
+
+`hide-ores` and `hide-ores-raycast` take `true` or `false`. `hide-ores-decoys` takes `false`, `veins`, `true` (also `veins`) or `full`. `hide-ores-extra-blocks` takes up to 64 registered block IDs separated by commas, such as `vault,trial_spawner`. An empty string clears the list. Keep the list within 4096 bytes including namespaces.
+
+A successful call queues the change. If the handler succeeds without a failure reply, Calcite writes the changes together off the tick thread for the next start. Check the log for the old and new values or a write error.
+
+Duplicate keys and a pending write return `conflict`. Expect `bad_argument` for an invalid key or value, `not_found` for an unknown block and `wrong_phase` outside a command, including suggestions. Recording, replay, shutdown and disabled writes return `denied`. The writer refuses settings controlled by the environment and ambiguous entries in the file.
+
 ## The data folder
 
 A plugin that was a Java plugin has its files in `plugins/<Name>/`, and reads and writes them in the middle of its code. It can keep doing both. `data_folder` in `plugin.toml` names one folder in `plugins/`, and the calls below work in it and answer at once, `on_load` included:
@@ -141,7 +198,7 @@ The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is.
 | Call | Does |
 | --- | --- |
 | `data_folder_read(path)` | Reads a whole file, up to 16 MiB. |
-| `data_folder_read_part(path, from, length)` | Reads up to 16 MiB of a file from a byte on, since 1.60. Fewer bytes, or none, at its end. For a file over 16 MiB. |
+| `data_folder_read_part(path, from, length)` | Reads up to 16 MiB of a file from a byte on, since 1.900. Fewer bytes, or none, at its end. For a file over 16 MiB. |
 | `data_folder_write(path, data)` | Replaces or makes a file, up to 16 MiB. It's written beside the file and renamed over it, so a crash of the server leaves the old file or the new one. |
 | `data_folder_append(path, data)` | Adds to the end of a file, or makes it. |
 | `data_folder_stat(path)` | A `DataFolderStat`: file or folder, size, and when it was last changed. |
@@ -161,7 +218,7 @@ They work in a region, the global instance and `NetCtx`. A path is relative to t
 | `io_error` | Anything else: a full disk, a folder where a file is wanted, a folder that isn't empty, or a file over 16 MiB read whole. |
 | `budget_exceeded` | The plugin has made 4,096 calls or moved 64 MiB in this tick, or this tick has waited 15 seconds for plugins' files and [chunks](calling-the-host.md), all plugins together. That's less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. In `on_load` and `on_unload`, and for a plugin with [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow) in every tick, it's 65,536 calls and 1 GiB. Loading and unloading have no time limit as the server starts and stops. |
 
-Since 1.60, `world_folder_stat(path)` and `world_folder_list(path)` say the same of the server's world folder, for a plugin that looks there for worlds: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders before anything is saved in them. They give names, sizes and times, never what's in a file, and outside `dimensions` only what's right in the world folder.
+Since 1.900, `world_folder_stat(path)` and `world_folder_list(path)` say the same of the server's world folder, for a plugin that looks there for worlds: `dimensions/minecraft/the_nether` is the Nether's folder. An open world has its `region`, `entities`, `poi` and `data` folders before anything is saved in them. They give names, sizes and times, never what's in a file, and outside `dimensions` only what's right in the world folder.
 
 With the capability `world_files`, a plugin such as one that makes backups sees all of the world folder and can read it: `world_file_open(path)` gives a number, `world_file_read(file, from, length, wait)` parts of the file, and `world_file_close(file)` lets go of it. What it reads is a copy that the server makes, so a region file is whole however long the plugin takes and whatever is saved meanwhile ([D3000](../decisions/D3000.md)). Until the copy is there a read returns `pending`, or waits for it with `wait`, which holds the tick up. Each file is whole by itself. For a backup whose files are all from one moment, use `save-off` and `save-all flush` before, and `save-on` after. A plugin has at most 16 files open. The server's copies together take at most 1 GiB, but for one that's open alone, and always leave 1 GiB of the disk free. The world's secret for `seed-protection`, `worldgen_secret.dat`, isn't shown: whoever has it can work out where the ores are. Keep a copy of it yourself with your backups. A recording keeps how many bytes were read and their checksum, not what was in them, so a replay that comes to a read is no longer the same from there.
 
@@ -171,7 +228,7 @@ What a call writes stays, even if the call then fails. While a [reload](reloadin
 
 If the folder's name is the plugin's own ID, whatever the case, no data pack is read from `plugins/<id>/data/`.
 
-Since 1.60, the same capability gives a plugin SQLite databases in its data folder, such as the `homes.db` it had on Paper, by the [database calls](api/database.md). They're for code that brings a database driver: a plugin written for Calcite does better with [`async_sql`](async-io.md). They follow the folder's rules for paths and its limits in bytes and time, but aren't counted among its calls. A statement still running when the tick's time is up ends with SQLite's `interrupted`, and one in `on_load` or `on_unload` as the server starts or stops has 10 minutes. A call with `later` holds the tick up for 5 ms at most, which all plugins share, and then goes on off it. SQLite writes the file itself, so what a new version changes while it loads or is on trial isn't kept in memory: it's in the file at once, also if that version doesn't take over. The old version's databases close when the new one does.
+Since 1.900, the same capability gives a plugin SQLite databases in its data folder, such as the `homes.db` it had on Paper, by the [database calls](api/database.md). They're for code that brings a database driver: a plugin written for Calcite does better with [`async_sql`](async-io.md). They follow the folder's rules for paths and its limits in bytes and time, but aren't counted among its calls. A statement still running when the tick's time is up ends with SQLite's `interrupted`, and one in `on_load` or `on_unload` as the server starts or stops has 10 minutes. A call with `later` holds the tick up for 5 ms at most, which all plugins share, and then goes on off it. SQLite writes the file itself, so what a new version changes while it loads or is on trial isn't kept in memory: it's in the file at once, also if that version doesn't take over. The old version's databases close when the new one does.
 
 | Call | Does |
 | --- | --- |

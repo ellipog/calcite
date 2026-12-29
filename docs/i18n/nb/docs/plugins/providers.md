@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget.
+Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget. Det er ett unntak. Hvis `permissions` angir en gyldig ID og ingen plugin tar ansvar for tillatelsene, bruker Calcite de samme begrensningene som når leverandøren er deaktivert. Hvis dette skjer ved oppstart, skriver Calcite en advarsel i loggen. Start serveren på nytt etter at du har rettet valget. Hvis andre melder seg, avgjør prioriteten fortsatt. Calcite sjekker valget ved oppstart og når en plugin overtar, beholder eller gir fra seg ansvaret ved ny innlasting.
 
 En `"worldgen"`-registrering som alt har erstattet en del av chunkene i en verden, går foran en med høyere prioritet. Velger `plugins/overrides.toml` en annen der, starter ikke serveren før verdenens liste over generatorer er tømt. Se [Verdensgenerering](worldgen.md).
 
@@ -92,7 +92,7 @@ Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-
 
 En `"permissions"`-leverandør svarer på alle `permission_check` fra både plugins og kommandoene i vanilla. Operasjon 0, `check`, mottar først spillerens handle som en `u64` i little-endian-rekkefølge og deretter noden i UTF-8. Den returnerer én byte. 1 gir tilgang, 0 gir avslag, og 2 betyr at leverandøren ikke tar stilling, slik at standardverdien for noden gjelder.
 
-Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien. Når en leverandør slås av på grunn av feil, går ikke nodene tilbake til standardverdiene. Bare operatører på nivå 4 har dem, til en annen plugin tar over tillatelsene eller serveren starter på nytt. Ingen får en node med standardverdien `nobody`. Med `plugin-permission-fallback=true` i `calcite.properties` gjelder standardverdiene i stedet.
+Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien. Hvis leverandøren slås av eller en gyldig ID er angitt uten at noen har meldt seg, beholder bare operatører på nivå 4 de tilgjengelige nodene til serveren starter på nytt eller en annen plugin tar over. Med `plugin-permission-fallback=true` i `calcite.properties` gjelder standardverdien for hver node. Ingen får en node med standardverdien `nobody`.
 
 ## Mob-AI {#mob-ai}
 
@@ -456,6 +456,8 @@ Ved erstatning av en patrulje leder den første godkjente pillageren patruljen. 
 Leverandør 8, operasjon 0 (`roll`), kjører etter at serveren har trukket fra en loot table som en plugin har registrert seg for. Registrer én tabell med hele ID-en, for eksempel `minecraft:gameplay/piglin_bartering` eller `minecraft:entities/blaze`. Lagene kjører i synkende prioritetsrekkefølge og deretter i innlastingsrekkefølge, fulgt av erstatningen som vinner.
 
 Serveren trekker før den spør, så en registrering endrer aldri trekningene i vanilla. Deleger én gang med de opprinnelige inndataene. `provider_call_next` går til neste lag eller til vanilla, og `provider_call_vanilla` returnerer stablene som allerede er trukket.
+
+Etter `import calcite.loot_roll.{LootRoll}` bruker du `try LootRoll.read(op, input)` i en `@override`-behandler eller `try LootRoll.from_input(input)` for hele bufferen fra `invocation_input`. Både det lagrede verktøyet `tool` og hver entitetsrolle er valgfrie i øyeblikksbildet. For eksempel kan `attacking_player` mangle, og profilen `player` kan også mangle. Ukjente felt blir ignorert. Feil operasjon, ugyldige felt eller ekstra byte på slutten gir `bad_layout`. Send de opprinnelige bytene uendret videre.
 
 Inndataene er operasjons-ID-en som en `u32` i little-endian-rekkefølge, fulgt av en navnløs NBT-compound. Felter som trekningen ikke har, er utelatt.
 

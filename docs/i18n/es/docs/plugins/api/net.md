@@ -308,7 +308,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## frame_emit
 
-Emite una trama en bruto en una conexión reclamada por este plugin con `connection_translate`. Las tramas `clientbound` van directo al cliente en orden de llamada con `connection_set_encryption` y `connection_set_compression`; las `serverbound` entran directo al manejador de paquetes de Calcite sin volver a llamar a `frame`. Desde el ámbito `global`, la trama se aplica en el hilo de red. Devuelve `denied` si este plugin no reclamó la conexión o en `PRIORITY_OBSERVE`, `wrong_phase` en `closed`, llamadas de proveedor de autenticación o `serverbound` en `accepted`, `bad_argument` si la dirección, el ID o el cuerpo superan los límites, `stale_handle` si la conexión se cerró y `budget_exceeded` al superar 8 MiB.
+Emite una trama en bruto en una conexión reclamada por este plugin con `connection_translate`. Las tramas `clientbound` van directo al cliente en orden de llamada con `connection_set_encryption` y `connection_set_compression`; las `serverbound` entran directo al manejador de paquetes de Calcite sin volver a llamar a `frame`. Desde el ámbito `global`, la trama se aplica en el hilo de red. Devuelve `denied` si este plugin no reclamó la conexión o en `PRIORITY_OBSERVE`, `wrong_phase` en `closed`, llamadas de proveedor de autenticación o `serverbound` en `accepted`, `bad_argument` para una dirección no válida, un ID de paquete superior a `0x7FFFFFFF` o un cuerpo superior a 2 MiB, `stale_handle` si la conexión se cerró y `budget_exceeded` al superar 8 MiB.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_info
 
-Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.60, `transferred` (Byte), si otro servidor envió aquí al cliente, `brand` (String), cómo se llama a sí mismo el cliente, ausente hasta que lo diga, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.900, `transferred` (Byte), si otro servidor envió aquí al cliente, `brand` (String), cómo se llama a sí mismo el cliente, ausente hasta que lo diga, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -422,7 +422,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_set_encryption
 
-Activa el cifrado de transporte AES-128-CFB8 en una conexión reclamada con `connection_translate`, en el orden exacto de llamada respecto a `frame_emit`. Pasa 16 bytes para cifrado simétrico pre-26.4 (`in_key = in_iv = out_key = out_iv = secret`) o 64 bytes (`in_key`, `in_iv`, `out_key`, `out_iv`) para claves separadas 26.4+. Devuelve `denied` si el plugin no reclamó la conexión, `bad_argument` para otra longitud y `wrong_phase` fuera de login o si el cifrado ya está activo.
+Activa el cifrado de transporte AES-128-CFB8 en una conexión reclamada con `connection_translate`, en el orden exacto de llamada respecto a `frame_emit`. Pasa 16 bytes para el cifrado simétrico anterior a 26.4 (`in_key = in_iv = out_key = out_iv = secret`), o 64 bytes (`in_key[16] || in_iv[16] || out_key[16] || out_iv[16]`) para el cifrado con claves separadas de 26.4+. Devuelve `denied` si el plugin no reclamó la conexión, `bad_argument` para otra longitud y `wrong_phase` fuera de login o si el cifrado ya está activo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_login_complete
 
-Completa el inicio de sesión de una conexión reclamada con `connection_translate` y `TRANSLATE_FLAG_OWN_LOGIN`. Ejecuta las comprobaciones normales de acceso de Calcite (`pre_auth`, baneos, lista blanca, límite de jugadores, evento `player_login` y sesión duplicada) sin enviar paquetes de login 26.4.1, y entra en configuration inmediatamente (por defecto) o espera `login_acknowledged` si `enter_configuration` es 0. Devuelve `denied` si el plugin no reclamó con `own_login` o en `PRIORITY_OBSERVE`, `wrong_phase` fuera de login, en `closed` o si ya se inició, y `bad_argument` si el perfil no es válido.
+Completa el inicio de sesión de una conexión reclamada con `connection_translate` y `TRANSLATE_FLAG_OWN_LOGIN`. Ejecuta las comprobaciones normales de acceso de Calcite (`pre_auth`, baneos, lista blanca, límite de jugadores, evento `player_login` y sesión duplicada) sin enviar paquetes de login 26.4.1, y entra en configuration inmediatamente (por defecto) o espera en `ProtocolSwitching` `login_acknowledged` si `enter_configuration` es 0. Devuelve `denied` si el plugin no reclamó con `own_login` o en `PRIORITY_OBSERVE`, `wrong_phase` fuera de login, en `closed` o si ya se inició, y `bad_argument` si el compuesto de perfil no es válido (más de 1 MiB, nombre de usuario no válido, más de 16 propiedades, o propiedad `name`/`value`/`signature` de más de 64/32767/1024 unidades UTF-16).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## registry_remap_fallback
 
-Define un mapeo saliente de respaldo varios-a-uno para un registro en la conexión actual, permitiendo que varios IDs del servidor apunten al mismo ID del cliente (por ejemplo bloques nuevos a piedra). Reemplaza cualquier mapeo biyectivo o de respaldo previo en ese registro. Para `block`, los pares son `(server_block_state_id, client_block_state_id)`; para los demás registros, `(server_id, client_id)`. Un mapeo vacío borra un respaldo activo sin tocar un `registry_remap` biyectivo. Devuelve `denied` en `PRIORITY_OBSERVE`, `wrong_phase` en hooks de paquete fuera del handshake, `closed`, `accepted` o proveedor de autenticación, `bad_argument` si los datos no son válidos y `stale_handle` para otra conexión.
+Define un mapeo saliente de respaldo varios-a-uno para un registro en la conexión actual, permitiendo que varios IDs del servidor apunten al mismo ID del cliente (por ejemplo bloques nuevos a piedra). Reemplaza cualquier mapeo biyectivo o de respaldo previo en ese registro. Para `block`, los pares son `(server_block_state_id, client_block_state_id)`; para los demás registros, `(server_id, client_id)`. Un mapeo vacío borra un respaldo activo sin tocar un `registry_remap` biyectivo. Devuelve `denied` en `PRIORITY_OBSERVE`, `wrong_phase` en hooks de paquete fuera del handshake, `closed`, `accepted` o proveedor de autenticación, `bad_argument` si el registro es desconocido, la longitud no es divisible por 8, hay un ID de servidor duplicado o un ID de cliente fuera de rango, y `stale_handle` para otra conexión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -654,7 +654,7 @@ Abre un canal de datos personalizados en juego, en cualquier momento, al termina
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.60 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 504 | 1.900 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Suelta un canal que el plugin abrió con `channel_open`. Los clientes se enteran
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.60 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 505 | 1.900 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Envía a un jugador datos personalizados por un canal que el plugin abrió con `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.60 | region, global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Suelta una conexión que este plugin retiene desde `connection_configured` o `lo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.60 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Hace algo con una conexión en configuración o en juego al empezar el siguiente
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.60 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Devuelve los mods que el cliente de `connection` dice tener, como una lista NBT 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.60 | net, region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 644 | 1.900 | net, region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Abre un canal como `channel_open`, pero los clientes solo se enteran como en Pap
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.60 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
+| 663 | 1.900 | global, server, live | `modded_clients` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

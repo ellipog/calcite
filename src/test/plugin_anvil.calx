@@ -1,0 +1,1334 @@
+/// `anvil_prepare`, `smithing_prepare` and `grindstone_prepare`: the result, the cost, the materials and the limit a
+/// plugin sets are what the player's client shows and what taking the result gives and costs, by
+/// every kind of click, and a plugin that changes nothing leaves vanilla's menus as they are. The
+/// client works the result out for itself, so it's told again wherever a plugin's differs, and a
+/// click made before it heard takes nothing. A plugin that's disabled has no more say in the menus
+/// already open. On native and wasm guests, replayed on 1 and 4 workers, and in a split world.
+module test.plugin_anvil
+
+import plugin.bundle.{native_ext}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.log.{Entry, Level}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import test.support.menu_client.{MenuClient}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.advancements.{Advancement, Advancements}
+import world.menu.{ANVIL_MENU, CRAFTING_MENU, GRINDSTONE_MENU, PICKUP_ALL, QUICK_MOVE, SMITHING_MENU, SWAP, THROW, count_of, stack_in}
+import world.pos.{BlockPos}
+import world.recipes.{Recipes}
+
+// Does what its rule says, a word for each change, and tells what it saw. An empty rule only looks.
+const SMITH: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND}
+import calcite.attrs.{Owner, Priority, command, on, plugin, session}
+import calcite.enchanting.{AnvilWork, GrindstoneWork, SmithingWork}
+import calcite.items.{ItemEdit, new_item}
+import calcite.kit.{Event, Greedy, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "smith", api: "1.61")
+pub struct Smith {
+    rule: Rule
+    obey: Obey
+    forge: Forge
+    grind: Grind
+    improve: Improve
+    crafted: Crafted
+}
+
+@session(per: Owner.Global)
+pub struct Rule {
+    pub text: String = "quiet"
+}
+
+@command("smith")
+pub fn obey(ctx: GlobalCtx, rule: Greedy) -> Text ! Text {
+    let told = Rule { text: rule.text.copy() }
+    told.put(ctx)!
+    return Text.plain("done.")
+}
+
+fn named(ctx: RegionCtx, item: ItemEdit?) -> String ! AbiError {
+    let i = item else return String("-")
+    var out = "{i.amount()} {i.item_id()[10..]}"
+    if let Tag.Compound(levels) = try i.component(ctx, "enchantments") {
+        for (name, level) in levels {
+            let Tag.Int(n) = level else continue
+            out.push_str(" {name[10..]} {n}")
+        }
+    }
+    return out
+}
+
+fn made(text: String) -> ItemEdit ! AbiError {
+    let parts = text.split("*")
+    return try new_item(parts[0].copy(), i32.parse(parts[1])!)
+}
+
+fn refused(ctx: RegionCtx, field: str, value: Tag, code: i32) {
+    let err(e) = ctx.event_set_field(field, to_bytes(value)) else panic("{field} was taken")
+    if e.code != code { panic("{field}: {e.code}, not {code}") }
+}
+
+fn stack(id: str, count: i32) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert("id", Tag.String(String(id)))
+    m.insert("count", Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+@on("anvil_prepare", priority: Priority.Early)
+pub fn forge(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = (try Rule.of(ctx)).text
+    if rule == "quiet" { return }
+    if rule == "books" or rule == "book_price" {
+        if e.fields.contains("result") {
+            if rule == "book_price" { try ctx.event_set_field("cost", to_bytes(Tag.Int(3))) }
+            try ctx.log(LOG_LEVEL_INFO, "smith saw the result")
+        }
+        return
+    }
+    var work = try AnvilWork.read(e)
+    let who = try ctx.player_name(work.player)
+    let pos = work.pos else panic("no anvil")
+    let first = try named(ctx, some(try work.input(ctx)))
+    let second = try named(ctx, try work.addition(ctx))
+    let result = try named(ctx, try work.result(ctx))
+    try ctx.log(LOG_LEVEL_INFO, "smith {who} {pos.x}: {first} + {second} '{work.name}' = {result} for {work.cost()} of {work.limit()} using {work.materials()}")
+    for word in rule.split_whitespace() {
+        let (key, value) = word.split_once("=") ?? (word.copy(), String())
+        match key {
+            "look" => {},
+            "who" => try ctx.log(LOG_LEVEL_INFO, "smith {work.player.raw}"),
+            "make" => try work.set_result(ctx, try made(value)),
+            "sharp" => {
+                var item = (try work.result(ctx)) ?? try work.input(ctx)
+                try item.enchant(ctx, "minecraft:sharpness", i32.parse(value)!)
+                try work.set_result(ctx, item)
+            },
+            "cost" => try work.set_cost(ctx, i32.parse(value)!),
+            "more" => {
+                let cost = work.cost() + i32.parse(value)!
+                try work.set_cost(ctx, cost)
+            },
+            // There may be fewer yet, as the first stack goes in before the second.
+            "use" => {
+                let used = i32.parse(value)!.min(amount_of(try work.addition(ctx)))
+                try work.set_materials(ctx, used)
+            },
+            "limit" => try work.set_limit(ctx, i32.parse(value)!),
+            "caps" => _ = try work.lift_caps(ctx),
+            "capped" => assert(not try work.lift_caps(ctx)),
+            "refuse" => try AnvilWork.refuse(ctx),
+            "fault" => fail AbiError { code: STATUS_CONFLICT },
+            "leave" => _ = try ctx.inventory_open_virtual(work.player, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3"), to_bytes(Tag.String("Elsewhere"))),
+            "bad" => {
+                for field in ["first", "second", "name", "player", "pos", "uncapped", "uncapped_cost", "nothing"] { refused(ctx, field, Tag.Int(1), if field == "nothing" { STATUS_NOT_FOUND } else { STATUS_DENIED }) }
+                for bad in [Tag.Int(-1), Tag.Int(32768), Tag.Long(1), Tag.String("1"), Tag.End] { refused(ctx, "cost", bad, STATUS_BAD_ARGUMENT) }
+                for bad in [Tag.Int(0), Tag.Int(-5), Tag.Byte(4)] { refused(ctx, "limit", bad, STATUS_BAD_ARGUMENT) }
+                for bad in [Tag.Int(-1), Tag.Int(amount_of(try work.addition(ctx)) + 1)] { refused(ctx, "materials", bad, STATUS_BAD_ARGUMENT) }
+                for bad in [Tag.Int(1), stack("minecraft:nothing", 1), stack("minecraft:stone", 0), stack("minecraft:stone", 65), stack("minecraft:air", 1)] { refused(ctx, "result", bad, STATUS_BAD_ARGUMENT) }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn amount_of(item: ItemEdit?) -> i32 { return match item { some(i) => i.amount(), none => 0 } }
+
+@on("player_crafted")
+pub fn crafted(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(recipe) = e.fields["recipe"] else panic("no recipe")
+    let Tag.Int(batches) = e.fields["batches"] else panic("no batches")
+    try ctx.log(LOG_LEVEL_INFO, "smith crafted {recipe} {batches}")
+}
+
+@on("smithing_prepare", priority: Priority.Early)
+pub fn improve(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = (try Rule.of(ctx)).text
+    if rule == "quiet" { return }
+    var work = try SmithingWork.read(e)
+    let who = try ctx.player_name(work.player)
+    let pos = work.pos else panic("no smithing table")
+    {
+        let recipe = work.recipe else panic("no recipe for a netherite upgrade")
+        assert(recipe.starts_with("minecraft:"))
+    }
+    let first = try named(ctx, try work.template(ctx))
+    let base = try named(ctx, some(try work.base(ctx)))
+    let extra = try named(ctx, try work.addition(ctx))
+    let result = try named(ctx, try work.result(ctx))
+    let (templates, additions) = work.costs()
+    try ctx.log(LOG_LEVEL_INFO, "smith {who} {pos.x}: {first} + {base} + {extra} = {result} for {templates} and {additions}")
+    if rule == "refuse" {
+        try SmithingWork.refuse(ctx)
+    } else if rule == "clear" {
+        try work.clear_result(ctx)
+        assert((try work.result(ctx)) == none)
+        // A proposal without a matching recipe may leave both fields out.
+        var bare = Event { id: e.id, fields: LinkedMap<String, Tag>() }
+        for (name, value) in e.fields {
+            if name != "recipe" and name != "result" { bare.fields.insert(name.copy(), value.copy()) }
+        }
+        let empty = try SmithingWork.read(bare)
+        assert(empty.recipe == none and (try empty.result(ctx)) == none)
+    } else if rule == "upgrade" {
+        for field in ["player", "pos", "recipe", "template", "base", "addition"] { refused(ctx, field, Tag.Int(1), STATUS_DENIED) }
+        for field in ["template_cost", "addition_cost"] {
+            for bad in [Tag.Int(-1), Tag.Int(5), Tag.Long(1)] { refused(ctx, field, bad, STATUS_BAD_ARGUMENT) }
+        }
+        refused(ctx, "template_cost", Tag.Int(3), STATUS_BAD_ARGUMENT)
+        refused(ctx, "result", stack("minecraft:nothing", 1), STATUS_BAD_ARGUMENT)
+        try work.set_result(ctx, try new_item("minecraft:emerald", 3))
+        try work.set_template_cost(ctx, 0)
+        try work.set_addition_cost(ctx, 2)
+        assert(work.costs() == (0, 2))
+    }
+}
+
+@on("grindstone_prepare", priority: Priority.Early)
+pub fn grind(ctx: RegionCtx, e: Event) ! AbiError {
+    let rule = (try Rule.of(ctx)).text
+    if rule == "quiet" { return }
+    var work = try GrindstoneWork.read(e)
+    let who = try ctx.player_name(work.player)
+    let (least, most) = work.experience()
+    try ctx.log(LOG_LEVEL_INFO, "smith {who}: {try named(ctx, try work.upper(ctx))} + {try named(ctx, try work.lower(ctx))} = {try named(ctx, try work.result(ctx))} for {least} to {most}")
+    for word in rule.split_whitespace() {
+        let (key, value) = word.split_once("=") ?? (word.copy(), String())
+        match key {
+            "make" => try work.set_result(ctx, try made(value)),
+            "xp" => {
+                let parts = value.split(",")
+                try work.set_experience(ctx, i32.parse(parts[0])!, i32.parse(parts[1])!)
+            },
+            "refuse" => try GrindstoneWork.refuse(ctx),
+            "fault" => fail AbiError { code: STATUS_CONFLICT },
+            "leave" => _ = try ctx.inventory_open_virtual(work.player, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3"), to_bytes(Tag.String("Elsewhere"))),
+            "bad" => {
+                for field in ["first", "second", "player", "pos"] { refused(ctx, field, Tag.Int(1), STATUS_DENIED) }
+                for field in ["xp_min", "xp_max"] {
+                    for bad in [Tag.Int(-1), Tag.Int(1000001), Tag.Long(1), Tag.End] { refused(ctx, field, bad, STATUS_BAD_ARGUMENT) }
+                }
+                for bad in [Tag.Int(1), stack("minecraft:nothing", 1), stack("minecraft:stone", 0)] { refused(ctx, "result", bad, STATUS_BAD_ARGUMENT) }
+                let err(wrong) = work.set_experience(ctx, 5, 4) else panic("took 5 to 4")
+                assert(wrong.code == STATUS_BAD_ARGUMENT)
+            },
+            _ => {},
+        }
+    }
+}
+"#
+
+const CAPABILITIES: str = "\"commands\", \"events\", \"persistence\", \"virtual\""
+const GRANTS: str = "[plugins.smith]\ngrant = [\"persistence\", \"virtual\"]\n[plugins.guild]\ngrant = [\"persistence\", \"virtual\"]\n[plugins.witness]\ngrant = [\"persistence\", \"virtual\"]\n"
+// What vanilla's menus make, by `unmodified`, as it was before plugins had a say in any of it.
+const VANILLA: str = #"
+diamond_sword[damage=1000] + diamond 5 '' = {components:{"minecraft:repair_cost":1},count:1,id:"minecraft:diamond_sword"}, Enchantment Cost: 3, 57, -, {count:2,id:"minecraft:diamond"}
+diamond_sword[damage=1500,enchantments={sharpness:3,looting:2}] + diamond_sword[damage=1400,enchantments={sharpness:3,unbreaking:1}] '' = {components:{"minecraft:damage":1152,"minecraft:enchantments":{"minecraft:looting":2,"minecraft:sharpness":4,"minecraft:unbreaking":1},"minecraft:repair_cost":1},count:1,id:"minecraft:diamond_sword"}, Enchantment Cost: 8, 52, -, -
+diamond_sword[damage=100,repair_cost=3,enchantments={sharpness:4}] + enchanted_book[stored_enchantments={smite:4,mending:1}] 'Edge' = {components:{"minecraft:custom_name":"Edge","minecraft:damage":100,"minecraft:enchantments":{"minecraft:mending":1,"minecraft:sharpness":4},"minecraft:repair_cost":7},count:1,id:"minecraft:diamond_sword"}, Enchantment Cost: 7, 53, -, -
+iron_pickaxe +  'Edge' = {components:{"minecraft:custom_name":"Edge"},count:1,id:"minecraft:iron_pickaxe"}, Enchantment Cost: 1, 59, -, -
+diamond_sword[damage=1000,repair_cost=63] + diamond 5 '' = -, Too Expensive!, 60, {components:{"minecraft:damage":1000,"minecraft:repair_cost":63},count:1,id:"minecraft:diamond_sword"}, {count:5,id:"minecraft:diamond"}
+stick + dirt 4 '' = -, -, 60, {count:1,id:"minecraft:stick"}, {count:4,id:"minecraft:dirt"}
+diamond_sword[enchantments={sharpness:3}] +  '' = {count:1,id:"minecraft:diamond_sword"}, -, 60, -, -
+diamond_sword[damage=1500,enchantments={unbreaking:3,vanishing_curse:1}] + diamond_sword[damage=1400,repair_cost=7] '' = {components:{"minecraft:damage":1261,"minecraft:enchantments":{"minecraft:vanishing_curse":1},"minecraft:repair_cost":1},count:1,id:"minecraft:diamond_sword"}, -, 60, -, -
+enchanted_book[stored_enchantments={mending:1}] +  '' = {count:1,id:"minecraft:book"}, -, 60, -, -
+diamond_sword + iron_pickaxe '' = -, -, 60, {count:1,id:"minecraft:diamond_sword"}, {count:1,id:"minecraft:iron_pickaxe"}
+3 renamed into room for 2: {components:{"minecraft:custom_name":"Edge"},count:64,id:"minecraft:emerald"}, 59, -, -, Test failed
+"#
+const ANVIL: BlockPos = BlockPos { x: 2, y: -60, z: 0 }
+const GRINDSTONE: BlockPos = BlockPos { x: 2, y: -60, z: 2 }
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else return []
+    return lines(d.host.take_notices())
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => {
+                assert(f.message.contains("(conflict)"), "{f.handler}: {f.message}")
+                out.push("fault in {f.handler}")
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+struct Bench {
+    c: MenuClient
+    trace: List<String> = List<String>()
+    sequence: i32 = 1
+}
+
+impl Bench {
+    fn rule(mut self, rig: mut Rig, id: str, text: str) {
+        let said = answer(mut rig, "{id} {text}")
+        assert(said.contains("done."), "{id} {text}: {said}")
+        self.trace.extend(heard(mut rig))
+    }
+
+    // What the plugins said since they were last asked, the last of it `want`.
+    fn said(mut self, rig: mut Rig, want: String) {
+        let got = heard(mut rig)
+        assert(not got.is_empty() and got[got.len() - 1] == want, "expected {want}, got {got.join(" | ")}")
+        self.trace.extend(got)
+    }
+
+    // A new anvil or grindstone opened by a player with nothing but `first` and `second`, then
+    // both put in it.
+    fn work(mut self, rig: mut Rig, pos: BlockPos, first: String, second: String, levels: i32) {
+        let who = rig.clients[self.c.at].name.copy()
+        self.c.close(mut rig)
+        rig.console("clear {who}")
+        rig.console("kill @e[type=experience_orb]")
+        rig.console("xp set {who} {levels} levels")
+        rig.console("xp set {who} 0 points")
+        let anvil = pos.z == ANVIL.z
+        rig.console("setblock {pos.x} {pos.y} {pos.z} air")
+        rig.console("setblock {pos.x} {pos.y} {pos.z} {if anvil { "anvil" } else { "grindstone[face=floor]" }}")
+        let inputs = [(0, first.copy()), (1, second.copy())]
+        for (_, item) in inputs { if item != "" { rig.console("give {who} {item}") } }
+        self.c.open(mut rig, pos, if anvil { ANVIL_MENU } else { GRINDSTONE_MENU }, 3, self.sequence)
+        self.sequence += 1
+        for (slot, item) in inputs {
+            if item == "" { continue }
+            self.c.pick(mut rig, plain(item))
+            self.c.settle(mut rig)
+            self.c.click(mut rig, slot)
+            self.c.settle(mut rig)
+        }
+        assert(self.c.level == levels, "{levels} levels, shown {self.c.level}")
+    }
+
+    // The client shows `item` in the result's slot, or nothing for "-", with `label` under it.
+    fn shows(self, item: str, label: str, what: str) {
+        let shown = self.c.shows(2)
+        let good = if item == "-" { shown == "-" } else { shown.contains("\"minecraft:{plain(item)}\"") and self.c.slots.container[2] != none and count_of(self.c.slots.container[2]) == amount(item) }
+        assert(good, "{what}: expected {item}, shown {shown}")
+        if self.c.slots.kind == ANVIL_MENU { assert(self.c.label() == label, "{what}: expected {label}, shown {self.c.label()}") }
+    }
+
+    // What's in the menu and on the cursor is as the server has it: the client's told all of it
+    // again as the menu's opened anew.
+    fn same(mut self, rig: mut Rig, pos: BlockPos, what: str) {
+        let held = self.c.holds()
+        assert(held == "-", "{what}: still holds {held}")
+        let level = self.c.level
+        let (first, second) = (self.c.shows(0), self.c.shows(1))
+        let before = self.c.bag()
+        self.c.close(mut rig)
+        let kind = self.c.slots.kind
+        self.c.open(mut rig, pos, kind, 3, self.sequence)
+        self.sequence += 1
+        let now = self.c.bag()
+        if first == "-" and second == "-" { assert(now == before, "{what}: the client had {before.join(" ")}, the server {now.join(" ")}") }
+        let who = rig.clients[self.c.at].name.copy()
+        let said = answer(mut rig, "data get entity {who} XpLevel")
+        assert(said.ends_with(" {level}"), "{what}: {level} levels shown, {said}")
+    }
+
+    // Every place of theirs full but the first of the hotbar, which has `there`.
+    fn crowd(mut self, rig: mut Rig, there: str) {
+        let who = rig.clients[self.c.at].name.copy()
+        for n in 0..27 { rig.console("item replace entity {who} inventory.{n} with stone 64") }
+        for n in 1..9 { rig.console("item replace entity {who} hotbar.{n} with stone 64") }
+        rig.console("item replace entity {who} hotbar.0 with {there}")
+        self.c.settle(mut rig)
+    }
+
+    // Shifts three emeralds a plugin made of a sword into room for two: the third's dropped, and
+    // they're paid for once. With room for none they stay.
+    fn spares(mut self, rig: mut Rig, pos: BlockPos, second: str, left: i32, paid: i32) {
+        let what = "with too little room"
+        for (room, taken) in [("emerald 64", false), ("emerald 62", true)] {
+            self.work(mut rig, pos, "diamond_sword[damage=1000]", second, 30)
+            let had = self.c.count(1)
+            self.crowd(mut rig, room)
+            self.shows("emerald 3", if paid == 0 { "" } else { "Enchantment Cost: 7" }, what)
+            self.c.click(mut rig, 2, 0, QUICK_MOVE)
+            self.c.settle(mut rig)
+            let fell = answer(mut rig, "data get entity @e[type=item,limit=1] Item")
+            assert(held_of(self.c, String("minecraft:emerald")) == 64 and self.c.holds() == "-", "{what}: {self.c.bag().join(" ")}")
+            if taken {
+                assert(self.c.shows(0) == "-" and self.c.shows(2) == "-" and self.c.count(1) == left and self.c.level == 30 - paid, "{what}: {self.c.shows(0)} {self.c.shows(1)} {self.c.shows(2)} {self.c.level}")
+                assert(fell.contains("\"minecraft:emerald\"") and fell.contains("count: 1") and answer(mut rig, "execute if entity @e[type=item]").ends_with("1"), "{what}: {fell}")
+            } else {
+                assert(self.c.shows(0).contains("diamond_sword") and self.c.count(1) == had and self.c.level == 30 and fell.contains("No entity"), "{what}: {self.c.shows(0)} {self.c.level} {fell}")
+            }
+            self.trace.extend(heard(mut rig))
+            rig.console("clear Steve")
+            rig.console("kill @e[type=item]")
+        }
+    }
+
+    // Takes the result by `mode`, for the levels it says, using `used` of the second stack.
+    fn take(mut self, rig: mut Rig, mode: i32, used: i32, paid: i32, what: str) {
+        let shown = self.c.slots.container[2].copy() else panic("{what}: nothing to take")
+        let (n, had, level) = (count_of(some(shown.copy())), self.c.count(1), self.c.level)
+        let id = id_of(shown)
+        let there = held_of(self.c, id)
+        match mode {
+            SWAP => self.c.click(mut rig, 2, 5, SWAP),
+            THROW => self.c.click(mut rig, 2, 1, THROW),
+            _ => self.c.click(mut rig, 2, 0, mode),
+        }
+        self.c.settle(mut rig)
+        assert(self.c.level == level - paid, "{what}: {level} levels to {self.c.level}, not {paid} fewer")
+        assert(self.c.shows(0) == "-", "{what}: the first stack was left: {self.c.shows(0)}")
+        let left = self.c.count(1)
+        assert(left == had - used, "{what}: {had} of the second stack to {left}, not {used} fewer")
+        if mode == THROW {
+            let out = answer(mut rig, "execute if entity @e[type=item,distance=..8,x=0,y=-60,z=0,nbt=\{Item:\{id:\"{id}\",count:{n}\}\}]")
+            assert(out.contains("passed"), "{what}: not thrown: {out}")
+            rig.console("kill @e[type=item]")
+        } else {
+            assert(held_of(self.c, id) == there + n, "{what}: {there} {id} to {held_of(self.c, id)}, not {n} more")
+        }
+        if self.c.cursor != none {
+            self.c.click(mut rig, 38)
+            self.c.settle(mut rig)
+        }
+        self.trace.extend(heard(mut rig))
+    }
+}
+
+// An item's ID without its namespace, from what `give` takes, and how many.
+fn plain(item: String) -> String {
+    var out = String()
+    for ch in item.runes() {
+        if ch == '[' or ch == ' ' { break }
+        out.push(ch)
+    }
+    return out
+}
+
+fn amount(item: str) -> i32 {
+    let last = item.split_whitespace()
+    return if last.len() == 1 { 1 } else { i32.parse(last[last.len() - 1]) ?? 1 }
+}
+
+fn id_of(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else panic("no stack")
+    let Tag.Str(id) = m["id"].copy() else panic("no item")
+    return id
+}
+
+// How many of `id` the player holds and carries.
+fn held_of(c: MenuClient, id: String) -> i32 {
+    var n = 0
+    for slot in 3usize..39 {
+        if let s = stack_in(c.slots, slot) { if id_of(s) == id { n += count_of(some(s.copy())) } }
+    }
+    if let s = c.cursor { if id_of(s) == id { n += count_of(some(s.copy())) } }
+    return n
+}
+
+fn anvils(b: mut Bench, rig: mut Rig) {
+    // Nothing changed, by a listener who looks: vanilla's, told to the plugin as it stands.
+    b.rule(mut rig, "smith", "look")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.said(mut rig, String("smith Steve 2: 1 diamond_sword + 5 diamond '' = 1 diamond_sword for 3 of 40 using 3"))
+    b.shows("diamond_sword", "Enchantment Cost: 3", "a repair")
+    b.take(mut rig, 0, 3, 3, "a repair")
+    b.same(mut rig, ANVIL, "a repair")
+
+    // Another result, cost and use of the second stack, taken every way there is.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=7 use=2")
+    for (mode, what) in [(0, "picked up"), (QUICK_MOVE, "shifted"), (SWAP, "swapped"), (THROW, "thrown")] {
+        b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+        b.shows("emerald 3", "Enchantment Cost: 7", what)
+        b.take(mut rig, mode, 2, 7, what)
+        b.shows("-", "-", what)
+        b.same(mut rig, ANVIL, what)
+    }
+
+    // Something of nothing: vanilla makes nothing of a stick, with dirt or alone. All the dirt
+    // goes unless it's said how much.
+    for (rule, dirt, used) in [("make=minecraft:emerald*1 cost=2 use=1", "dirt 4", 1), ("make=minecraft:emerald*1 cost=2", "dirt 4", 4), ("make=minecraft:emerald*1 cost=2", "", 0)] {
+        b.rule(mut rig, "smith", rule)
+        b.work(mut rig, ANVIL, "stick", dirt, 30)
+        b.shows("emerald", "Enchantment Cost: 2", rule)
+        b.take(mut rig, QUICK_MOVE, used, 2, rule)
+        b.same(mut rig, ANVIL, rule)
+    }
+    // A cost alone makes nothing of them.
+    b.rule(mut rig, "smith", "cost=5")
+    b.work(mut rig, ANVIL, "stick", "dirt 4", 30)
+    b.shows("-", "-", "a cost alone")
+
+    // A free result, which the client doesn't let go of by itself.
+    b.rule(mut rig, "smith", "cost=0")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 0)
+    b.shows("diamond_sword", "-", "a free repair")
+    b.take(mut rig, 0, 3, 0, "a free repair")
+    b.same(mut rig, ANVIL, "a free repair")
+
+    // Cancelled: no result, no cost, and a click on it takes nothing.
+    b.rule(mut rig, "smith", "refuse")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.shows("-", "-", "a cancelled repair")
+    b.c.click(mut rig, 2)
+    b.c.settle(mut rig)
+    assert(b.c.shows(0).contains("diamond_sword") and b.c.shows(1).contains("diamond") and b.c.level == 30, "a cancelled repair took something")
+
+    // Past 40 levels the client calls it too expensive and takes it all the same, for what the
+    // stack's own lore says. The stack taken hasn't the line.
+    b.rule(mut rig, "smith", "cost=50 limit=100")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 60)
+    b.shows("diamond_sword", "Too Expensive!", "50 levels")
+    assert(b.c.shows(2).contains("container.repair.cost") and b.c.shows(2).contains("\"50\""), "no cost in {b.c.shows(2)}")
+    b.take(mut rig, 0, 3, 50, "50 levels")
+    assert(not b.c.bag().join(" ").contains("container.repair.cost"), "the line was kept: {b.c.bag().join(" ")}")
+    b.same(mut rig, ANVIL, "50 levels")
+    // Too few levels for it take nothing.
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 49)
+    b.c.click(mut rig, 2)
+    b.c.settle(mut rig)
+    assert(b.c.holds() == "-" and b.c.level == 49 and b.c.shows(0).contains("diamond_sword"), "49 levels paid 50")
+    // At the limit it's too expensive for everyone, whatever the limit.
+    for rule in ["cost=100 limit=100", "cost=40", "limit=3"] {
+        b.rule(mut rig, "smith", rule)
+        b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 200)
+        b.shows("-", "Too Expensive!", rule)
+    }
+    // Renaming alone is never too expensive, unless a plugin says what it costs.
+    b.rule(mut rig, "smith", "limit=1")
+    b.work(mut rig, ANVIL, "diamond_sword[repair_cost=1000]", "", 60)
+    _ = b.c.typed(mut rig, "Edge")
+    b.c.settle(mut rig)
+    b.shows("diamond_sword", "Enchantment Cost: 1", "a name for a limit of 1")
+
+    // Vanilla holds sharpness to 5. Its other answer, without that, is there for the taking.
+    b.rule(mut rig, "smith", "look")
+    let sharp = "diamond_sword[enchantments=\{sharpness:5\}]"
+    b.work(mut rig, ANVIL, sharp, sharp, 60)
+    b.said(mut rig, String("smith Steve 2: 1 diamond_sword sharpness 5 + 1 diamond_sword sharpness 5 '' = 1 diamond_sword sharpness 5 for 5 of 40 using 1"))
+    b.rule(mut rig, "smith", "caps")
+    b.work(mut rig, ANVIL, sharp, sharp, 60)
+    b.shows("diamond_sword", "Enchantment Cost: 6", "caps")
+    assert(b.c.shows(2).contains("sharpness\": 6") or b.c.shows(2).contains("sharpness\":6"), "not 6: {b.c.shows(2)}")
+    b.take(mut rig, 0, 1, 6, "caps")
+    // 255 is as high as a stack can have one.
+    b.rule(mut rig, "smith", "caps cost=6")
+    for most in ["diamond_sword[enchantments=\{sharpness:254\}]", "diamond_sword[enchantments=\{sharpness:255\}]"] {
+        b.work(mut rig, ANVIL, most, most, 60)
+        b.shows("diamond_sword", "Enchantment Cost: 6", "caps lifted")
+        assert(b.c.shows(2).replace(" ", "").contains("\"minecraft:sharpness\":255"), "caps lifted: {b.c.shows(2)}")
+        b.trace.extend(heard(mut rig))
+    }
+    b.rule(mut rig, "smith", "capped sharp=9")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 60)
+    b.take(mut rig, 0, 3, 3, "sharpness 9")
+    assert(b.c.bag().join(" ").contains("9"), "no sharpness 9: {b.c.bag().join(" ")}")
+
+    // A name, a letter at a time: each is offered, and each shows what a plugin makes of it.
+    b.rule(mut rig, "smith", "more=4")
+    b.work(mut rig, ANVIL, "diamond_sword", "", 30)
+    b.trace.extend(heard(mut rig))
+    for (text, name) in [("E", "E"), ("Ed", "Ed"), ("Edge", "Edge")] {
+        _ = b.c.typed(mut rig, text)
+        b.c.settle(mut rig)
+        b.said(mut rig, "smith Steve 2: 1 diamond_sword + - '{name}' = 1 diamond_sword for 1 of 40 using 0")
+        b.shows("diamond_sword", "Enchantment Cost: 5", name)
+        assert(b.c.shows(2).contains("\"{name}\""), "{name}: {b.c.shows(2)}")
+    }
+    b.take(mut rig, 0, 0, 5, "a name")
+    b.same(mut rig, ANVIL, "a name")
+
+    // Clicked before the client heard: it takes nothing, and all's put right.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=7 use=2")
+    for mode in [0, QUICK_MOVE, SWAP] {
+        b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+        rig.console("give Steve diamond 5")
+        b.c.settle(mut rig)
+        b.c.pick(mut rig, String("diamond"))
+        b.c.click(mut rig, 1)
+        assert(b.c.shows(2).contains("diamond_sword"), "the client didn't work it out: {b.c.shows(2)}")
+        b.c.click(mut rig, 2, if mode == SWAP { 5 } else { 0 }, mode)
+        b.c.settle(mut rig)
+        b.shows("emerald 3", "Enchantment Cost: 7", "a quick click")
+        assert(b.c.level == 30 and b.c.holds() == "-" and b.c.shows(0).contains("diamond_sword") and b.c.count(1) == 5, "a quick click took something: {b.c.level} {b.c.holds()} {b.c.shows(0)}")
+        b.take(mut rig, mode, 2, 7, "after a quick click")
+        b.same(mut rig, ANVIL, "a quick click")
+    }
+    // With nothing changed a quick click works as it does without plugins.
+    b.rule(mut rig, "smith", "look")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+    rig.console("give Steve diamond 5")
+    b.c.settle(mut rig)
+    b.c.pick(mut rig, String("diamond"))
+    b.c.click(mut rig, 1)
+    b.c.click(mut rig, 2, 0, QUICK_MOVE)
+    b.c.settle(mut rig)
+    assert(b.c.level == 27 and b.c.shows(0) == "-" and b.c.count(1) == 2, "a quick click on vanilla's: {b.c.level} {b.c.shows(0)}")
+    b.same(mut rig, ANVIL, "a quick click on vanilla's")
+
+    // Double-clicked with some of the same on the cursor: taken once, where it fits.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=7 use=2")
+    for (held, fits) in [(1, true), (63, false)] {
+        b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+        rig.console("give Steve emerald {held}")
+        b.c.settle(mut rig)
+        b.c.pick(mut rig, String("emerald"))
+        b.c.settle(mut rig)
+        b.c.click(mut rig, 30, 0, PICKUP_ALL)
+        b.c.settle(mut rig)
+        let (level, left) = if fits { (23, 3) } else { (30, 5) }
+        assert(b.c.level == level and count_of(b.c.cursor.copy()) == (if fits { held + 3 } else { held }) and b.c.count(1) == left, "{held} gathered: {b.c.level} {b.c.holds()} {b.c.shows(1)}")
+        b.c.click(mut rig, 38)
+        b.c.settle(mut rig)
+        if fits { b.same(mut rig, ANVIL, "gathered") }
+    }
+    // What's gathered can be what the result was made of. Once that's taken there's no result left
+    // to gather, so nothing's paid. The client only finds out after.
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "emerald 5", 30)
+    b.shows("emerald 3", "Enchantment Cost: 7", "of emeralds")
+    rig.console("give Steve emerald")
+    b.c.settle(mut rig)
+    b.c.pick(mut rig, String("emerald"))
+    b.c.settle(mut rig)
+    b.c.click(mut rig, 30, 0, PICKUP_ALL)
+    b.c.settle(mut rig)
+    let after = answer(mut rig, "data get entity Steve XpLevel")
+    assert(after.ends_with(" 30") and count_of(b.c.cursor.copy()) == 6 and b.c.shows(0).contains("diamond_sword") and b.c.shows(1) == "-", "gathered what it was made of: {after} {b.c.holds()} {b.c.shows(0)} {b.c.shows(1)}")
+    b.c.click(mut rig, 38)
+    rig.console("xp set Steve 0 levels")
+    b.c.settle(mut rig)
+
+    b.spares(mut rig, ANVIL, "diamond 5", 3, 7)
+
+    // In creative it costs nothing, and nothing's too expensive.
+    rig.console("gamemode creative Steve")
+    b.c.infinite = true
+    b.rule(mut rig, "smith", "cost=50 use=1")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 2)
+    b.shows("diamond_sword", "Enchantment Cost: 50", "in creative")
+    assert(not b.c.shows(2).contains("container.repair.cost"), "a line in creative: {b.c.shows(2)}")
+    b.take(mut rig, 0, 1, 0, "in creative")
+    rig.console("gamemode survival Steve")
+    b.c.infinite = false
+
+    // A fault drops that handler's changes and leaves what was there.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=9 fault")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+    b.shows("-", "-", "a fault")
+    b.trace.extend(heard(mut rig))
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=9")
+    rig.console("give Steve diamond 5")
+    b.c.settle(mut rig)
+    b.c.pick(mut rig, String("diamond"))
+    b.c.settle(mut rig)
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=9 fault")
+    b.c.click(mut rig, 1)
+    b.c.settle(mut rig)
+    b.said(mut rig, String("fault in anvil_prepare"))
+    b.shows("diamond_sword", "Enchantment Cost: 3", "a fault")
+    b.take(mut rig, 0, 3, 3, "a fault")
+
+    // Refused values change nothing.
+    b.rule(mut rig, "smith", "bad")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.shows("diamond_sword", "Enchantment Cost: 3", "refused values")
+    b.take(mut rig, 0, 3, 3, "refused values")
+
+    // The second plugin sees what the first left, and has the last word.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=5 use=1 limit=30")
+    b.rule(mut rig, "guild", "more=2")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.said(mut rig, String("guild Steve 2: 1 diamond_sword + 5 diamond '' = 3 emerald for 5 of 30 using 1"))
+    b.shows("emerald 3", "Enchantment Cost: 7", "two plugins")
+    b.take(mut rig, 0, 1, 7, "two plugins")
+    b.rule(mut rig, "guild", "refuse")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.shows("-", "-", "the second refuses")
+    b.rule(mut rig, "guild", "quiet")
+
+    // A handler that takes the player to another menu: both stacks go back to them.
+    b.rule(mut rig, "smith", "leave")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+    rig.tick_n(2)
+    let kept = answer(mut rig, "clear Steve diamond_sword 0")
+    assert(kept.contains("1"), "a stack was lost to another menu: {kept}")
+    b.trace.extend(heard(mut rig))
+
+    // An anvil still wears as results are taken from it.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*1 cost=1 use=1")
+    var worn = false
+    for _ in 0..100 {
+        b.work(mut rig, ANVIL, "stick", "dirt", 30)
+        b.take(mut rig, 0, 1, 1, "wear")
+        if not answer(mut rig, "execute if block 2 -60 0 anvil").contains("passed") {
+            worn = true
+            break
+        }
+    }
+    assert(worn, "a hundred results never wore an anvil")
+    b.rule(mut rig, "smith", "quiet")
+}
+
+// The experience Steve picks up over the next three seconds.
+fn points(rig: mut Rig, had: i32) -> i32 {
+    rig.tick_n(60)
+    return total(mut rig) - had
+}
+
+fn total(rig: mut Rig) -> i32 { return number(answer(mut rig, "data get entity Steve XpTotal")) }
+
+fn number(said: String) -> i32 {
+    let words = said.split_whitespace()
+    return i32.parse(words[words.len() - 1])!
+}
+
+// A page just under the written book limit. Each stack fits on its own.
+fn books(n: i32) -> String {
+    let page = "x".repeat(30000)
+    var stacks = List<String>()
+    for slot in 0..n {
+        stacks.push("\{slot:{slot},item:\{id:written_book,count:1,components:\{written_book_content:\{title:'T',author:'A',pages:['{page}']\}\}\}\}")
+    }
+    return "container=[{stacks.join(",")}]"
+}
+
+fn large_anvils(b: mut Bench, rig: mut Rig) {
+    // The shulker and its renamed copy together exceed an ordinary event's limit.
+    b.rule(mut rig, "smith", "books")
+    b.work(mut rig, ANVIL, "shulker_box[{books(18)}]", "", 60)
+    _ = rig.server.take_logs()
+    _ = b.c.typed(mut rig, "Library")
+    b.c.settle(mut rig)
+    b.said(mut rig, String("smith saw the result"))
+    assert(not rig.server.take_logs().any(|line| line.level == Level.Warn and line.message.contains("anvil_prepare")), "the rename fell back to vanilla")
+    assert(b.c.shows(2).contains("Library") and b.c.label() == "Enchantment Cost: 1", "no renamed shulker")
+    b.take(mut rig, QUICK_MOVE, 0, 1, "a shulker of written books")
+    b.same(mut rig, ANVIL, "a shulker of written books")
+
+    // An edit has to fit on the way back too.
+    b.rule(mut rig, "smith", "book_price")
+    b.work(mut rig, ANVIL, "shulker_box[{books(18)}]", "", 60)
+    _ = b.c.typed(mut rig, "Priced")
+    b.c.settle(mut rig)
+    b.said(mut rig, String("smith saw the result"))
+    assert(b.c.shows(2).contains("Priced") and b.c.label() == "Enchantment Cost: 3", "the new price was lost")
+    b.take(mut rig, QUICK_MOVE, 0, 3, "the new price for a shulker of written books")
+    b.same(mut rig, ANVIL, "the new price for a shulker of written books")
+    b.rule(mut rig, "smith", "books")
+
+    // Both swords, the result and its uncapped version exceed even the larger limit.
+    // Skip the handler and leave the player vanilla's sharpness V for five levels.
+    let sword = "diamond_sword[enchantments=\{sharpness:5\},{books(27)}]"
+    _ = rig.server.take_logs()
+    b.work(mut rig, ANVIL, sword, sword, 60)
+    assert(rig.server.take_logs().any(|line| line.level == Level.Warn and line.message.contains("anvil_prepare")), "no warning for four oversized copies")
+    assert(heard(mut rig).is_empty(), "the oversized result reached a plugin")
+    assert(b.c.shows(2).contains("\"minecraft:sharpness\":5") and b.c.label() == "Enchantment Cost: 5", "the vanilla result was lost")
+    b.take(mut rig, QUICK_MOVE, 1, 5, "the vanilla result when the event is too large")
+    b.same(mut rig, ANVIL, "the vanilla result when the event is too large")
+    b.rule(mut rig, "smith", "quiet")
+}
+
+// Real recipe selection, two listeners and a client which predicts vanilla's price.
+fn smithing(b: mut Bench, rig: mut Rig) {
+    let pos = BlockPos { x: 2, y: -60, z: -2 }
+    let vanilla = load_vanilla_data()
+    var logs = List<Entry>()
+    let recipes = Shared(Recipes.of(vanilla.registries.value, Streams.new(), mut logs))
+    rig.console("setblock 2 -60 -2 smithing_table")
+    b.rule(mut rig, "guild", "look")
+    for (rule, mode) in [("look", 0), ("refuse", 0), ("clear", 0), ("upgrade", 0), ("upgrade", QUICK_MOVE), ("upgrade", SWAP)] {
+        b.c.close(mut rig)
+        b.rule(mut rig, "smith", rule)
+        rig.console("clear Steve")
+        rig.console("give Steve netherite_upgrade_smithing_template 2")
+        rig.console("give Steve diamond_sword")
+        rig.console("give Steve netherite_ingot 4")
+        b.c.open(mut rig, pos, SMITHING_MENU, 4, b.sequence)
+        b.sequence += 1
+        b.c.slots.recipes = some(recipes.copy())
+        for (slot, item) in [(0, "netherite_upgrade_smithing_template"), (1, "diamond_sword"), (2, "netherite_ingot")] {
+            b.c.pick(mut rig, String(item))
+            b.c.settle(mut rig)
+            b.c.click(mut rig, slot)
+            b.c.settle(mut rig)
+            if slot < 2 { assert(b.c.shows(3) == "-" and heard(mut rig).is_empty(), "incomplete recipe") }
+        }
+        if rule == "refuse" or rule == "clear" {
+            if rule == "clear" {
+                b.said(mut rig, String("guild Steve 2: 2 netherite_upgrade_smithing_template + 1 diamond_sword + 4 netherite_ingot = - for 1 and 1"))
+            } else { b.trace.extend(heard(mut rig)) }
+            assert(b.c.shows(3) == "-", "{rule} smithing: {b.c.shows(3)}")
+            b.c.click(mut rig, 3, 0, QUICK_MOVE)
+            b.c.settle(mut rig)
+            assert(b.c.count(0) == 2 and b.c.count(1) == 1 and b.c.count(2) == 4 and b.c.holds() == "-")
+            continue
+        }
+        let edited = rule == "upgrade"
+        let expected = if edited { "3 emerald for 0 and 2" } else { "1 netherite_sword for 1 and 1" }
+        b.said(mut rig, "guild Steve 2: 2 netherite_upgrade_smithing_template + 1 diamond_sword + 4 netherite_ingot = {expected}")
+        let result = b.c.shows(3)
+        assert(result.contains(if edited { "minecraft:emerald" } else { "minecraft:netherite_sword" }), result)
+        if edited {
+            // A click sent for the old preview must neither spend ingredients nor give a result.
+            b.c.state = if b.c.state == 0 { 1 } else { b.c.state - 1 }
+            b.c.click(mut rig, 3)
+            b.c.settle(mut rig)
+            assert(b.c.holds() == "-" and b.c.shows(3) == result and b.c.count(1) == 1)
+        }
+        b.c.click(mut rig, 3, if mode == SWAP { 5 } else { 0 }, mode)
+        b.c.settle(mut rig)
+        let item = if edited { String("emerald") } else { String("netherite_sword") }
+        let taken = if mode == 0 { b.c.holds() } else { b.c.shows(usize.wrap(b.c.find(item))) }
+        assert(taken == result, "received {taken} instead of {result}")
+        assert(b.c.count(0) == (if edited { 2 } else { 1 }) and b.c.count(1) == 0 and b.c.count(2) == (if edited { 2 } else { 3 }))
+        assert(b.c.shows(3) == "-", "result left behind")
+        b.c.click(mut rig, 3, 0, QUICK_MOVE)
+        b.c.settle(mut rig)
+        assert(b.c.count(2) == (if edited { 2 } else { 3 }) and b.c.shows(3) == "-", "charged twice")
+        b.trace.extend(heard(mut rig))
+    }
+    b.rule(mut rig, "guild", "quiet")
+}
+
+fn grindstones(b: mut Bench, rig: mut Rig) {
+    let sword = "diamond_sword[enchantments=\{sharpness:3\}]"
+    b.rule(mut rig, "smith", "look")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    b.said(mut rig, String("smith Steve: 1 diamond_sword sharpness 3 + - = 1 diamond_sword for 12 to 23"))
+    b.shows("diamond_sword", "", "a grindstone")
+    let had = total(mut rig)
+    b.take(mut rig, 0, 0, 0, "a grindstone")
+    let ground = points(mut rig, had)
+    assert(ground >= 12 and ground <= 23, "{ground} experience from vanilla's")
+    b.c.settle(mut rig)
+    b.same(mut rig, GRINDSTONE, "a grindstone")
+
+    for (mode, what) in [(0, "picked up"), (QUICK_MOVE, "shifted"), (SWAP, "swapped"), (THROW, "thrown")] {
+        b.rule(mut rig, "smith", "make=minecraft:emerald*2 xp=100,100")
+        b.work(mut rig, GRINDSTONE, sword, "diamond_sword[damage=5]", 0)
+        b.shows("emerald 2", "", what)
+        let before = total(mut rig)
+        b.take(mut rig, mode, 1, 0, what)
+        let got = points(mut rig, before)
+        assert(got == 100, "{what}: {got} experience, not 100")
+        b.c.settle(mut rig)
+        b.shows("-", "", what)
+        b.same(mut rig, GRINDSTONE, what)
+    }
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 xp=0,0")
+    b.spares(mut rig, GRINDSTONE, "diamond_sword[damage=5]", 0, 0)
+    // None, for a result that gives some, and some for one that gives none.
+    for (rule, first, second, want) in [("xp=0,0", sword, "", 0), ("xp=5,5", "diamond_sword[damage=5]", "diamond_sword[damage=5]", 5)] {
+        b.rule(mut rig, "smith", rule)
+        b.work(mut rig, GRINDSTONE, first, second, 0)
+        b.shows("diamond_sword", "", rule)
+        let before = total(mut rig)
+        b.take(mut rig, 0, if second == "" { 0 } else { 1 }, 0, rule)
+        assert(points(mut rig, before) == want, "{rule}: not {want} experience")
+        b.c.settle(mut rig)
+        b.same(mut rig, GRINDSTONE, rule)
+    }
+    b.rule(mut rig, "smith", "xp=10,12")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    let old = total(mut rig)
+    b.take(mut rig, 0, 0, 0, "10 to 12")
+    let drawn = points(mut rig, old)
+    assert(drawn >= 10 and drawn <= 12, "{drawn} experience from 10 to 12")
+
+    b.rule(mut rig, "smith", "refuse")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    b.shows("-", "", "a cancelled grind")
+    b.c.click(mut rig, 2)
+    b.c.settle(mut rig)
+    assert(b.c.shows(0).contains("sharpness") and b.c.holds() == "-", "a cancelled grind took something")
+
+    // Clicked before the client heard.
+    b.rule(mut rig, "smith", "make=minecraft:emerald*2 xp=100,100")
+    b.work(mut rig, GRINDSTONE, "", "", 0)
+    rig.console("give Steve {sword}")
+    b.c.settle(mut rig)
+    b.c.pick(mut rig, String("diamond_sword"))
+    b.c.click(mut rig, 0)
+    b.c.click(mut rig, 2, 0, QUICK_MOVE)
+    b.c.settle(mut rig)
+    b.shows("emerald 2", "", "a quick grind")
+    assert(b.c.shows(0).contains("sharpness"), "a quick click ground something")
+    b.take(mut rig, 0, 0, 0, "after a quick grind")
+    b.same(mut rig, GRINDSTONE, "a quick grind")
+
+    b.rule(mut rig, "smith", "bad")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    b.shows("diamond_sword", "", "refused values")
+    b.rule(mut rig, "smith", "make=minecraft:emerald*2 xp=7,7 fault")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    b.said(mut rig, String("fault in grindstone_prepare"))
+    b.shows("diamond_sword", "", "a fault")
+    assert(not b.c.shows(2).contains("sharpness"), "a fault: {b.c.shows(2)}")
+
+    b.rule(mut rig, "smith", "make=minecraft:emerald*2 xp=5,6")
+    b.rule(mut rig, "guild", "xp=8,8")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    b.said(mut rig, String("guild Steve: 1 diamond_sword sharpness 3 + - = 2 emerald for 5 to 6"))
+    let last = total(mut rig)
+    b.take(mut rig, 0, 0, 0, "two plugins")
+    assert(points(mut rig, last) == 8, "two plugins: not 8 experience")
+    b.rule(mut rig, "guild", "quiet")
+
+    b.rule(mut rig, "smith", "leave")
+    b.work(mut rig, GRINDSTONE, sword, "", 0)
+    rig.tick_n(2)
+    let kept = answer(mut rig, "clear Steve diamond_sword 0")
+    assert(kept.contains("1"), "a stack was lost to another menu: {kept}")
+    b.rule(mut rig, "smith", "quiet")
+    b.trace.extend(heard(mut rig))
+}
+
+// What an anvil and a grindstone make of some stacks, a line for each: the result, what's under it,
+// the levels left of 60 and what's left in the inputs once it's shifted out.
+fn unmodified(b: mut Bench, rig: mut Rig) -> String {
+    var out = List<String>()
+    for (pos, first, second, name) in [
+        (ANVIL, "diamond_sword[damage=1000]", "diamond 5", ""),
+        (ANVIL, "diamond_sword[damage=1500,enchantments=\{sharpness:3,looting:2\}]", "diamond_sword[damage=1400,enchantments=\{sharpness:3,unbreaking:1\}]", ""),
+        (ANVIL, "diamond_sword[damage=100,repair_cost=3,enchantments=\{sharpness:4\}]", "enchanted_book[stored_enchantments=\{smite:4,mending:1\}]", "Edge"),
+        (ANVIL, "iron_pickaxe", "", "Edge"),
+        (ANVIL, "diamond_sword[damage=1000,repair_cost=63]", "diamond 5", ""),
+        (ANVIL, "stick", "dirt 4", ""),
+        (GRINDSTONE, "diamond_sword[enchantments=\{sharpness:3\}]", "", ""),
+        (GRINDSTONE, "diamond_sword[damage=1500,enchantments=\{unbreaking:3,vanishing_curse:1\}]", "diamond_sword[damage=1400,repair_cost=7]", ""),
+        (GRINDSTONE, "enchanted_book[stored_enchantments=\{mending:1\}]", "", ""),
+        (GRINDSTONE, "diamond_sword", "iron_pickaxe", ""),
+    ] {
+        b.work(mut rig, pos, first, second, 60)
+        if name != "" {
+            _ = b.c.typed(mut rig, name)
+            b.c.settle(mut rig)
+        }
+        let made = b.c.shows(2)
+        let label = if pos.z == ANVIL.z { b.c.label() } else { String("-") }
+        b.c.click(mut rig, 2, 0, QUICK_MOVE)
+        b.c.settle(mut rig)
+        out.push("{first} + {second} '{name}' = {made}, {label}, {b.c.level}, {b.c.shows(0)}, {b.c.shows(1)}")
+        b.trace.extend(heard(mut rig))
+    }
+    // What doesn't fit of a renamed stack is lost.
+    b.work(mut rig, ANVIL, "emerald 3", "", 60)
+    _ = b.c.typed(mut rig, "Edge")
+    b.crowd(mut rig, "emerald[custom_name=Edge] 62")
+    b.c.click(mut rig, 2, 0, QUICK_MOVE)
+    b.c.settle(mut rig)
+    out.push("3 renamed into room for 2: {b.c.shows(3 + 27)}, {b.c.level}, {b.c.shows(0)}, {b.c.shows(2)}, {answer(mut rig, "execute if entity @e[type=item]")}")
+    b.trace.extend(heard(mut rig))
+    rig.console("clear Steve")
+    return out.join("\n")
+}
+
+// Disabled as it faults over someone else's anvil, a plugin has no more say in the menus others
+// have open: each makes what it makes without it.
+fn disabled(b: mut Bench, rig: mut Rig) {
+    var kai = joined(mut rig, "Kai")
+    var lee = joined(mut rig, "Lee")
+    for (at, name) in [(kai.c.at, "Kai"), (lee.c.at, "Lee")] {
+        rig.console("tp {name} 0.5 -60 0.5")
+        rig.accept_pending(at)
+    }
+    rig.tick_n(2)
+    b.rule(mut rig, "smith", "make=minecraft:emerald*3 cost=7 use=2")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.shows("emerald 3", "Enchantment Cost: 7", "before it's disabled")
+    kai.work(mut rig, GRINDSTONE, "diamond_sword[enchantments=\{sharpness:3\}]", "", 30)
+    kai.shows("emerald 3", "", "before it's disabled")
+    b.rule(mut rig, "smith", "fault")
+    for _ in 0..5 {
+        if not runs(rig, "smith") { break }
+        lee.work(mut rig, BlockPos { x: -1, y: -60, z: 0 }, "diamond_sword[damage=1000]", "diamond 5", 30)
+    }
+    assert(not runs(rig, "smith"), "its faults never disabled it")
+    rig.tick()
+    b.c.settle(mut rig)
+    kai.c.settle(mut rig)
+    b.shows("diamond_sword", "Enchantment Cost: 3", "once it's disabled")
+    b.take(mut rig, 0, 3, 3, "once it's disabled")
+    kai.shows("diamond_sword", "", "once it's disabled")
+    kai.take(mut rig, 0, 0, 0, "once it's disabled")
+}
+
+fn runs(rig: Rig, id: str) -> bool {
+    return rig.server.driver.value!.host.plugins.any(|p| p.manifest.id == id and p.enabled)
+}
+
+// Each thing a player does at an anvil and a grindstone, as it goes without plugins: every menu
+// packet it brings.
+fn plain_menus(b: mut Bench, rig: mut Rig) -> String {
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    b.take(mut rig, 0, 3, 3, "plain")
+    b.work(mut rig, ANVIL, "diamond_sword", "", 30)
+    for text in ["E", "Ed", "Edge", "Diamond Sword", ""] {
+        _ = b.c.typed(mut rig, text)
+        b.c.settle(mut rig)
+    }
+    _ = b.c.typed(mut rig, "Edge")
+    b.c.click(mut rig, 2, 0, QUICK_MOVE)
+    b.c.settle(mut rig)
+    // Too expensive, too few levels, and nothing to make.
+    b.work(mut rig, ANVIL, "diamond_sword[repair_cost=63,damage=1000]", "diamond 5", 100)
+    b.shows("-", "Too Expensive!", "plain")
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 2)
+    b.c.click(mut rig, 2)
+    b.c.settle(mut rig)
+    b.work(mut rig, ANVIL, "stick", "dirt", 30)
+    b.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+    rig.console("give Steve diamond 5")
+    b.c.settle(mut rig)
+    b.c.pick(mut rig, "diamond")
+    b.c.click(mut rig, 1)
+    b.c.click(mut rig, 2, 0, QUICK_MOVE)
+    b.c.settle(mut rig)
+    for mode in [0, QUICK_MOVE] {
+        b.work(mut rig, GRINDSTONE, "diamond_sword[damage=1000]", "diamond_sword[damage=900]", 0)
+        b.take(mut rig, mode, 1, 0, "plain")
+    }
+    var out = List<String>()
+    for (name, body) in b.c.raw { out.push("{name} {body}") }
+    return out.join("\n")
+}
+
+fn settled_in(rig: mut Rig) -> Bench {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule send_command_feedback false")
+    let b = joined(mut rig, "Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(b.c.at)
+    rig.tick_n(2)
+    return b
+}
+
+// Without plugins the same packets go out as with two that look and change nothing.
+fn without(dir: String) {
+    let net = Net.new()!
+    let server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "bare"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var b = settled_in(mut rig)
+    let got = plain_menus(mut b, mut rig).split("\n")
+    let want = read_text(join(dir, "plain"))!!.split("\n")
+    for i in 0..got.len().min(want.len()) { assert(got[i] == want[i], "packet {i}: {got[i]} without plugins, {want[i]} with them") }
+    assert(got.len() == want.len() and got.len() > 50, "{got.len()} packets without plugins, {want.len()} with them")
+    as_before(unmodified(mut b, mut rig), "without plugins")
+    stopped(mut rig)
+}
+
+fn as_before(got: String, what: str) {
+    let (now, then) = (got.split("\n"), VANILLA.trim().split("\n"))
+    for i in 0..now.len().min(then.len()) { assert(now[i] == then[i], "{what}: {now[i]}, not {then[i]}") }
+    assert(now.len() == then.len(), "{what}: {now.len()} lines, not {then.len()}")
+}
+
+// An advancement whose reward takes them out of the overworld as they craft closes the table. What
+// they crafted is told of all the same.
+fn crafted_away(b: mut Bench, rig: mut Rig) {
+    rig.console("setblock 2 -60 0 crafting_table")
+    rig.console("clear Steve")
+    rig.console("give Steve oak_log")
+    b.c.open(mut rig, ANVIL, CRAFTING_MENU, 10, b.sequence)
+    b.sequence += 1
+    b.c.pick(mut rig, "oak_log")
+    b.c.settle(mut rig)
+    b.c.click(mut rig, 1)
+    b.c.settle(mut rig)
+    assert(b.c.shows(0).contains("oak_planks"), "no planks: {b.c.shows(0)}")
+    _ = heard(mut rig)
+    b.c.click(mut rig, 0)
+    rig.tick_n(2)
+    let place = answer(mut rig, "data get entity Steve Dimension")
+    assert(place.contains("the_nether"), "still in {place}")
+    let told = heard(mut rig)
+    assert(told.len() == 2 and told[0] == "smith crafted minecraft:oak_planks 1", "what they crafted wasn't told of: {told.join(" | ")}")
+    rig.console("execute in overworld run tp Steve 0.5 -60 0.5")
+    rig.tick_n(2)
+    rig.accept_pending(b.c.at)
+    rig.tick_n(2)
+    b.c.pump(mut rig)
+}
+
+fn put(stage: String, plugins: String, version: str) {
+    let library = join(plugins.copy(), "smith.{native_ext()}")
+    rename(library.copy(), "{library}.old{version}")!
+    copy(join(stage, "smith.{native_ext()}"), library)!
+    write_text(join(plugins, "smith.toml"), "id = \"smith\"\nversion = \"{version}\"\napi_version = \"1.61\"\ncapabilities = [\"commands\", \"events\", \"persistence\", \"virtual\"]\n")!
+}
+
+fn reload(rig: mut Rig) {
+    let said = answer(mut rig, "plugin reload smith")
+    assert(said.contains("ready to reload"), said)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "smith never reloaded")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+}
+
+// Two players in regions of their own at once, an open anvil as its plugin's reloaded into others,
+// and a handler there was no time for. Not recorded, so the files can be changed.
+fn split(dir: String) {
+    set_workers(4)
+    var vanilla = load_vanilla_data()
+    let registries = vanilla.registries.copy()
+    let away = parse("\{criteria:\{go:\{trigger:\"minecraft:recipe_crafted\",conditions:\{recipes:\"minecraft:oak_planks\"\}\}\},requirements:[[\"go\"]],rewards:\{function:\"test:away\"\}\}")!
+    var logs = List<Entry>()
+    vanilla.world.advancements = some(Shared(Advancements.made([Advancement.of("test:away", away)], mut logs)))
+    vanilla.world.functions.files.push((Identifier { namespace: "test", path: "away" }, String("execute in minecraft:the_nether run tp @s 0 100 0")))
+    var host = plugin_host(dir.copy(), ["smith", "witness"])
+    host.bind_registries(registries)
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var steve = settled_in(mut rig)
+    crafted_away(mut steve, mut rig)
+    rig.server.enable_live_actors()
+    var alex = joined(mut rig, "Alex")
+    rig.console("tp Alex 1024.5 -60 0.5")
+    rig.accept_pending(alex.c.at)
+    rig.tick_n(3)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    let far = BlockPos { x: 1026, y: -60, z: 0 }
+    steve.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    alex.work(mut rig, far, "diamond_sword[damage=1000]", "diamond 5", 40)
+    steve.shows("diamond_sword", "Enchantment Cost: 7", "split")
+    alex.shows("diamond_sword", "Enchantment Cost: 7", "split")
+    alex.c.click(mut rig, 2, 0, QUICK_MOVE)
+    steve.take(mut rig, 0, 3, 7, "split")
+    alex.c.settle(mut rig)
+    assert(alex.c.level == 33 and alex.c.count(1) == 2, "Alex: {alex.c.level} {alex.c.count(1)}")
+    alex.same(mut rig, far, "split")
+
+    // Reloaded into one that asks 9, then into one that doesn't listen, the anvil left open. No
+    // click or key told the server to look again.
+    let plugins = join(dir.copy(), "plugins")
+    steve.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    steve.shows("diamond_sword", "Enchantment Cost: 7", "before a reload")
+    for (stage, version, label) in [("dearer", "1.1.0", "Enchantment Cost: 9"), ("deaf", "1.2.0", "Enchantment Cost: 3")] {
+        put(join(dir.copy(), stage), plugins.copy(), version)
+        reload(mut rig)
+        steve.c.settle(mut rig)
+        steve.shows("diamond_sword", label, stage)
+        assert(steve.c.count(1) == 5, "{stage}: {steve.c.count(1)} diamonds")
+    }
+    put(join(dir.copy(), "dearer"), plugins.copy(), "1.3.0")
+    reload(mut rig)
+    steve.c.settle(mut rig)
+    steve.take(mut rig, 0, 3, 9, "after a reload")
+    steve.same(mut rig, ANVIL, "after a reload")
+
+    // A result for 40 levels or more says its cost on the item itself. Without the plugin vanilla makes
+    // the same item for less, so the client has to be sent it again.
+    steve.rule(mut rig, "smith", "cost=45 limit=100")
+    steve.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 60)
+    steve.shows("diamond_sword", "Too Expensive!", "a high limit")
+    assert(steve.c.shows(2).contains("container.repair.cost"), "a high limit: {steve.c.shows(2)}")
+    put(join(dir.copy(), "deaf"), plugins.copy(), "1.4.0")
+    reload(mut rig)
+    steve.c.settle(mut rig)
+    steve.shows("diamond_sword", "Enchantment Cost: 3", "a high limit that's gone")
+    assert(not steve.c.shows(2).contains("container.repair.cost"), "a high limit that's gone: {steve.c.shows(2)}")
+    put(join(dir.copy(), "dearer"), plugins, "1.5.0")
+    reload(mut rig)
+    steve.c.settle(mut rig)
+
+    // Its player's share of the tick spent, so that the handler's passed over: there's no result
+    // till it has had its say.
+    steve.rule(mut rig, "smith", "cost=9 who")
+    steve.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+    let said = heard(mut rig)
+    let player = u64.parse(said[said.len() - 1].split_whitespace()[1])!
+    rig.console("give Steve diamond 5")
+    steve.c.settle(mut rig)
+    steve.c.pick(mut rig, "diamond")
+    steve.c.settle(mut rig)
+    spend(mut rig, "smith", player)
+    steve.c.click(mut rig, 1)
+    rig.tick()
+    steve.c.pump(mut rig)
+    steve.shows("-", "-", "passed over")
+    assert(heard(mut rig).is_empty(), "the handler ran without time for it")
+    for _ in 0..10 {
+        rig.tick()
+        steve.c.pump(mut rig)
+        if steve.c.shows(2) != "-" { break }
+    }
+    steve.shows("diamond_sword", "Enchantment Cost: 9", "asked again")
+    steve.take(mut rig, 0, 3, 9, "asked again")
+
+    // Where one that only looks was passed over, there's nothing to ask again.
+    steve.rule(mut rig, "smith", "cost=9 look")
+    steve.rule(mut rig, "witness", "look")
+    steve.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "", 30)
+    rig.console("give Steve diamond 5")
+    steve.c.settle(mut rig)
+    steve.c.pick(mut rig, "diamond")
+    steve.c.settle(mut rig)
+    _ = heard(mut rig)
+    spend(mut rig, "witness", player)
+    steve.c.click(mut rig, 1)
+    rig.tick_n(4)
+    steve.c.pump(mut rig)
+    let once = heard(mut rig)
+    assert(once.len() == 1 and once[0].starts_with("smith Steve "), "asked again for one that looks: {once.join(" | ")}")
+    steve.shows("diamond_sword", "Enchantment Cost: 9", "one that looks passed over")
+    steve.take(mut rig, 0, 3, 9, "one that looks passed over")
+    steve.rule(mut rig, "witness", "quiet")
+
+    // With no other plugin that listens.
+    steve.rule(mut rig, "witness", "fault")
+    for _ in 0..5 {
+        if not runs(rig, "witness") { break }
+        steve.work(mut rig, ANVIL, "diamond_sword[damage=1000]", "diamond 5", 30)
+    }
+    assert(not runs(rig, "witness"), "its faults never disabled witness")
+    disabled(mut steve, mut rig)
+    stopped(mut rig)
+}
+
+// Spends what the plugin `id` has of the tick for `player`.
+fn spend(rig: mut Rig, id: str, player: u64) {
+    if let d = mut rig.server.driver.value {
+        for i in 0..d.host.plugins.len() {
+            if d.host.plugins[i].manifest.id != id { continue }
+            d.host.plugins[i].guard.client = player
+            let ms = d.host.plugins[i].guard.call_ms(Budget.Client)
+            let spent = d.host.plugins[i].guard.settle("anvil_prepare", Budget.Client, true, ms, some(0), none, 4900000000u64)
+            assert(ms > 0 and spent.fault == none, "spending the share faulted")
+        }
+    }
+}
+
+fn joined(rig: mut Rig, name: str) -> Bench {
+    let at = rig.join(String(name))
+    rig.clients[at].play_bytes = some([])
+    rig.console("gamemode survival {name}")
+    return Bench { c: MenuClient.new(at, load_vanilla_data()) }
+}
+
+fn scene(rig: mut Rig, dir: String) -> List<String> {
+    var b = settled_in(mut rig)
+    write_text(join(dir, "plain"), plain_menus(mut b, mut rig))!
+    anvils(mut b, mut rig)
+    grindstones(mut b, mut rig)
+    smithing(mut b, mut rig)
+    large_anvils(mut b, mut rig)
+    b.rule(mut rig, "smith", "look")
+    as_before(unmodified(mut b, mut rig), "with plugins that look")
+    disabled(mut b, mut rig)
+    b.trace.extend(heard(mut rig))
+    return b.trace
+}
+
+fn record(dir: String) {
+    let vanilla = load_vanilla_data()
+    let registries = vanilla.registries.copy()
+    var rig = recorded_server(dir.copy(), ["smith", "guild"], vanilla, join(dir.copy(), "world"), exists("{dir}/plugins/smith.wasm"))
+    if let d = mut rig.server.driver.value { d.host.bind_registries(registries) }
+    let trace = scene(mut rig, dir.copy())
+    write_text(join(dir.copy(), "said"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let vanilla = load_vanilla_data()
+    var host = plugin_host(dir.copy(), ["smith", "guild"], replays: true, wasm: exists("{dir}/plugins/smith.wasm"))
+    host.bind_registries(vanilla.registries.copy())
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    assert(got.join("\n") == read_text(join(dir, "said"))!!, "what the plugins said on {workers} workers: {got.len()}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ANVIL_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ANVIL_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ANVIL_WITHOUT") {
+        without(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ANVIL_SPLIT") {
+        split(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_ANVIL_FIXTURES")
+    let publish = "CALCITE_BUILD_ANVIL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["smith", "guild"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let guild = SMITH.replace("\"smith\"", "\"guild\"").replace("\"smith ", "\"guild ").replace("Priority.Early", "Priority.Late")
+            for (id, code) in [("smith", String(SMITH)), ("guild", guild)] {
+                assert(build_plugin(dir.copy(), id, code, CAPABILITIES, runtime == "wasm", "1.61"), "building {id} needs calx")
+            }
+        }
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), GRANTS)!
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_anvil", "CALCITE_ANVIL_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_anvil", "CALCITE_ANVIL_REPLAY", dir.copy(), workers, true)
+        }
+        run_child("plugin_anvil", "CALCITE_ANVIL_WITHOUT", dir.copy(), true)
+        remove_dir_all(dir)!
+        println("{runtime} anvils and grindstones, 1 and 4 worker replay")
+    }
+    // One plugin in three versions, for the reloads: the first is in place, the others beside it.
+    let dir = temp_dir()!
+    let deaf = SMITH.replace("@on(\"anvil_prepare\"", "@on(\"player_death\"")
+    for (id, code) in [("plugins", SMITH.replace("= \"quiet\"\n", "= \"cost=7\"\n")), ("dearer", SMITH.replace("= \"quiet\"\n", "= \"cost=9\"\n")), ("deaf", deaf)] {
+        let made = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(id)), join(made.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(made.copy(), "smith", code, CAPABILITIES, false, "1.61"), "building smith needs calx")
+            if id == "plugins" {
+                let witness = SMITH.replace("\"smith\"", "\"witness\"").replace("\"smith ", "\"witness ").replace("Priority.Early", "Priority.Observe")
+                assert(build_plugin(made.copy(), "witness", witness, CAPABILITIES, false, "1.61"), "building witness needs calx")
+            }
+            write_text(join(made.copy(), "plugins/capabilities.toml"), GRANTS)!
+            if published(made.copy(), publish, id) { continue }
+        }
+        copy_dir_all(join(made.copy(), "plugins"), join(dir.copy(), String(id)))!
+        remove_dir_all(made)!
+    }
+    if variable(publish) == none { run_child("plugin_anvil", "CALCITE_ANVIL_SPLIT", dir) } else { remove_dir_all(dir)! }
+    println("ok")
+}

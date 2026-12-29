@@ -52,7 +52,7 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 | `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
 
-Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab.
+Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab. Die Momentaufnahmen für `reserved_loot` sind schreibgeschützt.
 
 ## Eigene Gegenstände {#custom-items}
 
@@ -106,6 +106,10 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
 Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsächlich geltenden Wert aus. `unset` blendet einen Standardwert aus, `reset` stellt ihn wieder her und `copy_component` überträgt einen einzelnen aufgelösten Wert. Mit `set` kannst du jede speicherbare Komponente auf einen Wert setzen, den ihr Codec akzeptiert. Die Regeln von `Tool` bestimmen Abbaugeschwindigkeit und Beute getrennt voneinander in der angegebenen Reihenfolge. `modifier` ersetzt den Eintrag für eine Kombination aus Attribut und ID. `on_consume` hängt einen Effekt an.
 
 `put_data` und `put_tag` speichern für den Client sichtbare `custom_data` in einem Namensraum. Verlass dich bei Ladungen oder Eigentumsfragen nie auf diese Daten. Private Komponenten bleiben auf dem Server, können aber von anderen Server-Plugins gelesen werden.
+
+Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spielers. Lies die Bindung mit `edit.bound_to(ctx)` oder entferne sie mit `edit.unbind(ctx)`. Speichere den geänderten Stapel. Die UUID ist in `minecraft:custom_data` unter `calcite:soulbound` sichtbar. Ältere Server ohne diese Funktion behandeln sie als gewöhnliche Daten.
+
+Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
 
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
@@ -267,7 +271,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut.
+Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut. In reservierten Menüs, die nur Entnahmen zulassen, können mehrere Umschaltklicks aus demselben Tick verschiedene noch unveränderte Slots erreichen. Diese Ausnahme gilt mit `reserved_loot_deposits = true` auch für Entnahmen aus reservierten Menüs, in denen Spieler Gegenstände ablegen können. Für das Ablegen selbst gilt sie nie. Jeder Klick muss einzeln bestätigt werden.
 
 Damit Spieler Gegenstände im Menü aufbewahren können, rufst du `inventory_set_virtual_interactive` nach `inventory_track_virtual` auf. Für die ersten beiden Reihen einer Truhe setzt du `put` und `take` jeweils auf `(1u64 << 18) - 1`. Alle übrigen Slots bleiben Schaltflächen. In den beiden Reihen lassen sich Gegenstände wie in einer Truhe verschieben. Nach jedem Klick liefert `"virtual_menu"` den neuen Inhalt der Slots. Dein Plugin verwaltet diese Gegenstände selbst. Speichere sie daher nach jedem Klick. Beim Schließen erhalten Spieler nur den Stapel am Cursor zurück. Mit `closed` erhältst du noch einmal den Inhalt der Slots.
 
@@ -332,6 +336,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl, ein Abbruch oder jeder andere Schreibzugriff auf das Inventar dieses Spielers kann ihn noch ohne Meldung verwerfen. Eine Teleportation allein tut das nicht. Bei erfolgreicher Verwendung gilt die Abklingzeit für den ursprünglichen Gegenstand.
 
 Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
+
+### Eine Teilmenge übertragen {#planning-a-partial-transfer}
+
+Übergib `StoragePlan.of` die unveränderten Ergebnisse von `inventory_get` für einen einzigen Spieler. Wähle aus den Plätzen 0 bis 35 jeden höchstens einmal und in der gewünschten Reihenfolge. Lass reservierte Plätze aus. Dieses Beispiel versucht, 80 Äpfel auf nur drei Plätzen unterzubringen.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` füllt zuerst passende Stapel auf und belegt dann leere Plätze. Es gilt der kleinere Wert aus `max_stack_size` des Gegenstands und dem optionalen Limit je Platz (1 bis 99, Vorgabe 99). `remove` entnimmt passende Gegenstände in der angegebenen Reihenfolge. Beide verwenden die angeforderte Menge, ignorieren die Anzahl im Muster und geben die übertragene Menge zurück. Private Daten, Mengen enthaltener Gegenstände und inaktive Verzauberungen müssen übereinstimmen. `stack(slot)` liest den geplanten Stapel.
+
+Der Plan ändert kein Inventar. Ohne Änderungen gibt `transaction()` den Wert `none` zurück. Erstelle andernfalls die Anfrage und übergib sie für denselben Spieler an `player_item_transaction`. Nur geänderte Plätze werden mit der Momentaufnahme verglichen. Jede Momentaufnahme darf höchstens 262144 Byte umfassen. Für die gesamte Anfrage gilt weiterhin das obige Limit.
 
 ## Menüs über alles Mögliche {#menus-over-anything}
 

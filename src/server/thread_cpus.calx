@@ -1,0 +1,208 @@
+/// Which processors a thread may run on, and how it stands against the others, as each worker sets for itself when it
+/// starts. Only Linux does any of it.
+module server.thread_cpus
+
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{read_text}
+import std.memory.{Global}
+
+// Parses a Linux sysfs CPU list like "0-15" or "0-7,16-23" into a 1024-CPU bitmask (`[u64; 16]`).
+fn parse_cpu_list(text: String) -> List<u64> {
+    var mask: List<u64> = [0u64; 16]
+    let n = text.len()
+    var i: usize = 0
+    while i < n {
+        while i < n and (text.byte_at(i) == b' ' or text.byte_at(i) == b'\t' or text.byte_at(i) == b'\n' or text.byte_at(i) == b'\r' or text.byte_at(i) == b',') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        var lo: usize = 0
+        var has_lo = false
+        while i < n and text.byte_at(i) >= b'0' and text.byte_at(i) <= b'9' {
+            lo = lo * 10usize + usize(text.byte_at(i) - b'0')
+            has_lo = true
+            i += 1
+        }
+        if not has_lo {
+            while i < n and text.byte_at(i) != b',' {
+                i += 1
+            }
+            continue
+        }
+        var hi = lo
+        if i < n and text.byte_at(i) == b'-' {
+            i += 1
+            var parsed: usize = 0
+            var has_hi = false
+            while i < n and text.byte_at(i) >= b'0' and text.byte_at(i) <= b'9' {
+                parsed = parsed * 10usize + usize(text.byte_at(i) - b'0')
+                has_hi = true
+                i += 1
+            }
+            if has_hi {
+                hi = parsed
+            }
+        }
+        if hi >= lo {
+            var cpu = lo
+            while cpu <= hi and cpu < 1024usize {
+                mask[cpu / 64usize] = mask[cpu / 64usize] | (1u64 << u64(cpu % 64usize))
+                cpu += 1
+            }
+        }
+        while i < n and text.byte_at(i) != b',' {
+            i += 1
+        }
+    }
+    return mask
+}
+
+// libc, which `libc_symbol` opens once for the process and never closes (CAL-2542, CAL-2578).
+// Closing a library has the runtime write out every live panic trace with frames in it, nearly
+// every trace for libc, under the lock a native plugin call takes as it leaves its heap with a
+// reset, as a storage callback does. Closed as each worker started, after a plugin's panic it held
+// plugin calls up for seconds: past a storage callback's 2 s backstop on a slow CPU.
+struct ThreadLibc {
+    lib: CLibrary
+}
+
+// The address of what libc exports as `name` on Linux, null where libc or `name` isn't there. It
+// stays good, as libc stays open. Two threads first asking at once may each open libc: the cell
+// drops one of them, which leaves libc loaded as a drop does. As a `Global` panics inside a
+// `parallel for` or a plugin call, the helpers below are for a thread to call as it starts.
+unsafe fn libc_symbol(name: String) -> *u8 {
+    unsafe {
+        let libc = match Global<ThreadLibc>.take() {
+            some(held) => held,
+            none => match CLibrary.open(String("libc.so.6")) {
+                ok(lib) => ThreadLibc { lib: lib },
+                err(_) => return null_ptr<u8>(),
+            },
+        }
+        let sym = libc.lib.symbol(name)
+        Global<ThreadLibc>.put(libc)
+        return sym
+    }
+}
+
+/// Lowers the calling background worker thread's scheduling priority on Linux (`nice +level`) so
+/// coordinator, IO, light, and saver threads are not preempted by heavy background work. No-op elsewhere.
+pub fn set_bg_worker_priority(level: i32 = 5) {
+    if os() != "linux" {
+        return
+    }
+    unsafe {
+        let sym = libc_symbol(String("setpriority"))
+        if sym.is_null() {
+            return
+        }
+        let setpriority = sym.to_fn<extern "C" fn(i32, u32, i32) -> i32>()
+        _ = setpriority(0, 0u32, level)
+    }
+}
+
+/// Restores the calling worker thread's CPU affinity mask to the main thread's unpinned process
+/// mask on Linux so workers spawned by a P-core-pinned coordinator can run across all allowed CPUs.
+/// No-op elsewhere.
+pub fn restore_full_affinity() {
+    if os() != "linux" {
+        return
+    }
+    unsafe {
+        let pid_sym = libc_symbol(String("getpid"))
+        let get_sym = libc_symbol(String("sched_getaffinity"))
+        let set_sym = libc_symbol(String("sched_setaffinity"))
+        if pid_sym.is_null() or get_sym.is_null() or set_sym.is_null() {
+            return
+        }
+        let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
+        let sched_getaffinity = get_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        var full: List<u64> = [0u64; 16]
+        if sched_getaffinity(getpid(), 128usize, full.as_mut_ptr().cast<u8>()) != 0 {
+            return
+        }
+        var cur: List<u64> = [0u64; 16]
+        if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
+            return
+        }
+        var any_full = false
+        var changed = false
+        for i in 0usize..16usize {
+            if full[i] != 0u64 {
+                any_full = true
+            }
+            if full[i] != cur[i] {
+                changed = true
+            }
+        }
+        if any_full and changed {
+            _ = sched_setaffinity(0, 128usize, full.as_mut_ptr().cast<u8>())
+        }
+    }
+}
+
+/// Pins the calling coordinator thread to the intersection of `/sys/devices/cpu_core/cpus` and
+/// its current affinity mask on Linux without ever widening a `taskset`/cgroup mask or narrowing
+/// the main thread (`gettid() == getpid()`). No-op elsewhere.
+pub fn pin_coordinator_pcore() {
+    if os() != "linux" {
+        return
+    }
+    let text = match read_text(String("/sys/devices/cpu_core/cpus")) {
+        ok(some(t)) => t,
+        _ => return,
+    }
+    let pcore = parse_cpu_list(text)
+    var any_pcore = false
+    for w in pcore {
+        if w != 0u64 {
+            any_pcore = true
+        }
+    }
+    if not any_pcore {
+        return
+    }
+    unsafe {
+        let pid_sym = libc_symbol(String("getpid"))
+        let tid_sym = libc_symbol(String("gettid"))
+        if pid_sym.is_null() or tid_sym.is_null() {
+            return
+        }
+        let getpid = pid_sym.to_fn<extern "C" fn() -> i32>()
+        let gettid = tid_sym.to_fn<extern "C" fn() -> i32>()
+        if gettid() == getpid() {
+            return
+        }
+        let get_sym = libc_symbol(String("sched_getaffinity"))
+        let set_sym = libc_symbol(String("sched_setaffinity"))
+        if get_sym.is_null() or set_sym.is_null() {
+            return
+        }
+        let sched_getaffinity = get_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        let sched_setaffinity = set_sym.to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        var cur: List<u64> = [0u64; 16]
+        if sched_getaffinity(0, 128usize, cur.as_mut_ptr().cast<u8>()) != 0 {
+            return
+        }
+        var target: List<u64> = [0u64; 16]
+        var any_target = false
+        var changed = false
+        for i in 0usize..16usize {
+            let v = cur[i] & pcore[i]
+            target[i] = v
+            if v != 0u64 {
+                any_target = true
+            }
+            if v != cur[i] {
+                changed = true
+            }
+        }
+        if any_target and changed {
+            _ = sched_setaffinity(0, 128usize, target.as_mut_ptr().cast<u8>())
+        }
+    }
+}

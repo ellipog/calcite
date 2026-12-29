@@ -48,7 +48,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名，或者设置缺少某个键或类型错误时返回 `bad_argument`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间、服务调用中，或在 [live 调用](live-instance.md)期间运行的事件处理函数中返回 `wrong_phase`。 |
+| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名、设置不是一个 NBT 复合标签、设置缺少某个键或类型错误，或者 `like` 与 `dimension_type`、`generator` 或 `seed` 同时给出时返回 `bad_argument`。设置不是单个 NBT 标签时返回 `bad_layout`。`like` 指名的世界未加载时返回 `not_found`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间、服务调用中，或在 [live 调用](live-instance.md)期间运行的事件处理函数中返回 `wrong_phase`。 |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY` 或 `WORLD_OPEN_STATE_FAILED`，以上一个游戏刻边界时的状态为准。失败原因记录在服务器日志中。尚未就绪的世界无法按名称查找。 | 句柄不是这类句柄，或世界已不存在时返回 `stale_handle`。 |
 | `world_unload(world, save)` | 保存并卸载插件创建的世界。`save` 必须为 true。完成之前返回 `pending`：请在之后的游戏刻再次调用。 | 世界中有玩家，或仍在加载或保存区块时返回 `conflict`。不会移动任何人，因此请先将玩家传送出去，再重新调用。`save` 为 false 时返回 `bad_argument`。世界属于其他插件时返回 `denied`。无法保存时返回 `io_error`。 |
 | `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
@@ -203,6 +203,26 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
 
+### 时钟和时间轴 {#clocks-and-timelines}
+
+用 `calcite.clocks` 准备数据包文件。将下面的第一个 JSON 值保存为 `data/market/world_clock/bell.json`，第二个保存为 `data/market/timeline/day.json`。时钟文件包含一个空对象，运行时间由服务器管理。`add_marker` 的最后一个参数让 `market:open` 出现在命令建议中。
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` 和 `Timeline.live` 读取已选数据包中的文件。已有 JSON 可用 `Timeline.read` 读取。同一时钟下的标记键必须唯一。标记必须位于周期结束之前，轨道的最后一个关键帧则可以恰好位于周期终点。如需一次性标记，将 `period_ticks` 设为 `none`。向 `occurs_at` 和 `resolve_to` 传入驱动该时间轴的时钟刻数。`WorldState.time` 只适用于世界的默认时钟。若当前时刻正好位于重复标记处，`resolve_to` 会向前推算一个完整周期。
+
 ## 在传送前查看某个地点 {#looking-at-a-place-before-a-teleport}
 
 `block_get` 只能看到调用区域。以下调用可以从区域或全局实例查看任何已加载的世界，因此插件可以先找到安全的位置，再传送玩家：
@@ -229,6 +249,27 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `out_of_region`、`not_found`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`。该位置没有方块实体时返回 `not_found`。字节不是单个 NBT 标签时返回 `bad_layout`，标签不是复合标签时返回 `bad_argument`。对于原版只允许管理员设置数据的方块（命令方块、讲台、告示牌、悬挂式告示牌、刷怪笼和试炼刷怪笼），没有 `console` 时返回 `denied`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
+
+## 方块数据和方块面 {#block-data-and-faces}
+
+`BlockFace.relative` 按方块网格计算步数，坐标溢出时返回 `none`。只有方块的六个面才有对应的轴（`axis()`）和编号（`id()`）。本例将指定方块上方的橡木楼梯变为含水状态，同时保留其形状和朝向。
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+使用 `BlockData.parse` 时，服务器会补全默认值。`matches` 只检查模式中明确写出的属性。`merge` 要求使用从文本解析出的同种方块的模式，并且只应用明确写出的属性。`text(true)` 会省略未指定的默认值。从世界读取、编辑、合并或变换后的方块不再是模式：它只匹配完全相同的状态，`merge` 也会拒绝它。`transform` 对单个状态调用 `blocks_transform`。只有 `place` 会更改世界，它和 `block_set` 一样需要 `world_write` 权限。
 
 ## 方块的性质 {#what-a-block-is-like}
 
@@ -261,6 +302,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 返回的是方块自身的形状，不考虑周围的情况。在世界中，花、竹子、滴水石锥等少数方块会稍微偏离中心，潜影盒、移动中的活塞、脚手架和细雪的形状会随其内容或查询者而变化。
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
+
+### 流体高度 {#fluid-height}
+
+`FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
+
+`own_height()` 将流体的量换算为高度，每单位相当于方块高度的九分之一。如果正上方的方块中有相同的流体，`height(above)` 返回 1，否则返回当前方块中流体自身的高度。流体源及其流动状态共用同一个注册表条目。含水方块中的水也算作水。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
 
 ## 方块何时被设置 {#when-blocks-are-set}
 
@@ -464,6 +524,10 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 `Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
+
+对于 `rows_in` 返回的每一行，可以用 `edit.row(row)` 保留，也可以跳过。跳过 `ROW_ADD_ENTITY` 就不会放置所复制的实体。如果一行至少有五个方块，`edit.row(try row.block_span(3, 2))` 会在旋转前从西向东保留第四和第五个方块。用 `edit.row(try row.block_span(3, 1, some(stone)))` 替换第四个方块。单个方块的偏移量为 0。结果会保留 `expect`，只有状态改变时才会丢弃方块实体数据。要转动箱子并保留其中的物品，请用 `data: row.data.copy()` 放回数据。
+
+`calcite.world_tools` 中的 `tree_rows(bytes, origin)` 按顺序读取已有的 `live_tree` 结果，包括空气。将树苗的位置作为 `origin` 传入可得到世界坐标，省略则得到相对偏移。调用 `live_tree` 会推进世界的随机数生成器。读取这些行不会改变它的状态。这些行只包含方块状态，因此蜂巢会是空的。
 
 要将某个区域恢复为最初生成时的样子，请用 `world_like` 打开一个临时世界（它会在上面的设置中使用 `like`），并对其中相同的框使用 `copy_area`。将各行原位粘贴到真实世界，然后用 `world_delete` 删除临时世界。这需要 `dynamic_worlds` 能力。
 
@@ -852,16 +916,22 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | `out_of_region`、`not_found`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | `out_of_region`、`not_found`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | `out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | 区块坐标超出 -134217728 到 134217727，或区块段位于世界上方或下方时返回 `bad_argument`。`out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | 区块坐标超出 -134217728 到 134217727、区块段位于世界上方或下方，或方块状态或生物群系编号不存在时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。`out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。`out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
+在区域调用或 `whole_world` 调用中，可用 `calcite.chunk_view.ChunkView` 保存已加载区块的副本。用 `ChunkView.section(ctx, world, cx, sy, cz)` 读取单个区段，其中 `sy = y >> 4`。`ChunkView.capture(ctx, world, cx, cz)` 依次读取所有区段。两者都不会加载地形。任何一次读取失败都会中止整个操作。
+
+`state(x, y, z)` 和 `biome(x, y, z)` 使用 0 到 15 的局部 X、Z 坐标和世界 Y 坐标。超出副本范围时返回 `none`。`section_non_air(sy)` 统计区段内的非空气方块。`contains_state` 和 `contains_biome` 在副本中查找。这些查询都不会再次读取世界。
+
+如需各列的高度，可将 `some(HEIGHTMAP_WORLD_SURFACE)` 作为 `capture` 的最后一个参数。这会多读取 256 次。`top_y(x, z)` 返回符合条件的最高方块上方一格的 Y 坐标。没有高度图或坐标超出区块时返回 `none`。
+
 ## 更多方块、区块和世界调用 {#more-about-blocks-chunks-and-worlds}
 
-自 API 1.60 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
+自 API 1.900 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
 
 | 调用 | 作用 |
 | --- | --- |

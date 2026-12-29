@@ -95,6 +95,31 @@ greeting = "Welcome back"
 
 字段变化时，提高 `version`：`@save(per: Owner.Player, version: 2, migrator: "upgrade")`。以旧版本保存的记录在读取之前会传给 `@migrate` 函数 `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`。重命名的字段可以用 `@was("old")` 继续读取旧名称。以比插件更新的版本保存的记录不会被读取：`of` 会在日志中记录原因，并以 `bad_layout` 失败。
 
+## 按键存取持久化数据 {#persistent-data-by-key}
+
+如果键会在运行时变化，可以使用 `calcite.persistent_data`。`PersistentData.new()` 创建一个空容器。`load(ctx, per)` 和 `save(ctx, per)` 为每个插件和所有者的组合单独保存一条记录，与 `@save` 分开。请传入 `calcite.kit` 中的 `Per`。这些操作需要 `persistence` 权限，每条记录上限为 1 MiB。在全局实例中，`load_player` 和 `save_player` 接受 UUID，也能访问离线玩家的数据。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+路径可以写成 `craft/rank`，只允许使用 ASCII 小写字母、数字、`_`、`-`、`.` 和 `/`。对于物品，`write_item` 会替换 `custom_data` 中属于本插件命名空间的有效路径，保留其他键。本插件在 `from_item` 之后写到物品上的键，包括用 `put_data` 写入的，都会被移除。写入槽位前，先构建[编辑后的物品](inventories.md)。客户端可以看到这些数据，请将用于判定的权威值保存在服务端。
+
+`set` 和 `get<T>` 使用 `Nbt`，支持列表和嵌套容器。字符串使用 `set_string` 和 `get_string`，数组和其他原始标签使用 `set_tag` 和 `tag`。`keys()` 返回当前键的快照。`has` 检查路径是否存在，`has_type` 检查存储的 `DataKind`。路径不存在时，返回 `none` 或传给 `get_or` 的默认值。类型不匹配时会返回 `bad_layout`，即使只是整数位宽不同。在 `@nbt` 记录内部，较小的整数会像其他地方一样被扩展。
+
+`copy_to(mut target, false)` 会保留已有值。传入 `true` 可覆盖同名键的值。`bytes()` 将数据编码为一个使用相对路径的无名 NBT 复合标签。`read_bytes(bytes)` 替换原有内容，`read_bytes(bytes, false)` 则合并数据，遇到同名键时采用读入的值。容器最多嵌套 64 层，编码后的大小和计入的内存用量各不得超过 2 MiB。导入失败时原有内容保持不变。
+
 ## 数据调用 {#data-calls}
 
 这些调用在区域和全局实例中可用，需要 `persistence`。
@@ -120,6 +145,38 @@ greeting = "Welcome back"
 | `config_read()` | 本游戏刻 `config.toml` 的文本。区域或全局实例。 | |
 | `config_write_default(toml)` | 如果还没有文件，将 `toml` 写为配置；否则补上文件缺少的键。文件在加载成功时写入。`@config` 会调用它。仅限全局实例的加载阶段。 | `toml` 不是 TOML 时返回 `bad_argument`。现有文件无法读取时返回 `io_error`。无法写入文件时会记录日志。加载之后调用返回 `wrong_phase`。 |
 
+## 配置分节 {#config-sections}
+
+对于嵌套配置或运行时才能确定的键，可以使用 `calcite.configuration`。路径遵循 TOML 的引号规则。`quote` 可将任意名称变成路径中的一个部分，即使名称中含有点或引号。只有缺少该设置时才会使用备用值 3。路径无效、类型错误或值超出范围时都会报错。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` 列出分节中的名称，`paths()` 列出所有层级中每个键的路径。`set_defaults` 和 `add_default` 设置备用值。`is_set` 会忽略这些值，`has` 则会将其计入。`section` 返回独立的副本。`set` 和 `remove` 只修改内存中的副本。`encode()` 生成经过验证的 TOML，不包含注释和备用值。在加载阶段，`write_defaults` 会将分节中的值（包括备用值）补充到 `config.toml` 中缺少它们的位置。
+
+## 服务器的矿石隐藏设置 {#server-ore-settings}
+
+在 `plugin.toml` (`api_version = "1.68"`) 中申请 `commands` 和 `ore_settings`，并请服主[显式授权](../guide/configuration.md#anti-xray)。请将命令限制为仅管理员可用。在区域、全局或服务器作用域的命令处理器中调用 `try ctx.ore_setting("hide-ores", "true")`。每条命令对每个键最多设置一次。
+
+`hide-ores` 和 `hide-ores-raycast` 接受 `true` 或 `false`。`hide-ores-decoys` 接受 `false`、`veins`、`true`（等同于 `veins`）或 `full`。`hide-ores-extra-blocks` 接受最多 64 个已注册的方块 ID，用逗号分隔，例如 `vault,trial_spawner`。空字符串会清空列表。含命名空间在内，列表最多 4096 字节。
+
+调用成功表示更改已排队。若命令处理器成功结束且未回复失败，Calcite 会在游戏刻线程之外一次写入所有更改，下次启动时生效。请查看日志中的新旧值或写入错误。
+
+重复设置同一个键或上次写入尚未结束都会返回 `conflict`。键或值无效时返回 `bad_argument`，方块未知时返回 `not_found`，在命令处理器之外（包括命令补全）调用时返回 `wrong_phase`。录制、回放、关服或禁止写入期间返回 `denied`。受环境变量控制的设置和文件中有歧义的条目会被拒绝。
+
 ## 数据文件夹 {#the-data-folder}
 
 原本是 Java 插件的插件，文件位于 `plugins/<Name>/`，并在代码执行过程中直接读写。在 Calcite 上也可以照旧。`plugin.toml` 中的 `data_folder` 指定 `plugins/` 中的一个文件夹，下面的调用在其中工作并即时返回结果，`on_load` 中也一样：
@@ -141,7 +198,7 @@ data_folder = "SetHome"
 | 调用 | 作用 |
 | --- | --- |
 | `data_folder_read(path)` | 读取整个文件，最多 16 MiB。 |
-| `data_folder_read_part(path, from, length)` | 自 1.60 起，从指定字节开始读取文件，最多 16 MiB。到末尾时字节较少或没有。用于超过 16 MiB 的文件。 |
+| `data_folder_read_part(path, from, length)` | 自 1.900 起，从指定字节开始读取文件，最多 16 MiB。到末尾时字节较少或没有。用于超过 16 MiB 的文件。 |
 | `data_folder_write(path, data)` | 替换或新建文件，最多 16 MiB。内容先写在文件旁边，再重命名覆盖，因此服务器崩溃后留下的要么是旧文件，要么是新文件。 |
 | `data_folder_append(path, data)` | 在文件末尾追加内容，或新建文件。 |
 | `data_folder_stat(path)` | 一个 `DataFolderStat`：是文件还是文件夹、大小以及最后修改时间。 |
@@ -161,7 +218,7 @@ data_folder = "SetHome"
 | `io_error` | 其他情况：磁盘已满、应为文件处是文件夹、文件夹非空，或整个读取超过 16 MiB 的文件。 |
 | `budget_exceeded` | 插件在本 tick 内已调用 4,096 次或读写了 64 MiB，或本 tick 已为所有插件的文件和[区块](calling-the-host.md)总共等待了 15 秒。`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时会更短。在 `on_load` 和 `on_unload` 中，以及拥有 [`hold_tick`](capabilities-and-budgets.md) 的插件的每个 tick 中，为 65,536 次和 1 GiB。服务器启动和停止期间，加载和卸载没有时间限制。 |
 
-从 1.60 起，`world_folder_stat(path)` 和 `world_folder_list(path)` 对服务器的世界文件夹提供同样的信息，供在其中查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹。它们只提供名称、大小和时间，不提供文件的内容；在 `dimensions` 之外，只提供直接位于世界文件夹中的内容。
+从 1.900 起，`world_folder_stat(path)` 和 `world_folder_list(path)` 对服务器的世界文件夹提供同样的信息，供在其中查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹。它们只提供名称、大小和时间，不提供文件的内容；在 `dimensions` 之外，只提供直接位于世界文件夹中的内容。
 
 有了 `world_files` 能力，插件（例如做备份的插件）可以看到并读取整个世界文件夹：`world_file_open(path)` 返回一个编号，`world_file_read(file, from, length, wait)` 返回文件的一部分，`world_file_close(file)` 释放该文件。它读取的是服务器制作的副本，所以无论插件读多久、期间保存了什么，区域文件都是完整的（[D3000](../../../../decisions/D3000.md)）。副本就绪之前，读取返回 `pending`；带 `wait` 时则等待副本，期间会占住这个 tick。每个文件各自是完整的。如果备份中的所有文件都要来自同一时刻，请在之前使用 `save-off` 和 `save-all flush`，之后使用 `save-on`。一个插件最多同时打开 16 个文件。所有副本合计最多 1 GiB（只打开一个文件时除外），并始终在磁盘上留出 1 GiB 空闲空间。用于 `seed-protection` 的世界密钥 `worldgen_secret.dat` 不会显示：拥有它的人可以算出矿石的位置。请自己把它的副本与备份一起保存。录制只保存读取的字节数及其校验和，不保存内容，因此回放到读取处之后就不再相同。
 
@@ -171,7 +228,7 @@ data_folder = "SetHome"
 
 如果文件夹名称与插件自身的 ID 相同（不区分大小写），则不会从 `plugins/<id>/data/` 读取数据包。
 
-自 1.60 起，同一权限还允许插件在数据文件夹中使用 SQLite 数据库，例如它在 Paper 上的 `homes.db`，方法是[数据库调用](api/database.md)。这些调用供自带数据库驱动的代码使用；为 Calcite 编写的插件更适合用 [`async_sql`](async-io.md)。它们遵守数据文件夹的路径规则以及字节数和时间上限，但不计入调用次数。当前 tick 的时间用完时仍在执行的语句，会以 SQLite 的 `interrupted` 结束；服务器启动或停止时，在 `on_load` 或 `on_unload` 中每次调用有 10 分钟。带 `later` 的调用最多占用 tick 5 毫秒（由所有插件共享），之后在 tick 之外继续。文件由 SQLite 自己写入，因此新版本在加载或试运行期间的更改不会留在内存中，而是立即写入文件，即使该版本最终没有接管也会保留。新版本接管后，旧版本的数据库会关闭。
+自 1.900 起，同一权限还允许插件在数据文件夹中使用 SQLite 数据库，例如它在 Paper 上的 `homes.db`，方法是[数据库调用](api/database.md)。这些调用供自带数据库驱动的代码使用；为 Calcite 编写的插件更适合用 [`async_sql`](async-io.md)。它们遵守数据文件夹的路径规则以及字节数和时间上限，但不计入调用次数。当前 tick 的时间用完时仍在执行的语句，会以 SQLite 的 `interrupted` 结束；服务器启动或停止时，在 `on_load` 或 `on_unload` 中每次调用有 10 分钟。带 `later` 的调用最多占用 tick 5 毫秒（由所有插件共享），之后在 tick 之外继续。文件由 SQLite 自己写入，因此新版本在加载或试运行期间的更改不会留在内存中，而是立即写入文件，即使该版本最终没有接管也会保留。新版本接管后，旧版本的数据库会关闭。
 
 | 调用 | 作用 |
 | --- | --- |

@@ -13,18 +13,22 @@
 /// the change that sends its removal.
 module plugin.virtual
 
+import auth.profile.{ProfileProperty}
 import java.uuid.{Uuid}
-import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{fits_depth, fits_payload}
 import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.item_stacks.{checked_stack}
+import plugin.skins.{texture_property}
 import plugin.virtual_dialog.{Dialog, read_dialog}
-import plugin.virtual_hud.{Hud, hud_kind, read_hud}
+import plugin.virtual_hud.{Hud, hud_kind, read_hud, wire_tag}
 import protocol.play.{ClientboundInitializeBorder}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import std.nbt.{Tag, decode_any, encode_any}
-import world.entity_facts.{types}
+import world.attributes.{slot_names}
+import world.entity_facts.{living_type_index, types}
 import world.border.{max_size}
 
 /// The most bytes a spec may take.
@@ -89,8 +93,12 @@ const HIGHEST: i32 = 2031
 const MOST_TEXT: usize = 65536
 // How far up or down an entity may be, as `Entity.load` clamps it.
 const MOST_Y: f64 = 20000000.0
+// The most blocks off a fake entity may look at a player from.
+const MOST_LOOK: i32 = 64
 // The most lines a hologram may have.
 const MOST_LINES: usize = 256
+// More bytes than an update of a place, a rotation and an animation takes, 89.
+const MOST_STEP: usize = 96
 
 /// The poses a fake entity may take, as `Pose`'s names, in its order.
 pub fn pose_names() -> List<str> {
@@ -151,11 +159,64 @@ pub struct FakeEntity {
     /// Its pose's place in `pose_names`.
     pub pose: i32 = 0
     pub nbt: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+    /// A player's name, empty for any other type, and its skin, none for the default one.
+    pub name: String = String()
+    pub skin: ProfileProperty? = none
+    /// What it holds and wears, each stack as given, by its slot's name in `slot_names`: none
+    /// for a type that isn't living.
+    pub equipment: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+    /// How many blocks off a player may be for it to look at them, each seeing it look at
+    /// themselves: 0 for never, as for a type that isn't living.
+    pub look_range: i32 = 0
     /// Its network ID, 0 till its create is kept.
     pub eid: i32 = 0
     /// How many bytes it takes as a hot restart carries it, at most `MAX_SPEC`.
     pub bytes: usize = 0
     pub camera: bool = false
+}
+
+/// Where a fake entity is and which way it faces.
+pub struct FakePlace {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+}
+
+/// What a fake entity is told to do once, as an `animation` names it.
+pub enum FakeAnimation {
+    SwingMainHand
+    SwingOffHand
+    Hurt
+}
+
+/// An update that gives a fake entity's place, rotation or animation alone, as nearly all of a
+/// moving one's do: none for what it doesn't give.
+pub struct Step {
+    pub pos: (f64, f64, f64)? = none
+    pub rotation: (f32, f32)? = none
+    pub animation: FakeAnimation? = none
+}
+
+impl FakeEntity {
+    pub fn place(self) -> FakePlace {
+        return FakePlace { x: self.x, y: self.y, z: self.z, yaw: self.yaw, pitch: self.pitch }
+    }
+
+    // Moves and turns it as `step` says. It takes as many bytes as before, as numbers do, and an
+    // animation's no part of it.
+    fn take_step(mut self, step: Step) {
+        if let (x, y, z) = step.pos {
+            self.x = x
+            self.y = y
+            self.z = z
+        }
+        if let (yaw, pitch) = step.rotation {
+            self.yaw = yaw
+            self.pitch = pitch
+        }
+    }
 }
 
 /// A block shown in place of the real one, with its state's ID as `block_get` gives it.
@@ -225,7 +286,10 @@ pub struct Live {
 /// A change a call made, staged with it.
 pub enum Staged {
     Create(u64, u32, Spec)
-    Update(u64, Spec)
+    /// The object's new spec, and what the call gave of a fake entity's place, none for all of it:
+    /// the rest stays where it is by the time it's kept, as another call may have moved it since.
+    Update(u64, Spec, Step?)
+    Move(u64, Step)
     Show(u64, Uuid)
     Hide(u64, Uuid)
     Destroy(u64)
@@ -237,6 +301,10 @@ pub enum VirtualOp {
     Show(u64, Uuid, Spec)
     Hide(u64, Uuid)
     Change(u64, Spec, List<Uuid>)
+    /// A fake entity only moved or turned: where it is now, for everyone it's shown to.
+    Move(u64, FakePlace)
+    /// What a fake entity does once, for everyone it's shown to, and the stack in the hand it swings.
+    Animate(u64, FakeAnimation, Tag?)
     Gone(u64, List<Uuid>)
 }
 
@@ -300,9 +368,15 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
     return try read_spec_with(kind, bytes, states, before, none)
 }
 
-/// `read_spec`, with the items' `codecs` for the stacks a dialog shows: `wrong_phase` for one
-/// without them.
+/// `read_spec`, with the items' `codecs` for the stacks a dialog shows and a fake entity holds
+/// and wears: `wrong_phase` for one without them.
 pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, codecs: Shared<ItemCodecs>?) -> Spec ! i32 {
+    var given = Step {}
+    return try read_spec_given(kind, bytes, states, before, codecs, mut given)
+}
+
+/// `read_spec_with`, noting in `given` what the spec gives itself of a fake entity's place.
+pub fn read_spec_given(kind: u32, bytes: List<u8>, states: u32, before: Spec?, codecs: Shared<ItemCodecs>?, given: mut Step) -> Spec ! i32 {
     if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and kind != VIRTUAL_KIND_CAMERA and kind != VIRTUAL_KIND_WORLD_BORDER and kind != VIRTUAL_KIND_DIALOG and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
     var at: usize = 0
@@ -367,7 +441,14 @@ pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, co
         if b.lerp_time == 0 { b.old_size = b.new_size }
         return Spec { world: String(), blocks: [], border: some(b) }
     }
-    if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false) }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK {
+        let spec = try read_entity_spec(kind, m, before, false, codecs)
+        if let e = spec.entity {
+            if tag_at(m, "pos") != none { given.pos = some((e.x, e.y, e.z)) }
+            if tag_at(m, "rotation") != none { given.rotation = some((e.yaw, e.pitch)) }
+        }
+        return spec
+    }
     for (key, _) in m {
         if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
     }
@@ -389,12 +470,12 @@ pub fn read_spec_with(kind: u32, bytes: List<u8>, states: u32, before: Spec?, co
 
 /// The entity type `name`, with or without `minecraft:`, as a fake entity may be one: its name
 /// with the namespace, its ID in the built-in registry and its tracking range in blocks. None
-/// for another namespace, a type the server hasn't, a player, whose client needs a tab list
-/// entry first, an ender dragon, whose client numbers its parts with the IDs after its own, which
-/// are other fake entities', and a type no client is ever sent, as a marker.
+/// for another namespace, a type the server hasn't, an ender dragon, whose client numbers its parts
+/// with the IDs after its own, which are other fake entities', and a type no client is ever sent,
+/// as a marker.
 pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
     let short = name.trim_prefix("minecraft:")
-    if short.contains(":") or short == "player" or short == "ender_dragon" { return none }
+    if short.contains(":") or short == "ender_dragon" { return none }
     let names = builtin_names()
     for r in 0..names.len() {
         if names[r] != "entity_type" { continue }
@@ -407,6 +488,57 @@ pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
         }
     }
     return none
+}
+
+/// The step an update's `bytes` hold where they give a fake entity's place, rotation or animation
+/// alone, so it needn't be read over the whole of what it was. None for anything else, a wrong one
+/// too, which `read_spec_with` reads or refuses.
+pub fn read_step(bytes: List<u8>) -> Step? {
+    // No longer than all three can be, so a big spec isn't decoded twice.
+    if bytes.len() > MOST_STEP { return none }
+    var at: usize = 0
+    let tag = match decode_any(bytes, mut at) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    let Tag.Compound(m) = tag else return none
+    if at != bytes.len() or m.is_empty() { return none }
+    var step = Step {}
+    for (key, value) in m {
+        if key == "pos" {
+            match read_pos(value) {
+                ok(p) => step.pos = some(p),
+                err(_) => return none,
+            }
+        } else if key == "rotation" {
+            match read_rotation(value) {
+                ok(r) => step.rotation = some(r),
+                err(_) => return none,
+            }
+        } else if key == "animation" {
+            match value {
+                Tag.String("swing_main_hand") => step.animation = some(FakeAnimation.SwingMainHand),
+                Tag.String("swing_off_hand") => step.animation = some(FakeAnimation.SwingOffHand),
+                Tag.String("hurt") => step.animation = some(FakeAnimation.Hurt),
+                _ => return none,
+            }
+        } else {
+            return none
+        }
+    }
+    return some(step)
+}
+
+// A fake entity's place, in the world's bounds.
+fn read_pos(t: Tag) -> (f64, f64, f64) ! i32 {
+    let p = try finite_doubles(t, 3)
+    if p[0] < f64(-EDGE) or p[0] >= f64(EDGE) or p[2] < f64(-EDGE) or p[2] >= f64(EDGE) or p[1] < 0.0 - MOST_Y or p[1] > MOST_Y { fail STATUS_BAD_ARGUMENT }
+    return (p[0], p[1], p[2])
+}
+
+fn read_rotation(t: Tag) -> (f32, f32) ! i32 {
+    let r = try finite_floats(t, 2)
+    return (r[0], r[1])
 }
 
 fn finite_doubles(t: Tag, n: usize) -> List<f64> ! i32 {
@@ -439,6 +571,22 @@ fn flag_of(t: Tag) -> bool ! i32 {
     return b == 1i8
 }
 
+// A fake player's name, which its client shows above it: 1 to 16 UTF-16 units, as a profile's.
+fn player_name(t: Tag) -> String ! i32 {
+    let Tag.String(name) = t else fail STATUS_BAD_ARGUMENT
+    if name.is_empty() or name.utf16_len() > 16 { fail STATUS_BAD_ARGUMENT }
+    return name.copy()
+}
+
+// A fake player's skin, as `player_skin` gives one: none, the default one, for an empty compound.
+fn player_skin(t: Tag) -> ProfileProperty? ! i32 {
+    let Tag.Compound(m) = t else fail STATUS_BAD_ARGUMENT
+    if m.is_empty() { return none }
+    var bytes = List<u8>()
+    encode_any(t, mut bytes)
+    return some(try texture_property(bytes))
+}
+
 // A hologram's lines as one text display's text: each a string or a text component, with a
 // line break between each and the next.
 fn hologram_text(items: List<Tag>) -> Tag ! i32 {
@@ -466,15 +614,35 @@ fn hologram_text(items: List<Tag>) -> Tag ! i32 {
     return Tag.Compound(text)
 }
 
-// What a fake entity's or hologram's spec `m` holds, over `before` where it's an update; where
-// `carried`, as a hot restart carries it, which gives the type of either kind and the ID.
-fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried: bool) -> Spec ! i32 {
+// Lays the stacks `t` gives by slot over `worn`, an empty compound emptying its slot. Each must be
+// one the items' `codecs` read, but where `carried`, as they were read when they were given.
+fn read_equipment(t: Tag, worn: mut LinkedMap<String, Tag>, carried: bool, codecs: Shared<ItemCodecs>?) ! i32 {
+    let Tag.Compound(given) = t else fail STATUS_BAD_ARGUMENT
+    for (slot, item) in given {
+        if not slot_names().contains(slot) { fail STATUS_BAD_ARGUMENT }
+        let Tag.Compound(stack) = item else fail STATUS_BAD_ARGUMENT
+        if stack.is_empty() {
+            _ = worn.remove(slot)
+            continue
+        }
+        if not carried {
+            let items = codecs else fail STATUS_WRONG_PHASE
+            _ = try checked_stack(try wire_tag(item), items.value)
+        }
+        worn.insert(slot.copy(), item.copy())
+    }
+}
+
+// What a fake entity's or hologram's spec `m` holds, over `before` where it's an update, with the
+// items' `codecs` for its equipment; where `carried`, as a hot restart carries it, which gives the
+// type of either kind and the ID.
+fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried: bool, codecs: Shared<ItemCodecs>?) -> Spec ! i32 {
     let hologram = kind == VIRTUAL_KIND_HOLOGRAM and not carried
     let camera = kind == VIRTUAL_KIND_CAMERA
     for (key, _) in m {
         if camera and not carried and key != "world" and key != "pos" and key != "rotation" { fail STATUS_BAD_ARGUMENT }
         let common = key == "world" or key == "pos" or key == "rotation" or key == "range" or key == "nbt"
-        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" }
+        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" or key == "name" or key == "skin" or key == "equipment" or key == "look_range" }
         if not common and not kind_key and not (carried and key == "eid") { fail STATUS_BAD_ARGUMENT }
     }
     let first = before == none
@@ -517,6 +685,10 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
                     if listed(base_keys(), k) { kept.insert(k.copy(), v.copy()) }
                 }
                 e.nbt = kept
+                e.name = String()
+                e.skin = none
+                e.equipment = LinkedMap<String, Tag>()
+                e.look_range = 0
             }
         },
         some(_) => fail STATUS_BAD_ARGUMENT,
@@ -525,22 +697,12 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
         },
     }
     match tag_at(m, "pos") {
-        some(t) => {
-            let p = try finite_doubles(t, 3)
-            if p[0] < f64(-EDGE) or p[0] >= f64(EDGE) or p[2] < f64(-EDGE) or p[2] >= f64(EDGE) or p[1] < 0.0 - MOST_Y or p[1] > MOST_Y { fail STATUS_BAD_ARGUMENT }
-            e.x = p[0]
-            e.y = p[1]
-            e.z = p[2]
-        },
+        some(t) => e.take_step(Step { pos: some(try read_pos(t)) }),
         none => {
             if first { fail STATUS_BAD_ARGUMENT }
         },
     }
-    if let t = tag_at(m, "rotation") {
-        let r = try finite_floats(t, 2)
-        e.yaw = r[0]
-        e.pitch = r[1]
-    }
+    if let t = tag_at(m, "rotation") { e.take_step(Step { rotation: some(try read_rotation(t)) }) }
     // The type's own range is the most a spec may give.
     let (_, _, most) = fake_entity_type(e.type_name) else fail STATUS_BAD_ARGUMENT
     match tag_at(m, "range") {
@@ -567,6 +729,26 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
             }
             let pose = found else fail STATUS_BAD_ARGUMENT
             e.pose = pose
+        },
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    // Only a player has a name and a skin of its own, and none goes without the name.
+    if e.type_name == "minecraft:player" {
+        if let t = tag_at(m, "name") { e.name = try player_name(t) }
+        if let t = tag_at(m, "skin") { e.skin = try player_skin(t) }
+        if e.name.is_empty() { fail STATUS_BAD_ARGUMENT }
+    } else if m.contains(String("name")) or m.contains(String("skin")) {
+        fail STATUS_BAD_ARGUMENT
+    }
+    // A client only has a living entity hold and wear anything, and turn its head.
+    let living = living_type_index(u32.wrap(e.type_id)) >= 0
+    if not living and (m.contains(String("equipment")) or m.contains(String("look_range"))) { fail STATUS_BAD_ARGUMENT }
+    if let t = tag_at(m, "equipment") { try read_equipment(t, mut e.equipment, carried, codecs) }
+    match tag_at(m, "look_range") {
+        some(Tag.Int(r)) => {
+            if r < 0 or r > MOST_LOOK { fail STATUS_BAD_ARGUMENT }
+            e.look_range = r
         },
         some(_) => fail STATUS_BAD_ARGUMENT,
         none => {},
@@ -624,6 +806,15 @@ fn entity_tag(e: FakeEntity) -> Tag {
     m.insert(String("invisible"), Tag.Byte(if e.invisible { 1i8 } else { 0i8 }))
     m.insert(String("pose"), Tag.String(String(pose_names()[usize.wrap(e.pose)])))
     m.insert(String("nbt"), Tag.Compound(e.nbt.copy()))
+    if not e.name.is_empty() { m.insert(String("name"), Tag.String(e.name.copy())) }
+    if let skin = e.skin {
+        var given = LinkedMap<String, Tag>()
+        given.insert(String("value"), Tag.String(skin.value.copy()))
+        if let signature = skin.signature { given.insert(String("signature"), Tag.String(signature.copy())) }
+        m.insert(String("skin"), Tag.Compound(given))
+    }
+    if not e.equipment.is_empty() { m.insert(String("equipment"), Tag.Compound(e.equipment.copy())) }
+    if e.look_range != 0 { m.insert(String("look_range"), Tag.Int(e.look_range)) }
     m.insert(String("eid"), Tag.Int(e.eid))
     return Tag.Compound(m)
 }
@@ -649,7 +840,7 @@ pub fn read_carried_entity_spec(r: mut Reader, kind: u32 = VIRTUAL_KIND_FAKE_ENT
     let Tag.Compound(m) = tag else fail DecodeError { message: "a fake entity that doesn't read" }
     var with_world = m.copy()
     with_world.insert(String("world"), Tag.String(world.copy()))
-    match read_entity_spec(kind, with_world, none, true) {
+    match read_entity_spec(kind, with_world, none, true, none) {
         ok(spec) => {
             if spec.world != world { fail DecodeError { message: "a fake entity in world {world}" } }
             return spec
@@ -710,6 +901,8 @@ pub struct Draft {
     // The spec of each object it made or changed, and the kind of each it made.
     specs: Map<u64, Spec> = Map<u64, Spec>()
     kinds: Map<u64, u32> = Map<u64, u32>()
+    // How each fake entity it only moved has moved, laid over its live spec.
+    steps: Map<u64, Step> = Map<u64, Step>()
     // Who sees each object it showed or hid, or made.
     viewers: Map<u64, List<Uuid>> = Map<u64, List<Uuid>>()
     gone: Set<u64> = Set<u64>()
@@ -976,14 +1169,51 @@ impl VirtualTable {
         let kind = draft.kinds.get(id) ?? live_kind
         if let s = draft.specs.find(id) { return (kind, s.copy()) }
         let o = self.live.find(id) else fail STATUS_STALE_HANDLE
-        return (kind, o.spec.copy())
+        var spec = o.spec.copy()
+        if let step = draft.steps.get(id) {
+            if let e = mut spec.entity { e.take_step(step) }
+        }
+        return (kind, spec)
+    }
+
+    /// The world of `plugin`'s object `id` where it's a fake entity, which a step may move, as its
+    /// call with `draft` sees it: `bad_handle` or `stale_handle` as for any call on it.
+    pub fn entity_world(self, plugin: String, draft: Draft, id: u64) -> String? ! i32 {
+        try self.check(plugin, draft, id)
+        if let s = draft.specs.find(id) { return if s.entity != none { some(s.world.copy()) } else { none } }
+        let o = self.live.find(id) else return none
+        return if o.spec.entity != none { some(o.spec.world.copy()) } else { none }
+    }
+
+    // Whether object `id` is a fake entity of a living type, as a call with `draft` sees it.
+    fn is_living(self, draft: Draft, id: u64) -> bool {
+        if let s = draft.specs.find(id) { return if let e = s.entity { living_type_index(u32.wrap(e.type_id)) >= 0 } else { false } }
+        let o = self.live.find(id) else return false
+        return if let e = o.spec.entity { living_type_index(u32.wrap(e.type_id)) >= 0 } else { false }
+    }
+
+    /// Stages `plugin`'s fake entity `id`'s `step` in `draft`, which `entity_world` checked:
+    /// `denied` past the call's limits, and `bad_argument` for an animation of a type that isn't
+    /// living, which clients don't animate. It takes no more bytes and shows no more than before,
+    /// so only its sending counts: 1, and 1 for each player who sees it.
+    pub fn stage_step(self, draft: mut Draft, id: u64, step: Step) ! i32 {
+        if step.animation != none and not self.is_living(draft, id) { fail STATUS_BAD_ARGUMENT }
+        let viewers = if let v = draft.viewers.find(id) { v.len() } else if let o = self.live.find(id) { o.viewers.len() } else { 0usize }
+        try draft.room(1 + viewers)
+        if let s = mut draft.specs.find(id) {
+            if let e = mut s.entity { e.take_step(step) }
+        } else {
+            let was = draft.steps.get(id) ?? Step {}
+            draft.steps.insert(id, Step { pos: step.pos ?? was.pos, rotation: step.rotation ?? was.rotation })
+        }
+        draft.changes.push(Staged.Move(id, step))
     }
 
     /// Stages `plugin`'s object `id`'s change to `spec` in `draft`, which `before_update`
     /// checked: `denied` where a player who sees it would be shown too many fake blocks or
     /// entities, past the bytes the plugin's or every plugin's objects may take, or past the
-    /// call's limits.
-    pub fn stage_update(self, plugin: String, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
+    /// call's limits. `given` is what the call gave of a fake entity's place, none for all of it.
+    pub fn stage_update(self, plugin: String, draft: mut Draft, id: u64, spec: own Spec, given: Step? = none) ! i32 {
         let (old_blocks, old_entities) = self.shown_of(draft, id)
         let bytes = less(self.entity_bytes_of(plugin, draft), self.entity_bytes_in(draft, id))
         if bytes + spec.entity_bytes() > MAX_ENTITY_BYTES { fail STATUS_DENIED }
@@ -1010,7 +1240,7 @@ impl VirtualTable {
         draft.entity_bytes = some(bytes + spec.entity_bytes())
         draft.total = some(total + takes)
         draft.specs.insert(id, spec.copy())
-        draft.changes.push(Staged.Update(id, spec))
+        draft.changes.push(Staged.Update(id, spec, given))
     }
 
     /// Stages showing object `id` to `who` in `draft`, or hiding it where not `shown`: `denied`
@@ -1079,11 +1309,14 @@ impl VirtualTable {
                     if let e = mut s.entity { e.eid = self.take_eid() }
                     self.put(id, Live { plugin: plugin.copy(), kind: kind, spec: s, viewers: [] })
                 },
-                Staged.Update(id, spec) => {
+                Staged.Update(id, spec, given) => {
                     var o = self.take(id) else continue
                     var s = spec.copy()
                     if let e = mut s.entity {
                         e.eid = if let was = o.spec.entity { was.eid } else { 0 }
+                        if let g = given {
+                            if let was = o.spec.entity { e.take_step(Step { pos: g.pos ?? some((was.x, was.y, was.z)), rotation: g.rotation ?? some((was.yaw, was.pitch)) }) }
+                        }
                     }
                     for v in o.viewers {
                         self.unsee(v, o.spec)
@@ -1092,6 +1325,24 @@ impl VirtualTable {
                     o.spec = s.copy()
                     self.ops.push(VirtualOp.Change(id, s, o.viewers.copy()))
                     self.put(id, o)
+                },
+                // Its bytes and viewers stay as they were, so it's changed where it is.
+                Staged.Move(id, step) => {
+                    if let o = mut self.live.find(id) {
+                        if let e = mut o.spec.entity {
+                            e.take_step(step)
+                            if o.viewers.is_empty() { continue }
+                            if step.pos != none or step.rotation != none { self.ops.push(VirtualOp.Move(id, e.place())) }
+                            if let does = step.animation {
+                                let held: Tag? = match does {
+                                    FakeAnimation.SwingMainHand => tag_at(e.equipment, "mainhand"),
+                                    FakeAnimation.SwingOffHand => tag_at(e.equipment, "offhand"),
+                                    FakeAnimation.Hurt => none,
+                                }
+                                self.ops.push(VirtualOp.Animate(id, does, held))
+                            }
+                        }
+                    }
                 },
                 Staged.Show(id, who) => {
                     var o = self.take(id) else continue

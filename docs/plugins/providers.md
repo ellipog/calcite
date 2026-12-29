@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim is logged and ignored.
+A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim is logged and ignored. There is one exception. If the `permissions` pin is valid and no plugin claims permissions, Calcite applies the same restrictions as for a disabled provider. If this happens at startup, Calcite logs a warning. Restart the server after correcting the pin. If another plugin claims permissions, priority still decides. Calcite checks the pin at startup and when a reloaded plugin takes, keeps or gives up that role.
 
 A `"worldgen"` claim that already replaced part of a world's chunks goes on before one with a higher priority. If a pin picks another one there, the server doesn't start until the world's list of generators is cleared. See [World generation](worldgen.md).
 
@@ -92,7 +92,7 @@ Only an authenticated local bridge without a Java chat session can send nonblank
 
 A `"permissions"` provider answers every `permission_check`, from plugins and from vanilla's commands. Op 0, `check`, gets the player's handle as a little-endian `u64` and then the node in UTF-8. It returns one byte: 1 granted, 0 denied, 2 no opinion, so the node's default applies.
 
-During a check the provider may read only the player being checked: `player_location` and `player_game_mode` answer for that player, and other players' handles are `stale_handle`. A check result is cached in the region for the rest of the tick. A provider that has used 90% of its tick budget, or whose check fails, refuses the node instead of leaving it to its default. Once a provider is disabled for its faults, nodes don't go back to their defaults: only operators of level 4 have them, until another plugin claims permissions or the server restarts. No one gets a node whose default is `nobody`. With `plugin-permission-fallback=true` in `calcite.properties` the defaults apply instead.
+During a check the provider may read only the player being checked: `player_location` and `player_game_mode` answer for that player, and other players' handles are `stale_handle`. A check result is cached in the region for the rest of the tick. A provider that has used 90% of its tick budget, or whose check fails, refuses the node instead of leaving it to its default. If the provider is disabled or a valid pin has no claimant, only level 4 operators keep otherwise open nodes until the server restarts or another plugin takes over. With `plugin-permission-fallback=true` in `calcite.properties`, each node’s default applies instead. A node with the default `nobody` stays closed to everyone.
 
 ## Mob AI
 
@@ -456,6 +456,8 @@ For a patrol replacement, the first accepted pillager leads the patrol; the serv
 Provider 8, op 0 (`roll`), runs after the server rolls a loot table that a plugin claims. Claim one table by its full ID, such as `minecraft:gameplay/piglin_bartering` or `minecraft:entities/blaze`. Wraps run by descending priority, then load order, followed by the winning replacement.
 
 The server rolls the table before it asks, so a claim never changes what vanilla draws. Delegate once with the original input. `provider_call_next` goes to the next layer or to vanilla, and `provider_call_vanilla` returns the stacks already rolled.
+
+With `import calcite.loot_roll.{LootRoll}`, use `try LootRoll.read(op, input)` in an `@override` handler or `try LootRoll.from_input(input)` for the full `invocation_input` buffer. The snapshot keeps the saved `tool` and each entity role optional. For example, `attacking_player` can be absent, and its `player` profile is optional too. Unknown fields are ignored. A wrong op, malformed fields or trailing bytes give `bad_layout`. Pass the original bytes on unchanged.
 
 The input is the little-endian `u32` op ID, then a nameless NBT compound. A field the roll doesn't have is left out.
 

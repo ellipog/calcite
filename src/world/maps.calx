@@ -22,7 +22,7 @@ import server.log.{Entry}
 import storage.saved.{parse_failed}
 import world.block_facts.{state_map_colors}
 import world.block_level.{BlockLevel, legacy_block}
-import math.mth.{SinTable}
+import math.mth.{table_sin}
 import world.crafting.{dye_name}
 import world.placing.{component_of}
 import worldgen.access.{BlockAccess}
@@ -679,6 +679,16 @@ impl MapData {
         let dirt = colors[usize(f.default_state(f.ids.dirt))]
         let stone = colors[usize(f.default_state(f.ids.stone))]
         let bedrock = f.default_state(f.ids.bedrock)
+        // A draw can only remove banners. A clear bit rules out the column, while
+        // a hit still checks exact coordinates and all heights in the live map's order.
+        var banner_rows: [u64; 1024] = [0; 1024]
+        let has_banners = not ceiling and not self.banners.is_empty()
+        if has_banners {
+            for (_, b) in self.banners {
+                let (word, bit) = banner_bit(b.x, b.z)
+                banner_rows[word] |= bit
+            }
+        }
         var missing = false
         for img_x in first..(px + radius) {
             if (img_x & 15) != (step & 15) and not consecutive {
@@ -763,8 +773,11 @@ impl MapData {
                                     }
                                 }
                             }
-                            if not self.banners.is_empty() {
-                                try self.check_banners(f, level, bx, bz)
+                            if has_banners {
+                                let (word, bit) = banner_bit(bx, bz)
+                                if (banner_rows[word] & bit) != 0 {
+                                    try self.check_banners(f, level, bx, bz)
+                                }
                             }
                             height += f64(y) / f64(scale * scale)
                             add_count(mut counts, colors[usize(state)], 1)
@@ -820,16 +833,37 @@ impl MapData {
             var patch: MapPatch? = none
             if self.carried[i].dirty_data {
                 self.carried[i].dirty_data = false
-                let h = self.carried[i].copy()
-                let width = h.max_x + 1 - h.min_x
-                let height = h.max_y + 1 - h.min_y
+                let x = self.carried[i].min_x
+                let y = self.carried[i].min_y
+                let width = self.carried[i].max_x + 1 - x
+                let height = self.carried[i].max_y + 1 - y
+                let start = usize.wrap(x + y * 128)
+                let size = usize.wrap(width * height)
+                // Full rows and single rows are contiguous in the map's pixel array.
                 var bytes = List<u8>()
-                for y in 0..height {
-                    for x in 0..width {
-                        bytes.push(self.colors[usize.wrap(h.min_x + x + (h.min_y + y) * 128)])
+                if width == 128 or height == 1 {
+                    bytes = self.colors[start..start + size].copy()
+                } else {
+                    bytes.reserve(size)
+                    // Avoid a slice copy per row for narrow strips.
+                    if width == 1 {
+                        for row in 0..usize.wrap(height) {
+                            bytes.push(self.colors[start + row * 128])
+                        }
+                    } else if width == 2 {
+                        for row in 0..usize.wrap(height) {
+                            let at = start + row * 128
+                            bytes.push(self.colors[at])
+                            bytes.push(self.colors[at + 1])
+                        }
+                    } else {
+                        for row in 0..usize.wrap(height) {
+                            let at = start + row * 128
+                            bytes.extend(self.colors[at..at + usize.wrap(width)])
+                        }
                     }
                 }
-                patch = some(MapPatch { x: h.min_x, y: h.min_y, width: width, height: height, colors: bytes })
+                patch = some(MapPatch { x: x, y: y, width: width, height: height, colors: bytes })
             }
             var decorations: List<Decoration>? = none
             if self.carried[i].dirty_decorations {
@@ -928,7 +962,7 @@ impl MapData {
             if b.x != x or b.z != z {
                 continue
             }
-            let now = try banner_at(f, level, b.x, b.y, b.z)
+            let now = try banner_at(f, level, b.x, b.y, b.z, b.color)
             let same = match now {
                 some(n) => same_banner(b, n),
                 none => false,
@@ -1205,9 +1239,10 @@ impl MapData {
     /// `Mth.sin`, else bright by how many of them are; or, where any about it is, brown, normal
     /// where more than 3 are, else lowest.
     pub fn draw_preview(mut self, watery: List<bool>) {
-        let table = SinTable.new()
-        for mx in 1..127 {
-            for mz in 1..127 {
+        // The stripe shifts once per even row. Only 63 entries of the sine table are needed.
+        for mz in 1..127 {
+            let wave = if mz % 2 == 0 { i32.saturate(table_sin(f64(mz)) * 7.0f32) } else { 0 }
+            for mx in 1..127 {
                 var near = 0
                 for dx in -1..2 {
                     for dz in -1..2 {
@@ -1223,7 +1258,6 @@ impl MapData {
                 if watery[usize.wrap(mz * 128 + mx)] {
                     color = 15
                     if near > 7 and mz % 2 == 0 {
-                        let wave = i32.saturate(table.sin(f64(f32.nearest(f64(mz)))) * 7.0f32)
                         let band = (mx + wave) / 8 % 5
                         if band == 0 or band == 4 {
                             brightness = 0
@@ -1565,46 +1599,6 @@ pub fn filled_map(id: i32) -> Tag {
     return Tag.Compound(m)
 }
 
-const FILLED_MAP_IDS: [str; 17] = [
-    "minecraft:filled_map",
-    "minecraft:ocean_monument_map",
-    "minecraft:woodland_mansion_map",
-    "minecraft:buried_trial_chambers_map",
-    "minecraft:jungle_pyramid_map",
-    "minecraft:swamp_hut_map",
-    "minecraft:desert_village_map",
-    "minecraft:plains_village_map",
-    "minecraft:savanna_village_map",
-    "minecraft:snowy_village_map",
-    "minecraft:taiga_village_map",
-    "minecraft:buried_treasure_map",
-    "minecraft:buried_ancient_city_map",
-    "minecraft:buried_mineshaft_map",
-    "minecraft:desert_pyramid_map",
-    "minecraft:abandoned_camp_map",
-    "minecraft:warm_ocean_ruins_map",
-]
-
-/// Whether the stack is a filled map, `instanceof MapItem`: a filled map or one of the explorer
-/// maps, each a `MapItem` of its own (CAL-167).
-pub fn is_filled_map(stack: Tag?) -> bool {
-    let s = stack else return false
-    let Tag.Compound(m) = s else return false
-    if not m.contains("id") {
-        return false
-    }
-    let Tag.Str(item) = m["id"] else return false
-    if not item.ends_with("_map") {
-        return false
-    }
-    for name in FILLED_MAP_IDS {
-        if item == name {
-            return true
-        }
-    }
-    return false
-}
-
 // 16,384 pixels of nothing.
 fn blank() -> List<u8> {
     var out = List<u8>()
@@ -1698,6 +1692,13 @@ const MARKS: str = "calcite:marks"
 
 /// The first decoration type of a banner, `banner_white`, the rest after it by `DyeColor`.
 pub const BANNERS: i32 = 10
+
+// Fold onto a 256 by 256 block grid, about the area a draw can cover.
+// Blocks 256 apart share a bit and can only cause extra checks.
+fn banner_bit(x: i32, z: i32) -> (usize, u64) {
+    let index = (x & 255) * 256 + (z & 255)
+    return (usize.wrap(index >> 6), 1u64 << u32.wrap(index & 63))
+}
 
 fn banner_key(x: i32, y: i32, z: i32) -> String {
     return "banner-{x},{y},{z}"
@@ -1856,10 +1857,12 @@ fn dye_index(name: String) -> i32? {
 
 // `MapBanner.fromWorld`: the banner at x, y, z, where there's one, its base color its block's
 // and its name its block entity's `CustomName`.
-fn banner_at<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32) -> Banner? ! Thrown {
+fn banner_at<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32, first_color: i32 = 0) -> Banner? ! Thrown {
     let state = try level.state(f, x, y, z)
     let block = f.block(state)
-    for i in 0..16 {
+    // Try the saved color first. A replacement still reads its name as usual.
+    for offset in 0..16 {
+        let i = (first_color + offset) & 15
         let dye = dye_name(i)
         if some(block) == f.block_named("minecraft:{dye}_banner") or some(block) == f.block_named("minecraft:{dye}_wall_banner") {
             var name: Tag? = none

@@ -7,7 +7,7 @@ description: How the gate has several servers behind one port, takes a player fr
 
 The gate (`src/server/proxy.calx`) holds the port and every player's connection, so that a crash disconnects no one ([D1812 and D1813](decisions.md)). It can have several servers behind it, and take a player from one to another on the connection they have. [D2758](decisions/D2758.md) has the choices behind it.
 
-Nothing starts more than one server yet. A server on its own is the gate's only one, and nothing changes for it.
+A [network](network-design.md) is what starts several servers behind one gate. A server on its own is the gate's only one, and nothing changes for it.
 
 | Word | Meaning |
 | --- | --- |
@@ -19,7 +19,7 @@ Nothing starts more than one server yet. A server on its own is the gate's only 
 `Network.send_on` starts it, on the server the player is on.
 
 1. The server sends the gate a `MOVE` record with the other server's ID.
-2. The gate asks the other server for a place with `admit`, giving the player's profile and address.
+2. The gate asks the other server for a place with `admit`, giving the player's profile and address. One that's asleep is started first, and the player plays on meanwhile.
 3. That server checks bans, the whitelist and places. If it says yes, it keeps the place for 30 seconds, and once the player has come, until they join or go. One who comes later than that gets in even if it's full. If it says no, the player stays where they are and is told why.
 4. The gate tells the first server to let the player go, with `release`. It closes their menus, takes them out of the world, saves them and sends `LET_GO`. From then on the gate ignores what it says of them.
 5. The gate sends `start_configuration`, waits for the client's answer, takes the first server's resource packs off it, and offers the client to the other server.
@@ -28,7 +28,7 @@ Nothing starts more than one server yet. A server on its own is the gate's only 
 | From | To | Message | Where |
 | --- | --- | --- | --- |
 | Server | Gate | `MOVE`, `LET_GO` | Records on the player's connection |
-| Gate | Server | `admit`, `release`, `refused` | The supervisor's channel |
+| Gate | Server | `admit`, `release`, `refused`, `waking`, `elsewhere` for a player who has joined again | The supervisor's channel |
 | Server | Gate | `gate admitted`, `gate full`, `gate denied` | The supervisor's channel |
 
 A `Resume`, which is what a server gets of a client it's to carry on, has format 1 after a crash, which an older server reads too, 2 for a player who moves, and 3 for one who's sent back, with the server they come from and why: the reason as JSON, nothing for a crash, or `not taken`.
@@ -39,7 +39,7 @@ The gate leaves alone an answer to `admit` it doesn't know, so a newer server ca
 
 The entry takes whoever another server is done with, for any reason: a kick, a ban, a stop, a crash. The server sends `LET_GO` with the reason in place of the disconnect packet, and the gate does the rest as for a move. A reason over 1 MiB is replaced by vanilla's "Disconnected". After a crash the gate sends its players to the entry at once if it's up, and otherwise to the first of the two that comes back. The entry takes them even if it's full, but its own bans and whitelist hold.
 
-A player is disconnected only when they're kicked from the entry, when the gate stops or the entry has stopped for good, or when their client can't be moved.
+A player is disconnected only when they're kicked from the entry, when they join again with the same account, when the gate stops or the entry has stopped for good, or when their client can't be moved.
 
 ## When something goes wrong
 

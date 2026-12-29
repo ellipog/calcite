@@ -95,6 +95,31 @@ greeting = "Welcome back"
 
 フィールドを変えたら `version` を上げます：`@save(per: Owner.Player, version: 2, migrator: "upgrade")`。古いバージョンで保存されたレコードは、読み取られる前に `@migrate` 関数 `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` に渡されます。名前を変えたフィールドは、`@was("old")` で古い名前を読み続けられます。プラグインより新しいバージョンで保存されたレコードは読み取られません：`of` は理由をログに出力し、`bad_layout` で失敗します。
 
+## キーごとの永続データ {#persistent-data-by-key}
+
+実行時にキーが変わる場合は `calcite.persistent_data` を使います。`PersistentData.new()` は空のコンテナを作ります。`load(ctx, per)` と `save(ctx, per)` は、プラグインと所有者の組み合わせごとに `@save` とは別のレコードを 1 件使います。`calcite.kit` の `Per` を渡してください。`persistence` 権限が必要で、レコードの上限は 1 MiB です。グローバルインスタンスでは `load_player` と `save_player` に UUID を渡せば、オフラインのプレイヤーのデータも扱えます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+パスには `craft/rank` のように ASCII の英小文字、数字、`_`、`-`、`.`、`/` を使います。アイテムに対して `write_item` を呼ぶと、`custom_data` の自分のプラグインの名前空間にある有効なパスを置き換えます。他のキーはそのまま残ります。`from_item` の後に自分のプラグインがアイテムに付けたキーは、`put_data` によるものも含めて削除されます。スロットに書き込む前に[編集したアイテム](inventories.md)をビルドしてください。クライアントからも見えるデータなので、判定の基準になる値はサーバーに保存してください。
+
+`set` と `get<T>` は `Nbt` を使い、リストや入れ子のコンテナも扱えます。文字列には `set_string` と `get_string`、配列やその他の生のタグには `set_tag` と `tag` を使います。`keys()` はその時点のキーの一覧を返します。`has` はパスの有無を、`has_type` は格納された `DataKind` を調べます。パスがなければ `none` または `get_or` に渡した既定値を返します。整数のビット幅だけが違う場合も、型が合わなければ `bad_layout` になります。`@nbt` レコードの中では、ほかの場所と同じく、小さい整数は広げて読み込まれます。
+
+`copy_to(mut target, false)` は既存の値を保持します。同じキーの値を上書きするには `true` を渡します。`bytes()` は相対パスを持つ無名の NBT 複合タグを 1 つエンコードします。`read_bytes(bytes)` は内容を置き換え、`read_bytes(bytes, false)` は同じキーの場合に読み込んだ値を優先してマージします。コンテナの入れ子は 64 段までで、エンコード後のサイズと計上されるメモリの上限はそれぞれ 2 MiB です。読み込みに失敗しても内容は変わりません。
+
 ## データの呼び出し {#data-calls}
 
 これらはリージョンとグローバルインスタンスで使え、`persistence` が必要です。
@@ -120,6 +145,38 @@ greeting = "Welcome back"
 | `config_read()` | このティック時点の `config.toml` のテキスト。リージョンまたはグローバルインスタンス。 | |
 | `config_write_default(toml)` | ファイルがまだなければ `toml` を設定として書き込み、あればファイルにないキーを追加します。ファイルは読み込みが成功したときに書き込まれます。`@config` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | `toml` が TOML でなければ `bad_argument`。既存のファイルが読み取れなければ `io_error`。書き込めないファイルはログに記録されます。読み込み後は `wrong_phase`。 |
 
+## 設定のセクション {#config-sections}
+
+設定が入れ子になっている場合や、実行時にキーが決まる場合は `calcite.configuration` を使います。パスの引用符は TOML と同じ規則に従います。`quote` を使うと、ドットや引用符を含む名前でもパスの 1 つの要素になります。設定がない場合に限り 3 を使います。パスや型が不正な場合や、値が範囲外の場合はエラーになります。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
+
+## サーバーの鉱石の非表示設定 {#server-ore-settings}
+
+`plugin.toml` (`api_version = "1.68"`) で `commands` と `ore_settings` を要求し、所有者に[明示的な付与](../guide/configuration.md#anti-xray)を依頼してください。コマンドは管理者だけが実行できるようにします。リージョン、グローバル、サーバーの各スコープのコマンドハンドラーで `try ctx.ore_setting("hide-ores", "true")` を呼び出します。キーごとに 1 コマンドにつき 1 回まで設定できます。
+
+`hide-ores` と `hide-ores-raycast` は `true` または `false` を受け付けます。`hide-ores-decoys` は `false`、`veins`、`true`（`veins` と同じ）、`full` を受け付けます。`hide-ores-extra-blocks` には `vault,trial_spawner` のように、登録済みのブロック ID をカンマ区切りで 64 個まで指定します。空文字列でリストを消去します。名前空間を含めて 4096 バイト以内にしてください。
+
+呼び出しが成功すると変更がキューに入ります。ハンドラーが失敗の応答を返さずに正常終了すると、Calcite がティックスレッドの外で変更をまとめて書き込み、次回起動時に反映します。変更前後の値や書き込みエラーはログで確認します。
+
+キーの重複時や前の書き込みが未完了の場合は `conflict` が返ります。キーや値が不正なら `bad_argument`、未知のブロックなら `not_found`、コマンド処理以外（入力候補の生成時など）では `wrong_phase` が返ります。記録中、再生中、サーバーの停止処理中、書き込み禁止時には `denied` が返ります。環境変数で上書きされる設定やファイル内で解釈が曖昧な項目への書き込みは拒否されます。
+
 ## データフォルダー {#the-data-folder}
 
 もともと Java プラグインだったプラグインのファイルは `plugins/<Name>/` にあり、コードの途中でそのファイルを読み書きします。Calcite でも同じことができます。`plugin.toml` の `data_folder` で `plugins/` 内のフォルダーを 1 つ指定すると、以下の呼び出しがその中で動き、`on_load` でもその場で結果を返します。
@@ -141,7 +198,7 @@ Calcite 用に書くプラグインには、上のレコードと設定か、テ
 | 呼び出し | 動作 |
 | --- | --- |
 | `data_folder_read(path)` | ファイル全体を読み取ります。最大 16 MiB。 |
-| `data_folder_read_part(path, from, length)` | 指定したバイト位置から最大 16 MiB を読み取ります（1.60 以降）。末尾では少なくなるか、何も返りません。16 MiB を超えるファイル用です。 |
+| `data_folder_read_part(path, from, length)` | 指定したバイト位置から最大 16 MiB を読み取ります（1.900 以降）。末尾では少なくなるか、何も返りません。16 MiB を超えるファイル用です。 |
 | `data_folder_write(path, data)` | ファイルを置き換えるか作成します。最大 16 MiB。隣に書き出してから名前を変えて置き換えるため、サーバーがクラッシュしても古いファイルか新しいファイルのどちらかが残ります。 |
 | `data_folder_append(path, data)` | ファイルの末尾に追加するか、作成します。 |
 | `data_folder_stat(path)` | `DataFolderStat`：ファイルかフォルダーか、サイズ、最終更新日時。 |
@@ -161,7 +218,7 @@ Calcite 用に書くプラグインには、上のレコードと設定か、テ
 | `io_error` | それ以外：ディスクの空き不足、ファイルが必要な場所にフォルダーがある、フォルダーが空でない、16 MiB を超えるファイルを丸ごと読もうとしたなど。 |
 | `budget_exceeded` | このティックで 4,096 回呼び出したか 64 MiB を読み書きした、またはこのティックがプラグインのファイルと[チャンク](calling-the-host.md)を全プラグイン合計で 15 秒待った。`crash-hang-seconds` か `max-tick-time` が 25 秒に満たなければ、これより短くなる。`on_load` と `on_unload`、および [`hold_tick`](capabilities-and-budgets.md) を持つプラグインの各ティックでは 65,536 回と 1 GiB。サーバーの起動中と停止中の読み込みと終了には時間の制限がない。 |
 
-1.60 以降、`world_folder_stat(path)` と `world_folder_list(path)` は、サーバーのワールドフォルダーについて同じことを返します。そこでワールドを探すプラグインのためのものです。`dimensions/minecraft/the_nether` はネザーのフォルダーです。開いているワールドには、何も保存されていなくても `region`、`entities`、`poi`、`data` フォルダーがあります。返すのは名前、サイズ、日時で、ファイルの中身は返しません。`dimensions` の外では、ワールドフォルダー直下にあるものだけです。
+1.900 以降、`world_folder_stat(path)` と `world_folder_list(path)` は、サーバーのワールドフォルダーについて同じことを返します。そこでワールドを探すプラグインのためのものです。`dimensions/minecraft/the_nether` はネザーのフォルダーです。開いているワールドには、何も保存されていなくても `region`、`entities`、`poi`、`data` フォルダーがあります。返すのは名前、サイズ、日時で、ファイルの中身は返しません。`dimensions` の外では、ワールドフォルダー直下にあるものだけです。
 
 権限 `world_files` があると、バックアップを作るようなプラグインはワールドフォルダー全体を見て読むことができます。`world_file_open(path)` は番号を返し、`world_file_read(file, from, length, wait)` はファイルの一部を返し、`world_file_close(file)` はファイルを手放します。読むのはサーバーが作ったコピーなので、プラグインがどれだけ時間をかけても、その間に何が保存されても、リージョンファイルは完全なままです（[D3000](../../../../decisions/D3000.md)）。コピーができるまで、読み取りは `pending` を返します。`wait` を付けるとコピーを待ち、その間ティックは止まります。ファイルは 1 つずつ完全です。すべてのファイルが同じ時点のものであるバックアップには、前に `save-off` と `save-all flush` を、後に `save-on` を使ってください。プラグインが同時に開けるファイルは 16 個までです。コピーの合計は、1 つだけ開いている場合を除いて 1 GiB までで、ディスクには常に 1 GiB の空きを残します。`seed-protection` のためのワールドの秘密 `worldgen_secret.dat` は見えません。これがあると鉱石の場所を計算できるためです。バックアップと一緒に、自分でコピーを保管してください。記録には読んだバイト数とそのチェックサムだけが残り、中身は残りません。そのため、再生は読み取りに来たところから先は同じになりません。
 
@@ -171,7 +228,7 @@ Calcite 用に書くプラグインには、上のレコードと設定か、テ
 
 フォルダー名が大文字と小文字の違いを除いてプラグイン自身の ID と同じ場合、`plugins/<id>/data/` のデータパックは読み込まれません。
 
-1.60 からは、同じ権限で、Paper で使っていた `homes.db` のような SQLite データベースをデータフォルダーに置けます。[データベースの呼び出し](api/database.md)を使います。これは独自のデータベースドライバーを持つコードのためのもので、Calcite 向けに書くプラグインには [`async_sql`](async-io.md) のほうが向いています。パスの規則と、バイト数と時間の上限はフォルダーと同じですが、呼び出し回数には数えません。ティックの時間を使い切ってもまだ実行中の文は、SQLite の `interrupted` で終わります。サーバーの起動時や停止時の `on_load` と `on_unload` では、1 回につき 10 分まで使えます。`later` を付けた呼び出しがティックを止めるのは、全プラグイン合わせて最大 5 ミリ秒までで、その後はティックの外で続きます。ファイルは SQLite 自身が書き込むため、読み込み中や試用中の新しいバージョンによる変更はメモリに置かれず、すぐにファイルに入ります。そのバージョンが引き継がなくても残ります。新しいバージョンが引き継ぐと、古いバージョンのデータベースは閉じられます。
+1.900 からは、同じ権限で、Paper で使っていた `homes.db` のような SQLite データベースをデータフォルダーに置けます。[データベースの呼び出し](api/database.md)を使います。これは独自のデータベースドライバーを持つコードのためのもので、Calcite 向けに書くプラグインには [`async_sql`](async-io.md) のほうが向いています。パスの規則と、バイト数と時間の上限はフォルダーと同じですが、呼び出し回数には数えません。ティックの時間を使い切ってもまだ実行中の文は、SQLite の `interrupted` で終わります。サーバーの起動時や停止時の `on_load` と `on_unload` では、1 回につき 10 分まで使えます。`later` を付けた呼び出しがティックを止めるのは、全プラグイン合わせて最大 5 ミリ秒までで、その後はティックの外で続きます。ファイルは SQLite 自身が書き込むため、読み込み中や試用中の新しいバージョンによる変更はメモリに置かれず、すぐにファイルに入ります。そのバージョンが引き継がなくても残ります。新しいバージョンが引き継ぐと、古いバージョンのデータベースは閉じられます。
 
 | 呼び出し | 動作 |
 | --- | --- |

@@ -22,6 +22,7 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import registry.validation.{LootGiven}
 import resources.identifier.{Identifier}
+import server.agents.{AgentLevel}
 import server.pregen.{Pattern, Shape}
 import storage.level.{MINECART_IMPROVEMENTS}
 import world.attributes.{AttributeAction}
@@ -600,8 +601,9 @@ pub enum Condition {
     /// `loaded`: whether the chunk at the place is loaded with its entities.
     Loaded(Coordinates)
     /// `predicate`: whether a loot predicate holds where the source is, the entry an ID names or
-    /// one given inline, as `Value.Loot` holds it (D570).
-    Predicate(Tag)
+    /// one given inline, as `Value.Loot` holds it (D570); and what tells it from others, its ID or
+    /// its SNBT, `loot_key`.
+    Predicate(Tag, String)
     /// `items` (CAL-255): how many of the items in the slots named, of a block or of the
     /// entities picked, the predicate holds for.
     Items(ItemTarget, SlotsGiven, ItemTest)
@@ -625,6 +627,22 @@ pub enum RestartAsk {
     Here
     Into(String)
     Transfer
+}
+
+/// What `agents` asks for (CAL-3518): the AI agents that may use the server, or one added or removed.
+pub enum AgentsAsk {
+    List
+    Add(String, AgentLevel)
+    Remove(String)
+}
+
+/// What `moment` asks for (CAL-3709): the moments there are, or one saved, gone back to, with whether
+/// the game runs on after it, or deleted.
+pub enum MomentAsk {
+    List
+    Save(String)
+    Back(String, bool)
+    Delete(String)
 }
 
 /// What `update` asks for (CAL-1544): same-Minecraft-version update with zero-disconnect hot
@@ -735,6 +753,11 @@ pub enum Parsed {
     /// `upgrade` (`check`, `<version>`, `--no-backup`, `--no-plugins`, `--force`), Calcite's own
     /// (CAL-1545).
     Upgrade(UpgradeAsk)
+    /// `agents list`, `agents add <name> <level>` and `agents remove <name>`, Calcite's own (CAL-3518).
+    Agents(AgentsAsk)
+    /// `moment list`, `moment save <name>`, `moment back <name> [run]` and `moment delete <name>`,
+    /// Calcite's own (CAL-3709).
+    Moment(MomentAsk)
     /// `quarantine list` and `quarantine release <id>`, Calcite's own (CAL-1045).
     QuarantineList
     QuarantineRelease(u32)
@@ -1121,6 +1144,24 @@ pub fn full_tree() -> Tree {
     _ = t.add(reload, Node.literal("all", true, 0))
     let one = t.add(reload, plugin_named("id", "word"))
     _ = t.add(one, Node.literal("--cascade", true, 0))
+    // `agents`, the AI agents that may use the server and their keys, the owners' alone (CAL-3518).
+    let agents = t.add(0, Node.literal("agents", true, OWNERS))
+    _ = t.add(agents, Node.literal("list", true, 0))
+    let fresh = t.add(agents, Node.literal("add", false, 0))
+    let fresh_name = t.add(fresh, Node.argument("name", "word", [], false))
+    for level in ["look", "play", "full"] { _ = t.add(fresh_name, Node.literal(level, true, 0)) }
+    let dropped = t.add(agents, Node.literal("remove", false, 0))
+    _ = t.add(dropped, Node.argument("name", "word", [], true))
+    // `moment`, copies of the server to go back to, the owners' alone (CAL-3709).
+    let moment = t.add(0, Node.literal("moment", true, OWNERS))
+    _ = t.add(moment, Node.literal("list", true, 0))
+    let keep = t.add(moment, Node.literal("save", false, 0))
+    _ = t.add(keep, Node.argument("name", "word", [], true))
+    let go_back = t.add(moment, Node.literal("back", false, 0))
+    let back_to = t.add(go_back, Node.argument("name", "word", [], true))
+    _ = t.add(back_to, Node.literal("run", true, 0))
+    let undone = t.add(moment, Node.literal("delete", false, 0))
+    _ = t.add(undone, Node.argument("name", "word", [], true))
     let upgrade = t.add(0, Node.literal("upgrade", true, OWNERS))
     _ = t.add(upgrade, Node.literal("check", true, 0))
     _ = t.add(upgrade, Node.argument("options", "greedy_string", [], true))
@@ -1549,7 +1590,7 @@ fn condition_of(c: Context, words: List<String>) -> Condition? {
     }
     if kind == "predicate" {
         return match c.argument("predicate") {
-            some(Value.Loot(t)) => some(Condition.Predicate(t.copy())),
+            some(Value.Loot(t)) => some(Condition.Predicate(t.copy(), loot_key(t))),
             _ => none,
         }
     }
@@ -1738,6 +1779,24 @@ fn command_of(t: Tree, c: Context, original: String) -> Parsed {
             return Parsed.Restart(RestartAsk.Into(text(c.argument("path"))))
         }
         return Parsed.Restart(RestartAsk.Here)
+    }
+    if first == "agents" {
+        let second = if words.len() > 1 { words[1].copy() } else { String("list") }
+        if second == "add" {
+            let level = AgentLevel.of(if words.len() > 3 { words[3].copy() } else { String() }) ?? AgentLevel.Look
+            return Parsed.Agents(AgentsAsk.Add(text(c.argument("name")), level))
+        }
+        return Parsed.Agents(if second == "remove" { AgentsAsk.Remove(text(c.argument("name"))) } else { AgentsAsk.List })
+    }
+    if first == "moment" {
+        let second = if words.len() > 1 { words[1].copy() } else { String("list") }
+        if second == "list" { return Parsed.Moment(MomentAsk.List) }
+        let name = text(c.argument("name"))
+        return Parsed.Moment(match second {
+            "save" => MomentAsk.Save(name),
+            "back" => MomentAsk.Back(name, words.len() > 3),
+            _ => MomentAsk.Delete(name),
+        })
     }
     if first == "quarantine" and words.len() > 1 {
         if words[1] == "release" {
@@ -3466,5 +3525,14 @@ fn profile_action_of(words: List<String>, opt_val: Value?) -> ProfileAction {
         "xray" => ProfileAction.Xray,
         "monitor" => ProfileAction.Monitor(opts),
         _ => ProfileAction.Status,
+    }
+}
+
+// What tells the loot a command gives, `Value.Loot`, from any other: its ID, or its SNBT where it's
+// given inline, which begins with a bracket, as no ID does.
+fn loot_key(t: Tag) -> String {
+    return match t {
+        Tag.Str(named) => named.copy(),
+        _ => t.to_snbt(),
     }
 }

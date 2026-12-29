@@ -25,18 +25,20 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.pos.{BlockPos}
 
 const TICKETS: str = #"
-import calcite.{AbiError, GlobalCtx, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, GlobalCtx, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE, Uuid}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.item_transactions.{ItemTransaction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
-import calcite.kit.{Event, Part, Source, Text, to_bytes}
+import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
+import calcite.storage_plan.{StoragePlan}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "tickets", api: "1.58")
 pub struct Tickets {
     content: Content
     trade: Trade
+    keys: Keys
     pass_through: PassThrough
     spend: Spend
     later: Later
@@ -64,6 +66,80 @@ fn ticket(ctx: RegionCtx, charges: i32, revision: i64) -> List<u8> {
     pass.set("tickets:revision", Tag.Long(revision))!
     return pass.build(ctx)!
 }
+
+fn plan_slots(ctx: RegionCtx) {
+    var stamp = new_item("emerald", 3)!
+    stamp.set("tickets:charges", Tag.Int(0))!
+    stamp.set("max_stack_size", Tag.Int(5))!
+    let first = stamp.build(ctx)!
+    var other = stamp.copy()
+    other.set("tickets:charges", Tag.Int(1))!
+    let second = other.build(ctx)!
+    // Slot 0 is not offered. Fill the partial stack before either blank,
+    // even when the sample's own count differs from the amount requested.
+    var bag = StoragePlan.of([(5, []), (8, second.copy()), (9, first.copy()), (4, [])], 4)!
+    let err(unlisted) = bag.stack(0) else panic("read an unselected slot")
+    assert(unlisted.code == STATUS_BAD_ARGUMENT)
+    assert(bag.insert(ctx, stamp, 0)! == 0 and bag.remove(ctx, stamp, 0)! == 0)
+    assert(bag.transaction()! == none)
+    assert(bag.insert(ctx, stamp, 1)! == 1)
+    assert(bag.stack(5)!.is_empty() and edit_item(ctx, bag.stack(9)!)!.amount() == 4)
+    assert(bag.insert(ctx, stamp, u32.MAX)! == 8)
+    assert(bag.remove(ctx, stamp, 5)! == 5)
+    assert(bag.stack(5)!.is_empty() and edit_item(ctx, bag.stack(9)!)!.amount() == 3)
+    assert(bag.remove(ctx, stamp, 9)! == 7)
+    assert(bag.stack(9)!.is_empty() and bag.stack(4)!.is_empty())
+    let untouched = edit_item(ctx, bag.stack(8)!)!
+    assert(untouched.amount() == 3 and untouched.component(ctx, "tickets:charges")! == some(Tag.Int(1)))
+
+    // The stack's own cap can be smaller than the slot's. Without that
+    // component the server uses one. A registered pass also stacks to one.
+    var last = StoragePlan.of([(35, [])])!
+    assert(last.insert(ctx, stamp, 6)! == 5 and last.remove(ctx, stamp, 5)! == 5)
+    stamp.unset("max_stack_size")!
+    stamp.set_amount(1)
+    assert(last.insert(ctx, stamp, 2)! == 1 and last.remove(ctx, stamp, 2)! == 1)
+    let pass = edit_item(ctx, ticket(ctx, 2, 1))!
+    assert(last.insert(ctx, pass, 2)! == 1 and last.remove(ctx, pass, 2)! == 1)
+    assert(last.transaction()! == none)
+
+    let err(duplicate) = StoragePlan.of([(1, []), (1, [])]) else panic("duplicate")
+    assert(duplicate.code == STATUS_CONFLICT)
+    for slot in [36u32, 40, u32.MAX] {
+        let err(e) = StoragePlan.of([(slot, [])]) else panic("non-storage slot")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    for cap in [0u32, 100] {
+        let err(limit) = StoragePlan.of([], cap) else panic("bad limit")
+        assert(limit.code == STATUS_BAD_ARGUMENT)
+    }
+    // The sample's count doesn't matter, not even one no stack has.
+    for count in [0, 80] {
+        let sample = new_item("emerald", count)!
+        assert(last.insert(ctx, sample, 3)! == 3 and last.remove(ctx, sample, 4)! == 3 and last.transaction()! == none)
+    }
+    // A color by its name and by its value are one item to the server, and to a plan, in any key order.
+    var red = new_item("emerald")!
+    red.set("item_name", parse_snbt("\{text:'gem',color:'red'\}")!)!
+    var hex = new_item("emerald")!
+    hex.set("item_name", parse_snbt("\{color:'#FF5555',text:'gem'\}")!)!
+    var blue = new_item("emerald")!
+    blue.set("item_name", parse_snbt("\{text:'gem',color:'#5555FF'\}")!)!
+    var named = StoragePlan.of([(35, red.build(ctx)!)])!
+    assert(named.insert(ctx, blue, 1)! == 0 and named.insert(ctx, hex, 1)! == 1 and named.remove(ctx, hex, 9)! == 2)
+    // A few big stacks don't keep the others from being planned.
+    var note = new_item("emerald")!
+    note.set("custom_data", parse_snbt("\{a:'{"x".repeat(50000)}',b:'{"x".repeat(50000)}'\}")!)!
+    let big = note.build(ctx)!
+    var heavy = StoragePlan.of([(1, big.copy()), (2, big.copy()), (3, big), (4, [])])!
+    assert(heavy.insert(ctx, new_item("apple")!, 1)! == 1)
+    let zero = to_bytes(parse_snbt("\{id:'minecraft:emerald',count:0\}")!)
+    let err(count) = StoragePlan.of([(0, zero)]) else panic("invalid stack count")
+    assert(count.code == STATUS_BAD_ARGUMENT)
+}
+
+@on("virtual_menu")
+pub fn keys(_ctx: RegionCtx, _event: Event) ! AbiError {}
 
 @command("trade")
 pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Text {
@@ -94,6 +170,67 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
         return Text.plain("grant only")
     }
     let bag = ctx.player_inventory(p)!
+    if op == "storage" {
+        plan_slots(ctx)
+        let apple = new_item("apple")!
+        // A valid first replacement must not survive a stale second slot.
+        let stone = ctx.inventory_get(bag, 35)!
+        var stale = StoragePlan.of([(35, stone.copy()), (1, made(ctx, "apple", 3))])!
+        assert(stale.remove(ctx, new_item("stone")!, 1)! == 1)
+        assert(stale.insert(ctx, apple, 1)! == 1)
+        let old = stale.transaction()! else fail Text.plain("no changes")
+        let err(conflict) = ctx.player_item_transaction(p, number, old.build()!) else fail Text.plain("accepted stale count")
+        assert(conflict.code == STATUS_CONFLICT and ctx.player_item_sequence(p)! == last)
+        assert(ctx.inventory_get(bag, 35)! == stone)
+        let before = ctx.inventory_get(bag, 1)!
+        var storage = StoragePlan.of([(1, before.copy()), (35, stone)])!
+        assert(storage.insert(ctx, apple, 62)! == 60)
+        assert(ctx.inventory_get(bag, 1)! == before)
+        let changed = storage.transaction()! else fail Text.plain("no room")
+        ctx.player_item_transaction(p, number, changed.build()!)!
+        return Text.plain("two left over")
+    }
+    if op == "bind" {
+        let owner = ctx.player_uuid(p)!
+        var key = new_item("paper")!
+        key.bind_to(ctx, Uuid { most: owner.most ^ 1u64, least: owner.least })!
+        let foreign = key.build(ctx)!
+        let err(wrong) = ctx.inventory_set(bag, 8, foreign.copy()) else fail Text.plain("foreign slot")
+        assert(wrong.code == STATUS_BAD_ARGUMENT)
+        var gift = ItemTransaction.new()
+        gift.reward(foreign.copy())!
+        var edit = ItemTransaction.new()
+        edit.replace(8, [], foreign.copy())!
+        for plan in [gift, edit] {
+            let err(bad) = ctx.player_item_transaction(p, last + 1, plan.build()!) else fail Text.plain("foreign transaction")
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+        }
+        let grant = to_bytes(Tag.List([from_bytes(foreign)!]))
+        let err(bad) = ctx.player_grant_items(p, ctx.player_grant_sequence(p)! + 1, grant) else fail Text.plain("foreign grant")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+        key.bind_to(ctx, owner)!
+        let mine = key.build(ctx)!
+        // Neither order of writing a button and unlocking it permits a transfer.
+        let menu = ctx.id_resolve(REGISTRY_MENU, "minecraft:hopper")!
+        let top = ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String("Keys")))!
+        _ = ctx.inventory_track_virtual(top, 0)!
+        ctx.inventory_set(top, 0, mine.copy())!
+        let err(unlock) = ctx.inventory_set_virtual_interactive(top, 0, 1) else fail Text.plain("unlocked key")
+        assert(unlock.code == STATUS_BAD_ARGUMENT)
+        ctx.inventory_set_virtual_interactive(top, 2, 0)!
+        let err(store) = ctx.inventory_set(top, 1, mine.copy()) else fail Text.plain("stored key")
+        assert(store.code == STATUS_BAD_ARGUMENT)
+        ctx.inventory_set(bag, 8, mine)!
+        return Text.plain("owner only")
+    }
+    if op == "unbind" {
+        var key = edit_item(ctx, ctx.inventory_get(bag, 8)!)!
+        assert(key.bound_to(ctx)! == some(ctx.player_uuid(p)!))
+        key.unbind(ctx)!
+        assert(edit_item(ctx, key.build(ctx)!)!.bound_to(ctx)! == none)
+        ctx.inventory_set(bag, 8, [])!
+        return Text.plain("released")
+    }
     if op == "setup" {
         ctx.inventory_set(bag, 0, ticket(ctx, 3, 1))!
         ctx.inventory_set(bag, 1, made(ctx, "stone"))!
@@ -178,12 +315,26 @@ pub fn spend(ctx: RegionCtx, e: Event) ! AbiError {
         var refund = ItemTransaction.new()
         try refund.replace(slot, held.copy(), [])
         try refund.reward(held)
-        for invalid in [gift, other, same, refund] {
+        // Spending and then replacing the same hand doesn't pay for
+        // the apple. Only the changed apple slot goes into the request.
+        var kept = try StoragePlan.of([(slot, held.copy()), (1, try ctx.inventory_get(bag, 1))])
+        let stick = try edit_item(ctx, held.copy())
+        assert((try kept.remove(ctx, stick, 1)) == 1)
+        assert((try kept.insert(ctx, stick, 1)) == 1 and (try kept.transaction()) == none)
+        assert((try kept.insert(ctx, try new_item("apple"), 1)) == 1)
+        let unpaid = try kept.transaction() else fail AbiError { code: -6 }
+        for invalid in [gift, other, same, refund, unpaid] {
             let err(bad) = ctx.player_item_transaction(p, next, try invalid.build()) else fail AbiError { code: -2 }
             assert(bad.code == STATUS_BAD_ARGUMENT)
         }
+        let owner = try ctx.player_uuid(p)
+        var replacement = try edit_item(ctx, held.copy())
+        try replacement.bind_to(ctx, Uuid { most: owner.most, least: owner.least ^ 1u64 })
+        let err(foreign) = ctx.event_set_field("after_use", try replacement.build(ctx)) else fail AbiError { code: -5 }
+        assert(foreign.code == STATUS_BAD_ARGUMENT)
         // A proposed edit pays for this use too, so a transaction waits till it's withdrawn.
-        try ctx.event_set_field("after_use", held.copy())
+        try replacement.bind_to(ctx, owner)
+        try ctx.event_set_field("after_use", try replacement.build(ctx))
         let err(both) = ctx.player_item_transaction(p, next, request.copy()) else fail AbiError { code: -3 }
         assert(both.code == STATUS_CONFLICT)
         try ctx.event_set_field("after_use", [])
@@ -281,7 +432,13 @@ pub fn inspect(ctx: RegionCtx, src: Source) -> Text {
 
 fn expect(rig: mut Rig, who: usize, args: String, wanted: String) {
     let got = typed(mut rig, who, "tickets:trade {args}")
-    assert(got.contains(wanted), "{args}: expected {wanted}, got {got}")
+    if got.contains(wanted) { return }
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("{args}: {f.handler}: {f.message}") }
+        }
+    }
+    panic("{args}: expected {wanted}, got {got}")
 }
 
 fn check_use(rig: mut Rig, who: usize, hand: i32, seq: i32, item: str, expected: List<(String, i32)>, message: str = "") {
@@ -393,6 +550,9 @@ fn actions(rig: mut Rig, steve: usize) {
 }
 
 fn rewards(rig: mut Rig, alex: usize) {
+    expect(mut rig, alex, "bind 0", "owner only")
+    expect(mut rig, alex, "unbind 0", "released")
+    expect(mut rig, alex, "receipts 0", "transaction 0 grant 0.")
     // Start empty. A gift alone needs no changes, and a session grant
     // cannot share a call with it, in either order.
     expect(mut rig, alex, "both 1", "transaction only")
@@ -457,7 +617,7 @@ fn exercise(dir: String, runtime: String, phase: String) {
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
     else { settings.trusted = ["tickets", "reader", "rival"] }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.tickets]\ngrant = [\"registries\", \"world_write\", \"player_admin\"]\n[plugins.rival]\ngrant = [\"world_write\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.tickets]\ngrant = [\"registries\", \"world_write\", \"player_admin\", \"virtual\"]\n[plugins.rival]\ngrant = [\"world_write\"]\n")!
     var vanilla = load_vanilla_data()
     vanilla.world.settings.command_spam_threshold_seconds = 0
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
@@ -487,6 +647,8 @@ fn exercise(dir: String, runtime: String, phase: String) {
     if phase == "restored" {
         expect(mut rig, steve, "ok 3", "status -12.")
         expect(mut rig, steve, "read 0", "3 charges 2 revision 2 minecraft:apple 4.")
+        expect(mut rig, steve, "storage 4", "two left over")
+        expect(mut rig, steve, "read 0", "4 charges 2 revision 2 minecraft:apple 64.")
     } else if phase == "rollback" {
         // This is a copy of an older player file, before either hand use.
         expect(mut rig, steve, "ok 1", "status -12.")
@@ -495,6 +657,8 @@ fn exercise(dir: String, runtime: String, phase: String) {
         prepare(mut rig, steve)
         accepted(mut rig, steve)
         actions(mut rig, steve)
+        expect(mut rig, steve, "storage 4", "two left over")
+        expect(mut rig, steve, "read 0", "4 charges 2 revision 2 minecraft:apple 64.")
     } else {
         let alex = rig.join("Alex")
         rig.console("tp Alex 2.5 -60 0.5")
@@ -565,7 +729,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "tickets", String(TICKETS), "\"commands\", \"events\", \"world_write\", \"registries\", \"player_admin\"", runtime == "wasm", "1.58"), "building tickets needs calx")
+            assert(build_plugin(dir.copy(), "tickets", String(TICKETS), "\"commands\", \"events\", \"world_write\", \"registries\", \"player_admin\", \"virtual\"", runtime == "wasm", "1.58"), "building tickets needs calx")
             assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\"", runtime == "wasm", "1.58"), "building reader needs calx")
             assert(build_plugin(dir.copy(), "rival", String(RIVAL), "\"events\", \"world_write\"", runtime == "wasm", "1.58"), "building rival needs calx")
         }

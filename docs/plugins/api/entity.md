@@ -409,13 +409,77 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Result: `bool`. Whether it passes.
 
+## entity_swing
+
+Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack strength alone. Nothing happens during the first half of an earlier swing, or if the item in a player's hand doesn't swing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand. |
+| `hand` | `u32` | 0 for the main hand, 1 for the off hand. |
+| `kind` | `u32` | 0 for no animation, 1 for a whack, 2 for a stab. |
+| `duration` | `i32` | Base duration in ticks, zero or more. A swing can't be ended early. |
+| `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
+
+Returns 0 on success.
+
+## entity_hurt_animation
+
+Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only players tracking the entity see it, unless the player is shown their own animation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
+| `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
+
+Returns 0 on success.
+
+## projectile_hit_entity
+
+Queues an entity hit for a projectile. A successful request can still be cancelled in `projectile_hit`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | An arrow, a thrown item, a fishing hook, a fireball or another projectile in flight. |
+| `target` | [`handle:entity`](README.md#handles) | Another entity in the same world. |
+| `use_point` | `bool` | Use `at` for the landing game event. Otherwise use the projectile's position when the hit is dealt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A finite point within the world, ignored when `use_point` is false. |
+
+Returns 0 on success.
+
 ## entity_body
 
 What an entity is right now that its saved data doesn't say, a player too, as an NBT compound: `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` and `blocking`; `ticks`, how long it has lived; and, where it has them, `target`, `killer`, `hand` and `using` for the item it's using, and `last_damage`. The entities guide lists every key.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | net, server | none | `core` | version-resilient |
+| 550 | 1.900 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +497,7 @@ One of an entity's attributes, a player's too, as an NBT compound: `base`, `valu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | net, server | none | `core` | version-resilient |
+| 551 | 1.900 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -452,7 +516,7 @@ Snapshots of every entity loaded in a world: players in join order, then the oth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | net, server | none | `core` | version-resilient |
+| 552 | 1.900 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -470,7 +534,7 @@ Does something to an entity, a player too, at once, so the next call reads what 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | net, server | `world_write` | `core` | version-resilient |
+| 553 | 1.900 | net, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -490,7 +554,7 @@ Does something in a world at once, as `entity_act` does to an entity: `explode` 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.60 | server | `world_write` | `core` | version-resilient |
+| 554 | 1.900 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

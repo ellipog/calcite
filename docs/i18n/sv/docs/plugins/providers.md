@@ -50,7 +50,7 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras.
+En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras. Det finns ett undantag. Om `permissions` anger ett giltigt id och ingen plugin tar hand om behörigheterna använder Calcite samma begränsningar som när leverantören är inaktiverad. Om det händer vid start skriver Calcite en varning i loggen. Starta om servern när du har rättat valet. Om andra anmäler sig avgör fortfarande prioriteten. Calcite kontrollerar valet vid start och när en plugin tar över, behåller eller lämnar ifrån sig ansvaret vid omladdning.
 
 Ett `"worldgen"`-anspråk som redan har ersatt en del av en världs chunkar går före ett med högre prioritet. Om en låsning väljer en annan där startar servern inte förrän världens lista över generatorer har rensats. Se [Världsgenerering](worldgen.md).
 
@@ -92,7 +92,7 @@ Bara en autentiserad lokal brygga utan Java-chattsession kan skicka icke-tom lit
 
 En `"permissions"`-leverantör besvarar varje `permission_check`, från pluginer och från vanillas kommandon. Åtgärd 0, `check`, får spelarens handtag som en little-endian `u64` och sedan noden i UTF-8. Den returnerar en byte: 1 beviljad, 0 nekad, 2 ingen åsikt, så att nodens standardvärde gäller.
 
-Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet. När en leverantör inaktiveras för sina krascher går noderna inte tillbaka till sina standardvärden: bara operatörer på nivå 4 har dem, tills en annan plugin tar över behörigheterna eller servern startas om. Ingen får en nod med standardvärdet `nobody`. Med `plugin-permission-fallback=true` i `calcite.properties` gäller standardvärdena i stället.
+Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet. Om leverantören inaktiveras eller ett giltigt id har angetts utan att någon har anmält sig behåller bara operatörer på nivå 4 de tillgängliga noderna tills servern startas om eller en annan plugin tar över. Med `plugin-permission-fallback=true` i `calcite.properties` gäller varje nods standardvärde. Ingen får en nod med standardvärdet `nobody`.
 
 ## Mobb-AI {#mob-ai}
 
@@ -456,6 +456,8 @@ För en ersättning av en patrull leder den första godtagna pillagern patrullen
 Leverantör 8, åtgärd 0 (`roll`), körs efter att servern har slagit i en loot-tabell som en plugin gör anspråk på. Gör anspråk på en tabell med dess hela id, till exempel `minecraft:gameplay/piglin_bartering` eller `minecraft:entities/blaze`. Omslutningar körs efter fallande prioritet, sedan laddningsordning, följt av den vinnande ersättningen.
 
 Servern slår innan den frågar, så ett anspråk ändrar aldrig vad vanilla drar. Delegera en gång med den ursprungliga indatan. `provider_call_next` går till nästa lager eller till vanilla, och `provider_call_vanilla` returnerar stackarna som redan har dragits.
+
+Efter `import calcite.loot_roll.{LootRoll}` använder du `try LootRoll.read(op, input)` i en `@override`-hanterare eller `try LootRoll.from_input(input)` för hela bufferten från `invocation_input`. Både det sparade verktyget `tool` och varje entitetsroll är valfria i ögonblicksbilden. Exempelvis kan `attacking_player` saknas, och även profilen `player` är valfri. Okända fält ignoreras. Fel åtgärd, felaktiga fält eller extra byte på slutet ger `bad_layout`. Skicka vidare de ursprungliga bytevärdena utan ändringar.
 
 Indatan är åtgärdens id som en little-endian `u32`, sedan ett namnlöst NBT-compound. Fält som slaget inte har utelämnas.
 

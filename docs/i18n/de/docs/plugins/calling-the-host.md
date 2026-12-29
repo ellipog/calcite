@@ -65,7 +65,7 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `server_now_millis` | Millisekunden seit Beginn der Unix-Epoche. Der Host liest und speichert den Wert einmal zu Beginn jedes Ticks, damit alle Aufrufer im selben Tick dieselbe Zeit erhalten. Bei der Weltgenerierung nicht verfügbar. | |
 | `server_time_zone` | Der Name der Zeitzone, in der der Rechner des Servers steht, laut tz-Datenbank, etwa `Europe/Oslo`. `UTC`, wenn der Rechner keinen angibt. | |
 | `server_players` | Je ein `PlayerInfo` für alle Spieler, die zu Beginn des Ticks online waren, in fester Reihenfolge. Bei der Weltgenerierung nicht verfügbar. | `wrong_phase`, wenn dem Host kein Spielerverzeichnis vorliegt, etwa beim Laden. |
-| `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden oder der Berechtigungsknoten ungültig ist. |
+| `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
 | `server_data_version` | Die Zahl, die das Spiel dem Format seiner gespeicherten Daten gibt. Sie steigt mit jeder Version: 5141 für 26.4.1. | |
@@ -90,6 +90,21 @@ Die Konstanten `REGISTRY_*` bezeichnen die einzelnen Registries. Für die Aufruf
 | `block_state_name` | Der Blockzustand mit sämtlichen Eigenschaften, etwa `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` bei einer ID oberhalb der letzten gültigen Zustands-ID. |
 | `text_parse` | Eine Textkomponente im NBT-Format aus Markup wie `<green>Hi <bold>{name}`. `kit.Text.parse` kapselt diesen Aufruf. | `unsupported` auf Worker-Threads der Weltgenerierung. |
 | `text_plain` | Der Klartext einer Komponente mit englischen Übersetzungen wie im Serverlog. Fehlt ein Schlüssel in Vanilla, erhältst du den Ersatztext der Komponente oder den Schlüssel selbst. Beim Laden der Plugins während des Serverstarts wurden die Vanilla-Texte noch nicht eingelesen. Dann erhältst du für Übersetzungen immer den Ersatztext oder den Schlüssel. | `bad_argument`, wenn die Bytes keine Textkomponente bilden. `unsupported` auf Worker-Threads der Weltgenerierung. |
+
+## Vektoren und Quader {#vectors-and-boxes}
+
+Mit `calcite.geometry` kannst du mit `Vec3`, `Location` und `Aabb` rechnen, ohne den Server aufzurufen. `rotate` erwartet Winkel im Bogenmaß. `direction` liest Gier- und Nickwinkel in Grad. Für verschiedene Welten gibt `location_distance` den Wert `none` zurück.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` schließt die Flächen an den kleineren Koordinaten ein und die an den größeren aus. `ray_trace` liefert die erste Fläche in Reichweite, bei einem Start im Inneren die Austrittsfläche. Bei einem Fehlschuss oder einem Nullvektor als Richtung ist das Ergebnis `none`. Geprüft wird nur der angegebene Quader. Blöcke im Weg halten den Strahl nicht auf. `player_location` liegt an den Füßen des Spielers. Erhöhe `y` vor dem Zielen also auf Augenhöhe, bei einem stehenden Spieler um 1,62 Blöcke.
 
 ## Zugriff auf die gesamte Welt {#the-whole-world}
 
@@ -128,7 +143,7 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | Aufruf | Rückgabewert oder Wirkung | Mögliche Fehler |
 | --- | --- | --- |
 | `server_worlds` | Ein `WorldInfo` pro geladener Welt mit Handle, niedrigster Y-Koordinate und Höhe. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
-| `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `stale_handle`, wenn die Welt nicht geladen ist. |
+| `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_world` | Die Welt, in der sich eine Entität befindet. Auch im regionalen Scope verfügbar. | `stale_handle` |
 | `entity_by_uuid` | Die geladene Entität oder die Entität eines angemeldeten Spielers zur angegebenen UUID. Nur im Server-Scope verfügbar. | `not_found` |
 | `player_has_played` | Ob ein Spieler schon einmal auf diesem Server war. Auch im Netzwerk-Scope verfügbar. | |
@@ -138,7 +153,7 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | `world_uuid` | Die UUID der Welt bleibt bei einem Neustart erhalten. Ist Bukkits `uid.dat` im Weltordner vorhanden, stammt die UUID aus dieser Datei. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. `stale_handle` |
 | `player_op_level` | Die Operatorstufe zur angegebenen UUID, auch für abgemeldete Spieler. Für Spieler ohne Operatorrechte ist der Wert 0. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `wrong_phase` beim Laden. |
 | `player_sound`, `world_sound` | Spielt einen Sound mit einem Namen wie bei `/playsound` ab. Die Lautstärke richtet sich nach dem Regler für die jeweilige Kategorie `SOUND_CATEGORY_*`. Auch im regionalen Scope verfügbar. | `bad_argument` bei einer ungültigen Sound-ID oder einem unbekannten Regler. |
-| `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `stale_handle` |
+| `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `bad_handle`, wenn das Handle nicht zu einem Spieler gehört. `stale_handle`, wenn der Server den Spieler nicht kennt. `bad_argument` bei einem Standardwert über 6. `denied` innerhalb der eigenen Prüfung eines Berechtigungsanbieters. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `wrong_phase` beim Laden. |
 
 Signaturen, Geltungsbereiche und Datenlayouts findest du in der Referenz unter [Grundfunktionen](api/core.md), [Server, Zeit und Zufallswerte](api/server.md), [IDs mit Namensraum](api/id.md) und [Text](api/text.md).

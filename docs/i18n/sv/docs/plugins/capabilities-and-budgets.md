@@ -5,7 +5,7 @@ description: Behörigheterna som en plugin ber om, tiden och minnet som vart och
 
 # Behörigheter och budgetar
 
-En plugin ber om behörigheter i sin `plugin.toml`. Som standard (`require-trusted-plugins=false`) får pluginer de behörigheter de deklarerar om de inte nekas i `plugins/capabilities.toml`; med `require-trusted-plugins=true` kräver utökade behörigheter uttryckliga tilldelningar. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
+En plugin ber om behörigheter i sin `plugin.toml`. Varje anrop in i pluginen körs med en tidsbudget och inom ett minnestak. Ett anrop som får panik eller överskrider sin budget kraschar, och en plugin som kraschar för ofta inaktiveras tills servern startas om.
 
 ## Behörigheter {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) beviljas varje känd behörighet som listas i `plugin.toml` om den inte står under `deny` i `plugins/capabilities.toml`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
+Som standard (`require-trusted-plugins=false`) beviljar Calcite de kända behörigheterna i `plugin.toml` utom [`ore_settings`](data-and-config.md#server-ore-settings) och de som står under `deny` i `plugins/capabilities.toml`. Ägaren måste uttryckligen bevilja `ore_settings` även för betrodda pluginer. För den här behörigheten går `deny` före `grant`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 35 behörigheterna på begäran, och de övriga 26 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 37 behörigheterna på begäran, och de övriga 28 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
 En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
+
+Om ett fel inaktiverar en plugin gäller dess regler för `reserved_loot` även i fortsättningen. Om pluginen saknas, inte går att läsa in eller saknar behörighet är behållarna oskyddade.
 
 ### Vilka portar en plugin får öppna {#which-ports-a-plugin-may-open}
 
@@ -71,7 +73,7 @@ Därefter godtar pluginen det här certifikatet från den värden och porten, oc
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time), eller dess hanterare av en [annan plugins händelse](events.md#a-plugins-own-events) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
-| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 60 s för varje anrop, vid sidan av tickbudgeten |
+| Varje anrop av en plugin med en [liveinstans](live-instance.md#limits), utom för anropen i de två raderna ovan, världsgenerering, råa paketramar, `on_load` och `on_unload` | 5 s för varje anrop, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` om det är mindre, vid sidan av tickbudgeten. Dubbelt så länge för instansens `start`. |
 | `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"`, `"server_stopping"` och `"restart_handoff"` | 5 s, eller pluginets `load-budget-ms` |
 | Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s när servern startar och stoppar, för varje Java-plugin i filen, och högst 5 minuter. Vid en omladdning delar de på 15 s, eller mindre, medan spelare är inne. |
 
@@ -152,7 +154,7 @@ En [liveinstans](live-instance.md#faults) som stoppas förlorar sitt minne och b
 
 När en protokollöversättare kraschar på en ram säger raden i loggen och rapporten också vad den höll på med: paketet, spelaren och storleken på paketets innehåll, till exempel `in play/minecraft:container_set_content to Steve, 214312 bytes`. Ett paket från en äldre klient anges med numret det har i den klientens protokoll.
 
-Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig. Medan pluginen som styr behörigheterna är inaktiverad har bara operatörer på nivå 4 pluginernas behörigheter, om inte `plugin-permission-fallback=true` är satt.
+Efter `plugin-fault-limit` krascher (5 som standard) inom `plugin-fault-window-seconds` (60 som standard) inaktiveras pluginen: den anropas inte längre, dess heap frigörs, och terminalen, loggen och operatörerna i chatten får veta det. Den förblir inaktiverad tills servern startas om, eftersom `/plugin reload` bara tar en plugin som körs. En plugin med pågående världsgenerering inaktiveras när den har lagt sig. Om pluginen som styr behörigheterna inaktiveras behåller bara operatörer på nivå 4 de tillgängliga pluginbehörigheterna tills servern startas om eller en annan plugin tar över. Med `plugin-permission-fallback=true` gäller standardvärdet för varje behörighet. Spelare kan då få behörigheter som de tidigare nekats. Samma regel gäller om `permissions` i `plugins/overrides.toml` anger ett giltigt plugin-id men ingen plugin tar hand om behörigheterna. Om det händer vid start skriver Calcite en varning i loggen. Starta om servern när du har rättat valet. Calcite kontrollerar valet vid start och när en plugin tar över, behåller eller lämnar ifrån sig ansvaret vid omladdning.
 
 Sätt `plugin-fault-limit=0` för att aldrig inaktivera en plugin för dess krascher, till exempel en översättare som alla spelare på en äldre version är beroende av. För en enda plugin sätter du `fault-limit` (0 till 1000) under `[plugins.<id>]` i `plugins/capabilities.toml`. Den gäller då i stället för serverns gräns.
 

@@ -409,13 +409,77 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Wynik: `bool`. Czy byt spełnia warunki.
 
+## entity_swing
+
+Po udanym wywołaniu zleca wymach ręką żywej istoty. Nie zeruje siły ataku. Nic się nie dzieje w pierwszej połowie wcześniejszego wymachu ani wtedy, gdy przedmiot w ręce gracza na to nie pozwala.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję. |
+| `hand` | `u32` | 0 dla głównej ręki, 1 dla drugiej. |
+| `kind` | `u32` | 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. |
+| `duration` | `i32` | Podstawowy czas w tickach, co najmniej zero. Wymachu nie można zakończyć wcześniej. |
+| `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
+
+W razie powodzenia zwraca 0.
+
+## entity_hurt_animation
+
+Po udanym wywołaniu dodaje animację trafienia do kolejki. Byt nie otrzymuje obrażeń ani odrzutu. Animację widzą gracze śledzący byt oraz sam trafiony gracz, jeśli zostanie wskazany jako odbiorca.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję, który ma wyglądać na trafiony. |
+| `yaw` | `f32` | Kierunek trafienia w stopniach, zgodnie z ruchem wskazówek zegara, licząc od przodu. Wartość musi być skończona. Wpływa tylko na kamerę trafionego gracza. |
+| `viewer` | [`handle:player`](README.md#handles) | Jeden odbiorca, także sam trafiony gracz. Po pominięciu tego parametru animację widzą wszyscy gracze śledzący byt z wyjątkiem trafionego. Może to być uchwyt null. |
+| `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
+
+W razie powodzenia zwraca 0.
+
+## projectile_hit_entity
+
+Dodaje do kolejki trafienie pociskiem w byt. Nawet po przyjęciu żądania można anulować trafienie w `projectile_hit`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Strzała, rzucony przedmiot, haczyk, kula ognia lub inny pocisk w locie. |
+| `target` | [`handle:entity`](README.md#handles) | Inny byt w tym samym świecie. |
+| `use_point` | `bool` | Używa `at` dla zdarzenia gry przy lądowaniu. W przeciwnym razie używa położenia pocisku w chwili obsługi trafienia. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Punkt o skończonych współrzędnych w świecie. Ignorowany, gdy `use_point` jest fałszywe. |
+
+W razie powodzenia zwraca 0.
+
 ## entity_body
 
 Obecny stan bytu, także gracza, którego nie ma w jego zapisanych danych, jako złożony tag NBT: `number`, czyli ID w pakietach, `box`, czyli bryła ograniczająca jako sześć wartości double, `eyes`, czyli wysokość oczu, `pose`, `vehicle` i `passengers` według UUID, `flags`, czyli lista tego, co zachodzi spośród `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` i `blocking`, `ticks`, czyli jak długo żyje, a jeśli je ma, także `target`, `killer`, `hand` i `using` dla używanego przedmiotu oraz `last_damage`. Wszystkie klucze wymienia przewodnik po bytach.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | net, server | brak | `core` | odporne na zmiany wersji |
+| 550 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +497,7 @@ Jeden z atrybutów bytu, także gracza, jako złożony tag NBT: `base`, `value` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | net, server | brak | `core` | odporne na zmiany wersji |
+| 551 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -452,7 +516,7 @@ Tworzy migawki wszystkich bytów wczytanych w świecie: najpierw graczy w kolejn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | net, server | brak | `core` | odporne na zmiany wersji |
+| 552 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -470,7 +534,7 @@ Natychmiast wykonuje czynność na bycie, także na graczu, więc następne wywo
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | net, server | `world_write` | `core` | odporne na zmiany wersji |
+| 553 | 1.900 | net, server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -490,7 +554,7 @@ Natychmiast wykonuje czynność w świecie, tak jak `entity_act` na bycie: `expl
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.60 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 554 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

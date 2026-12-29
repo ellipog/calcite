@@ -409,13 +409,77 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 Resultado: `bool`. Se ela passa.
 
+## entity_swing
+
+Agenda o movimento do braço se a chamada tiver sucesso. A entidade deve ser um ser vivo. Mantém a força do ataque. Nada acontece durante a primeira metade de um movimento anterior, nem se o item na mão do jogador não permitir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura ou um suporte de armaduras. |
+| `hand` | `u32` | 0 para a mão principal e 1 para a secundária. |
+| `kind` | `u32` | 0 sem animação, 1 para um golpe e 2 para uma estocada. |
+| `duration` | `i32` | Duração básica em ticks, no mínimo zero. Um movimento não pode ser encerrado antes. |
+| `to_self` | `bool` | Enviar a animação também ao jogador que move o braço. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## entity_hurt_animation
+
+Se a chamada for bem-sucedida, coloca na fila uma animação de impacto sem causar dano nem empurrar a entidade. Só a veem os jogadores que acompanham a entidade e, se for escolhido, o próprio jogador atingido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O jogador, mob ou suporte de armadura que vai parecer ter sido atingido. |
+| `yaw` | `f32` | Direção do impacto em graus, no sentido horário a partir da frente. O valor precisa ser finito. Só a câmera do jogador atingido usa esse valor. |
+| `viewer` | [`handle:player`](README.md#handles) | Um destinatário, que pode ser o próprio jogador atingido. Quando omitido, todos os jogadores que acompanham a entidade veem o impacto, exceto o atingido. Pode ser um identificador nulo. |
+| `to_self` | `bool` | Mostrar também ao jogador atingido, além do destinatário ou dos jogadores que acompanham a entidade. É ignorado para outras entidades. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## projectile_hit_entity
+
+Enfileira o impacto de um projétil em uma entidade. Mesmo após aceitar o pedido, `projectile_hit` pode cancelar o impacto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Uma flecha, um item arremessado, um anzol, uma bola de fogo ou outro projétil em voo. |
+| `target` | [`handle:entity`](README.md#handles) | Outra entidade no mesmo mundo. |
+| `use_point` | `bool` | Usa `at` para o evento de jogo de pouso. Caso contrário, usa a posição do projétil ao processar o impacto. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Um ponto finito dentro do mundo. Ignorado quando `use_point` é falso. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## entity_body
 
 O que uma entidade é agora e os dados salvos dela não dizem, inclusive um jogador, como um compound NBT: `number`, o ID que vai nos pacotes; `box`, a caixa de colisão em seis números decimais; `eyes`, a que altura ficam os olhos; `pose`; `vehicle` e `passengers`, por UUID; `flags`, uma lista do que vale entre `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` e `blocking`; `ticks`, há quanto tempo ela vive; e, quando houver, `target`, `killer`, `hand` e `using` do item em uso, e `last_damage`. O guia de entidades lista todas as chaves.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.60 | net, server | nenhuma | `core` | independente da versão do protocolo |
+| 550 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +497,7 @@ Um dos atributos de uma entidade, inclusive de um jogador, como um compound NBT:
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.60 | net, server | nenhuma | `core` | independente da versão do protocolo |
+| 551 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -452,7 +516,7 @@ Retratos de todas as entidades carregadas em um mundo: primeiro os jogadores na 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.60 | net, server | nenhuma | `core` | independente da versão do protocolo |
+| 552 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -470,7 +534,7 @@ Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima ch
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.60 | net, server | `world_write` | `core` | independente da versão do protocolo |
+| 553 | 1.900 | net, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -490,7 +554,7 @@ Faz algo em um mundo na hora, como `entity_act` faz com uma entidade: `explode` 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.60 | server | `world_write` | `core` | independente da versão do protocolo |
+| 554 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
