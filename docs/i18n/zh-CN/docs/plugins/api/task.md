@@ -56,7 +56,7 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.70 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 453 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
@@ -70,7 +70,7 @@ int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.70 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 454 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
@@ -88,7 +88,7 @@ int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.70 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 455 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -102,7 +102,7 @@ int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.70 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 456 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);

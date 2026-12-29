@@ -56,7 +56,7 @@ Zwraca zadanie wykonujące tę funkcję zwrotną. Inne wywołania zwracają `not
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.70 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 453 | 1.72 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
@@ -70,7 +70,7 @@ Sprawdza, czy z perspektywy tego wywołania zadanie wtyczki jest w kolejce. Zada
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.70 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 454 | 1.72 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
@@ -88,7 +88,7 @@ Zwraca widoczne zadania wtyczki wraz ze zmianami z tego wywołania. Przechwycone
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.70 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 455 | 1.72 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -102,7 +102,7 @@ Anuluje widoczne oczekujące zadania tej wtyczki, bez względu na właściciela,
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.70 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 456 | 1.72 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);

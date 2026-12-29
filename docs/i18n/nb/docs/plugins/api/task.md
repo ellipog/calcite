@@ -56,7 +56,7 @@ Gir oppgaven som kjører dette tilbakekallet. Andre kall gir `not_found`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 453 | 1.72 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
@@ -70,7 +70,7 @@ Sjekker om oppgaven til dette programtillegget står i kø slik dette kallet ser
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 454 | 1.72 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
@@ -88,7 +88,7 @@ Lister de synlige oppgavene til dette programtillegget med endringene i dette ka
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 455 | 1.72 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -102,7 +102,7 @@ Avbryter de synlige ventende oppgavene til denne pluginen, uansett hvem de følg
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.70 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 456 | 1.72 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);

@@ -302,7 +302,7 @@ Ein Spieler hat in einen geöffneten Behälter oder in sein Inventar geklickt. D
 | `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. |
 | `carried` | `item` | nein | Der Stapel am Mauszeiger. Entfällt bei leerem Stapel. Optional. |
-| `reserved_view` | `i64` | nein | Die Ansichtsnummer des reservierten Menüs, das nur Entnahmen zulässt. Seit 1.62. Optional. |
+| `reserved_view` | `i64` | nein | Die Ansichtsnummer des reservierten Menüs. Seit 1.62. Optional. |
 | `reserved_by` | `str` | nein | Das Plugin, dem die reservierte Ansicht gehört. Seit 1.62. Optional. |
 | `loot_prepare` | `bool` | nein | Beim zweiten Aufruf `true`. Nur der Besitzer erhält diesen Aufruf, sobald die übrigen Prüfungen erfolgreich waren. Seit 1.62. Optional. |
 | `loot_approve` | `bool` | ja | Nur der Besitzer kann den Klick genehmigen. Er muss bei beiden Aufrufen `true` setzen und kann die Genehmigung mit `false` zurücknehmen. Seit 1.62. Optional. |
@@ -1517,3 +1517,19 @@ Der Schmiedetisch hat ein Ergebnis für die aktuellen Zutaten. Handler können d
 | `result` | `item` | ja | Das Ergebnis, falls vorhanden. Ein Handler kann es durch eine leere Bytefolge entfernen. Optional. |
 | `template_cost` | `i32` | ja | Verbrauchte Vorlagen, von null bis zur Anzahl im Feld. |
 | `addition_cost` | `i32` | ja | Verbrauchtes Zusatzmaterial, von null bis zur Anzahl im Feld. |
+
+## projectile_enter_liquid
+
+Ein Projektil ist in Wasser oder Lava eingetreten. Das Ereignis meldet jeden Eintritt entlang der Flugbahn, auch in Blöcke mit Wasser. Startet das Projektil in der Flüssigkeit oder bleibt es darin, zählt das nicht als Eintritt. Der Server prüft pro Bewegungsabschnitt bis zu 256 Blockpositionen. Das Ereignis lässt sich nicht abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil. Über dasselbe Projektil in `projectile_fired` findest du den Gegenstand, mit dem es abgeschossen wurde. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Projektils. |
+| `pos` | `block_pos` | nein | Der erste Block dieses zusammenhängenden Flüssigkeitsabschnitts. |
+| `fluid` | `str` | nein | `minecraft:water` oder `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nein | Die lebende Entität, der das Projektil gehört, sofern in dieser Welt verfügbar. Optional. |

@@ -56,7 +56,7 @@ Ger uppgiften som kör det här återanropet. Andra anrop ger `not_found`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+| 453 | 1.72 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
@@ -70,7 +70,7 @@ Kontrollerar om insticksprogrammets uppgift står i kö som det här anropet ser
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+| 454 | 1.72 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
@@ -88,7 +88,7 @@ Listar insticksprogrammets synliga uppgifter med ändringarna i det här anropet
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+| 455 | 1.72 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -102,7 +102,7 @@ Avbryter pluginens synliga väntande uppgifter, vem de än följer, även timrar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.70 | region, global, server, live | ingen | `core` | versionstålig |
+| 456 | 1.72 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);

@@ -270,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。对于只能取出物品的预留菜单，同一刻收到的连续 Shift 点击仍可作用于各个尚未改动的不同槽位。每次点击都需要单独批准。
+它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。对于只能取出物品的预留菜单，同一刻收到的连续 Shift 点击仍可作用于各个尚未改动的不同槽位。设置 `reserved_loot_deposits = true` 后，这一例外也适用于从允许存取物品的预留菜单中取出物品的操作。存入物品时一律不适用。每次点击都需要单独批准。
 
 要让玩家在这样的界面中存放物品，请在 `inventory_track_virtual` 之后调用 `inventory_set_virtual_interactive`。对于箱子的前两行，`put` 和 `take` 都是 `(1u64 << 18) - 1`，其余槽位仍是按钮。物品在其中的移动方式与箱子相同，每次点击后都会触发 `"virtual_menu"`，并带有点击后的槽位。这些槽位中的物品属于插件，因此请在每次点击时保存。关闭界面只会把光标上的物品还给玩家，`closed` 会再次给出这些槽位。
 

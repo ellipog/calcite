@@ -56,7 +56,7 @@ Returns the task running this callback. Other calls give `not_found`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+| 453 | 1.72 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
@@ -70,7 +70,7 @@ Checks whether this plugin's task is queued in this call's view. A stale or fore
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+| 454 | 1.72 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
@@ -88,7 +88,7 @@ Lists this plugin's visible tasks, including changes in this call. Captures are 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+| 455 | 1.72 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -102,7 +102,7 @@ Cancels this plugin's visible pending runs, whoever they follow, and the timers 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.70 | region, global, server, live | none | `core` | version-resilient |
+| 456 | 1.72 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);

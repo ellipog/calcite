@@ -302,7 +302,7 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
 | `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
-| `reserved_view` | `i64` | no | El número de vista del menú reservado que solo permite retirar objetos. Desde la versión 1.62. Opcional. |
+| `reserved_view` | `i64` | no | El número de vista del menú reservado. Desde la versión 1.62. Opcional. |
 | `reserved_by` | `str` | no | El plugin propietario de esta vista reservada. Desde la versión 1.62. Opcional. |
 | `loot_prepare` | `bool` | no | Vale `true` en la segunda llamada, que solo recibe el propietario una vez superadas las demás comprobaciones. Desde la versión 1.62. Opcional. |
 | `loot_approve` | `bool` | sí | Solo el propietario puede aprobar el clic. Debe indicar `true` en ambas llamadas y puede retirar la aprobación con `false`. Desde la versión 1.62. Opcional. |
@@ -1517,3 +1517,19 @@ La mesa de herrería tiene un resultado para los ingredientes actuales. Los mane
 | `result` | `item` | sí | El resultado, si lo hay. Para borrarlo, asigna una secuencia de bytes vacía. Opcional. |
 | `template_cost` | `i32` | sí | Cuántas plantillas usar, desde cero hasta la cantidad de la casilla. |
 | `addition_cost` | `i32` | sí | Cuántas adiciones usar, desde cero hasta la cantidad de la casilla. |
+
+## projectile_enter_liquid
+
+Un proyectil entró en agua o lava. El servidor registra cada entrada a lo largo de la trayectoria, incluso en bloques anegados, y examina hasta 256 celdas por tramo. Aparecer o permanecer en un líquido no cuenta como entrada. Este evento no se puede cancelar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | El proyectil. Compara su identificador con el de `projectile_fired` para saber qué objeto lo lanzó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del proyectil. |
+| `pos` | `block_pos` | no | El primer bloque del tramo de líquido en el que ha entrado el proyectil. |
+| `fluid` | `str` | no | `minecraft:water` o `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | La entidad viva a la que pertenece el proyectil, si está disponible en este mundo. Opcional. |

@@ -302,7 +302,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
-| `reserved_view` | `i64` | いいえ | 取り出し専用の予約メニューのビュー番号。1.62 以降。 省略できます。 |
+| `reserved_view` | `i64` | いいえ | 予約メニューのビュー番号。1.62 以降。 省略できます。 |
 | `reserved_by` | `str` | いいえ | この予約済みビューを所有するプラグイン。1.62 以降。 省略できます。 |
 | `loot_prepare` | `bool` | いいえ | ほかの確認がすべて通った後、予約元だけが受ける 2 回目の呼び出しで `true` になります。1.62 以降。 省略できます。 |
 | `loot_approve` | `bool` | はい | クリックを承認できるのは予約元だけです。2 回とも `true` にする必要があり、`false` に戻すと承認を取り消せます。1.62 以降。 省略できます。 |
@@ -1517,3 +1517,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `result` | `item` | はい | プレイヤーが受け取る完成品。なければ省略されます。空のバイト列を設定すると完成品を消せます。 省略できます。 |
 | `template_cost` | `i32` | はい | 消費する鍛冶型の個数。0 からスロット内の個数まで。 |
 | `addition_cost` | `i32` | はい | 消費する追加素材の個数。0 からスロット内の個数まで。 |
+
+## projectile_enter_liquid
+
+飛翔体が水または溶岩に入るたびに、移動経路に沿って通知します。水没したブロックも対象です。液体の中から移動を始めた場合や中にとどまる場合は含みません。サーバーは移動区間ごとに最大 256 マスを調べます。このイベントはキャンセルできません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体。`projectile_fired` と照合すると、発射に使ったアイテムがわかります。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 飛翔体があるワールド。 |
+| `pos` | `block_pos` | いいえ | 連続する液体の区間で最初に入ったブロック。 |
+| `fluid` | `str` | いいえ | `minecraft:water` または `minecraft:lava`。 |
+| `shooter` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体の所有者である生物エンティティ。このワールドで取得できる場合のみ。 省略できます。 |

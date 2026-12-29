@@ -302,7 +302,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
-| `reserved_view` | `i64` | 否 | 只允许取出物品的预留菜单的视图编号。自 1.62 版起提供。 可选。 |
+| `reserved_view` | `i64` | 否 | 预留菜单的视图编号。自 1.62 版起提供。 可选。 |
 | `reserved_by` | `str` | 否 | 拥有此预留视图的插件。自 1.62 版起提供。 可选。 |
 | `loot_prepare` | `bool` | 否 | 在第二次调用时为 `true`。其他检查均通过后，只有预留插件会收到此次调用。自 1.62 版起提供。 可选。 |
 | `loot_approve` | `bool` | 是 | 只有预留插件可以批准点击。两次调用都必须设为 `true`，改回 `false` 即可撤回批准。自 1.62 版起提供。 可选。 |
@@ -1517,3 +1517,19 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `result` | `item` | 是 | 玩家将得到的产物，没有时省略。设为空字节序列可清空产物。 可选。 |
 | `template_cost` | `i32` | 是 | 消耗的模板数量，从零到该槽位内的数量。 |
 | `addition_cost` | `i32` | 是 | 消耗的附加材料数量，从零到该槽位内的数量。 |
+
+## projectile_enter_liquid
+
+弹射物在移动途中每次进入水或熔岩时都会触发，包括进入含水方块。起点在液体中或一直停留在液体中均不算进入。服务器对每段移动路径最多检查 256 格。此事件无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。与 `projectile_fired` 中的弹射物匹配，即可查到发射所用的物品。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 弹射物所在的世界。 |
+| `pos` | `block_pos` | 否 | 弹射物进入这段连续液体时经过的第一个方块。 |
+| `fluid` | `str` | 否 | `minecraft:water` 或 `minecraft:lava`。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 拥有该弹射物的生物实体，仅在当前世界中可获取时提供。 可选。 |
