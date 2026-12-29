@@ -17,8 +17,8 @@ pregen start
 上述命令会在你当前所在的维度（从控制台执行时默认为主世界），以 0, 0 为中心生成一个边长覆盖半径 5000 格的正方形区域内的所有区块。控制台每 5 秒汇报一次进度，状态栏仪表盘也会实时显示完成进度与生成速度：
 
 ```
-Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, 19 s spent, 13 s left, at 63, 30
-Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
+预生成 minecraft:overworld：36466 / 62500 区块（58.35%），2071 区块/秒，已用 19 秒，预计剩余 13 秒，当前位置 63, 30
+预生成 minecraft:overworld 已完成：共 62500 个区块，耗时 31 秒，平均 1956 区块/秒
 ```
 
 ## 选择生成范围 {#choosing-what-to-generate}
