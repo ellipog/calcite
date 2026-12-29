@@ -15,8 +15,13 @@ the first command. **Read across without adding the times.** Lower is faster.
 
 [All 18 runs](results/basalt.json) are in milliseconds, rounded to the nearest
 millisecond, in the same column order. Each array of three numbers is one run.
-BSW is Basalt's default format. Anvil lets us inspect both servers' chunks with
-the same reader.
+We set Calcite's chunk worker count to eight by hand. Basalt chose its own
+thread count. BSW is Basalt's default format. We also ran Basalt with Anvil so
+we could inspect both servers' chunks with the same reader.
+
+We shared the test PC with other applications. They were busier during
+Basalt's runs, which may have widened the gap. The last step below gives
+the background CPU measurements.
 
 ## What the servers saved
 
@@ -43,7 +48,10 @@ Keep these results separate from the [bulk generation runs](README.md#worldgen-b
 
 [Basalt](https://basaltmc.org/) is a C++ server with built-in Java and
 Bedrock cross-play. Its developers describe it as early in development.
-It supports [WebAssembly plugins and a built-in JVM called Shim for Java plugins](https://github.com/BasaltProject/Server/tree/9393df0ae18accc45ecdee98cb44a1312949a149).
+Check [the Bedrock admission limits](https://basaltmc.org/docs/server/compatibility)
+before enabling cross-play. Basalt runs [Lua](https://basaltmc.org/docs/server/lang-lua)
+and WebAssembly plugins. [Shim](https://basaltmc.org/docs/server/bukkit-plugins)
+can also run some Bukkit, Spigot and Paper plugins.
 Calcite uses [its own plugin API](../docs/plugins/api/README.md) and offers
 [Bedrock Bridge](https://calcitemc.com/plugins/bedrock) as a plugin. Check
 the plugins you depend on separately. This run used neither plugins nor
@@ -116,5 +124,4 @@ send("say rowend")
    elapsed time. Two trials exceeded the limit of seven logical processors
    used by other work. We repeated both, one on Calcite and one on Basalt
    Anvil. Other work averaged 4.43 logical processors during Calcite runs,
-   5.28 for Basalt Anvil and 4.87 for Basalt BSW. The greater background
-   load during the Basalt runs may have widened the gap.
+   5.28 for Basalt Anvil and 4.87 for Basalt BSW.

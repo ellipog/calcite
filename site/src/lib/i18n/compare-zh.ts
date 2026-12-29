@@ -38,7 +38,7 @@ export const COMPARE_ZH: CompareDict = {
 			{
 				want: '想让 Java 版和基岩版玩家在同一个服务器里玩',
 				pick: '[Paper](https://papermc.io/software/paper) 或 [Calcite](/plugins/bedrock)',
-				text: '两者都需要插件。Paper 用 [Geyser](https://geysermc.org/)。Calcite 用 [Bedrock Bridge](/plugins/bedrock)，它在服务端内部运行 Geyser。它目前是预览版，需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Basalt](https://basaltmc.org/) 原生支持基岩版，目前仍处于开发初期。',
+				text: '两者都需要插件。Paper 用 [Geyser](https://geysermc.org/)。Calcite 用 [Bedrock Bridge](/plugins/bedrock)，它在服务端内部运行 Geyser。它目前是预览版，需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Basalt](https://basaltmc.org/docs/server/compatibility)原生支持基岩版，但不验证基岩版玩家的身份。`/ban`、`/whitelist` 和 `max-players` 都无法阻止基岩版玩家加入。',
 			},
 			{
 				want: '想要设置项更多的 Paper',
@@ -63,7 +63,7 @@ export const COMPARE_ZH: CompareDict = {
 			['Fabric', '不支持', 'Fabric', '是，除非模组改变了行为', '支持', 'Java 25', 'Apache-2.0'],
 			['NeoForge', '不支持', 'NeoForge', '取决于模组', '测试版', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', '自有插件和部分 Paper 插件', '不支持', '尚未完成', '支持', '不需要', 'GPL-3.0'],
-			['Basalt', 'Wasm, Bukkit/Spigot/Paper (Shim)', '不支持', '尚未完成', '支持', '不需要', 'GPL-3.0'],
+			['Basalt', 'Lua, Wasm, 通过 Shim 支持部分 Bukkit、Spigot 和 Paper 插件', 'Fabric, NeoForge, Forge (服务端模组)', '尚未完成', '支持', '不需要', 'GPL-3.0'],
 			['Calcite', '自有插件', '移植版，例如机械动力', '是', '支持', '不需要', 'MIT'],
 		],
 	},
@@ -74,16 +74,6 @@ export const COMPARE_ZH: CompareDict = {
 		threads: (n) => `${n} 线程`,
 		c2me: 'Fabric + C2ME',
 	},
-	basalt: {
-		title: 'Calcite 与 Basalt',
-		lead: '加载一片新区域需要多久？我们在 Minecraft {version} 中用 `/forceload` 让两个服务端持续加载相同的 {chunks} 个新区块。',
-		loaded: '全部加载完毕',
-		saved: '至保存完成',
-		exit: '至进程退出',
-		note: '在 Windows 11 上使用 Ryzen 7 9800X3D 的八个逻辑处理器，无玩家在线。取六次测试的中位数，从第一条命令开始计时，时间越短越好。',
-		scope: '两个服务端生成的周边地形范围不同，保存的区块数据也不同。测试衡量的是命令耗时，无法说明能容纳多少玩家。',
-		method: '测试方法和每次结果',
-	},
 	questions: {
 		title: '常见问题',
 		items: [
@@ -93,7 +83,7 @@ export const COMPARE_ZH: CompareDict = {
 			},
 			{
 				q: 'Minecraft 服务器能在不踢出玩家的情况下重启吗？',
-				a: 'Calcite 在 Linux 和 macOS 上可以。新进程会接管连接，玩家留在世界里，只会感到短暂停顿。在一个小世界里有两名玩家时，[耗时 0.14 秒](/docs/hosting#how-long-it-takes)；需要保存的内容越多，耗时越长。使用其他服务端时，可以通过 [Velocity](https://papermc.io/software/velocity) 之类的代理，在一个服务器重启期间把玩家转移到另一个服务器。指南里有[各种办法的步骤](/docs/restart-without-kicking)。',
+				a: 'Calcite 在 Linux 和 macOS 上可以。新进程会接管连接，玩家留在世界里，只会感到短暂停顿。在一个小世界里有两名玩家时，[耗时 0.14 秒](/docs/hosting#how-long-it-takes)；需要保存的内容越多，耗时越长。[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3)也能在重启时保持玩家连接。还可以通过 [Velocity](https://papermc.io/software/velocity) 之类的代理，在一个服务器重启期间把玩家转移到另一个服务器。指南里有[各种办法的步骤](/docs/restart-without-kicking)。',
 			},
 			{
 				q: '一个服务器能同时运行机械动力（Create）和插件吗？',
@@ -109,11 +99,11 @@ export const COMPARE_ZH: CompareDict = {
 			},
 			{
 				q: '一个服务器能同时运行 Paper 插件和模组吗？',
-				a: 'Paper 不加载模组，Fabric 和 NeoForge 也不加载 Paper 插件。[Arclight](https://github.com/IzzelAliz/Arclight) 是一个独立项目，为模组加载器增加了 Bukkit 插件支持。使用前请确认它支持你的 Minecraft 版本。',
+				a: '[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3)可以同时加载部分 Paper 插件和 Fabric、NeoForge、Forge 服务端模组。切换前请逐一测试插件和模组。Paper 不加载模组，Fabric 和 NeoForge 也不加载 Paper 插件。[Arclight](https://github.com/IzzelAliz/Arclight) 是一个独立项目，为模组加载器增加了 Bukkit 插件支持。使用前请确认它支持你的 Minecraft 版本。',
 			},
 			{
 				q: '基岩版玩家能加入吗？',
-				a: '装上插件就可以：Paper 用 [Geyser](https://geysermc.org/)，Calcite 用 [Bedrock Bridge](/plugins/bedrock)。Bedrock Bridge 需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Pumpkin](https://pumpkinmc.org/) 无需插件就能让他们加入，但其官网说明它尚未完成。[Basalt](https://basaltmc.org/) 原生支持基岩版，目前仍处于开发初期。',
+				a: '装上插件就可以：Paper 用 [Geyser](https://geysermc.org/)，Calcite 用 [Bedrock Bridge](/plugins/bedrock)。Bedrock Bridge 需要 Java 21，并且必须关闭能让玩家保持连接的重启功能。[Pumpkin](https://pumpkinmc.org/) 无需插件就能让他们加入，但其官网说明它尚未完成。[Basalt](https://basaltmc.org/docs/server/compatibility)原生支持基岩版，但不验证基岩版玩家的身份。`/ban`、`/whitelist` 和 `max-players` 都无法阻止基岩版玩家加入。',
 			},
 		],
 	},

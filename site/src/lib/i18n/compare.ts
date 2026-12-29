@@ -15,7 +15,7 @@ import type { Locale } from './config';
 export const COMPARE = '/minecraft-server-software';
 
 /** The day the other servers were last looked up. */
-export const CHECKED = '2026-12-27';
+export const CHECKED = '2026-12-29';
 
 export interface CompareDict {
 	title: string;
@@ -42,16 +42,6 @@ export interface CompareDict {
 		server: string;
 		threads: (n: number) => string;
 		c2me: string;
-	};
-	basalt: {
-		title: string;
-		lead: string;
-		loaded: string;
-		saved: string;
-		exit: string;
-		note: string;
-		scope: string;
-		method: string;
 	};
 	questions: {
 		title: string;
@@ -97,7 +87,7 @@ export const COMPARE_EN: CompareDict = {
 			{
 				want: 'You want Java and Bedrock players on one server',
 				pick: '[Paper](https://papermc.io/software/paper) or [Calcite](/plugins/bedrock)',
-				text: "Both need a plugin. Paper has [Geyser](https://geysermc.org/). Calcite has [Bedrock Bridge](/plugins/bedrock), which runs Geyser inside the server. It's a preview, it needs Java 21, and you have to turn off the restarts that keep players connected. [Basalt](https://basaltmc.org/) supports Bedrock directly and is still in early development.",
+				text: "Both need a plugin. Paper has [Geyser](https://geysermc.org/). Calcite has [Bedrock Bridge](/plugins/bedrock), which runs Geyser inside the server. It's a preview, it needs Java 21, and you have to turn off the restarts that keep players connected. [Basalt](https://basaltmc.org/docs/server/compatibility) supports Bedrock directly, but does not verify Bedrock identities. `/ban`, `/whitelist` and `max-players` do not block Bedrock logins.",
 			},
 			{
 				want: 'You want Paper with more settings',
@@ -122,7 +112,7 @@ export const COMPARE_EN: CompareDict = {
 			['Fabric', 'No', 'Fabric', 'Yes, until a mod changes it', 'Yes', 'Java 25', 'Apache-2.0'],
 			['NeoForge', 'No', 'NeoForge', 'Depends on the mods', 'Beta builds','Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Its own, and some Paper plugins', 'No', 'Not finished', 'Yes', 'No', 'GPL-3.0'],
-			['Basalt', 'Wasm, Bukkit/Spigot/Paper (Shim)', 'No', 'Not finished', 'Yes', 'No', 'GPL-3.0'],
+			['Basalt', 'Lua, Wasm, some Bukkit, Spigot and Paper plugins via Shim', 'Fabric, NeoForge, Forge (server mods)', 'Not finished', 'Yes', 'No', 'GPL-3.0'],
 			['Calcite', 'Its own', 'Ports, such as Create', 'Yes', 'Yes', 'No', 'MIT'],
 		],
 	},
@@ -133,16 +123,6 @@ export const COMPARE_EN: CompareDict = {
 		threads: (n) => (n === 1 ? '1 thread' : `${n} threads`),
 		c2me: 'Fabric with C2ME',
 	},
-	basalt: {
-		title: 'Calcite and Basalt',
-		lead: 'How long does a new area take to load? We asked each server to keep the same {chunks} new chunks loaded with `/forceload` on Minecraft {version}.',
-		loaded: 'All loaded',
-		saved: 'Save confirmed',
-		exit: 'Server stopped',
-		note: 'Median of six runs on Windows 11 with a Ryzen 7 9800X3D, eight logical processors and no players. Times start at the first command. Lower is faster.',
-		scope: 'The servers generate different amounts of surrounding terrain and store different chunk data. These times only cover the command workload. Player capacity needs a separate test.',
-		method: 'Method and individual runs',
-	},
 	questions: {
 		title: 'Questions',
 		items: [
@@ -152,7 +132,7 @@ export const COMPARE_EN: CompareDict = {
 			},
 			{
 				q: 'Can a Minecraft server restart without kicking players?',
-				a: 'Calcite can, on Linux and macOS. The new process takes over the connections, so players stay in the world and notice a short freeze. [It took 0.14 seconds](/docs/hosting#how-long-it-takes) with two players in a small world, and takes longer when there is more to save. With other servers, a proxy such as [Velocity](https://papermc.io/software/velocity) can move players to another server while one restarts. The guide has [the steps for each](/docs/restart-without-kicking).',
+				a: 'Calcite can, on Linux and macOS. The new process takes over the connections, so players stay in the world and notice a short freeze. [It took 0.14 seconds](/docs/hosting#how-long-it-takes) with two players in a small world, and takes longer when there is more to save. [Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) can also keep players connected during restarts. A proxy such as [Velocity](https://papermc.io/software/velocity) can move players to another server while one restarts. The guide has [the steps for each](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Can a server run the Create mod and plugins together?',
@@ -168,11 +148,11 @@ export const COMPARE_EN: CompareDict = {
 			},
 			{
 				q: 'Can one server run both Paper plugins and mods?',
-				a: "Paper doesn't load mods, and Fabric and NeoForge don't load Paper plugins. [Arclight](https://github.com/IzzelAliz/Arclight) is a separate project that adds Bukkit's plugin support to mod loaders. Check that it has your Minecraft version.",
+				a: "[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) can load some Paper plugins alongside Fabric, NeoForge and Forge server mods. Check each plugin and mod before switching. Paper doesn't load mods, and Fabric and NeoForge don't load Paper plugins. [Arclight](https://github.com/IzzelAliz/Arclight) is a separate project that adds Bukkit's plugin support to mod loaders. Check that it has your Minecraft version.",
 			},
 			{
 				q: 'Can Bedrock players join?',
-				a: "Yes, with a plugin: [Geyser](https://geysermc.org/) on Paper and [Bedrock Bridge](/plugins/bedrock) on Calcite. Bedrock Bridge needs Java 21, and you have to turn off the restarts that keep players connected. [Pumpkin](https://pumpkinmc.org/) lets them join without a plugin, but its site says it isn't finished. [Basalt](https://basaltmc.org/) supports Bedrock directly and is still in early development.",
+				a: "Yes, with a plugin: [Geyser](https://geysermc.org/) on Paper and [Bedrock Bridge](/plugins/bedrock) on Calcite. Bedrock Bridge needs Java 21, and you have to turn off the restarts that keep players connected. [Pumpkin](https://pumpkinmc.org/) lets them join without a plugin, but its site says it isn't finished. [Basalt](https://basaltmc.org/docs/server/compatibility) supports Bedrock directly, but does not verify Bedrock identities. `/ban`, `/whitelist` and `max-players` do not block Bedrock logins.",
 			},
 		],
 	},
