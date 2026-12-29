@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` accepts -32768 to 32767. At 6000 ticks the item despawns. `FROZEN_AGE` stops aging. `pickup_delay` accepts 0 to 32767 ticks. Some mobs also check this delay. `NEVER_PICKUP` keeps the delay from counting down. Either special value prevents merging. Set the corresponding field to 0 to restart the lifetime or end the delay. A live instance can change the timers immediately with `live_set_age` and `live_set_pickup_delay`.
 
+## Villager gossip
+
+Read a villager or zombie villager in a region or with `whole_world`. A live instance can use `VillagerGossip.live(ctx, entity)`. Both read the full entity compound once. Keep the snapshot to look up several UUIDs.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` accepts a saved compound you already have. A missing `Gossips` field gives `none`. An empty list gives an empty `by_target` map. Malformed records give `bad_layout`. A gossip type your SDK doesn't know is skipped. The read helpers reject more than 1 MiB with `budget_exceeded`.
+
+Each `Reputation` holds the raw points. `weighted()` counts `major_negative` at −5, `minor_negative` at −1, `minor_positive` at 1, `major_positive` at 5 and `trading` at 1. It returns an `i64` score. Trade prices also depend on the offer and other effects.
+
 ## Calls
 
 Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.
@@ -92,6 +111,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument` for something that isn't a mob effect. `out_of_region`. |
 | `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `out_of_region`. `budget_exceeded` over 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. | `denied` for a player. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `out_of_region`. `budget_exceeded` over 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Removes one field when the change runs. `CustomName` takes a name off, for example. Dots are literal. A missing field does nothing. The entity may save a default next time. Removing a dropped item's `Item` deletes it. | `denied` for a player or for `id`, `UUID` or `Pos`. `bad_argument` for an empty name or more than 65535 bytes. `out_of_region`. |
 
 The changes also return `wrong_phase` where a call can't change entities, such as a permission check. In a `"mob_ai"` call, those to an entity that's already there work only on the mob that acts ([Mob AI](providers.md#mob-ai)).
 

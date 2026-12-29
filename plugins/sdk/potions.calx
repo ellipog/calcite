@@ -1,0 +1,109 @@
+/// The editable part of a potion and what the game makes of it.
+module potions
+
+import abi
+import calcite.{AbiError, STATUS_BAD_LAYOUT}
+import items.{ItemEdit, ItemEffect}
+import kit.{Ctx, checked, one_tag}
+import std.nbt.{Tag}
+
+/// What the stack saves. A color override keeps all 32 bits, including alpha.
+pub struct PotionContents {
+    pub base: String? = none
+    pub custom_color: i32? = none
+    pub custom_name: String? = none
+    pub custom_effects: List<ItemEffect> = []
+}
+
+impl PotionContents {
+    /// Replace just `potion_contents`. The host checks registry names when the edit is built.
+    pub fn apply(self, item: mut ItemEdit) ! AbiError {
+        var data = LinkedMap<String, Tag>()
+        if let name = self.base { data.insert("potion", Tag.String(name.copy())) }
+        if let color = self.custom_color { data.insert("custom_color", Tag.Int(color)) }
+        if let name = self.custom_name { data.insert("custom_name", Tag.String(name.copy())) }
+        if not self.custom_effects.is_empty() {
+            var effects = List<Tag>()
+            for effect in self.custom_effects { effects.push(try effect.saved()) }
+            data.insert("custom_effects", Tag.List(effects))
+        }
+        try item.set("potion_contents", Tag.Compound(data))
+    }
+}
+
+/// A snapshot before any scaling for a drink, arrow or cloud.
+pub struct PotionInfo {
+    pub contents: PotionContents
+    pub base_effects: List<ItemEffect>
+    pub color: i32
+}
+
+impl PotionInfo {
+    /// Base effects first, then the custom effects in order, including repeated types.
+    pub fn effects(self) -> List<ItemEffect> {
+        var all = self.base_effects.copy()
+        all.extend(self.contents.custom_effects.copy())
+        return all
+    }
+}
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn flag(fields: LinkedMap<String, Tag>, key: String, fallback: bool) -> bool ! AbiError {
+    let value = fields.find(key) else return fallback
+    let Tag.Byte(b) = value else fail bad()
+    return b != 0
+}
+
+fn doses(data: Tag) -> List<ItemEffect> ! AbiError {
+    let Tag.List(values) = data else fail bad()
+    var out = List<ItemEffect>()
+    for value in values {
+        let Tag.Compound(m) = value else fail bad()
+        let Tag.String(id) = m.find("id") else fail bad()
+        var ticks = 0
+        if let d = m.find("duration") {
+            let Tag.Int(n) = d else fail bad()
+            ticks = n
+        }
+        var amplifier = 0
+        if let amp = m.find("amplifier") {
+            let Tag.Byte(n) = amp else fail bad()
+            amplifier = i32(n) & 255
+        }
+        let particles = try flag(m, "show_particles", true)
+        out.push(ItemEffect {
+            id: id.copy(), ticks, amplifier, particles,
+            icon: try flag(m, "show_icon", particles),
+            ambient: try flag(m, "ambient", false),
+        })
+    }
+    return out
+}
+
+/// Read a stack, including its item's defaults. No component gives `none`.
+/// Water and empty contents give a snapshot even when there is no effect.
+pub fn potion_of<C: Ctx>(ctx: C, stack: List<u8>) -> PotionInfo? ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.item_potion(ctx.token_of(), stack, mut out))
+    if out.is_empty() { return none }
+    let Tag.Compound(reply) = try one_tag(out) else fail bad()
+    let Tag.Int(color) = reply.find("color") else fail bad()
+    let base = reply.find("base_effects") else fail bad()
+    let Tag.Compound(m) = reply.find("contents") else fail bad()
+    var contents = PotionContents {}
+    if let name = m.find("potion") {
+        let Tag.String(id) = name else fail bad()
+        contents.base = some(id.copy())
+    }
+    if let name = m.find("custom_name") {
+        let Tag.String(s) = name else fail bad()
+        contents.custom_name = some(s.copy())
+    }
+    if let tint = m.find("custom_color") {
+        let Tag.Int(c) = tint else fail bad()
+        contents.custom_color = some(c)
+    }
+    if let extra = m.find("custom_effects") { contents.custom_effects = try doses(extra) }
+    return some(PotionInfo { contents, base_effects: try doses(base), color })
+}

@@ -113,7 +113,93 @@ struct Store {
 /// What hoppers keep unsaved (CAL-277): the game time each last ticked, `tickedGameTime`, by its
 /// place packed as `BlockPos.asLong`, none for 0, one that hasn't.
 pub struct Hoppers {
-    pub ticked: Map<i64, i64> = Map<i64, i64>()
+    ticked: Map<i64, i64> = Map<i64, i64>()
+    per_chunk: Map<i64, usize> = Map<i64, usize>()
+}
+
+impl Hoppers {
+    pub fn len(self) -> usize {
+        return self.ticked.len()
+    }
+
+    @inline
+    pub fn last(self, p: i64) -> i64? {
+        return self.ticked.get(p)
+    }
+
+    /// Count places once, including when waking a hopper restores its last turn.
+    @inline
+    pub fn record(mut self, p: i64, time: i64) {
+        if let now = mut self.ticked.find(p) {
+            now = time
+            return
+        }
+        self.add(p, time)
+    }
+
+    fn add(mut self, p: i64, time: i64) {
+        self.ticked.insert(p, time)
+        let k = BlockPos.unpack(p).chunk().pack()
+        if let count = mut self.per_chunk.find(k) {
+            count += 1
+        } else {
+            self.per_chunk.insert(k, 1)
+        }
+    }
+
+    pub fn set_all(mut self, tick: i64) {
+        for time in mut self.ticked.values() {
+            time = tick
+        }
+    }
+
+    pub fn forget(mut self, p: i64) {
+        if self.ticked.remove(p) == none { return }
+        let k = BlockPos.unpack(p).chunk().pack()
+        let count = self.per_chunk[k]
+        if count == 1 {
+            _ = self.per_chunk.remove(k)
+        } else {
+            self.per_chunk.insert(k, count - 1)
+        }
+    }
+
+    /// Most chunks that unload have no turns to forget, even when other chunks
+    /// hold many hoppers. Where there are turns, collect them in the same order.
+    pub fn collect_in(self, k: i64, out: mut List<i64>) {
+        if not self.per_chunk.contains(k) { return }
+        for (p, _) in self.ticked {
+            if BlockPos.unpack(p).chunk().pack() == k {
+                out.push(p)
+            }
+        }
+    }
+}
+
+@test
+fn hopper_turns_count_places_once() {
+    let a = BlockPos { x: -1, y: 63, z: 16 }
+    let b = BlockPos { x: -16, y: -1, z: 31 }
+    let c = BlockPos { x: -1, y: 63, z: 32 }
+    let k = a.chunk().pack()
+    var h = Hoppers()
+    for p in [a, b, c, b] {
+        h.record(p.pack(), 5)
+    }
+    h.set_all(6)
+    h.record(b.pack(), 7)
+    assert(h.last(a.pack()) == some(6) and h.last(b.pack()) == some(7))
+    assert(h.per_chunk[k] == 2 and h.per_chunk.len() == 2)
+    h.forget(a.pack())
+    h.forget(a.pack())
+    var gone: List<i64> = [c.pack()]
+    h.collect_in(k, mut gone)
+    assert(gone == [c.pack(), b.pack()])
+    h.forget(b.pack())
+    assert(not h.per_chunk.contains(k) and h.last(c.pack()) == some(6))
+    h.record(a.pack(), 8)
+    h.collect_in(k, mut gone)
+    assert(gone == [c.pack(), b.pack(), a.pack()])
 }
 
 /// `HopperBlockEntity.pushItemsTick` of the hopper `state` at x, y, z: its cooldown, saved as
@@ -133,7 +219,7 @@ pub fn hopper_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
 /// or disabled.
 pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, hoppers: mut Hoppers) -> bool? ! Thrown {
     let pos = BlockPos { x: x, y: y, z: z }
-    hoppers.ticked.insert(pos.pack(), level.time_now())
+    hoppers.record(pos.pack(), level.time_now())
     let occupied = level.tick_hopper_cooldown(pos) else return none
     if not f.state_enabled(state) {
         return none
@@ -1096,8 +1182,7 @@ fn shelf_book(loot: Loot, stack: Tag) -> bool {
 // brewing stand's as they place it.
 fn can_place_through(s: Store, slot: usize, stack: Tag, loot: Loot) -> bool {
     if s.kind == SHULKER {
-        let item = item_of(some(stack.copy()))
-        return item != "minecraft:shulker_box" and not item.ends_with("_shulker_box")
+        return loot.items.fits_in_containers(item_of(some(stack.copy())))
     }
     if s.kind == FURNACE or s.kind == BREWING {
         return can_place(s, slot, stack, loot)
