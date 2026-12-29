@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultat: `str`. Navnet, for eksempel `world`.
+
+## server_plugins
+
+Viser aktive plugins i den rekkefølgen de ble lastet inn. En ny versjon vises først når den tar over. En liste over 1 MiB gir `budget_exceeded`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Ett par `id version` per linje, uten byggmetadata. Tom hvis ingen plugins er aktive.

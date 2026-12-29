@@ -3872,4 +3872,20 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
     return t->live_hook_retrieve(t->host, ctx, hook, hand);
 }
 
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 479u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_plugins) + sizeof(t->server_plugins) || t->server_plugins == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_plugins(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 480u || (size_t)t->struct_size < offsetof(CalciteHostV1, plugin_services) + sizeof(t->plugin_services) || t->plugin_services == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->plugin_services(t->host, ctx, plugin_ptr, plugin_len, out_ptr, out_cap);
+}
+
 #endif

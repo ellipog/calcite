@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
+| `server_plugins` | The enabled plugins in load order, one `id version` per line. The version omits build metadata. Outside worldgen. | `budget_exceeded` over 1 MiB. |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
 | `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
+
+`PluginList` in `calcite.plugins` reads one snapshot. `entries` keeps the order, `enabled` tests an exact ID and `version` gives `none` for an absent plugin. In `on_load` the plugin's own ID from `plugin_id` has no version yet, or the old one during a reload. A failed replacement leaves the old version in place. Read again after `plugin_enabled` or `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` orders compatible plugins when present. A listed plugin needn't export a service. Inspect the versions with `plugin_services`. Call `service_lookup` for a handle when you need to use a service.
 
 ## IDs and text
 

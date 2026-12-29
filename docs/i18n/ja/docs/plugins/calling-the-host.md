@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。 |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
+| `server_plugins` | 有効なプラグインを読み込み順に 1 行 1 組の `id version` で返します。ビルドメタデータは省きます。ワールド生成中は使えません。 | 1 MiB を超えると `budget_exceeded`。 |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
 | `random_bytes` | 同じストリームからの `len` バイト。net スコープでは使えません。 | 65,536 バイトを超えると `bad_argument`。 |
+
+`calcite.plugins` の `PluginList` は呼び出した時点の一覧を読みます。`entries` は順序を保ち、`enabled` は ID の完全一致を調べ、該当するプラグインがなければ `version` は `none` を返します。`on_load` の時点では `plugin_id` で得た自身の ID に対応するバージョンはまだなく、再読み込み中なら旧版が見えます。置き換えに失敗すると旧版が引き続き動作します。`plugin_enabled` または `plugin_disabled` の後に一覧を読み直してください。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` は互換性のあるプラグインが存在するときに読み込み順を決めます。一覧にあるプラグインがサービスを提供するとは限りません。バージョンの確認には `plugin_services` を使います。サービスを利用するときは `service_lookup` でハンドルを取得します。
 
 ## ID とテキスト {#ids-and-text}
 

@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 結果: `str`. `world` などの名前。
+
+## server_plugins
+
+有効なプラグインを読み込み順に一覧にします。新しいバージョンは引き継ぎが完了した時点で一覧に現れます。1 MiB を超えると `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. 1 行に 1 組の `id version`。ビルドメタデータは省きます。有効なプラグインがなければ空です。

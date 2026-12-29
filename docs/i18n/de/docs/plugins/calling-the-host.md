@@ -66,8 +66,23 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
+| `server_plugins` | Aktivierte Plugins in Ladereihenfolge, pro Zeile ein Paar `id version` ohne Build-Metadaten. Außerhalb der Weltgenerierung. | `budget_exceeded` bei mehr als 1 MiB. |
 | `random_u64` | 64 Bit aus dem eigenen Zufallsdatenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Im Netzwerk-Scope nicht verfügbar. | |
 | `random_bytes` | `len` Bytes aus demselben Zufallsdatenstrom. Im Netzwerk-Scope nicht verfügbar. | `bad_argument` bei mehr als 65.536 Bytes. |
+
+`PluginList` aus `calcite.plugins` liest eine Momentaufnahme. `entries` behält die Reihenfolge bei, `enabled` prüft die genaue ID und `version` liefert für ein fehlendes Plugin `none`. In `on_load` gibt es zur eigenen ID aus `plugin_id` noch keine Version, beim Neuladen noch die alte. Scheitert der Austausch, bleibt die alte Version aktiv. Nach `plugin_enabled` oder `plugin_disabled` erneut lesen.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` legt die Reihenfolge für vorhandene kompatible Plugins fest. Ein aufgeführtes Plugin muss keinen Dienst anbieten. `plugin_services` zeigt die Versionen. Zum Aufrufen eines Dienstes holst du dir das Handle mit `service_lookup`.
 
 ## IDs und Text {#ids-and-text}
 

@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Wynik: `str`. Nazwa, np. `world`.
+
+## server_plugins
+
+Wyświetla włączone wtyczki w kolejności ładowania. Nowa wersja pojawia się dopiero po przejęciu działania. Gdy lista przekracza 1 MiB, zwraca `budget_exceeded`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.88 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pusty wynik, jeśli nie ma włączonych wtyczek.
