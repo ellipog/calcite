@@ -186,6 +186,19 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
 
+Keep a `SectionPath` across reloads and pass the latest settings to `read` or `defaults`. Start at `SectionPath.root()` or parse a TOML path. `child` adds one literal key, so `north.east` names a single group here. Use `parent` to go up one level or `relative_to` to get the path below an ancestor. `install` replaces the local table with a copy of the explicit values. It keeps the destination's defaults and leaves the file untouched.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` reads an array of booleans and `get_numbers` an array of integers or floats. A single value of the wrong type fails the read. Use `fill_defaults` to fill gaps in the current defaults, including inside tables. It keeps existing arrays whole. To layer defaults, call `set_defaults` with the ones that should win, then `fill_defaults` with the next. `get_defaults()` returns a separate copy of the defaults, even where a setting hides one.
 
 Use `get_rgb` for a 24-bit integer color. For a table with `x`, `y` and `z`, `get_block_pos` requires signed 32-bit integers and `get_vector` accepts finite numbers. `get_location` also requires a `world` name. Angles `yaw` and `pitch` are in degrees and default to zero. Defaults can supply individual fields. A missing setting gives `none`. An incomplete or mistyped setting is an error.

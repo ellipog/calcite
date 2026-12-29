@@ -379,6 +379,83 @@ impl Section {
     }
 }
 
+/// A TOML path independent of any snapshot. Keep it across reloads and supply the root
+/// to read or replace a section.
+pub struct SectionPath {
+    parts: List<String>
+}
+
+impl SectionPath {
+    pub fn root() -> SectionPath {
+        return SectionPath { parts: [] }
+    }
+
+    /// Parse a nonempty path. Use `root()` for the whole document.
+    pub fn parse(path: String) -> SectionPath ! String {
+        return try checked_path(try path_parts(path))
+    }
+
+    /// Append one literal key, even if it is empty or contains dots.
+    pub fn child(self, key: String) -> SectionPath ! String {
+        if self.parts.len() >= MAX_DEPTH { fail "config path is too deep" }
+        if key.len() > MAX_PATH { fail "config path is too long" }
+        var parts = self.parts.copy()
+        parts.push(key.copy())
+        return try checked_path(parts)
+    }
+
+    /// The last key without quoting. Only the root has no name or parent.
+    pub fn name(self) -> String? {
+        if self.parts.is_empty() { return none }
+        return some(self.parts[self.parts.len() - 1].copy())
+    }
+
+    pub fn parent(self) -> SectionPath? {
+        if self.parts.is_empty() { return none }
+        return some(SectionPath { parts: self.parts[..self.parts.len() - 1].copy() })
+    }
+
+    /// A path for the getters and setters on `Section`, or an empty string at the root.
+    pub fn path(self) -> String {
+        return self.parts.map(|key| quote(key)).join(".")
+    }
+
+    /// The path below `base`, the root for the same path, or `none` outside that subtree.
+    pub fn relative_to(self, base: SectionPath) -> SectionPath? {
+        if base.parts.len() > self.parts.len() { return none }
+        for i in 0..base.parts.len() {
+            if self.parts[i] != base.parts[i] { return none }
+        }
+        return some(SectionPath { parts: self.parts[base.parts.len()..].copy() })
+    }
+
+    /// A detached section with its defaults, as for `Section.section`.
+    pub fn read(self, root: Section) -> Section? ! String {
+        if self.parts.is_empty() { return some(root.copy()) }
+        return try visit(root.fields, root.defaults, self.parts, 0, subsection)
+    }
+
+    /// A separate copy of just the defaults here, even if a local value hides them.
+    pub fn defaults(self, root: Section) -> Section? ! String {
+        if self.parts.is_empty() { return some(root.get_defaults()) }
+        return try visit(root.defaults, LinkedMap<String, Toml>(), self.parts, 0, subsection)
+    }
+
+    /// Replace a local table with the explicit values of `initial`. Pass `Section.new()` for
+    /// an empty table. The root's defaults stay in place.
+    pub fn install(self, root: mut Section, initial: Section) ! String {
+        if self.parts.is_empty() { fail "cannot replace the config root" }
+        try root.set(self.path(), Toml.Table(initial.values()))
+    }
+}
+
+// TOML quoting can make even a valid input longer when rendered again.
+fn checked_path(parts: own List<String>) -> SectionPath ! String {
+    let address = SectionPath { parts: parts }
+    if address.path().len() > MAX_PATH { fail "config path is too long" }
+    return address
+}
+
 fn stack_tag(path: String, text: String) -> Tag ! String {
     if text.len() > MAX_STACK_TEXT { fail "`{path}` exceeds the 2 MiB SNBT text limit" }
     return match parse_snbt(text) {
@@ -596,4 +673,64 @@ fn same(a: Toml, b: Toml) -> bool {
         },
         _ => return a == b,
     }
+}
+
+@test
+fn section_paths_compare_whole_keys() {
+    let root = SectionPath.root()
+    assert(root.name() == none and root.parent() == none and root.path().is_empty())
+    let group = root.child("groups")!
+    let place = SectionPath.parse("groups . 'a.b'")!
+    assert(place.parent()!.path() == group.path() and place.name()! == "a.b")
+    assert(place.path() == "groups.\"a.b\"" and place.relative_to(group)!.path() == "\"a.b\"")
+    assert(place.relative_to(place)!.path().is_empty() and group.relative_to(place) == none)
+    assert(place.relative_to(root.child("group")!) == none and place.relative_to(SectionPath.parse("groups.a")!) == none)
+    let empty = root.child("")!
+    assert(empty.name()! == "" and empty.path() == "\"\"" and empty.parent()!.path() == "")
+    for key in ["a.b", "it's", "a\"b", "two\nlines", ""] {
+        let path = group.child(String(key))!
+        assert(SectionPath.parse(path.path())!.name()! == key)
+    }
+}
+
+@test
+fn section_paths_check_quoted_size_and_depth() {
+    if let ok(_) = SectionPath.parse("") { panic("parsed an empty path") }
+    let limit = SectionPath.root().child("a".repeat(MAX_PATH))!
+    if let ok(_) = limit.child("") { panic("ignored the length of the parent") }
+    let quotes = "\"".repeat(MAX_PATH / 2)
+    if let ok(_) = SectionPath.parse("'{quotes}'") { panic("ignored the length after quoting") }
+    if let ok(_) = SectionPath.root().child(quotes) { panic("ignored the length of a quoted key") }
+    let prefix = "a.".repeat(MAX_DEPTH - 1)
+    let deep = SectionPath.parse("{prefix}a")!
+    if let ok(_) = deep.child("b") { panic("exceeded the path depth") }
+    var cfg = Section.new()
+    if let ok = deep.install(mut cfg, Section.parse("b = 1")!) { panic("exceeded the table depth") }
+    assert(cfg.keys().is_empty())
+}
+
+@test
+fn installing_a_section_keeps_defaults_on_the_root() {
+    let path = SectionPath.parse("worlds.'a.b'")!
+    var cfg = Section.parse("worlds.'a.b'.old = 5\nblocked = 1")!
+    cfg.set_defaults(Section.parse("worlds.'a.b'.limit = 8\nblocked.child = 2")!)
+    var detached = SectionPath.root().read(cfg)!!
+    assert(detached.remove("blocked")! and cfg.is_set("blocked")!)
+    assert(SectionPath.root().defaults(cfg)!!.get_int("blocked.child")! == some(2i64))
+    var next = Section.parse("homes = 4")!
+    next.add_default("limit", Toml.Int(7))!
+    path.install(mut cfg, next)!
+    assert(next.remove("homes")!)
+    var copy = path.read(cfg)!!
+    assert(copy.get_int("limit")! == some(8i64) and not copy.is_set("limit")!)
+    assert(not copy.has("old")! and copy.remove("homes")!)
+    assert(path.read(cfg)!!.get_int("homes")! == some(4i64))
+    assert(SectionPath.parse("blocked")!.defaults(cfg)!!.get_int("child")! == some(2i64))
+    let saved = cfg.encode()!
+    if let ok = SectionPath.root().install(mut cfg, next) { panic("replaced the root") }
+    if let ok = SectionPath.parse("blocked.child")!.install(mut cfg, next) { panic("replaced a scalar ancestor") }
+    assert(cfg.encode()! == saved)
+    path.install(mut cfg, Section.new())!
+    assert(path.read(cfg)!!.keys().is_empty() and path.read(cfg)!!.get_int("limit")! == some(8i64))
+    assert(path.read(Section.parse(saved)!)!!.get_int("homes")! == some(4i64))
 }

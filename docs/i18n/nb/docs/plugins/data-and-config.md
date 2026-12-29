@@ -186,6 +186,19 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
 
+Behold en `SectionPath` mellom omlastinger og gi `read` eller `defaults` de nyeste innstillingene. Start med `SectionPath.root()` eller les en TOML-sti. `child` legger til én bokstavelig nøkkel, så `north.east` er navnet på én gruppe her. Bruk `parent` for å gå opp ett nivå eller `relative_to` for å hente stien fra en overordnet seksjon. `install` erstatter den lokale tabellen med en kopi av de eksplisitte verdiene. Standardverdiene i målet og filen forblir uendret.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` leser en liste med boolske verdier og `get_numbers` en liste med heltall eller flyttall. Én verdi av feil type gjør at lesingen mislykkes. `fill_defaults` fyller inn manglende standardverdier, også i tabeller. Eksisterende lister beholdes som de er. For å legge standardverdier i lag kaller du `set_defaults` med dem som skal gjelde først, og så `fill_defaults` med de neste. `get_defaults()` gir en egen kopi av standardverdiene, også dem som innstillingene overstyrer.
 
 Bruk `get_rgb` for å lese en 24-biters farge som heltall. I en tabell med `x`, `y` og `z` krever `get_block_pos` 32-biters heltall med fortegn, mens `get_vector` godtar endelige tall. `get_location` krever også et verdensnavn i `world`. Vinklene `yaw` og `pitch` er i grader og har null som standard. Standardverdier kan fylle ut enkeltfelt. En manglende innstilling gir `none`. En ufullstendig innstilling eller feil type gir en feil.

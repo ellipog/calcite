@@ -186,6 +186,19 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
 
+Behalte einen `SectionPath` beim Neuladen und übergib `read` oder `defaults` die aktuellen Einstellungen. Beginne mit `SectionPath.root()` oder lies einen TOML-Pfad ein. `child` fügt einen einzelnen Schlüssel hinzu. Hier ist `north.east` also der Name einer Gruppe. Mit `parent` gehst du eine Ebene höher. `relative_to` liefert den Pfad relativ zu einem übergeordneten Abschnitt. `install` ersetzt die lokale Tabelle durch eine Kopie der ausdrücklich gesetzten Werte. Die Vorgaben am Ziel und die Datei bleiben unverändert.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
 
 Lies mit `get_rgb` eine 24-Bit-Farbe als Ganzzahl. Für eine Tabelle mit `x`, `y` und `z` verlangt `get_block_pos` vorzeichenbehaftete 32-Bit-Ganzzahlen und `get_vector` akzeptiert endliche Zahlen. `get_location` verlangt außerdem einen Weltnamen in `world`. Die Winkel `yaw` und `pitch` werden in Grad angegeben und sind standardmäßig null. Vorgaben können einzelne Felder ergänzen. Fehlt die Einstellung, erhältst du `none`. Unvollständige Einstellungen und falsche Typen führen zu einem Fehler.
