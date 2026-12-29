@@ -301,6 +301,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` mostra os efeitos que um pulso daria. A função não informa se o feixe está livre nem quem recebeu um efeito. O nível zero ou a ausência de efeito primário resulta em uma lista vazia. A segunda escolha só conta no nível quatro. Repetir o efeito primário aumenta `amplifier` de 0 para 1. Um efeito secundário diferente aparece depois do primário. Cada efeito dura `ticks` ticks de jogo. `Beacon.decode(bytes)` lê um único composto salvo do tipo `minecraft:beacon` de até 1 MiB. Poderes ausentes ou não suportados resultam em `none`. A ausência de `Levels` equivale a zero. Um nível inválido resulta em `bad_layout`.
 
+## Estado salvo das máquinas {#saved-machine-state}
+
+`Machine.read` lê uma entidade de bloco salva na região atual ou no servidor com `whole_world`. O menu e o inventário ficam intactos.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` cobre fornalhas, fornalhas potentes e defumadores. `progress` contém os ticks restantes de combustível, os ticks de cozimento decorridos e os dois totais. `fuel_speed` depende do combustível atual. `recipes_used` guarda a contagem por ID de receita até a retirada do resultado. Um zero salvo é diferente de uma chave ausente.
+- `HopperState.cooldown` atrasa as transferências enquanto for positivo. Um funil novo pode ter o valor −1. `Crafter` fornece os ticks de animação restantes, o estado de ativação e as travas dos nove espaços na ordem das linhas.
+- `Jukebox` guarda o ID do disco e a posição na lista de reprodução (−1 quando ausente). `elapsed` é a contagem de ticks salva. Zero indica o início da música. Ao parar a reprodução, o disco pode ficar na jukebox sem um contador.
+- `Hive` inclui todos os ocupantes salvos de uma colmeia ou de um ninho, seus IDs de entidade e tempos, além da posição opcional da flor. O tempo mínimo de permanência sozinho não determina quando a abelha sairá.
+
+`Machine.decode(bytes)` lê um composto NBT salvo de até 1 MiB. Uma entidade de bloco sem suporte gera `bad_argument`, campos inválidos geram `bad_layout` e o excesso de tamanho gera `budget_exceeded`.
+
 ## Como é um bloco {#what-a-block-is-like}
 
 Estas dizem como é um estado de bloco onde quer que ele seja colocado, tanto para os blocos do vanilla quanto para os dos plugins. Elas chegaram com a API 1.39, não precisam de mundo nem de capacidade e funcionam em todos os escopos depois que os plugins carregam. Só uma chamada de armazenamento, o `init` e o `shutdown` de um provedor de geração do mundo e os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) recebem `wrong_phase`.

@@ -1499,3 +1499,21 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Eine von diesem Plugin registrierte Konfigurationsaufgabe. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_menu_view
+
+Liest das zuletzt übernommene Menü in einem Regions- oder Serveraufruf mit Inventarzugriff. Liefert `denied` für nicht verfolgte oder fremde Ansichten, `conflict` für ungültige Behälter, `unsupported` für Ansichten einer Live-Instanz und `budget_exceeded` bei mehr als 1 MiB.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. Neben dem optionalen Stapel `carried` enthält er `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Der Verbund `contents` verwendet Dezimalindizes und lässt leere Plätze aus. Die weiteren Felder hängen vom Menü ab. Zum Lesen dient `MenuView.read`. Zusätzliche Felder bilden eine der folgenden Gruppen (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).

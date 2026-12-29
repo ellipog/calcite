@@ -259,6 +259,23 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## The current menu
+
+In a region or server call with inventory access, `current_menu` reads the committed top `slots` and the `carried` stack. Empty slots keep their places. With no container open, `inventory` has the crafting result at 0 and the four inputs at 1 to 4. Use `item` to edit a detached copy. Queued edits appear after they commit. The SDK calls `player_menu_view` once per snapshot.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` lists stonecutting recipes or loom patterns in button order. `choice` returns `none` without a matching row. For a merchant, `hint` is the requested row and `active` is the offer the payment buys, or -1. `Furnace` gives burn time left and cooking time spent. `Brewing` gives time left and fuel. Check each total before dividing.
+
+The client can reuse `window` and wrap `state`. Use `same_opening` within one server run. `refresh` fails with `conflict` if the menu changed. `Tracked` gives the view ID and edit revision only to the owning plugin instance. Untracked displays and live instance screens are unavailable.
+
 ## Virtual containers
 
 A plugin can open a container screen that no block backs, for a menu of buttons. Items in it are only shown: a click never moves anything in the menu or the player's inventory, and closing it puts the cursor back, unless the plugin lets players move items in it. These calls need `virtual`, and a player in the calling region.

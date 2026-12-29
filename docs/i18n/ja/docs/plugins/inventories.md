@@ -259,6 +259,23 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## 現在のメニュー {#the-current-menu}
+
+インベントリを参照できるリージョンまたはサーバーの呼び出しでは、`current_menu` で確定済みの上部スロット `slots` とカーソルのスタック `carried` を読み取れます。空きスロットの位置も保たれます。コンテナを開いていない場合、`inventory` の 0 はクラフト結果、1 から 4 は材料です。`item` で独立したコピーを編集できます。保留中の変更は確定後に反映されます。SDK はスナップショットごとに `player_menu_view` を一度だけ呼び出します。
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` は石切台のレシピや機織り機の模様をボタン順に並べます。該当する行がなければ `choice` は `none` を返します。取引では `hint` が要求した行、`active` が支払いに合う取引で、該当しなければ -1 です。`Furnace` は残りの燃焼時間と経過した調理時間、`Brewing` は残り時間と燃料を示します。割合を求める前に合計値を確認してください。
+
+クライアントは `window` を再利用し、`state` は一周します。`same_opening` は同じサーバー起動中に使います。メニューが入れ替わると `refresh` は `conflict` で失敗します。`Tracked` のビュー ID と編集リビジョンを取得できるのは所有元のプラグインインスタンスだけです。未追跡の画面とライブインスタンスの画面は対象外です。
+
 ## 仮想コンテナ {#virtual-containers}
 
 プラグインは、ボタンのメニューなどのために、背後にブロックのないコンテナ画面を開けます。中のアイテムは表示されるだけです：プラグインがアイテムの移動を許可しない限り、クリックしてもメニューやプレイヤーのインベントリのものは動かず、画面を閉じるとカーソルは元に戻ります。これらの呼び出しには `virtual` と、呼び出し元のリージョンにいるプレイヤーが必要です。

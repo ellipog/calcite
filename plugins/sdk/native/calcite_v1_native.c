@@ -3960,4 +3960,12 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
     return t->item_potion(t->host, ctx, stack_ptr, stack_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 490u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_menu_view) + sizeof(t->player_menu_view) || t->player_menu_view == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_menu_view(t->host, ctx, player, out_ptr, out_cap);
+}
+
 #endif

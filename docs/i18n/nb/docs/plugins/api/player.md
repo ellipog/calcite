@@ -1499,3 +1499,21 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | En konfigureringsoppgave registrert av dette programtillegget. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_menu_view
+
+Leser den gjeldende menyen i et område- eller serverkall med tilgang til inventaret. Gir `denied` for en skjerm uten sporing eller en skjerm fra et annet programtillegg, `conflict` for en ugyldig beholder, `unsupported` for en skjerm fra en aktiv instans og `budget_exceeded` over 1 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i dette området. |
+
+Resultat: `bytes`. En navnløs NBT-forbindelse. Den valgfrie stabelen `carried` følger med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Feltet `contents` bruker desimale indekser og utelater tomme plasser. Ekstrafeltene avhenger av menyen. Les den med `MenuView.read`. Ekstrafeltene danner én av disse gruppene (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).

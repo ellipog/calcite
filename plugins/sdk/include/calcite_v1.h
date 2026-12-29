@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 104u
-#define CALCITE_V1_ABI_VERSION 0x10068u
-#define CALCITE_V1_FN_COUNT 490u
+#define CALCITE_V1_ABI_MINOR 105u
+#define CALCITE_V1_ABI_VERSION 0x10069u
+#define CALCITE_V1_FN_COUNT 491u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2541,6 +2541,7 @@ typedef struct CalciteHostV1 {
     int32_t (*server_plugins)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*plugin_services)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_potion)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_menu_view)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4973,6 +4974,11 @@ CALCITE_V1_IMPORT("plugin_services") int32_t calcite_v1_plugin_services(uint64_t
  * no effects. (ID 489)
  */
 CALCITE_V1_IMPORT("item_potion") int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads the committed menu during a region or server call with inventory access. Returns `denied`
+ * for an untracked display or one owned by another plugin, `conflict` for a lost container,
+ * `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB. (ID 490)
+ */
+CALCITE_V1_IMPORT("player_menu_view") int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

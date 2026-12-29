@@ -301,6 +301,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` pokazuje efekty, które nadałby impuls. Nie określa, czy wiązka ma wolną drogę ani kto otrzymał efekt. Poziom zero lub brak głównego efektu daje pustą listę. Drugi wybór liczy się tylko na poziomie czwartym. Powtórzenie głównego efektu zwiększa `amplifier` z 0 do 1. Inny efekt dodatkowy pojawia się po głównym. Każdy efekt trwa `ticks` ticków gry. `Beacon.decode(bytes)` odczytuje jeden zapisany tag złożony `minecraft:beacon` o rozmiarze do 1 MiB. Brakujące lub nieobsługiwane moce dają `none`. Brak `Levels` oznacza zero. Nieprawidłowy poziom daje `bad_layout`.
 
+## Zapisany stan maszyn {#saved-machine-state}
+
+`Machine.read` odczytuje jedną zapisaną encję bloku w bieżącym regionie lub na serwerze z `whole_world`. Menu i ekwipunek pozostają bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` obejmuje piece, piece hutnicze i wędzarki. `progress` zawiera pozostały czas spalania paliwa, czas dotychczasowego przetwarzania i oba całkowite czasy w tickach. `fuel_speed` dotyczy bieżącego paliwa. `recipes_used` przechowuje liczbę użyć według identyfikatora receptury do chwili odebrania wyniku. Zapisane zero różni się od braku klucza.
+- `HopperState.cooldown` opóźnia przesyłanie, dopóki ma wartość dodatnią. Nowy lej może mieć wartość −1. `Crafter` podaje pozostałe ticki animacji, stan wyzwolenia i blokady dziewięciu pól w kolejności wierszy.
+- `Jukebox` przechowuje identyfikator płyty i pozycję na liście odtwarzania (−1, gdy jej brak). `elapsed` to zapisana liczba ticków. Zero oznacza początek utworu. Po zatrzymaniu odtwarzania płyta może pozostać w szafie bez licznika czasu.
+- `Hive` zawiera wszystkich zapisanych mieszkańców ula lub gniazda, ich identyfikatory encji i czasy oraz opcjonalną pozycję kwiatu. Sam minimalny czas pobytu nie określa chwili wylotu pszczoły.
+
+`Machine.decode(bytes)` odczytuje jeden zapisany tag złożony NBT o rozmiarze do 1 MiB. Nieobsługiwana encja bloku daje `bad_argument`, błędne pola dają `bad_layout`, a przekroczenie rozmiaru daje `budget_exceeded`.
+
 ## Właściwości bloku {#what-a-block-is-like}
 
 Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się znajduje. Dotyczy to zarówno bloków z wersji Vanilla, jak i bloków wtyczek. Funkcje są dostępne od wersji 1.39 API, nie wymagają świata ani dodatkowych uprawnień i działają w każdym zakresie po załadowaniu wtyczek. Zwracają `wrong_phase` tylko w wywołaniu zapisu świata, w `init` i `shutdown` dostawcy generowania świata oraz podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories).

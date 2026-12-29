@@ -1499,3 +1499,21 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Zadanie konfiguracji zarejestrowane przez tę wtyczkę. |
 
 W razie powodzenia zwraca 0.
+
+## player_menu_view
+
+Odczytuje zatwierdzony stan menu podczas wywołania regionu lub serwera z dostępem do ekwipunku. Zwraca `denied` dla nieśledzonego widoku lub widoku innej wtyczki, `conflict` dla nieprawidłowego pojemnika, `unsupported` dla ekranu instancji działającej na żywo i `budget_exceeded` powyżej 1 MiB.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Bezimienny złożony znacznik NBT. Oprócz opcjonalnego stosu `carried` zawiera `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Znacznik `contents` używa indeksów dziesiętnych i pomija puste miejsca. Dodatkowe pola zależą od menu. Odczytuje go `MenuView.read`. Dodatkowe pola tworzą jedną z tych grup (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).

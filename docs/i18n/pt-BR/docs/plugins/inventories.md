@@ -259,6 +259,23 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## O menu atual {#the-current-menu}
+
+Em uma chamada de região ou servidor com acesso ao inventário, `current_menu` lê os espaços superiores já confirmados em `slots` e a pilha do cursor em `carried`. Os espaços vazios mantêm a posição. Sem contêiner aberto, `inventory` traz o resultado da fabricação em 0 e os ingredientes de 1 a 4. Use `item` para editar uma cópia independente. As alterações pendentes aparecem após a confirmação. O SDK chama `player_menu_view` uma vez por captura.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` lista as receitas do cortador de pedras ou os padrões do tear na ordem dos botões. Se nenhuma linha corresponder, `choice` retorna `none`. No comércio, `hint` é a linha solicitada e `active` é a oferta que o pagamento cobre, ou -1. `Furnace` fornece o tempo de queima restante e o tempo de cozimento decorrido. `Brewing` fornece o tempo e o combustível restantes. Confira cada total antes de dividir.
+
+O cliente pode reutilizar `window` e reiniciar o contador `state`. Use `same_opening` na mesma execução do servidor. Se o menu for substituído, `refresh` falha com `conflict`. Somente a instância proprietária do plugin recebe o ID da visualização e a revisão da edição em `Tracked`. Telas sem rastreamento e de instâncias ao vivo ficam indisponíveis.
+
 ## Contêineres virtuais {#virtual-containers}
 
 Um plugin pode abrir uma tela de contêiner sem nenhum bloco por trás, para um menu de botões. Os itens nela são só mostrados: um clique nunca move nada no menu nem no inventário do jogador, e fechar a tela restaura o cursor, a menos que o plugin permita mover itens nela. Essas chamadas exigem `virtual` e um jogador na região que faz a chamada.

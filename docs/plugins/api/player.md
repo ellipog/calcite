@@ -1499,3 +1499,21 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | A configuration task registered by this plugin. |
 
 Returns 0 on success.
+
+## player_menu_view
+
+Reads the committed menu during a region or server call with inventory access. Returns `denied` for an untracked display or one owned by another plugin, `conflict` for a lost container, `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT compound. The optional `carried` stack accompanies `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). The sparse `contents` compound uses decimal indices. Extra fields depend on the menu. `MenuView.read` decodes it. Extra fields occur in one of these groups (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).

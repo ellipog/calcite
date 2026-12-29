@@ -259,6 +259,23 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## Das aktuelle Menü {#the-current-menu}
+
+Bei einem Regions- oder Serveraufruf mit Inventarzugriff liest `current_menu` die übernommenen oberen Plätze in `slots` und den Stapel am Mauszeiger in `carried`. Leere Plätze behalten ihre Position. Ist kein Behälter geöffnet, enthält `inventory` das Herstellungsergebnis auf Platz 0 und die Zutaten auf den Plätzen 1 bis 4. Mit `item` bearbeitest du eine unabhängige Kopie. Ausstehende Änderungen erscheinen nach der Übernahme. Das SDK ruft `player_menu_view` pro Momentaufnahme einmal auf.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` listet die Rezepte der Steinsäge oder die Muster des Webstuhls in der Reihenfolge der Schaltflächen auf. Ohne passenden Eintrag liefert `choice` den Wert `none`. Beim Handel ist `hint` die angeforderte Zeile und `active` das zur Zahlung passende Angebot oder -1. `Furnace` gibt die verbleibende Brenndauer und die verstrichene Garzeit an. `Brewing` liefert Restzeit und Brennstoff. Prüfe vor dem Teilen den jeweiligen Gesamtwert.
+
+Der Client kann `window` wiederverwenden und `state` kann überlaufen. Verwende `same_opening` innerhalb eines Serverlaufs. Wurde das Menü ersetzt, schlägt `refresh` mit `conflict` fehl. Nur die zuständige Plugin-Instanz erhält über `Tracked` die Ansichts-ID und die Bearbeitungsrevision. Nicht verfolgte Ansichten und Bildschirme aus Live-Instanzen sind nicht verfügbar.
+
 ## Virtuelle Behälter {#virtual-containers}
 
 Dein Plugin kann ein Behältermenü ohne zugehörigen Block öffnen und die Gegenstände darin als Schaltflächen verwenden. Standardmäßig dienen sie nur zur Anzeige. Ein Klick verschiebt weder im Menü noch im Spielerinventar Gegenstände. Beim Schließen wird der ursprüngliche Cursorzustand wiederhergestellt. Dein Plugin kann das Verschieben von Gegenständen ausdrücklich erlauben. Für diese Aufrufe brauchst du `virtual` und der Spieler muss sich in der aufrufenden Region befinden.

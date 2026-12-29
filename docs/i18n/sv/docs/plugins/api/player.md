@@ -1499,3 +1499,21 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | En konfigurationsuppgift registrerad av detta plugin. |
 
 Returnerar 0 vid framgång.
+
+## player_menu_view
+
+Läser den aktuella menyn i ett region- eller serveranrop med åtkomst till inventariet. Ger `denied` för en vy utan spårning eller en annan insticksmoduls vy, `conflict` för en ogiltig behållare, `unsupported` för en vy från en liveinstans och `budget_exceeded` över 1 MiB.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen compound. Den valfria stapeln `carried` följer med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Fältet `contents` använder decimalindex och utelämnar tomma platser. Extra fält beror på menyn. Läs den med `MenuView.read`. Extra fält bildar en av dessa grupper (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).

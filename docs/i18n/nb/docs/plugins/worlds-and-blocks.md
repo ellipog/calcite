@@ -301,6 +301,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` viser hvilke effekter en puls ville gitt. Funksjonen sier ingenting om strålen har fri vei eller hvem som fikk en effekt. Nivå null eller manglende hovedeffekt gir en tom liste. Bare på nivå fire teller det andre valget. Gjentas hovedeffekten, øker `amplifier` fra 0 til 1. En annen tilleggseffekt følger etter hovedeffekten. Hver effekt varer i `ticks` spilltikk. `Beacon.decode(bytes)` leser én lagret sammensatt NBT-tagg av typen `minecraft:beacon` på opptil 1 MiB. Manglende eller ukjente krefter gir `none`. Mangler `Levels`, brukes null. Et ugyldig nivå gir `bad_layout`.
 
+## Lagret maskintilstand {#saved-machine-state}
+
+`Machine.read` leser én lagret blokkentitet i denne regionen eller på serveren med `whole_world`. Menyen og inventaret forblir urørt.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` dekker ovner, masovner og røykovner. `progress` inneholder gjenværende brenntid, forløpt tilberedningstid og begge totaltidene i tikk. `fuel_speed` gjelder det nåværende brenselet. `recipes_used` teller bruk per oppskrifts-ID til resultatet tas ut. En lagret null skiller seg fra en manglende nøkkel.
+- `HopperState.cooldown` forsinker overføringer så lenge verdien er positiv. En ny trakt kan ha verdien −1. `Crafter` viser gjenværende animasjonstikk, utløserflagget og sperrestatus for de ni plassene rad for rad.
+- `Jukebox` lagrer plate-ID og plass i spillelisten (−1 hvis den mangler). `elapsed` er antallet lagrede tikk. Null angir starten på sangen. Når avspillingen er stoppet, kan platen stå i uten tidsmåler.
+- `Hive` tar med alle lagrede beboere i en bikube eller et biebol, med entitets-ID-er og tidsverdier, samt blomstens posisjon hvis den finnes. Minstetiden alene sier ikke når en bie flyr ut.
+
+`Machine.decode(bytes)` leser én lagret NBT-sammensetning på opptil 1 MiB. En blokkentitet som ikke støttes, gir `bad_argument`, ugyldige felt gir `bad_layout` og for store data gir `budget_exceeded`.
+
 ## Hvordan en blokk er {#what-a-block-is-like}
 
 Disse forteller hvordan en blokktilstand er uansett hvor den plasseres, både for vanilla-blokker og for plugins egne. De kom med API 1.39, trenger verken verden eller kapabilitet og virker i alle scopes når pluginene er lastet inn. Bare et lagringskall, `init` og `shutdown` hos en leverandør for verdensgenerering og handlerne for [hendelsene med handlingsoppføringer](events.md#blocks-items-and-inventories) får `wrong_phase`.
