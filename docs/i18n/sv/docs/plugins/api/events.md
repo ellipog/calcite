@@ -368,6 +368,7 @@ En entitet är på väg in i en värld, vad den än kommer av. Att avbryta håll
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
+| `parent` | [`handle:entity`](README.md#handles) | nej | Bara när en shulker delar sig. Den ursprungliga shulkern har redan teleporterat sig. Om du avbryter skapas ingen kopia och originalet stannar på målplatsen. Valfritt. |
 
 ## entity_remove
 
@@ -1595,3 +1596,20 @@ Utlöses före varje kommando på den sida som spelaren klickade på, om skylten
 | `pos` | `block_pos` | nej | Skyltens blockposition. |
 | `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
 | `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |
+
+## phantom_spawn
+
+Servern har hittat en plats för en grupp fantomer på grund av sömnbrist. Den frågar en gång per medlem innan gruppen skapas. Avbryt för att hoppa över en medlem. Varje fantom som skapas utlöser fortfarande entity_spawn.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren vars sömnbrist gav upphov till gruppen. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Det föreslagna blocket som är gemensamt för hela gruppen. |
+| `index` | `i32` | nej | Medlemmens plats i den ursprungliga gruppen, räknat från noll. |
+| `count` | `i32` | nej | Antalet fantomer som lottades fram före eventuella avbrott. |
+| `abort_group` | `bool` | ja | Sätt till true och avbryt för att hoppa över resten av den här spelarens grupp. Standardvärdet är false. Övriga spelare får fortfarande sin tur. |

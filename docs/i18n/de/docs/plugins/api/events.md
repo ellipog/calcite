@@ -368,6 +368,7 @@ Eine Entität kommt gleich in eine Welt, unabhängig vom Auslöser. Ein Abbruch 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
+| `parent` | [`handle:entity`](README.md#handles) | nein | Nur bei der Verdopplung eines Shulkers. Der ursprüngliche Shulker hat sich bereits teleportiert. Ein Abbruch verhindert das Duplikat und lässt den Shulker am Ziel. Optional. |
 
 ## entity_remove
 
@@ -1595,3 +1596,20 @@ Wird vor jedem Befehl auf der angeklickten Seite eines Schilds ausgelöst, wenn 
 | `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
 | `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
 | `command` | `str` | ja | Der Befehl ohne den ersten führenden `/`, falls vorhanden. |
+
+## phantom_spawn
+
+Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor dem Erzeugen der Gruppe fragt er für jedes Mitglied einmal nach. Ein Abbruch überspringt ein Mitglied. Für jedes erzeugte Phantom folgt wie gewohnt entity_spawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, dessen Schlafmangel die Gruppe ausgelöst hat. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der vorgesehene Block für die ganze Gruppe. |
+| `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
+| `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
+| `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |

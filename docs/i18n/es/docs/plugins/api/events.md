@@ -368,6 +368,7 @@ Una entidad está a punto de llegar a un mundo, sea cual sea su origen. Cancelar
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | El motivo por el que aparece la entidad. |
+| `parent` | [`handle:entity`](README.md#handles) | no | Solo al duplicarse un shulker. El original ya se ha teletransportado. Cancelar impide la aparición del duplicado y deja al original en su destino. Opcional. |
 
 ## entity_remove
 
@@ -1595,3 +1596,20 @@ Se dispara antes de cada comando de la cara pulsada de un cartel con comandos ha
 | `pos` | `block_pos` | no | La posición del bloque del cartel. |
 | `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
 | `command` | `str` | sí | El comando sin la primera `/` inicial, si la hay. |
+
+## phantom_spawn
+
+El generador de fantasmas por insomnio ha encontrado un sitio para un grupo. Consulta una vez por miembro antes de crear el grupo. Cancelar omite un miembro. Cada fantasma creado sigue pasando por entity_spawn.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador cuya falta de descanso provocó la aparición del grupo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque propuesto para todo el grupo. |
+| `index` | `i32` | no | La posición del miembro en el grupo original, a partir de cero. |
+| `count` | `i32` | no | El número de fantasmas elegido al azar antes de las cancelaciones. |
+| `abort_group` | `bool` | sí | Ponlo en true y cancela para omitir el resto del grupo de este jugador. Por defecto vale false. Los demás jugadores conservan su turno. |

@@ -368,6 +368,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
+| `parent` | [`handle:entity`](README.md#handles) | no | Only for a shulker duplicate. The original shulker has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Optional. |
 
 ## entity_remove
 
@@ -1595,3 +1596,20 @@ Before each command on the clicked side of an enabled sign. Cancelling stops thi
 | `pos` | `block_pos` | no | The sign's block position. |
 | `front` | `bool` | no | True for the front of the sign, false for the back. |
 | `command` | `str` | yes | The command with one leading `/` removed if present. |
+
+## phantom_spawn
+
+The insomnia spawner has found a place for a group. It asks once per member before making the group. Cancel to skip one member. The usual entity_spawn still follows for each phantom made.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player whose time without rest triggered the group. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The proposed block, shared by the group. |
+| `index` | `i32` | no | The member's position in the original group, starting at zero. |
+| `count` | `i32` | no | How many phantoms the spawner rolled, before cancellations. |
+| `abort_group` | `bool` | yes | Set true and cancel to skip the rest of this player's group. Defaults to false. Other players still get their turns. |

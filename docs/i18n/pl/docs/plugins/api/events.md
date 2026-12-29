@@ -368,6 +368,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
+| `parent` | [`handle:entity`](README.md#handles) | nie | Tylko przy podziale shulkera. Pierwotny shulker już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Opcjonalne. |
 
 ## entity_remove
 
@@ -1595,3 +1596,20 @@ Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli mo�
 | `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
 | `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
 | `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## phantom_spawn
+
+Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utworzeniem grupy pyta o każdego fantoma z osobna. Anulowanie pomija jednego z nich. Każdy utworzony fantom nadal wywołuje entity_spawn.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, którego brak snu wywołał pojawienie się grupy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Proponowany blok wspólny dla całej grupy. |
+| `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
+| `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
+| `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |

@@ -528,12 +528,12 @@ import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, E
 import world.guards.{BLOCKS, ENTITIES, GuardMessage, GuardSet, Guards, ITEMS, Kinds, guard_bytes, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What, WhichBoxes}
 import plugin.abi_v1.{EVENT_EXPLOSION}
-import plugin.abi_v1.{EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, SPAWN_REASON_BREEDING, SPAWN_REASON_CHUNK_GENERATION, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG, SPAWN_REASON_STRUCTURE}
+import plugin.abi_v1.{EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, EVENT_PHANTOM_SPAWN, SPAWN_REASON_BREEDING, SPAWN_REASON_CHUNK_GENERATION, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG, SPAWN_REASON_STRUCTURE}
 import world.entities.{EntitySight, GoneTold, bearing_of, sight_of_entity, sight_of_mob, sight_of_stand}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, entity_template, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
-import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
+import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, PhantomPack, phantom_pack, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.natural.{LocalSpawnMask, SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, StorageEdit, storage_id}
@@ -4530,10 +4530,11 @@ fn dispatch_make(dr: mut Driver, c: RuleCaller, here: u64, at: (i32, i32, i32), 
 }
 
 // What `entity_spawn` tells of the entity `entity`, spawning because of `why`.
-fn spawn_fields(entity: u64, why: u32) -> List<u8> ! i32 {
+fn spawn_fields(entity: u64, why: u32, parent: i32? = none) -> List<u8> ! i32 {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
     fields.insert(String("reason"), Tag.Int(i32.wrap(why)))
+    if let id = parent { fields.insert(String("parent"), Tag.Long(i64.wrap(mob_handle(id)))) }
     return try frame_event(fields)
 }
 
@@ -33606,30 +33607,73 @@ impl Network {
         }
     }
 
-    // `PhantomSpawner.tick`'s look at each of `players`, the level `d`'s, once it's due (CAL-200),
-    // drawing from `random`, the level's, lent out: the phantoms it makes, made as natural
-    // spawning makes mobs, with the server's counters and living facts, added to the level after,
-    // in turn.
+    // `PhantomSpawner.tick` (CAL-200). Finish one player's group before rolling the next,
+    // but add them all in order afterwards, as before. A handler can itself ask for a spawn.
+    // Lend the maker its IDs and seeds only after the decisions, and return them before the
+    // next call so no two entities draw the same ID or seed.
     fn spawn_phantoms(mut self, d: usize, players: own List<SpawnerPlayer>, random: mut TapedRandom) {
-        let n = self.world.natural.take() else return
+        if self.world.natural == none { return }
         let place = self.spawn_place(d, players, List<i32>())
         var maker = self.mob_making(d)
-        maker.ids = self.lend_ids()
-        maker.seeds = self.lend_seeds()
-        maker.lf = self.living_facts.take()
         _ = self.mob_facts_ready()
-        maker.facts = self.mob_facts.take()
         let phantom = self.entity_type("minecraft:phantom")
         let sky = self.world.dims[d].sky_light
-        spawn_phantoms(n, place, self.levels[d], mut maker, phantom, sky, mut random)
-        self.world.natural = some(n)
-        self.give_back_ids(maker.ids)
-        self.give_back_seeds(maker.seeds)
-        self.living_facts = maker.lf.take()
-        self.mob_facts = maker.facts.take()
+        let heard = self.dry == none and self.plugins_listen(EVENT_PHANTOM_SPAWN)
+        for p in place.players {
+            var pack = phantom_pack(self.world.natural!, place, self.levels[d], p, phantom, sky, mut random) else continue
+            if heard {
+                pack.count = self.allowed_phantoms(d, p.entity_id, pack)
+                if pack.count == 0 { continue }
+            }
+            maker.ids = self.lend_ids()
+            maker.seeds = self.lend_seeds()
+            maker.lf = self.living_facts.take()
+            maker.facts = self.mob_facts.take()
+            spawn_phantoms(place, pack, mut maker, phantom, mut random)
+            self.give_back_ids(maker.ids)
+            self.give_back_seeds(maker.seeds)
+            self.living_facts = maker.lf.take()
+            self.mob_facts = maker.facts.take()
+        }
         for m in maker.made {
             self.add_mob_for(d, m.copy(), SPAWN_REASON_NATURAL)
         }
+    }
+
+    // Match by entity ID, never position or a previous occupant of a connection slot.
+    fn phantom_player(self, d: usize, id: i32) -> u64? {
+        let slot = self.slot_of_entity(id) else return none
+        let held = self.connections[slot] else return none
+        let c = held.value else return none
+        if c.closing or c.gone or not in_world(c) or c.player.entity_id != id or c.player.dim != d or c.player.removed or c.player.mode == GameType.Spectator { return none }
+        return some(plugin_player(c))
+    }
+
+    // All attempts in a group have the same position and no entity yet. Cancelling one
+    // skips only that member unless the handler also asks to stop this player's group.
+    fn allowed_phantoms(mut self, d: usize, id: i32, pack: PhantomPack) -> i32 {
+        let player = self.phantom_player(d, id) else return pack.count
+        let frame = self.spawn_frame(d)
+        let world = self.plugin_world_handle(d)
+        let (x, z) = (pack.x, pack.z)
+        var allowed = 0
+        for i in 0..pack.count {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+            fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+            fields.insert(String("pos"), Tag.IntArray([x, pack.y, z]))
+            fields.insert(String("index"), Tag.Int(i))
+            fields.insert(String("count"), Tag.Int(pack.count))
+            fields.insert(String("abort_group"), Tag.Byte(0))
+            let ok(input) = frame_event(fields) else { allowed += 1; continue }
+            let outcome = self.framed_region_event(frame.copy(), d, EVENT_PHANTOM_SPAWN, input, x, z, none, 0, [(x >> 4, z >> 4)])
+            if not outcome.cancelled {
+                allowed += 1
+            } else if outcome.field("abort_group") == some(Tag.Byte(1)) {
+                break
+            }
+        }
+        return allowed
     }
 
     // A chunk mobs may spawn in, as `tickSpawningChunk` ticks it (D315). Its inhabited time goes
@@ -35722,7 +35766,7 @@ impl Network {
         for (_, slot) in order {
             if let cx_cb_22795 = self.connections[slot] {
                 let c = cx_cb_22795.value else panic("empty conn")
-                out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.time_since_rest() })
+                out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.time_since_rest(), entity_id: c.player.entity_id })
             }
         }
         return out
@@ -45587,10 +45631,10 @@ impl Network {
 
     // Whether the entity `id`, about to be added to the level `d` as `sight` shows it, is: as plugins
     // answered where they were asked ahead, `ask_spawn`, else as they do now, told `spawn_why`.
-    fn spawn_let(mut self, d: usize, id: i32, sight: EntitySight) -> bool {
+    fn spawn_let(mut self, d: usize, id: i32, sight: EntitySight, parent: i32? = none) -> bool {
         if let at = self.spawn_answers.position(|a| a.0 == id) { return self.spawn_answers.remove(at).1 }
         let why = self.spawn_why else return true
-        return self.spawn_event(d, id, sight, why)
+        return self.spawn_event(d, id, sight, why, parent)
     }
 
     // Whether the entity `id`, just added to the level `d`, is there, which it isn't where plugins
@@ -45640,9 +45684,9 @@ impl Network {
     }
 
     // `add_mob` of a mob that spawns because of `why`.
-    fn add_mob_for(mut self, d: usize, m: own Mob, why: u32) {
+    fn add_mob_for(mut self, d: usize, m: own Mob, why: u32, parent: i32? = none) {
         let was = self.spawning_for(some(why))
-        self.add_mob(d, m)
+        self.add_mob(d, m, parent)
         self.spawn_why = was
     }
 
@@ -45654,10 +45698,10 @@ impl Network {
     // `entity_spawn` for the entity `id`, which isn't in the level `d` yet, as `sight` shows it: whether
     // plugins let it be added. What they ask for in the level as they hear of it waits in its queue for
     // the step to be done, behind what they asked for of a hit it's part of.
-    fn spawn_event(mut self, d: usize, id: i32, sight: EntitySight, why: u32) -> bool {
+    fn spawn_event(mut self, d: usize, id: i32, sight: EntitySight, why: u32, parent: i32? = none) -> bool {
         let kind = self.sight_kind(sight) else return true
         let entity = entity_snapshot(id, kind, sight.body, sight.health, sight.on_fire, sight.shared)
-        let ok(input) = spawn_fields(entity.entity, why) else return true
+        let ok(input) = spawn_fields(entity.entity, why, parent) else return true
         let queued = self.levels[d].queue.len()
         let frame = self.spawn_frame(d)
         let (x, z) = (i32.saturate(entity.x.floor()), i32.saturate(entity.z.floor()))
@@ -68408,7 +68452,7 @@ impl Network {
             Shown.CartLoot(at) => return self.shown_cart_loot(es, d, id, at),
             Shown.CartTake(at) => return self.shown_cart_take(es, d, id, at),
             Shown.Took(shown) => return self.shown_took(es, d, id, shown),
-            Shown.ShulkerSplit(shown) => return self.shown_shulker_split(es, d, shown),
+            Shown.ShulkerSplit(shown) => return self.shown_shulker_split(es, d, id, shown),
             Shown.Dropped(shown) => return self.shown_dropped(es, d, shown),
             Shown.Converted(shown) => return self.shown_converted(es, d, id, shown),
             Shown.Merged(shown) => return self.shown_merged(es, d, shown),
@@ -70365,7 +70409,7 @@ impl Network {
 
     // `show_one`'s `Shown.ShulkerSplit`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_shulker_split(mut self, es: own LevelEntities, d: usize, shown: ((f64, f64, f64), Aabb, i8)) -> LevelEntities {
+    fn shown_shulker_split(mut self, es: own LevelEntities, d: usize, parent: i32, shown: ((f64, f64, f64), Aabb, i8)) -> LevelEntities {
         let (was, bounds, colour) = shown
         // `hitByShulkerBullet` (CAL-467): the shulkers alive in its old box grown 8, and
         // unless the level's draw falls under a fifth of those but it, its baby there.
@@ -70376,7 +70420,7 @@ impl Network {
             return es
         }
         self.put_entities(d, es)
-        self.split_shulker(d, was, colour)
+        self.split_shulker(d, parent, was, colour)
         return self.take_entities(d)
     }
 
@@ -107403,7 +107447,7 @@ impl Network {
         self.spawn_why = why
     }
 
-    fn add_mob(mut self, d: usize, m: own Mob) {
+    fn add_mob(mut self, d: usize, m: own Mob, parent: i32? = none) {
         if d < self.levels.len() {
             self.levels[d].track_sent = true
         }
@@ -107414,7 +107458,7 @@ impl Network {
         if self.uuid_refused(d, "Mob", m.living.body) {
             return
         }
-        if self.asks_spawns() and not self.spawn_let(d, m.living.body.id, sight_of_mob(m)) {
+        if self.asks_spawns() and not self.spawn_let(d, m.living.body.id, sight_of_mob(m), parent) {
             return
         }
         if let trace = mut self.rig_trace {
@@ -168134,7 +168178,7 @@ impl Network {
     // A shulker's baby, `hitByShulkerBullet` (CAL-467): made `BREEDING`, so not finalized, its
     // entity ID next, of its parent's colour, `setVariant`, put where its parent was, `snapTo`,
     // and added.
-    fn split_shulker(mut self, d: usize, was: (f64, f64, f64), colour: i8) {
+    fn split_shulker(mut self, d: usize, parent: i32, was: (f64, f64, f64), colour: i8) {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             return
         }
@@ -168154,7 +168198,7 @@ impl Network {
         // `snapTo(oldPosition)`, turned as it was made.
         let (turn, pitch) = (baby.living.body.y_rot, baby.living.body.x_rot)
         baby.living.snap_to(x, y, z, turn, pitch)
-        self.add_mob_for(d, baby, SPAWN_REASON_BREEDING)
+        self.add_mob_for(d, baby, SPAWN_REASON_BREEDING, some(parent))
         self.send_level_events(d)
     }
 
