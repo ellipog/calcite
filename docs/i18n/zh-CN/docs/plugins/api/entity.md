@@ -475,7 +475,7 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 ## entity_nbt_remove
 
-在应用更改时删除一个顶层 NBT 字段。字段不存在时不做任何操作。
+在应用更改时删除一个顶层 NBT 字段。字段不存在时不做任何操作。对于玩家以及 `id`、`UUID` 和 `Pos`，返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -475,7 +475,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_nbt_remove
 
-Remove um campo NBT do nível superior ao aplicar a alteração. Se o campo não existir, nada muda.
+Remove um campo NBT do nível superior ao aplicar a alteração. Se o campo não existir, nada muda. Retorna `denied` para um jogador e para `id`, `UUID` e `Pos`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

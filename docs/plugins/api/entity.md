@@ -475,7 +475,7 @@ Returns 0 on success.
 
 ## entity_nbt_remove
 
-Removes one top-level NBT field when the change runs. A missing field does nothing.
+Removes one top-level NBT field when the change runs. A missing field does nothing. Returns `denied` for a player and for `id`, `UUID` and `Pos`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

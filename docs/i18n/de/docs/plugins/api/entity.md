@@ -475,7 +475,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## entity_nbt_remove
 
-Entfernt beim Ausführen der Änderung ein NBT-Feld auf oberster Ebene. Fehlt das Feld, passiert nichts.
+Entfernt beim Ausführen der Änderung ein NBT-Feld auf oberster Ebene. Fehlt das Feld, passiert nichts. Gibt für Spieler sowie für `id`, `UUID` und `Pos` `denied` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

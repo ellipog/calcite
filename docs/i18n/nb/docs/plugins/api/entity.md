@@ -475,7 +475,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_nbt_remove
 
-Fjerner ett NBT-felt på øverste nivå når endringen utføres. Hvis feltet mangler, skjer ingenting.
+Fjerner ett NBT-felt på øverste nivå når endringen utføres. Hvis feltet mangler, skjer ingenting. Returnerer `denied` for en spiller og for `id`, `UUID` og `Pos`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
