@@ -766,16 +766,22 @@ pub struct Context {
 }
 
 impl Context {
-    /// The last argument named `name`.
-    pub fn argument(self, name: str) -> Value? {
+    /// Index of the last argument named `name`, for zero-copy value inspection.
+    pub fn arg_index(self, name: str) -> usize? {
         var i = self.arguments.len()
         while i > 0 {
             i -= 1
             if self.arguments[i].name == name {
-                return some(self.arguments[i].value.copy())
+                return some(i)
             }
         }
         return none
+    }
+
+    /// The last argument named `name`.
+    pub fn argument(self, name: str) -> Value? {
+        let i = self.arg_index(name) else return none
+        return some(self.arguments[i].value.copy())
     }
 
     /// Where the last argument named `name` is, in the input.
@@ -888,12 +894,8 @@ fn whole(t: Tree, first: own Reader, begun: own Context, level: i32, types: Regi
     return Parse { contexts: found.contexts, reader: r, errors: found.errors }
 }
 
-/// `Commands.finishParsing`: the context whose command runs, or why there's none.
-/// `getParseException`: where reading stopped short, the one node's failure there, or else an
-/// unknown command where nothing was read and an unknown argument where something was; then
-/// `ContextChain.tryFlatten`: a last context with no command is an unknown command, where
-/// reading stopped.
-pub fn finish(p: Parse) -> Context ! SyntaxError {
+/// Validates `p` as `finish` does without cloning its last `Context`.
+pub fn check_finished(p: Parse) ! SyntaxError {
     if p.reader.can_read() {
         if p.errors.len() == 1 {
             let (_, e) = p.errors[0].copy()
@@ -904,11 +906,19 @@ pub fn finish(p: Parse) -> Context ! SyntaxError {
         }
         fail p.reader.error_here("command.unknown.argument", [])
     }
-    let last = p.last()
-    if last.command == none {
+    if p.contexts[p.contexts.len() - 1].command == none {
         fail p.reader.error_here("command.unknown.command", [])
     }
-    return last
+}
+
+/// `Commands.finishParsing`: the context whose command runs, or why there's none.
+/// `getParseException`: where reading stopped short, the one node's failure there, or else an
+/// unknown command where nothing was read and an unknown argument where something was; then
+/// `ContextChain.tryFlatten`: a last context with no command is an unknown command, where
+/// reading stopped.
+pub fn finish(p: Parse) -> Context ! SyntaxError {
+    try check_finished(p)
+    return p.last()
 }
 
 /// `SignableCommand.of`: the message arguments a parse read, each context's in order, by name,
@@ -1026,9 +1036,8 @@ impl Builder {
         let qualified = rest.contains(":")
         for id in ids {
             if qualified {
-                let full = id.to_string()
-                if matches_part(rest, full) {
-                    self.suggest_with_rem("{prefix}{full}", none, rem)
+                if matches_part_id(rest, id.namespace, id.path) {
+                    self.suggest_with_rem("{prefix}{id.to_string()}", none, rem)
                 }
             } else if matches_part(rest, id.namespace) or matches_part(rest, id.path) {
                 self.suggest_with_rem("{prefix}{id.to_string()}", none, rem)
@@ -1045,9 +1054,8 @@ impl Builder {
         let qualified = typed.contains(":")
         for id in ids {
             if qualified {
-                let full = id.to_string()
-                if matches_part(typed, full) {
-                    let shown = if id.namespace == "minecraft" { id.path.copy() } else { full }
+                if matches_part_id(typed, id.namespace, id.path) {
+                    let shown = if id.namespace == "minecraft" { id.path.copy() } else { id.to_string() }
                     self.suggest_with_rem(shown, none, rem)
                 }
             } else if matches_part(typed, id.namespace) or matches_part(typed, id.path) {
@@ -1065,8 +1073,8 @@ impl Builder {
         let has_suffix = suffix.len() > 0
         for id in ids {
             if qualified {
-                let full = id.to_string()
-                if matches_part(typed, full) {
+                if matches_part_id(typed, id.namespace, id.path) {
+                    let full = id.to_string()
                     let out = if has_suffix { "{full}{suffix}" } else { full }
                     self.suggest_with_rem(out, none, rem)
                 }
@@ -1103,9 +1111,8 @@ impl Builder {
         let qualified = typed.contains(":")
         for (id, tooltip) in values {
             if qualified {
-                let full = id.to_string()
-                if matches_part(typed, full) {
-                    self.suggest_with_rem(full, some(tooltip.copy()), rem)
+                if matches_part_id(typed, id.namespace, id.path) {
+                    self.suggest_with_rem(id.to_string(), some(tooltip.copy()), rem)
                 }
             } else if matches_part(typed, id.namespace) or matches_part(typed, id.path) {
                 self.suggest_with_rem(id.to_string(), some(tooltip.copy()), rem)
@@ -1119,7 +1126,7 @@ impl Builder {
         let rem = self.remaining()
         let typed = rem.to_lower_root()
         for v in values {
-            if matches_part(typed, v.to_lower_root()) {
+            if matches_part_ci(typed, v) {
                 self.suggest_with_rem(v.copy(), none, rem)
             }
         }
@@ -1990,41 +1997,60 @@ pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
     }
     var start = all[0].start
     var end = all[0].end
+    var uniform = true
     for s in all {
-        if s.start < start {
-            start = s.start
-        }
-        if s.end > end {
-            end = s.end
+        if s.start != start or s.end != end {
+            uniform = false
+            if s.start < start {
+                start = s.start
+            }
+            if s.end > end {
+                end = s.end
+            }
         }
     }
-    let units = units_of(input)
-    var wide = List<Suggestion>()
-    for s in all {
-        var text = String()
-        if start < s.start {
-            text.push_str(from_units(units, start, s.start))
+    let once = if uniform {
+        as_hash_set(all)
+    } else {
+        let units = units_of(input)
+        var wide = List<Suggestion>()
+        wide.reserve(all.len())
+        for s in all {
+            var text = String()
+            if start < s.start {
+                text.push_str(from_units(units, start, s.start))
+            }
+            text.push_str(s.text)
+            if end > s.end {
+                text.push_str(from_units(units, s.end, end))
+            }
+            // `expand` keeps an `IntegerSuggestion` only where the range is its own already.
+            let number = if start == s.start and end == s.end { s.number } else { none }
+            wide.push(Suggestion { start: start, end: end, text: text, tooltip: s.tooltip.copy(), number: number })
         }
-        text.push_str(s.text)
-        if end > s.end {
-            text.push_str(from_units(units, s.end, end))
-        }
-        // `expand` keeps an `IntegerSuggestion` only where the range is its own already.
-        let number = if start == s.start and end == s.end { s.number } else { none }
-        wide.push(Suggestion { start: start, end: end, text: text, tooltip: s.tooltip.copy(), number: number })
+        as_hash_set(wide)
     }
-    let once = as_hash_set(wide)
     // Sorted by where they are, as a request may find thousands: those that tie stay in order.
+    let n = once.len()
     var order = List<usize>()
+    order.reserve(n)
     var keys = List<String>()
-    for i in 0..once.len() {
+    keys.reserve(n)
+    var has_num = false
+    var has_text = false
+    for i in 0..n {
         order.push(i)
         keys.push(once[i].text.to_lower_root())
+        if once[i].number != none {
+            has_num = true
+        } else {
+            has_text = true
+        }
     }
-    if once.any(|s| s.number != none) and once.any(|s| s.number == none) {
+    if has_num and has_text {
         // Numbers and texts together have no one order, `2` before `10` before `15` before `2`, which
         // `sort_by` doesn't take: each is put before those it comes before, one step at a time.
-        for i in 1..order.len() {
+        for i in 1..n {
             var j = i
             while j > 0 and compare_shown(once[order[j]], keys[order[j]], once[order[j - 1]], keys[order[j - 1]]) == Ordering.Less {
                 let k = order[j]
@@ -2039,7 +2065,12 @@ pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
             if by_text == Ordering.Equal { a.cmp(b) } else { by_text }
         })
     }
-    return Suggestions { start: start, end: end, list: order.map(|i| once[i].copy()) }
+    var list = List<Suggestion>()
+    list.reserve(n)
+    for i in order {
+        list.push(once[i].copy())
+    }
+    return Suggestions { start: start, end: end, list: list }
 }
 
 // Whether `a` and `b` are the same by `equals`: the same range, text and tooltip, and the same
@@ -2054,21 +2085,33 @@ fn same_suggestion(a: Suggestion, b: Suggestion) -> bool {
 // in a bucket, in the order they came, as a resize keeps it. A bucket of nine or more, which
 // would make the table grow or a tree, never comes of a command's suggestions.
 fn as_hash_set(all: List<Suggestion>) -> List<Suggestion> {
+    let n = all.len()
     // Each one's spread hash and where it is in `all`, those of a hash in the order they came.
     var hashed = List<(i32, usize)>()
-    for i in 0..all.len() {
+    hashed.reserve(n)
+    for i in 0..n {
         let h = suggestion_hash(all[i])
         hashed.push((h ^ i32.wrap(u32.wrap(h) >> 16), i))
     }
     hashed.sort()
     // Two that are the same have one hash, so only those with it are looked at.
     var once = List<(i32, usize)>()
+    once.reserve(n)
     var first: usize = 0
     for (h, i) in hashed {
         if first < once.len() and once[first].0 != h {
             first = once.len()
         }
-        if not once[first..].any(|o| same_suggestion(all[o.1], all[i])) {
+        var dup = false
+        var k = first
+        while k < once.len() {
+            if same_suggestion(all[once[k].1], all[i]) {
+                dup = true
+                break
+            }
+            k += 1
+        }
+        if not dup {
             once.push((h, i))
         }
     }
@@ -2077,17 +2120,29 @@ fn as_hash_set(all: List<Suggestion>) -> List<Suggestion> {
         size *= 2
     }
     let mask = i32.wrap(size - 1)
-    var order = once.map(|x| (x.0 & mask, x.1))
+    var order = List<(i32, usize)>()
+    order.reserve(once.len())
+    for x in once {
+        order.push((x.0 & mask, x.1))
+    }
     order.sort()
-    return order.map(|x| all[x.1].copy())
+    var out = List<Suggestion>()
+    out.reserve(order.len())
+    for x in order {
+        out.push(all[x.1].copy())
+    }
+    return out
 }
+
+// `Style.EMPTY.hashCode()`: 31^10 wrapping i32.
+const EMPTY_STYLE_HASH: i32 = -1796951359
 
 // `Suggestion.hashCode`, `Objects.hash(range, text, tooltip)`, the range's `Objects.hash(start,
 // end)`; an `IntegerSuggestion`'s `Objects.hash(super.hashCode(), value)` (CAL-1281).
 fn suggestion_hash(s: Suggestion) -> i32 {
     let range = (31 + i32.wrap(s.start)).wrapping_mul(31).wrapping_add(i32.wrap(s.end))
-    let text = string_hash(s.text.copy())
-    let base = ((31 + range).wrapping_mul(31).wrapping_add(text)).wrapping_mul(31).wrapping_add(tooltip_hash(s.tooltip.copy()))
+    let text = string_hash(s.text)
+    let base = ((31 + range).wrapping_mul(31).wrapping_add(text)).wrapping_mul(31).wrapping_add(tooltip_hash(s.tooltip))
     if let n = s.number {
         return (31 + base).wrapping_mul(31).wrapping_add(n)
     }
@@ -2102,14 +2157,10 @@ fn suggestion_hash(s: Suggestion) -> i32 {
 fn tooltip_hash(t: Component?) -> i32 {
     let c = t else return 0
     let contents = match c.contents {
-        Contents.Translatable(tr) => string_hash(tr.key.copy()).wrapping_mul(31).wrapping_mul(31).wrapping_add(1),
+        Contents.Translatable(tr) => string_hash(tr.key).wrapping_mul(31).wrapping_mul(31).wrapping_add(1),
         _ => 1,
     }
-    var style: i32 = 1
-    for _ in 0..10 {
-        style = style.wrapping_mul(31)
-    }
-    return ((31 + contents).wrapping_mul(31).wrapping_add(style)).wrapping_mul(31).wrapping_add(1)
+    return ((31 + contents).wrapping_mul(31).wrapping_add(EMPTY_STYLE_HASH)).wrapping_mul(31).wrapping_add(1)
 }
 
 // `compareToIgnoreCase`: by number where both are numbers, as `IntegerSuggestion` compares, else
@@ -2152,6 +2203,111 @@ fn matches_part(pattern: String, input: String) -> bool {
                 j += 1
             }
             if j == plen {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn id_byte(ns: String, path: String, nlen: usize, idx: usize) -> u8 {
+    if idx < nlen {
+        return ns.byte_at(idx)
+    }
+    if idx == nlen {
+        return 58u8
+    }
+    return path.byte_at(idx - nlen - 1)
+}
+
+// Zero-alloc equivalent of `matches_part(pattern, "{ns}:{path}")`.
+fn matches_part_id(pattern: String, ns: String, path: String) -> bool {
+    let plen = pattern.len()
+    if plen == 0 {
+        return true
+    }
+    let nlen = ns.len()
+    let tlen = nlen + 1 + path.len()
+    if plen > tlen {
+        return false
+    }
+    var j: usize = 0
+    while j < plen and id_byte(ns, path, nlen, j) == pattern.byte_at(j) {
+        j += 1
+    }
+    if j == plen {
+        return true
+    }
+    if plen == tlen {
+        return false
+    }
+    let first = pattern.byte_at(0)
+    let limit = tlen - plen
+    var i: usize = 0
+    while i < limit {
+        let c = id_byte(ns, path, nlen, i)
+        if (c == 46u8 or c == 95u8 or c == 47u8) and id_byte(ns, path, nlen, i + 1) == first {
+            var k: usize = 1
+            while k < plen and id_byte(ns, path, nlen, i + 1 + k) == pattern.byte_at(k) {
+                k += 1
+            }
+            if k == plen {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 and b <= 90u8 {
+        return b + 32u8
+    }
+    return b
+}
+
+// Zero-alloc ASCII equivalent of `matches_part(pattern_lower, input.to_lower_root())`.
+fn matches_part_ci(pattern: String, input: String) -> bool {
+    let plen = pattern.len()
+    if plen == 0 {
+        return true
+    }
+    let ilen = input.len()
+    var k: usize = 0
+    var or_bits: u8 = 0u8
+    while k < ilen {
+        or_bits = or_bits | input.byte_at(k)
+        k += 1
+    }
+    if or_bits >= 128u8 {
+        return matches_part(pattern, input.to_lower_root())
+    }
+    if plen > ilen {
+        return false
+    }
+    var j: usize = 0
+    while j < plen and ascii_lower(input.byte_at(j)) == pattern.byte_at(j) {
+        j += 1
+    }
+    if j == plen {
+        return true
+    }
+    if plen == ilen {
+        return false
+    }
+    let first = pattern.byte_at(0)
+    let limit = ilen - plen
+    var i: usize = 0
+    while i < limit {
+        let c = input.byte_at(i)
+        if (c == 46u8 or c == 95u8 or c == 47u8) and ascii_lower(input.byte_at(i + 1)) == first {
+            var m: usize = 1
+            while m < plen and ascii_lower(input.byte_at(i + 1 + m)) == pattern.byte_at(m) {
+                m += 1
+            }
+            if m == plen {
                 return true
             }
         }
