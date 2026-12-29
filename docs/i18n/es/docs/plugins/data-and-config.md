@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` enumera los nombres de una sección y `paths()`, la ruta de cada clave en todos los niveles. `set_defaults` y `add_default` aportan valores de reserva. `is_set` los ignora y `has` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Durante la carga, `write_defaults` añade a `config.toml` los valores de la sección que falten en el archivo, incluidos los de reserva.
 
-Conserva un `SectionPath` entre recargas y pasa los ajustes actuales a `read` o `defaults`. Empieza por `SectionPath.root()` o analiza una ruta TOML. `child` añade una clave literal, así que `north.east` nombra un solo grupo en este ejemplo. Usa `parent` para subir un nivel o `relative_to` para obtener la ruta desde una sección superior. `install` reemplaza la tabla local con una copia de los valores explícitos. Conserva los valores predeterminados del destino y deja el archivo intacto.
+Conserva un `SectionPath` entre recargas y pasa los ajustes actuales a `read` o `defaults`. Empieza por `SectionPath.root()` o analiza una ruta TOML. `child` añade una clave literal, así que `north.east` nombra un solo grupo en este ejemplo. Usa `parent` para subir un nivel o `relative_to` para obtener la ruta desde una sección superior. `install` pone en la ruta una tabla con una copia de los valores explícitos y reemplaza cualquier valor local que haya allí, aunque no sea una tabla. Conserva los valores predeterminados del destino y deja el archivo intacto.
 
 ```calx
 import calcite.configuration.{Section, SectionPath}

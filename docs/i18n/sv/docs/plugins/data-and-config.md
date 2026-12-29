@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` listar namnen i ett avsnitt och `paths()` sökvägen till varje nyckel på alla nivåer. `set_defaults` och `add_default` anger reservvärden. `is_set` bortser från dem och `has` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Vid inläsning lägger `write_defaults` till de av avsnittets värden som saknas i `config.toml`, även reservvärdena.
 
-Behåll en `SectionPath` mellan omladdningar och skicka de senaste inställningarna till `read` eller `defaults`. Börja med `SectionPath.root()` eller läs in en TOML-sökväg. `child` lägger till en enda nyckel precis som den skrivs. Här är `north.east` alltså namnet på en grupp. Använd `parent` för att gå upp en nivå eller `relative_to` för att få sökvägen från ett överordnat avsnitt. `install` ersätter den lokala tabellen med en kopia av de uttryckligen angivna värdena. Målets standardvärden och filen förblir oförändrade.
+Behåll en `SectionPath` mellan omladdningar och skicka de senaste inställningarna till `read` eller `defaults`. Börja med `SectionPath.root()` eller läs in en TOML-sökväg. `child` lägger till en enda nyckel precis som den skrivs. Här är `north.east` alltså namnet på en grupp. Använd `parent` för att gå upp en nivå eller `relative_to` för att få sökvägen från ett överordnat avsnitt. `install` lägger en tabell med en kopia av de uttryckligen angivna värdena på sökvägen och ersätter alla lokala värden där, även ett som inte är en tabell. Målets standardvärden och filen förblir oförändrade.
 
 ```calx
 import calcite.configuration.{Section, SectionPath}

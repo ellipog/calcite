@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
 
-Behold en `SectionPath` mellom omlastinger og gi `read` eller `defaults` de nyeste innstillingene. Start med `SectionPath.root()` eller les en TOML-sti. `child` legger til én bokstavelig nøkkel, så `north.east` er navnet på én gruppe her. Bruk `parent` for å gå opp ett nivå eller `relative_to` for å hente stien fra en overordnet seksjon. `install` erstatter den lokale tabellen med en kopi av de eksplisitte verdiene. Standardverdiene i målet og filen forblir uendret.
+Behold en `SectionPath` mellom omlastinger og gi `read` eller `defaults` de nyeste innstillingene. Start med `SectionPath.root()` eller les en TOML-sti. `child` legger til én bokstavelig nøkkel, så `north.east` er navnet på én gruppe her. Bruk `parent` for å gå opp ett nivå eller `relative_to` for å hente stien fra en overordnet del. `install` legger en tabell med en kopi av de eksplisitte verdiene på stien og erstatter enhver lokal verdi der, også en som ikke er en tabell. Standardverdiene i målet og filen forblir uendret.
 
 ```calx
 import calcite.configuration.{Section, SectionPath}

@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
 
-Keep a `SectionPath` across reloads and pass the latest settings to `read` or `defaults`. Start at `SectionPath.root()` or parse a TOML path. `child` adds one literal key, so `north.east` names a single group here. Use `parent` to go up one level or `relative_to` to get the path below an ancestor. `install` replaces the local table with a copy of the explicit values. It keeps the destination's defaults and leaves the file untouched.
+Keep a `SectionPath` across reloads and pass the latest settings to `read` or `defaults`. Start at `SectionPath.root()` or parse a TOML path. `child` adds one literal key, so `north.east` names a single group here. Use `parent` to go up one level or `relative_to` to get the path below an ancestor. `install` puts a table with a copy of the explicit values at the path and replaces any local value there, even one that is not a table. It keeps the destination's defaults and leaves the file untouched.
 
 ```calx
 import calcite.configuration.{Section, SectionPath}

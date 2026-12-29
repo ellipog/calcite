@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
 
-再読み込み後も `SectionPath` を保持し、最新の設定を `read` または `defaults` に渡せます。`SectionPath.root()` から始めるか、TOML のパスを解析してください。`child` は文字列全体を 1 個のキーとして追加するため、この例では `north.east` が 1 つのグループ名になります。`parent` で 1 階層上に移動し、`relative_to` で上位セクションからの相対パスを取得できます。`install` は明示的に設定した値のコピーでローカルテーブルを置き換えます。置き換え先の既定値とファイルは変更しません。
+再読み込み後も `SectionPath` を保持し、最新の設定を `read` または `defaults` に渡せます。`SectionPath.root()` から始めるか、TOML のパスを解析してください。`child` は文字列全体を 1 個のキーとして追加するため、この例では `north.east` が 1 つのグループ名になります。`parent` で 1 階層上に移動し、`relative_to` で上位セクションからの相対パスを取得できます。`install` は明示的に設定した値のコピーを持つテーブルをそのパスに置きます。そこにあるローカルの値は、テーブルでない場合も置き換えます。置き換え先の既定値とファイルは変更しません。
 
 ```calx
 import calcite.configuration.{Section, SectionPath}

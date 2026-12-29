@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` 列出分节中的名称，`paths()` 列出所有层级中每个键的路径。`set_defaults` 和 `add_default` 设置备用值。`is_set` 会忽略这些值，`has` 则会将其计入。`section` 返回独立的副本。`set` 和 `remove` 只修改内存中的副本。`encode()` 生成经过验证的 TOML，不包含注释和备用值。在加载阶段，`write_defaults` 会将分节中的值（包括备用值）补充到 `config.toml` 中缺少它们的位置。
 
-重新加载时可以保留 `SectionPath`，再将最新设置传给 `read` 或 `defaults`。可以从 `SectionPath.root()` 开始，也可以解析 TOML 路径。`child` 把整个字符串作为一个键添加，所以示例中的 `north.east` 是一个组名。用 `parent` 返回上一级，或用 `relative_to` 获取相对于上级配置节的路径。`install` 用显式设置的值的副本替换本地表，保留目标位置的默认值，也不会更改文件。
+重新加载时可以保留 `SectionPath`，再将最新设置传给 `read` 或 `defaults`。可以从 `SectionPath.root()` 开始，也可以解析 TOML 路径。`child` 把整个字符串作为一个键添加，所以示例中的 `north.east` 是一个组名。用 `parent` 返回上一级，或用 `relative_to` 获取相对于上级分节的路径。`install` 在该路径放入一个表，内容是显式设置的值的副本，并替换那里已有的任何本地值，即使它不是表。它会保留目标位置的默认值，也不会更改文件。
 
 ```calx
 import calcite.configuration.{Section, SectionPath}

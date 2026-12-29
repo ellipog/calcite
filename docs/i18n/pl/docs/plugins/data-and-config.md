@@ -186,7 +186,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
 
-Zachowaj `SectionPath` między przeładowaniami i przekaż bieżące ustawienia do `read` lub `defaults`. Zacznij od `SectionPath.root()` albo odczytaj ścieżkę TOML. `child` dodaje jeden dosłowny klucz, więc `north.east` jest tu nazwą jednej grupy. `parent` przechodzi o poziom wyżej, a `relative_to` podaje ścieżkę względem sekcji nadrzędnej. `install` zastępuje lokalną tabelę kopią jawnie ustawionych wartości. Wartości domyślne w miejscu docelowym i plik pozostają bez zmian.
+Zachowaj `SectionPath` między przeładowaniami i przekaż bieżące ustawienia do `read` lub `defaults`. Zacznij od `SectionPath.root()` albo odczytaj ścieżkę TOML. `child` dodaje jeden dosłowny klucz, więc `north.east` jest tu nazwą jednej grupy. `parent` przechodzi o poziom wyżej, a `relative_to` podaje ścieżkę względem sekcji nadrzędnej. `install` umieszcza pod tą ścieżką tabelę z kopią jawnie ustawionych wartości i zastępuje każdą lokalną wartość w tym miejscu, nawet jeśli nie jest tabelą. Wartości domyślne w miejscu docelowym i plik pozostają bez zmian.
 
 ```calx
 import calcite.configuration.{Section, SectionPath}
