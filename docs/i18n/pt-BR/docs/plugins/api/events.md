@@ -1609,3 +1609,20 @@ Chamado no máximo uma vez por tick para cada jogador que não seja espectador, 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador, inclusive no modo criativo. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo do jogador. |
 | `radius` | `i32` | sim | O raio em chunks, inicialmente 8. Aceita inteiros de 0 a 8. Zero não contribui com nenhum chunk. Um grupo só pode começar em um chunk válido cuja distância horizontal até o centro em blocos seja menor que 16 vezes o raio. |
+
+## entity_effect_tick
+
+Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A contagem do tempo continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O jogador, a criatura ou o suporte de armaduras afetado. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito de estado ativo. |
+| `duration` | `i32` | não | Ticks restantes antes desta ação, ou -1 para um efeito infinito. |
+| `amplifier` | `i32` | não | O nível do efeito menos um. |
+| `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
+| `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |

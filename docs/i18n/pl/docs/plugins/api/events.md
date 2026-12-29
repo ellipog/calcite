@@ -1609,3 +1609,20 @@ Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed n
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
 | `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |
+
+## entity_effect_tick
+
+Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas nadal upływa.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Gracz, mob lub stojak na zbroję objęty efektem. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Aktywny efekt statusu. |
+| `duration` | `i32` | nie | Liczba pozostałych ticków przed tym działaniem lub -1 dla efektu bez limitu czasu. |
+| `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
+| `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
+| `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |

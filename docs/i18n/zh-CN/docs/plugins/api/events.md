@@ -1609,3 +1609,20 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家，包括创造模式的玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 玩家所在的世界。 |
 | `radius` | `i32` | 是 | 以区块为单位的半径，初始值为 8。接受 0 到 8 的整数。值为 0 时不提供任何区块。生物群只能从符合条件且中心与玩家的水平距离严格小于半径乘以 16 个方块的区块开始生成。 |
+
+## entity_effect_tick
+
+一个生效中的状态效果即将起作用。取消只会跳过本次作用，计时仍会继续。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受影响的玩家、生物或盔甲架。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 当前生效的状态效果。 |
+| `duration` | `i32` | 否 | 本次作用前的剩余刻数，-1 表示无限。 |
+| `amplifier` | `i32` | 否 | 效果等级减一。 |
+| `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |

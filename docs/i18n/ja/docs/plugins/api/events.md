@@ -1609,3 +1609,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。クリエイティブモードも含みます。 |
 | `world` | [`handle:world`](README.md#handles) | いいえ | プレイヤーのワールド。 |
 | `radius` | `i32` | はい | チャンク単位の半径です。初期値は 8 で、0～8 の整数を指定できます。0 では対象チャンクを追加しません。群れのスポーンは、中心までの水平距離が半径の 16 倍のブロック数未満で、ほかの条件も満たすチャンクからのみ開始できます。 |
+
+## entity_effect_tick
+
+有効なステータス効果が作用する直前です。キャンセルすると今回の作用だけをスキップし、残り時間のカウントは続きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 対象のプレイヤー、Mob、または防具立て。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | 現在有効なステータス効果。 |
+| `duration` | `i32` | いいえ | 今回の作用の直前に残っているティック数。無限の場合は -1。 |
+| `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
+| `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |

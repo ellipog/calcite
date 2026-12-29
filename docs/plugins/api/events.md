@@ -1609,3 +1609,20 @@ Called at most once a tick for each non-spectator, before natural spawning, and 
 | `player` | [`handle:player`](README.md#handles) | no | The player, including players in creative mode. |
 | `world` | [`handle:world`](README.md#handles) | no | The player's world. |
 | `radius` | `i32` | yes | The radius in chunks, initially 8. Accepts integers from 0 to 8. Zero contributes no chunks. A pack may start only in an eligible chunk whose center is strictly closer horizontally than 16 times the radius in blocks. |
+
+## entity_effect_tick
+
+An active effect is about to act. Cancelling skips just this action. Its timer still advances.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The affected player, mob or armor stand. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The active mob effect. |
+| `duration` | `i32` | no | Ticks left before this action, or -1 for an infinite effect. |
+| `amplifier` | `i32` | no | The effect level minus one. |
+| `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
+| `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |

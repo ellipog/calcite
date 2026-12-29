@@ -1609,3 +1609,20 @@ Wird höchstens einmal pro Tick für jeden Spieler außerhalb des Zuschauermodus
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, auch im Kreativmodus. |
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Spielers. |
 | `radius` | `i32` | ja | Der Radius in Chunks, anfangs 8. Erlaubt sind ganze Zahlen von 0 bis 8. Bei 0 trägt der Spieler keine Chunks bei. Eine Gruppe kann nur in einem zulässigen Chunk entstehen, dessen Mitte horizontal weniger als das 16-Fache des Radius in Blöcken entfernt ist. |
+
+## entity_effect_tick
+
+Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspringt nur diese Wirkung. Die Zeit läuft weiter.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der betroffene Spieler, die Kreatur oder der Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der aktive Statuseffekt. |
+| `duration` | `i32` | nein | Verbleibende Ticks vor dieser Wirkung, bei unbegrenzter Dauer -1. |
+| `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
+| `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
+| `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |

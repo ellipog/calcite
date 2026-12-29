@@ -1609,3 +1609,20 @@ Kalles høyst én gang per tikk for hver spiller som ikke er tilskuer, før natu
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren, også i kreativ modus. |
 | `world` | [`handle:world`](README.md#handles) | nei | Spillerens verden. |
 | `radius` | `i32` | ja | Radien i chunker, i utgangspunktet 8. Godtar heltall fra 0 til 8. Null bidrar ikke med noen chunker. En gruppe kan bare begynne i en tillatt chunk der den vannrette avstanden til midten i blokker er mindre enn 16 ganger radien. |
+
+## entity_effect_tick
+
+En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over denne virkningen. Tiden fortsetter å gå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 102 | 1.83 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Spilleren, skapningen eller rustningsstativet som påvirkes. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Den aktive statuseffekten. |
+| `duration` | `i32` | nei | Antall tick som gjenstår før denne virkningen, eller -1 for en effekt uten tidsgrense. |
+| `amplifier` | `i32` | nei | Effektnivået minus én. |
+| `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
+| `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
