@@ -343,6 +343,8 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_watchers` | Los jugadores que la ven. |
 | `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
+
 Un tipo de entidad del plugin se [registra](registries.md#what-can-be-registered) durante la carga. Su estado se guarda como el de una entidad de bloque: un struct en memoria, y `live_entity_keep` para lo que debe durar. En `entity_unload` ya es tarde para conservar nada. O lo conservas cuando cambia, o respondes a `entity_save` con el NBT que conservar, que llega justo antes de que la entidad se guarde o se lea.
 
 ```calx

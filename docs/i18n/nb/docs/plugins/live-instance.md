@@ -343,6 +343,8 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_watchers` | Spillerne som ser den. |
 | `live_collide`, `live_clip` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
 
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar de samme argumentene som `entity_swing` og virker straks. Den første halvdelen av en bevegelse hindrer en ny. Gjenstanden i spillerens hånd kan også hindre den. `live_entity_swing` bruker fortsatt et slag på seks tikk.
+
 En entitetstype fra pluginen [registreres](registries.md#what-can-be-registered) ved innlasting. Tilstanden beholdes som for en blokkentitet: en struct i minnet, og `live_entity_keep` for det som skal vare. Ved `entity_unload` er det for sent å ta vare på noe. Ta enten vare på det når det endres, eller svar på `entity_save` med NBT-en som skal beholdes. Det kallet kommer rett før entiteten lagres eller leses.
 
 ```calx

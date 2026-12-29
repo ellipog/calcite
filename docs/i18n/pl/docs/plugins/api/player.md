@@ -1327,3 +1327,78 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Ziarno. Gracz zapisany z wartością 0 dostaje losowe ziarno przy następnym dołączeniu. |
 
 W razie powodzenia zwraca 0.
+
+## player_post_effects
+
+Wylicza w kolejności efekty przetwarzania obrazu gracza wraz ze zmianami z tego wywołania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Nienazwana lista NBT z ciągami zawierającymi pełne identyfikatory efektów.
+
+## player_set_post_effects
+
+Zastępuje listę po udanym wywołaniu. Zachowuje pierwsze wystąpienie każdego identyfikatora. Pusta lista usuwa wszystkie efekty.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `effects` | `bytes` | Nienazwana lista NBT do 1024 ciągów. Zarówno dane wejściowe, jak i lista z pełnymi identyfikatorami muszą się zmieścić w 1 MiB. |
+
+Wynik: `bool`. Czy lista się zmieniła.
+
+## player_change_post_effect
+
+Dodaje brakujący efekt na końcu albo usuwa pierwsze dopasowanie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `effect` | `str` | Identyfikator efektu. Domyślna przestrzeń nazw to `minecraft`. |
+| `add` | `bool` | True dodaje, false usuwa. |
+
+Wynik: `bool`. Czy lista się zmieniła.
+
+## player_resend_post_effects
+
+Po udanym wywołaniu ponownie wysyła bieżącą listę, nawet jeśli się nie zmieniła.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+W razie powodzenia zwraca 0.

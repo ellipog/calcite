@@ -408,3 +408,25 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Filtr należący do tej wtyczki. |
 
 Wynik: `bool`. Czy byt spełnia warunki.
+
+## entity_swing
+
+Po udanym wywołaniu zleca wymach ręką żywej istoty. Nie zeruje siły ataku. Nic się nie dzieje w pierwszej połowie wcześniejszego wymachu ani wtedy, gdy przedmiot w ręce gracza na to nie pozwala.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję. |
+| `hand` | `u32` | 0 dla głównej ręki, 1 dla drugiej. |
+| `kind` | `u32` | 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. |
+| `duration` | `i32` | Podstawowy czas w tickach, co najmniej zero. Wymachu nie można zakończyć wcześniej. |
+| `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
+
+W razie powodzenia zwraca 0.
