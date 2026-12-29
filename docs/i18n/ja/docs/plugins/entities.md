@@ -47,6 +47,26 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
 
+## 攻撃に使う武器 {#attack-weapons}
+
+リージョン内または `whole_world` がある場合は `AttackWeapon.read(ctx, entity)` を使います。プレイヤーの場合は `ctx.player_entity(player)` の結果を渡します。ライブインスタンスでは `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`） を使います。取得できるのは現在のスタックです。待機中の変更はコミット後に反映されます。
+
+`source` の型は `WeaponSource` です。プレイヤーでは突きに使っている手、回転攻撃、メインハンドの順に優先されます。手にアイテムがあっても回転攻撃は素手の場合があります。モブと防具立てではメインハンドを使います。省略可能な `item` は独立した `ItemEdit` で、編集してもエンティティには影響しません。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+矢と光の矢は発射に使う武器と拾えるアイテムを別々に保持します。`saved_launcher()` は保存された ID で弓とクロスボウを識別し、その他の ID は `SavedLauncher.Other(id)` として保持します。コマンドでスタックを指定でき、命中で武器が壊れることもあります。ID だけでは実際の発射方法はわかりません。トライデントは自身のスタックを使います。ロケット花火には武器スロットがありません。
+
 ## ドロップしたアイテム {#dropped-items}
 
 リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。ホッパーは所有者も待ち時間も無視し、モブは所有者を無視します。
@@ -95,6 +115,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
+| `entity_weapon(entity)` | 現在の取得元と任意のスタックを読み取ります。 | `out_of_region`、対象外の種類は `bad_argument`、参照できないときは `unsupported` または `wrong_phase`、1 MiB を超えると `budget_exceeded`。 |
 | `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。読み込まれていないワールドは `stale_handle`。 |
 | `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
 | `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |

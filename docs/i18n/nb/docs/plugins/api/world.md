@@ -758,3 +758,42 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Z for chunken. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## world_void_damage
+
+Leser regelen med endringene som er lagt i kø i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.108 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: [`layout:WorldVoid`](types.md#worldvoid). Skade fra tomrommet for levende skapninger i en innlastet verden.
+
+## world_set_void_damage
+
+Legger regelen i kø til tickgrensen. Den gjelder til verdenen lastes ut. Negativ skade og ikke-endelige verdier gir `bad_argument`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.108 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `enabled` | `bool` | Om tomrommet skal gjøre skade. |
+| `amount` | `f32` | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
+| `offset` | `f64` | Høyde i forhold til nedre byggegrense. Skaden gjelder bare under denne høyden. |
+
+Returnerer 0 når kallet lykkes.

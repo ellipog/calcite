@@ -196,6 +196,27 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
+### 奈落のダメージ {#void-damage}
+
+API 1.108 では `world_void_damage(world)` で読み取り、`world_set_void_damage(world, enabled, amount, offset)` で変更します。変更には `world_write` を持つグローバルまたはワールド全体のインスタンスが必要です。ティック境界で適用され、ワールドのアンロードまで有効です。
+
+新しいワールドでは、建築できる最低高度から 64 ブロックを超えて落ちた生物は 4 ダメージを受けます。正のダメージを受けた防具立ては従来どおり壊れます。高度の差とダメージには有限の値を使い、ダメージは 0 以上にします。無効にしても他の値は残ります。アイテムや飛び道具が消える条件は変わりません。
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### 時計とタイムライン {#clocks-and-timelines}
 
 `calcite.clocks` でデータパックのファイルを作れます。最初の JSON 値を `data/market/world_clock/bell.json` に、もう一つを `data/market/timeline/day.json` に保存します。時計のファイルは空のオブジェクトです。経過時間はサーバーが管理します。`add_marker` の最後の引数で `market:open` がコマンドの候補に表示されます。

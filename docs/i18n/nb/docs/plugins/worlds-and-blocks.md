@@ -196,6 +196,27 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 | `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. Fra da av har verdenen sin egen tid, som `/time` kjørt i den også flytter. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
 | `world_set_weather(world, weather, ticks)` | 0 for klart vær, 1 for regn eller 2 for torden, så lenge som `ticks` angir. Utløser `"weather_change"`. | `bad_argument` for et annet tall eller en varighet under 1. `unsupported` for en verden uten vær. |
 
+### Skade fra tomrommet {#void-damage}
+
+Fra API 1.108 kan du lese regelen med `world_void_damage(world)` og endre den med `world_set_void_damage(world, enabled, amount, offset)`. Bare den globale instansen eller instansen for hele verdenen med `world_write` kan endre regelen. Endringen gjelder fra tickgrensen til verdenen lastes ut.
+
+I en ny verden tar levende skapninger 4 i skade når de faller mer enn 64 blokker under nedre byggegrense. Et treff som gjør skade, ødelegger fortsatt et rustningsstativ. Bruk endelige verdier og en skade på minst null. Slår du av skaden, blir de andre verdiene stående. Regelen endrer ikke når gjenstander eller prosjektiler forsvinner.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Klokker og tidslinjer {#clocks-and-timelines}
 
 Bruk `calcite.clocks` for å lage filer til en datapakke. Lagre den første JSON-verdien som `data/market/world_clock/bell.json` og den andre som `data/market/timeline/day.json`. Klokkefilen inneholder et tomt objekt. Serveren holder styr på tiden som går. Det siste argumentet til `add_marker` gjør at `market:open` vises i kommandoforslagene.

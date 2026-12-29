@@ -491,3 +491,21 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | A literal field name, 1 to 65535 bytes. |
 
 Returns 0 on success.
+
+## entity_weapon
+
+Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.108 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in this region or a loaded entity with `whole_world`. |
+
+Result: `bytes`. An unnamed NBT compound with a `source` string (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow` or `trident`) and an optional `item` stack. `AttackWeapon.read` checks the stack.

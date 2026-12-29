@@ -196,6 +196,27 @@ Anropen som ändrar dem körs i den globala instansen på vilken inläst värld 
 | `world_set_time(world, ticks)` | Ställer världens standardklocka. Därefter har världen en egen tid, som `/time` kört i den också flyttar. | `bad_argument` för ett negativt antal tickar. `unsupported` för en värld utan klocka. |
 | `world_set_weather(world, weather, ticks)` | 0 klart, 1 regn eller 2 åska, så länge. Utlöser `"weather_change"`. | `bad_argument` för ett annat tal eller en längd under 1. `unsupported` för en värld utan väder. |
 
+### Skada från tomrummet {#void-damage}
+
+Från API 1.108 kan du läsa regeln med `world_void_damage(world)` och ändra den med `world_set_void_damage(world, enabled, amount, offset)`. Bara den globala instansen eller instansen för hela världen med `world_write` får ändra regeln. Ändringen gäller från tickgränsen tills världen läses ur.
+
+I en ny värld tar levande varelser 4 i skada när de faller mer än 64 block under den nedre bygggränsen. En träff som ger skada förstör fortfarande ett rustningsställ. Ange ändliga värden och en skada på minst noll. De andra värdena behålls om du stänger av skadan. Regeln ändrar inte när föremål eller projektiler försvinner.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Klockor och tidslinjer {#clocks-and-timelines}
 
 Använd `calcite.clocks` för att skapa filer till ett datapaket. Spara det första JSON-värdet som `data/market/world_clock/bell.json` och det andra som `data/market/timeline/day.json`. Klockfilen innehåller ett tomt objekt. Servern håller reda på tiden som går. Det sista argumentet till `add_marker` gör att `market:open` visas i kommandoförslagen.

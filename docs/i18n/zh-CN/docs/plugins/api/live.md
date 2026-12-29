@@ -2751,3 +2751,21 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | 此世界中的在线玩家，传入 0 解除预留。 可以是空句柄。 |
 
 成功时返回 0。
+
+## live_entity_weapon
+
+读取实时调用时攻击使用的物品堆栈，包含之前的实时更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.108 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 任意已加载世界中的实体。 |
+
+结果： `bytes`. 复合标签和大小限制与 `entity_weapon` 相同。用 `AttackWeapon.live` 读取。

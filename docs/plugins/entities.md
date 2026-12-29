@@ -47,6 +47,26 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Attack weapons
+
+Use `AttackWeapon.read(ctx, entity)` in a region or with `whole_world`. For a player, pass the result of `ctx.player_entity(player)`. A live instance uses `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). The read sees the current stack. Queued changes take effect after they commit.
+
+The `source` is a `WeaponSource`. For players the stabbing hand takes priority, followed by the active spin and then the main hand. A spin can be empty even with a full hand. Mobs and armor stands use the main hand. The optional `item` is a detached `ItemEdit`. Editing it leaves the entity alone.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+An arrow or spectral arrow keeps its launcher separately from the pickup item. `saved_launcher()` recognizes a bow or crossbow by the saved ID and preserves any other ID as `SavedLauncher.Other(id)`. A command can supply that stack, and hits can wear it out. The ID alone cannot tell you how the arrow was fired. A trident uses its own stack. Firework rockets have no weapon slot.
+
 ## Dropped items
 
 Use `calcite.dropped_items` with a `minecraft:item` in a region or with `whole_world`. The optional UUIDs have different roles. `owner` limits pickup to one player. `thrower` records who threw the item. `ready_for` checks the owner and delay only. Stack bindings, protection, events and inventory space still matter. Hoppers ignore both the owner and the delay, and mobs ignore the owner.
@@ -95,6 +115,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Reads the current source and optional stack. | `out_of_region`, `bad_argument` for other types, `unsupported` or `wrong_phase` when the call lacks the view, `budget_exceeded` above 1 MiB. |
 | `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. `stale_handle` for a world that isn't loaded. |
 | `entity_filter(spec)` | The filter for what `spec` asks for, an NBT compound with `types`, `type_tag` and `category`, each optional. The same `spec` always gives the same filter. [`@entity_filter`](events.md#entity-filters) calls it. | `bad_argument` for an unknown key or category or a value of the wrong type. `bad_layout` for bytes that aren't an NBT compound. `budget_exceeded` past 64 filters in one plugin. `not_found` after load for a filter the plugin never made. |
 | `entity_matches(entity, filter)` | Whether an entity, a player or not, passes a filter. | `bad_handle` or `stale_handle` for a filter that isn't the plugin's. `out_of_region`. |

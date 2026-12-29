@@ -1937,3 +1937,13 @@ Participación de un asaltante en las incursiones de su mundo. 32 bytes, con ali
 | `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
 | `active` | `u32` | 24 | 1 si su incursión está en marcha. Sigue siendo 1 un rato después de terminar, y es 0 mientras el centro de la incursión no está cargado. |
 | `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |
+
+### WorldVoid
+
+Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Solo hay daño por debajo de esa altura. |
+| `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
+| `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |

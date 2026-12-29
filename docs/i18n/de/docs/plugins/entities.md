@@ -47,6 +47,26 @@ In normalen Regionsereignissen, Aufgaben, die einem Spieler folgen, und Regionsb
 
 Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in einer anderen Region, erhältst du `out_of_region`.
 
+## Angriffswaffen {#attack-weapons}
+
+Verwende `AttackWeapon.read(ctx, entity)` in einer Region oder mit `whole_world`. Für einen Spieler übergib das Ergebnis von `ctx.player_entity(player)`. In einer Live-Instanz verwendest du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Der Aufruf liest den aktuellen Stapel. Vorgemerkte Änderungen werden erst mit ihrer Übernahme wirksam.
+
+Das Feld `source` hat den Typ `WeaponSource`. Bei Spielern hat die Hand, die gerade zusticht, Vorrang. Danach folgen der laufende Wirbelangriff und schließlich die Haupthand. Auch mit einem Gegenstand in der Hand kann ein Spieler einen unbewaffneten Wirbelangriff ausführen. Kreaturen und Rüstungsständer verwenden die Haupthand. Das optionale Feld `item` ist eine unabhängige Kopie vom Typ `ItemEdit`. Änderungen daran lassen die Entität unberührt.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Pfeile und Spektralpfeile speichern die Waffe getrennt vom aufhebbaren Gegenstand. `saved_launcher()` erkennt Bogen und Armbrust an der gespeicherten ID und behält andere IDs als `SavedLauncher.Other(id)` bei. Ein Befehl kann den Stapel setzen und Treffer können die Waffe verschleißen, bis sie zerbricht. Die ID allein verrät nicht, wie der Pfeil abgeschossen wurde. Ein Dreizack verwendet seinen eigenen Stapel. Feuerwerksraketen haben keinen Waffenplatz.
+
 ## Fallengelassene Gegenstände {#dropped-items}
 
 Verwende `calcite.dropped_items` für ein `minecraft:item` in einer Region oder mit `whole_world`. Die beiden optionalen UUIDs haben unterschiedliche Aufgaben. `owner` beschränkt das Aufheben auf einen Spieler. `thrower` hält fest, wer den Gegenstand geworfen hat. `ready_for` prüft nur Besitzer und Wartezeit. Auch die Bindung des Stapels, Schutzregeln, Ereignisse und Platz im Inventar spielen eine Rolle. Trichter ignorieren Besitzer und Wartezeit, Mobs ignorieren den Besitzer.
@@ -95,6 +115,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Liest die aktuelle Quelle und den optionalen Stapel. | `out_of_region`, `bad_argument` bei anderen Typen, `unsupported` oder `wrong_phase` bei fehlendem Zugriff auf die Ansicht, `budget_exceeded` über 1 MiB. |
 | `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_filter(spec)` | Liefert den Filter für die Angaben in `spec`, einem NBT-Compound mit den optionalen Schlüsseln `types`, `type_tag` und `category`. Dasselbe `spec` ergibt immer denselben Filter. [`@entity_filter`](events.md#entity-filters) ruft die Funktion auf. | `bad_argument` bei einem unbekannten Schlüssel, einer unbekannten Kategorie oder einem Wert vom falschen Typ. `bad_layout`, wenn die Bytes kein NBT-Compound ergeben. `budget_exceeded` bei mehr als 64 Filtern in einem Plugin. `not_found` nach dem Laden für einen Filter, den das Plugin nie erstellt hat. |
 | `entity_matches(entity, filter)` | Gibt an, ob eine Entität, auch ein Spieler, einem Filter entspricht. | `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. `out_of_region`. |

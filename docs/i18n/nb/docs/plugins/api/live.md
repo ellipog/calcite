@@ -2751,3 +2751,21 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | En pålogget spiller i denne verdenen, eller 0 for å frigjøre skiltet. Nullhandlet er tillatt. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_entity_weapon
+
+Leser angrepsstabelen idet live-kallet skjer, med endringer fra tidligere live-kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.108 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En enhet i en hvilken som helst innlastet verden. |
+
+Resultat: `bytes`. Samme sammensetning og størrelsesgrense som for `entity_weapon`. Les med `AttackWeapon.live`.

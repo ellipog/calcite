@@ -3984,4 +3984,36 @@ int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, 
     return t->synced_entry_name(t->host, ctx, registry_ptr, registry_len, name_ptr, name_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 493u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_void_damage) + sizeof(t->world_void_damage) || t->world_void_damage == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_void_damage(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 494u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_void_damage) + sizeof(t->world_set_void_damage) || t->world_set_void_damage == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_void_damage(t->host, ctx, world, enabled, amount, offset);
+}
+
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 495u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_weapon) + sizeof(t->entity_weapon) || t->entity_weapon == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_weapon(t->host, ctx, entity, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 496u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_weapon) + sizeof(t->live_entity_weapon) || t->live_entity_weapon == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_weapon(t->host, ctx, entity, out_ptr, out_cap);
+}
+
 #endif

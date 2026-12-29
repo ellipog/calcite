@@ -47,6 +47,26 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 找不到实体时，它以 `stale_handle` 失败；实体位于其他区域时，以 `out_of_region` 失败。
 
+## 攻击武器 {#attack-weapons}
+
+在区域内或拥有 `whole_world` 时使用 `AttackWeapon.read(ctx, entity)`。读取玩家时传入 `ctx.player_entity(player)` 的结果。实时实例使用 `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`）。读取的是当前堆栈，排队的更改提交后才会生效。
+
+`source` 的类型为 `WeaponSource`。玩家优先使用刺击的那只手，其次是正在进行的旋转攻击，最后才是主手。即使手中有物品，旋转攻击也可能是空手攻击。生物和盔甲架使用主手。可选的 `item` 是独立的 `ItemEdit` 副本，编辑它不会改变实体。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+普通箭和光灵箭分别保存发射武器和拾取物品。`saved_launcher()` 根据保存的 ID 识别弓或弩，其他 ID 则保留为 `SavedLauncher.Other(id)`。命令可以设置该堆栈，命中时武器可能耗尽耐久。仅凭 ID 无法判断箭的实际发射方式。三叉戟使用自身的堆栈。烟花火箭没有武器槽。
+
 ## 掉落物 {#dropped-items}
 
 在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。漏斗会忽略所有者和拾取延迟，生物会忽略所有者。
@@ -95,6 +115,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
+| `entity_weapon(entity)` | 读取当前来源和可选堆栈。 | `out_of_region`，其他类型返回 `bad_argument`，调用无法访问该视图时返回 `unsupported` 或 `wrong_phase`，超过 1 MiB 时返回 `budget_exceeded`。 |
 | `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
 | `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |

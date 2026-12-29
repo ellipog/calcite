@@ -2751,3 +2751,21 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | このワールドでオンラインのプレイヤー。解除するには 0。 ヌルハンドルを指定できます。 |
 
 成功時は 0 を返します。
+
+## live_entity_weapon
+
+ライブ呼び出しの時点で攻撃に使うスタックを読み取ります。それまでのライブ変更も反映されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.108 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 読み込み済みのいずれかのワールドにいるエンティティ。 |
+
+結果: `bytes`. 複合タグとサイズ制限は `entity_weapon` と同じです。`AttackWeapon.live` で読み取ります。

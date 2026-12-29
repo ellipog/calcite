@@ -1937,3 +1937,13 @@ En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
 | `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
 | `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
 | `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |
+
+### WorldVoid
+
+Skada från tomrummet för levande varelser i en inläst värld. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Skadan gäller bara under den här höjden. |
+| `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |

@@ -2751,3 +2751,21 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | Um jogador conectado neste mundo ou 0 para liberar a placa. Pode ser um identificador nulo. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_weapon
+
+Lê a pilha do ataque no momento da chamada ao vivo, incluindo alterações anteriores feitas ao vivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.108 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Uma entidade de qualquer mundo carregado. |
+
+Resultado: `bytes`. O mesmo composto e limite de tamanho de `entity_weapon`. Use `AttackWeapon.live` para ler.

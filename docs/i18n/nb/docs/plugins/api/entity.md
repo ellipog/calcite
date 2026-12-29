@@ -491,3 +491,21 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Et bokstavelig feltnavn på 1 til 65535 byte. |
 
 Returnerer 0 når kallet lykkes.
+
+## entity_weapon
+
+Leser gjenstandsstabelen for angrepet nå. Andre enhetstyper gir `bad_argument`. Begrenset innsyn kan gi `unsupported` eller `wrong_phase`. Svar på over 1 MiB gir `budget_exceeded`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.108 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En enhet i denne regionen eller, med `whole_world`, en hvilken som helst innlastet enhet. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med strengen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow` eller `trident`) og en valgfri stabel `item`. `AttackWeapon.read` kontrollerer stabelen.

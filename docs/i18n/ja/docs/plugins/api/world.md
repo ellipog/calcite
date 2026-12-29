@@ -758,3 +758,42 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | チャンクの Z。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## world_void_damage
+
+この呼び出しで予約した変更を含めて設定を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.108 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
+
+結果: [`layout:WorldVoid`](types.md#worldvoid). 読み込まれているワールドで生物が受ける奈落のダメージ。
+
+## world_set_void_damage
+
+ティック境界で設定を適用し、ワールドをアンロードするまで保持します。負のダメージや有限でない値には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.108 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
+| `enabled` | `bool` | 奈落でダメージを与えるかどうか。 |
+| `amount` | `f32` | 通常のダメージ計算を行う前の 1 回分のダメージ。0 なら攻撃を省きます。 |
+| `offset` | `f64` | 建築できる最低高度からの差。この高さを下回るとダメージを受けます。 |
+
+成功時は 0 を返します。

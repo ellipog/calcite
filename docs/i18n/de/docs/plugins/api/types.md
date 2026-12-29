@@ -1937,3 +1937,13 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### WorldVoid
+
+Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze der Welt. Nur darunter tritt der Schaden ein. |
+| `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
+| `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |

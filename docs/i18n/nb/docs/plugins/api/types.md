@@ -1937,3 +1937,13 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 | `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
 | `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
 | `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |
+
+### WorldVoid
+
+Skade fra tomrommet for levende skapninger i en innlastet verden. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Høyde i forhold til nedre byggegrense. Skaden gjelder bare under denne høyden. |
+| `amount` | `f32` | 8 | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
+| `enabled` | `u32` | 12 | 1 hvis regelen er på, ellers 0. |

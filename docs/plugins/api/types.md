@@ -1937,3 +1937,13 @@ A raider's membership in its world's raids. 32 bytes, aligned to 8.
 | `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
 | `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
 | `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |
+
+### WorldVoid
+
+Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Height relative to the world's minimum build height. The hit applies strictly below this point. |
+| `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |

@@ -196,6 +196,27 @@ Las llamadas que los cambian se ejecutan en la instancia global sobre cualquier 
 | `world_set_time(world, ticks)` | Fija el reloj predeterminado del mundo. Desde entonces el mundo tiene su propia hora, que `/time` ejecutado en él también cambia. | `bad_argument` para unos ticks negativos. `unsupported` para un mundo sin reloj. |
 | `world_set_weather(world, weather, ticks)` | 0 despejado, 1 lluvia o 2 tormenta, durante ese tiempo. Dispara `"weather_change"`. | `bad_argument` para otro número o una duración menor que 1. `unsupported` para un mundo sin clima. |
 
+### Daño del vacío {#void-damage}
+
+La API 1.108 añade `world_void_damage(world)` para leer y `world_set_void_damage(world, enabled, amount, offset)` para escribir. Solo la instancia global o la que abarca todo el mundo con `world_write` puede cambiar la regla. Se aplica en la barrera del tick y dura hasta que se descarga el mundo.
+
+En un mundo nuevo, los seres vivos sufren 4 de daño al caer más de 64 bloques por debajo del límite inferior de construcción. Un golpe positivo sigue destruyendo el soporte para armaduras. Usa valores finitos y un daño de al menos cero. Desactivar el daño conserva los otros valores. No cambia cuándo desaparecen los objetos ni los proyectiles.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Relojes y líneas de tiempo {#clocks-and-timelines}
 
 Usa `calcite.clocks` para preparar los archivos de un paquete de datos. Guarda el primer valor JSON en `data/market/world_clock/bell.json` y el segundo en `data/market/timeline/day.json`. El archivo del reloj contiene un objeto vacío. El servidor lleva la cuenta del tiempo. El último argumento de `add_marker` hace que `market:open` aparezca en las sugerencias de comandos.

@@ -491,3 +491,21 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Dosłowna nazwa pola o długości od 1 do 65535 bajtów. |
 
 W razie powodzenia zwraca 0.
+
+## entity_weapon
+
+Odczytuje stos przedmiotów używany w bieżącym ataku. Inne typy bytów zwracają `bad_argument`. Przy ograniczonym widoku wywołanie może zwrócić `unsupported` lub `wrong_phase`. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.108 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie lub dowolny wczytany byt z uprawnieniem `whole_world`. |
+
+Wynik: `bytes`. Nienazwany znacznik złożony NBT zawierający ciąg `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow` lub `trident`) i opcjonalny stos `item`. `AttackWeapon.read` sprawdza poprawność stosu.

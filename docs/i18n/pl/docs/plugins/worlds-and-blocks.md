@@ -196,6 +196,27 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |
 | `world_set_weather(world, weather, ticks)` | Ustawia pogodę na podaną liczbę ticków. 0 oznacza bezchmurne niebo, 1 deszcz, a 2 burzę. Wywołuje zdarzenie `"weather_change"`. | `bad_argument` dla innej liczby lub czasu trwania krótszego niż 1 tick. `unsupported` dla świata bez pogody. |
 
+### Obrażenia od pustki {#void-damage}
+
+Od wersji API 1.108 regułę odczytasz przez `world_void_damage(world)`, a zmienisz przez `world_set_void_damage(world, enabled, amount, offset)`. Zmiana wymaga `world_write` w instancji globalnej lub obejmującej cały świat. Obowiązuje od granicy ticka do wyładowania świata.
+
+W nowym świecie żywe istoty otrzymują 4 punkty obrażeń, gdy spadną ponad 64 bloki poniżej dolnej granicy budowania. Dodatnie obrażenia nadal niszczą stojak na zbroję. Podaj skończone wartości i nieujemne obrażenia. Wyłączenie obrażeń zachowuje pozostałe wartości. Zasada nie zmienia momentu znikania przedmiotów i pocisków.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Zegary i osie czasu {#clocks-and-timelines}
 
 Za pomocą `calcite.clocks` przygotujesz pliki paczki danych. Zapisz pierwszą wartość JSON w `data/market/world_clock/bell.json`, a drugą w `data/market/timeline/day.json`. Plik zegara zawiera pusty obiekt. Upływ czasu śledzi serwer. Ostatni argument `add_marker` sprawia, że `market:open` pojawia się w podpowiedziach poleceń.

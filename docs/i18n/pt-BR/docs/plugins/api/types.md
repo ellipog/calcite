@@ -1937,3 +1937,13 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
 | `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |
+
+### WorldVoid
+
+Dano do vazio a seres vivos em um mundo carregado. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Só há dano abaixo dessa altura. |
+| `amount` | `f32` | 8 | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `enabled` | `u32` | 12 | 1 com a regra ativa, 0 com ela desativada. |

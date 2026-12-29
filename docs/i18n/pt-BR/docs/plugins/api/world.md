@@ -758,3 +758,42 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | O Z do chunk. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## world_void_damage
+
+Lê a regra com as alterações enfileiradas nesta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.108 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Resultado: [`layout:WorldVoid`](types.md#worldvoid). Dano do vazio a seres vivos em um mundo carregado.
+
+## world_set_void_damage
+
+Enfileira a regra para a barreira do tick. Ela vale até o mundo ser descarregado. Dano negativo ou valores não finitos resultam em `bad_argument`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.108 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `enabled` | `bool` | Se o vazio deve causar dano. |
+| `amount` | `f32` | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `offset` | `f64` | Altura relativa ao limite inferior de construção. Só há dano abaixo dessa altura. |
+
+Retorna 0 se a operação for bem-sucedida.
