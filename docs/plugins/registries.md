@@ -493,6 +493,8 @@ On an `ItemEdit`, `ArmorTrim.set` and `ArmorTrim.read` accept named and inline e
 
 `recipe_register(name, definition)` adds a recipe while the plugin loads. `definition` is JSON text in the form a data pack recipe has, with a full `type`. It needs `registries`.
 
+Since API 1.107, a slot in a shaped or shapeless recipe can take a tag such as `"#minecraft:planks"`. Use it on its own. Lists and component checks still take item IDs. When the server builds the recipe table it resolves tags against the selected packs. If a tag is missing or empty, it skips the whole recipe and says so in the log. A tag can also hold plugins' items. Reloading the packs can change the choices or bring back a skipped recipe.
+
 A plugin that synchronizes recipes to modded clients can call `recipe_stream` after the recipe table is ready. Pass the serializer IDs the client announced. It encodes the active table, including compatible plugin declarations, with the vanilla network codecs. The plugin decides when and on which channel to send the bytes. For a payload that uses vanilla recipe holders, use `recipe_holders_stream`.
 
 Register the custom recipe and its calcite:example example through recipe_register after registering the crafting serializer. Raw custom serializer recipes from datapacks retain only their type, so declare their examples through this API.
@@ -546,7 +548,7 @@ impl Part for Recipes {
 
 Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
 
-Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of explicit items. Air and tags give `bad_argument`. The registration reader has no item tags.
+Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of items or an item tag from `RegistrySet.tag`. Air gives `bad_argument`. So does a tag on a server before API 1.107.
 
 With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
 

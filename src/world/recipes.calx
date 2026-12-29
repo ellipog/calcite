@@ -63,6 +63,8 @@ pub struct Recipes {
     pub all: List<Recipe> = List<Recipe>()
     /// Plugin recipe IDs in this table, excluding pack collisions and missing patterns.
     pub declared: Set<String> = Set<String>()
+    /// What's left out of plugins' recipes with these packs, and why.
+    pub left_out: List<String> = List<String>()
     /// Each property set's key and its items' network IDs, in order, as
     /// `getSynchronizedItemProperties` gives them.
     pub item_sets: List<(Identifier, List<i32>)> = List<(Identifier, List<i32>)>()
@@ -691,6 +693,12 @@ impl Wire for Stonecutting {
 }
 
 impl Recipes {
+    // What's left out of a plugin's recipes, and why, for the log.
+    fn leave_out(mut self, why: String, logs: mut List<Entry>) {
+        logs.push(Entry.warn(why.copy()))
+        self.left_out.push(why.copy())
+    }
+
     /// Puts the plugins' mixes for brewing stands with them (CAL-2835). The items of those are let in a
     /// stand's slots, and clients are told of it as of the recipes'.
     pub fn add_mixes(mut self, r: Registries, mixes: own List<BrewMix>) {
@@ -1025,12 +1033,43 @@ impl RecipeLookup {
         return items.id(id)
     }
 
+    // Plugin grids are declared before packs load. A recipe whose tag has gone missing or is empty
+    // isn't published. What else a tag holds, plugins' items too, counts as in a pack's recipe.
+    fn grid_slot_ready(self, slot: Tag, items: Registry) -> bool {
+        let Tag.Str(s) = slot else return true
+        if not s.starts_with("#") { return true }
+        let at = self.tag_index.get(s[1..]) else return false
+        return not items.tags[at].values.is_empty()
+    }
+
+    fn grid_ready(self, value: Tag, items: Registry) -> bool {
+        let Tag.Compound(m) = value else return true
+        if let Tag.Compound(key) = m.find("key") {
+            for (_, slot) in key {
+                if not self.grid_slot_ready(slot, items) { return false }
+            }
+        }
+        if let Tag.List(inputs) = m.find("ingredients") {
+            for slot in inputs {
+                if not self.grid_slot_ready(slot, items) { return false }
+            }
+        }
+        return true
+    }
+
     fn tag_ids(self, name: Identifier, items: Registry) -> List<i32> {
         if let idx = self.tag_index.get(name.to_string()) {
             return items.tags[idx].values.copy()
         }
         return []
     }
+}
+
+fn without_example(value: Tag) -> Tag {
+    let Tag.Compound(m) = value else return value.copy()
+    var rest = m.copy()
+    _ = rest.remove(String("calcite:example"))
+    return Tag.Compound(rest)
 }
 
 // The recipes of `registry`, with what clients are sent of them, against the item registry
@@ -1045,10 +1084,11 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
         if k < packs and not taken.is_empty() and taken.contains(registry.entries[k].to_string()) { continue }
         var pos: usize = 0
         var accounter = Accounter.unlimited()
-        let value = match read_any(registry.contents[k], mut pos, mut accounter) {
+        var value = match read_any(registry.contents[k], mut pos, mut accounter) {
             ok(v) => v,
             err(_) => continue,
         }
+        var raw = registry.contents[k].copy()
         let kind = text(field(value, "type"))
         let from_plugin = k >= packs
         if from_plugin {
@@ -1057,9 +1097,21 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
             if kind == "minecraft:smithing_trim" {
                 let pattern = text(field(value, "pattern"))
                 if network_id(r, String("minecraft:trim_pattern"), pattern.copy()) == none {
-                    logs.push(Entry.warn("Skipped plugin recipe {registry.entries[k].to_string()} because trim pattern {pattern} is unavailable"))
+                    out.leave_out("Skipped plugin recipe {registry.entries[k].to_string()} because trim pattern {pattern} is unavailable", mut logs)
                     continue
                 }
+            }
+            let grid = kind == "minecraft:crafting_shaped" or kind == "minecraft:crafting_shapeless"
+            if grid and not lookup.grid_ready(value, items) {
+                out.leave_out("Skipped plugin recipe {registry.entries[k].to_string()} because an item tag it uses is missing or empty", mut logs)
+                continue
+            }
+            // An example only shows clients a custom recipe, which its plugin still matches.
+            if not kind.starts_with("minecraft:") and not lookup.grid_ready(field(value, "calcite:example"), items) {
+                out.leave_out("Left out the example of plugin recipe {registry.entries[k].to_string()} because an item tag it uses is missing or empty", mut logs)
+                value = without_example(value)
+                raw.clear()
+                if let err(_) = value.write_any(mut raw) { continue }
             }
             out.declared.insert(registry.entries[k].to_string())
         }
@@ -1076,7 +1128,7 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
                 out.asks = true
             }
         }
-        out.all.push(Recipe { id: registry.entries[k].copy(), kind: kind, value: value, raw: registry.contents[k].copy() })
+        out.all.push(Recipe { id: registry.entries[k].copy(), kind: kind, value: value, raw: raw })
     }
     // The property sets' ingredients, by set, in `RECIPE_PROPERTY_SETS`' order, and the
     // stonecutter's recipes, from each recipe that can be placed, in the registry's order.

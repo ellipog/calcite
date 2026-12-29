@@ -429,7 +429,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | sim | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
-| `"item_pickup"` | sim | `player`, `entity`, `item` |
+| `"item_pickup"` | sim | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
 | `"arrow_pickup"` | sim | `player`, `entity`, `item` |
 | `"orb_pickup"` | sim | `player`, `entity` |
 | `"block_break_check"` | sim | `player`, `record` |
@@ -572,6 +572,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 Use `"player_crafted"` para contar fabricações concluídas. Cada lote é informado em ordem após a confirmação do clique inteiro, incluindo as verificações de descarte. Se o segundo lote for cancelado, nenhum dos dois será informado. Os campos são somente leitura. `batch` começa em 1 e `batches` é o total do clique. `result` inclui as alterações de `"craft_item"` e precede o processamento de mapas e as alterações nos itens descartados. Não há garantia de que o item tenha chegado ao inventário.
 
 `"item_pickup"` é disparado quando o jogador pode recolher pelo menos um item. `item` representa a pilha inteira. O cancelamento deixa a pilha no chão para outra tentativa. O inventário é editado antes da transferência, então uma tentativa permitida pode mover menos itens ou nenhum. Se o manipulador pedir a remoção da entidade, também deve cancelar a coleta.
+
+A partir da API 1.108, `remaining` estima quantos itens ficariam no chão antes da execução do primeiro manipulador. Alterações no inventário podem mudar o resultado. Consulte `"item_pickup_committed"` para saber quantos itens entraram no inventário. Defina `show_pickup` como `false` para ocultar a animação de coleta de todos que acompanham o item, inclusive de quem o recolhe. Cada tentativa começa com `true`. Normalmente a animação só é enviada quando a pilha inteira é recolhida. A entidade recolhida é removida mesmo quando a animação fica oculta. Ocultá-la também silencia a coleta, pois os clientes tocam o som junto com a animação.
 
 A API 1.4 inclui três eventos para plugins que precisam de um registro de ações: `"block_break_check"`, `"block_break_committed"` e `"item_pickup_committed"`. Eles exigem `events` e `action_audit`. Os registros podem revelar o conteúdo de contêineres e dados privados do inventário, então um operador que não confia esses dados a um plugin deve negar `action_audit` a ele.
 

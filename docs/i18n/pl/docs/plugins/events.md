@@ -429,7 +429,7 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"player_mined"` | Nie | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | Tak | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | Tak | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
-| `"item_pickup"` | Tak | `player`, `entity`, `item` |
+| `"item_pickup"` | Tak | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
 | `"arrow_pickup"` | Tak | `player`, `entity`, `item` |
 | `"orb_pickup"` | Tak | `player`, `entity` |
 | `"block_break_check"` | Tak | `player`, `record` |
@@ -572,6 +572,8 @@ Zdarzenie `"craft_item"` następuje po `"inventory_click"`, gdy gracz może zabr
 Aby zliczać udane operacje wytwarzania, użyj `"player_crafted"`. Po zatwierdzeniu całego kliknięcia, w tym wszystkich kontroli wyrzucania przedmiotów, serwer zgłasza każdą partię po kolei. Jeśli druga z dwóch partii zostanie odrzucona, serwer nie zgłosi żadnej. Pola są tylko do odczytu. Numeracja `batch` zaczyna się od 1, a `batches` podaje łączną liczbę partii dla tego kliknięcia. Pole `result` uwzględnia zmiany z `"craft_item"` i pokazuje wynik sprzed przetworzenia map oraz zmian przy wyrzucaniu. Nie gwarantuje, że stos trafił do ekwipunku.
 
 Zdarzenie `"item_pickup"` występuje, gdy gracz może podnieść co najmniej jeden przedmiot. Pole `item` zawiera cały stos dostępny do podniesienia. Jeśli anulujesz zdarzenie, stos pozostanie na ziemi i będzie można ponowić próbę. Zmiany w ekwipunku wchodzą w życie przed przeniesieniem przedmiotów, więc nawet po wyrażeniu zgody do ekwipunku może trafić mniej przedmiotów lub żaden. Jeśli funkcja obsługi dodaje do kolejki usunięcie bytu, powinna też anulować podniesienie.
+
+Od API 1.108 `remaining` określa, ile przedmiotów powinno zostać na ziemi według stanu sprzed uruchomienia pierwszej procedury obsługi. Zmiany w ekwipunku mogą wpłynąć na wynik. Faktyczną liczbę dodanych przedmiotów podaje `"item_pickup_committed"`. Ustaw `show_pickup` na `false`, aby ukryć animację przed wszystkimi graczami śledzącymi przedmiot, także przed graczem, który go podnosi. Każda próba zaczyna się od `true`. Zwykle animacja jest wysyłana tylko po podniesieniu całego stosu. Ukrycie jej nie przeszkadza w usunięciu podniesionej encji. Bez niej nie słychać też dźwięku podnoszenia, ponieważ klient odtwarza go razem z animacją.
 
 W API 1.4 dodano trzy zdarzenia dla wtyczek, które potrzebują zapisu wykonanych czynności. Są to `"block_break_check"`, `"block_break_committed"` i `"item_pickup_committed"`. Wymagają uprawnień `events` i `action_audit`. Rekordy mogą ujawnić zawartość pojemników i prywatne dane ekwipunku. Jeśli jako operator nie chcesz powierzać wtyczce tych danych, odmów jej uprawnienia `action_audit`.
 
