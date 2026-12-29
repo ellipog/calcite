@@ -2521,7 +2521,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_craft_preview
 
-Zeigt das Ergebnis einer Herstellung in Rezeptreihenfolge, ohne Inventare zu ändern. Liefert `not_found`, wenn es kein Ergebnis gibt, oder `pending`, wenn die Antwort des zuständigen Plugins auf ein früheres Rezept noch aussteht. Es wird kein Callback ausgeführt oder vorgemerkt.
+Zeigt das Ergebnis einer Herstellung in Rezeptreihenfolge, ohne Inventare zu ändern. Liefert `not_found`, wenn es kein Ergebnis gibt, oder `pending`, wenn die Antwort des zuständigen Plugins auf ein früheres Rezept noch aussteht. Es wird kein Callback ausgeführt. Es ist eine Herstellung im Feld eines Spielers oder an einer Werkbank, nicht in einem Werker.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2538,4 +2538,4 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `height` | `u32` | Die Rasterhöhe von 1 bis 16. |
 | `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
 
-Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel, je ein Stapel pro ursprünglichem Feld nach der Herstellung und die überzähligen Stapel in Platzreihenfolge. Vor jedem Feld steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge.
+Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.

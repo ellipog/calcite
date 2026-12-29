@@ -2521,7 +2521,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_craft_preview
 
-Previsualiza una fabricación en el orden de las recetas sin modificar inventarios. Devuelve `not_found` si no hay resultado o `pending` si una receta anterior aún espera la respuesta de su plugin. No ejecuta ni encola callbacks.
+Previsualiza una fabricación en el orden de las recetas sin modificar inventarios. Devuelve `not_found` si no hay resultado o `pending` si una receta anterior aún espera la respuesta de su plugin. No ejecuta callbacks. Es una fabricación en la cuadrícula de un jugador o en una mesa de trabajo, no en un fabricador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2538,4 +2538,4 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `height` | `u32` | Su altura, de 1 a 16. |
 | `grid` | `bytes` | Sus pilas fila a fila, cada una precedida de su longitud como `u32` little-endian. |
 
-Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante, una pila por cada casilla original tras la fabricación y las pilas sobrantes en orden de ranura. Cada campo empieza por su longitud en bytes como `u32` little-endian.
+Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante y una pila por cada casilla original tras la fabricación. Después, cuántas devoluciones no cupieron, como `u32` little-endian, y para cada una su ranura como `u32` little-endian y su pila, en orden de ranura. El ID y cada pila empiezan por su longitud en bytes como `u32` little-endian. Es posible que versiones posteriores añadan datos al final, así que ignora lo que siga.

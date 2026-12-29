@@ -2521,7 +2521,7 @@ Returns 0 on success.
 
 ## live_craft_preview
 
-Previews one craft in recipe order without changing an inventory. Returns `not_found` for no result or `pending` if an earlier recipe still needs its owner's answer. No callback is made or queued.
+Previews one craft in recipe order without changing an inventory. Returns `not_found` for no result or `pending` if an earlier recipe still needs its owner's answer. No callback is made. It's a craft in a player's grid or a crafting table, not in a crafter.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2538,4 +2538,4 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `height` | `u32` | The grid height, 1 to 16. |
 | `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
 
-Result: `bytes`. The recipe ID in UTF-8, the result stack, one stack per original cell after crafting, then any overflow stacks in slot order. Each field starts with its byte length as a little-endian `u32`.
+Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per original cell after crafting. Then how many returns didn't fit, as a little-endian `u32`, and for each its slot as a little-endian `u32` and its stack, in slot order. The ID and each stack start with their byte length as a little-endian `u32`. Later versions may add to the end, so ignore what follows.

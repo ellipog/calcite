@@ -4786,8 +4786,8 @@ CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_h
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 /* Previews one craft in recipe order without changing an inventory. Returns `not_found` for no
- * result or `pending` if an earlier recipe still needs its owner's answer. No callback is made or
- * queued. (ID 469)
+ * result or `pending` if an earlier recipe still needs its owner's answer. No callback is made.
+ * It's a craft in a player's grid or a crafting table, not in a crafter. (ID 469)
  */
 CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
 
