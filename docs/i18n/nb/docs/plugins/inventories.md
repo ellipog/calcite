@@ -204,6 +204,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Fyrverkeristjerner og raketter {#firework-stars-and-rockets}
+
+`copy_star` legger effekten fra en stjerne sist i listen over effekter på en rakett. Begge plassene forblir uendret. Hvis en av komponentene mangler eller er skjult, returnerer funksjonen `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Lag en stjerne med `FireworkExplosion` og en `FireworkShape`. Listene `colors` og `fade_colors` beholder heltall med fortegn, gjentakelser og rekkefølge. Sett `has_trail` og `has_twinkle` uavhengig av hverandre. En rakett kan ha opptil 256 effekter. Innstillingen `flight_duration` går fra 0 til 255. En vanlig rakett arver 1. En tom `Fireworks`-komponent bruker 0.
+
 ## Lag stabler uten SDK-et {#building-stacks-without-the-sdk}
 
 | Kall | Hva det gjør | Mulige feil |

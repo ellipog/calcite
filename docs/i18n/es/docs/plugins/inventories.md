@@ -204,6 +204,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Estrellas de fuegos artificiales y cohetes {#firework-stars-and-rockets}
+
+`copy_star` añade el efecto de una estrella al final de la lista de efectos de un cohete. Las dos ranuras quedan intactas. Si falta algún componente o está oculto, devuelve `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Crea una estrella con `FireworkExplosion` y una forma `FireworkShape`. Las listas `colors` y `fade_colors` conservan los enteros con signo, las repeticiones y el orden. Configura `has_trail` y `has_twinkle` por separado. Un cohete admite hasta 256 efectos. El valor de `flight_duration` va de 0 a 255. Un cohete normal hereda el valor 1. Un componente `Fireworks` vacío usa 0.
+
 ## Crear stacks sin el SDK {#building-stacks-without-the-sdk}
 
 | Llamada | Hace | Falla con |
