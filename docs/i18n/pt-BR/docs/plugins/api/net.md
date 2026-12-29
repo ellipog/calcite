@@ -308,7 +308,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## frame_emit
 
-Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`. Quadros `clientbound` vão direto ao cliente na ordem das chamadas com `connection_set_encryption` e `connection_set_compression`; quadros `serverbound` entram direto no tratador de pacotes do Calcite sem chamar `frame` novamente. Do escopo `global`, o quadro é aplicado na thread de rede. Retorna `denied` se o plugin não reivindicou a conexão ou em `PRIORITY_OBSERVE`, `wrong_phase` em `closed`, chamadas de provedor de autenticação ou `serverbound` em `accepted`, `bad_argument` para direção, ID ou tamanho inválido, `stale_handle` se a conexão fechou e `budget_exceeded` acima de 8 MiB.
+Emite um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`. Quadros `clientbound` vão direto ao cliente na ordem das chamadas com `connection_set_encryption` e `connection_set_compression`; quadros `serverbound` entram direto no tratador de pacotes do Calcite sem chamar `frame` novamente. Do escopo `global`, o quadro é aplicado na thread de rede. Retorna `denied` se o plugin não reivindicou a conexão ou em `PRIORITY_OBSERVE`, `wrong_phase` em `closed`, chamadas de provedor de autenticação ou `serverbound` em `accepted`, `bad_argument` para direção inválida, ID de pacote acima de `0x7FFFFFFF` ou corpo acima de 2 MiB, `stale_handle` se a conexão fechou e `budget_exceeded` acima de 8 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -422,7 +422,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_set_encryption
 
-Ativa criptografia de transporte AES-128-CFB8 em uma conexão reivindicada com `connection_translate`, na ordem exata das chamadas com `frame_emit`. Passe 16 bytes para criptografia simétrica pré-26.4 (`in_key = in_iv = out_key = out_iv = secret`) ou 64 bytes (`in_key`, `in_iv`, `out_key`, `out_iv`) para chaves separadas 26.4+. Retorna `denied` se o plugin não reivindicou a conexão, `bad_argument` para outro tamanho e `wrong_phase` fora de login ou se já estiver ativa.
+Ativa criptografia de transporte AES-128-CFB8 em uma conexão reivindicada com `connection_translate`, na ordem exata das chamadas com `frame_emit`. Passe 16 bytes para criptografia simétrica anterior a 26.4 (`in_key = in_iv = out_key = out_iv = secret`), ou 64 bytes (`in_key[16] || in_iv[16] || out_key[16] || out_iv[16]`) para criptografia com chaves separadas de 26.4+. Retorna `denied` se o plugin não reivindicou a conexão, `bad_argument` para outro tamanho e `wrong_phase` fora de login ou se já estiver ativa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -460,7 +460,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_login_complete
 
-Conclui o login de uma conexão reivindicada com `connection_translate` e `TRANSLATE_FLAG_OWN_LOGIN`. Executa as verificações normais de acesso do Calcite (`pre_auth`, banimentos, whitelist, limite de jogadores, evento `player_login` e login duplicado) sem enviar pacotes de login 26.4.1, entrando em configuration imediatamente (padrão) ou aguardando `login_acknowledged` quando `enter_configuration` for 0. Retorna `denied` se o plugin não reivindicou com `own_login` ou em `PRIORITY_OBSERVE`, `wrong_phase` fora de login, em `closed` ou se já iniciado, e `bad_argument` para perfil inválido.
+Conclui o login de uma conexão reivindicada com `connection_translate` e `TRANSLATE_FLAG_OWN_LOGIN`. Executa as verificações normais de acesso do Calcite (`pre_auth`, banimentos, whitelist, limite de jogadores, evento `player_login` e login duplicado) sem enviar pacotes de login 26.4.1, entrando em configuration imediatamente (padrão) ou aguardando `login_acknowledged` em `ProtocolSwitching` quando `enter_configuration` for 0. Retorna `denied` se o plugin não reivindicou com `own_login` ou em `PRIORITY_OBSERVE`, `wrong_phase` fora de login, em `closed` ou se já iniciado, e `bad_argument` para composto de perfil inválido (mais de 1 MiB, nome de usuário inválido, mais de 16 propriedades, ou propriedade `name`/`value`/`signature` acima de 64/32767/1024 unidades UTF-16).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -479,7 +479,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## registry_remap_fallback
 
-Define um mapeamento de fallback muitos-para-um de saída para um registro na conexão atual, permitindo que vários IDs do servidor mapeiem para o mesmo ID do cliente (por exemplo, blocos novos para pedra). Substitui qualquer mapeamento bijetivo ou de fallback existente nesse registro. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para os demais registros, `(server_id, client_id)`. Um mapeamento vazio limpa um fallback ativo sem afetar um `registry_remap` bijetivo. Retorna `denied` em `PRIORITY_OBSERVE`, `wrong_phase` em hooks de pacote fora do handshake, `closed`, `accepted` ou provedor de autenticação, `bad_argument` para argumentos inválidos e `stale_handle` para outra conexão.
+Define um mapeamento de fallback muitos-para-um de saída para um registro na conexão atual, permitindo que vários IDs do servidor mapeiem para o mesmo ID do cliente (por exemplo, blocos novos para pedra). Substitui qualquer mapeamento bijetivo ou de fallback existente nesse registro. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para os demais registros, `(server_id, client_id)`. Um mapeamento vazio limpa um fallback ativo sem afetar um `registry_remap` bijetivo. Retorna `denied` em `PRIORITY_OBSERVE`, `wrong_phase` em hooks de pacote fora do handshake, `closed`, `accepted` ou provedor de autenticação, `bad_argument` para registro desconhecido, comprimento não divisível por 8, ID de servidor duplicado ou ID de cliente fora do intervalo, e `stale_handle` para outra conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

@@ -321,7 +321,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
 | `reserved_by` | `str` | 否 | 预留了这个尚未开启的容器的插件。自 1.62 版起提供。 可选。 |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | 是 | 只有预留插件可以请求抽取战利品或恢复已保存的视图。将值改回 `none` 即可撤回请求。自 1.62 版起提供。 可选。 |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | 是 | 只有预留插件可以请求 `roll`（抽取战利品）或 `resume`（恢复已保存的视图）。将值改回 `none` 即可撤回请求。自 1.62 版起提供。 可选。 |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | 否 | 只有预留插件会收到结果。值为 `resume` 时物品栏为空，值为 `roll` 时物品栏中有新抽取的战利品。自 1.62 版起提供。 可选。 |
 
 ## container_close

@@ -41,7 +41,7 @@ description: 插件可以替换的所有游戏系统，例如世界生成、战�
 
 ## mob_ai
 
-某类生物的 AI 分为两个阶段，以便拥挤的区域能并行执行第一阶段（CAL-1561）。替换基于目标的类型（如 `minecraft:zombie`）时，每刻以 `sense` 和 `act` 代替原有目标；原版仍负责移动、操纵载具和感知。`wrap` 声明包装该类型的 AI，各层用 `provider_call_next` 或 `provider_call_vanilla` 转交操作，详见提供器指南的包装部分。也可以声明村民、猪灵等由 Brain 驱动的类型。`*`、非生物类型及没有受支持调度器的生物返回 `unsupported`。`plugins/overrides.toml` 的 `[mob_ai]` 在声明同一类型的插件中作选择。`goal` 无需声明即可运行插件通过 `goal_add` 为该类型添加的目标。
+某类生物的 AI 分为两个阶段，以便拥挤的区域能并行执行第一阶段（CAL-1561）。替换生物类型时，每刻以 `sense` 和 `act` 代替其目标或 Brain 刻；原版仍负责移动、操纵载具。`wrap` 声明包装该类型的 AI，各层用 `provider_call_next` 或 `provider_call_vanilla` 转交操作，详见提供器指南的包装部分。Brain 生物使用 `brain_sensor_edit` 和 `brain_behavior_edit` 修改原版调度，而无需声明该类型。`*`、非生物类型及没有受支持调度器的生物返回 `unsupported`。`plugins/overrides.toml` 的 `[mob_ai]` 在声明同一类型的插件中作选择。`goal` 无需声明即可运行插件通过 `goal_add` 为该类型添加的目标。
 
 | ID | 引入版本 | 作用域 | 特性 | 独占 |
 | --- | --- | --- | --- | --- |

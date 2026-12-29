@@ -69,7 +69,7 @@ Returnerar 0 vid framgång.
 
 ## recipe_stream
 
-Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:example genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara.
+Kodar recepten från den aktiva tabellen för modifierade klienter. Den tar med recept från inlästa datapaket och plugindeklarationer som en stödd vanilla-strömkodare kan representera. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i `calcite:example`. Recept endast för spelare tas med. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger `wrong_phase` innan recepten är klara.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialise
 
 ## recipe_holders_stream
 
-Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:example genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara.
+Kodar de aktiva recepten som vanillas recepthållare, inklusive de recepttyper som finns. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i `calcite:example`. Recept endast för spelare tas med. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger `wrong_phase` innan recepten är klara.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

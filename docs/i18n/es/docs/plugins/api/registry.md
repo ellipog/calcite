@@ -69,7 +69,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## recipe_stream
 
-Codifica las recetas activas para clientes modificados. Incluye recetas compatibles de datapacks, declaraciones de plugins y recetas player_only. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en calcite:example mediante recipe_register. Omite ingredientes con condiciones de componentes y matchers personalizados sin ejemplo. Devuelve wrong_phase antes de que las recetas estén listas.
+Codifica las recetas de la tabla activa para clientes modificados. Incluye recetas de paquetes de datos cargados y declaraciones de plugins que un códec de flujo vanilla compatible pueda representar. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en `calcite:example`. Las recetas solo para jugadores se incluyen. Se omiten los ingredientes con condiciones de componentes y los matchers personalizados sin ejemplo. Devuelve `wrong_phase` antes de que las recetas estén listas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Resultado: `bytes`. Número de grupos como VarInt. Cada grupo contiene un identi
 
 ## recipe_holders_stream
 
-Codifica las recetas activas para clientes modificados. Incluye recetas compatibles de datapacks, declaraciones de plugins y recetas player_only. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en calcite:example mediante recipe_register. Omite ingredientes con condiciones de componentes y matchers personalizados sin ejemplo. Devuelve wrong_phase antes de que las recetas estén listas.
+Codifica las recetas activas como referencias de receta vanilla, incluidos los tipos de receta presentes. Los serializadores de fabricación personalizados pueden aportar un ejemplo shaped o shapeless validado en `calcite:example`. Las recetas solo para jugadores se incluyen. Se omiten los ingredientes con condiciones de componentes y los matchers personalizados sin ejemplo. Devuelve `wrong_phase` antes de que las recetas estén listas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

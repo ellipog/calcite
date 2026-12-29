@@ -321,7 +321,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | コンテナのブロック。エンティティのコンテナなど、ブロックがない場合は省略されます。 省略できます。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
 | `reserved_by` | `str` | いいえ | この未開封のコンテナを予約したプラグイン。1.62 以降。 省略できます。 |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | はい | 新たな抽選や保存済みビューの再開を要求できるのは予約元だけです。`none` に戻すと要求を取り消せます。1.62 以降。 省略できます。 |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | はい | 新たな抽選（`roll`）や保存済みビューの再開（`resume`）を要求できるのは予約元だけです。`none` に戻すと要求を取り消せます。1.62 以降。 省略できます。 |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | いいえ | 結果を受け取るのは予約元だけです。`resume` ではインベントリは空で、`roll` では新たに抽選した戦利品が入ります。1.62 以降。 省略できます。 |
 
 ## container_close

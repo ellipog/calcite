@@ -321,7 +321,7 @@ En spiller åpner en beholder.
 | `pos` | `block_pos` | nei | Blokken til beholderen. Utelates for beholdere uten blokk, for eksempel en entitets beholder. Valgfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nei | Beholderens inventar. |
 | `reserved_by` | `str` | nei | Programtillegget som reserverte denne uåpnede beholderen. Fra og med 1.62. Valgfritt. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bare eieren kan be om nytt bytte eller fortsette en lagret visning. Med `none` trekker eieren forespørselen tilbake. Fra og med 1.62. Valgfritt. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bare eieren kan be om `roll` (nytt bytte) eller `resume` (fortsette en lagret visning). Med `none` trekker eieren forespørselen tilbake. Fra og med 1.62. Valgfritt. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nei | Bare eieren får resultatet. Ved `resume` er inventaret tomt, og ved `roll` inneholder det det nye byttet. Fra og med 1.62. Valgfritt. |
 
 ## container_close
