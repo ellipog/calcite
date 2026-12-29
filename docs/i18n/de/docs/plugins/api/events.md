@@ -1697,3 +1697,19 @@ Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspr
 | `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
 | `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
 | `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |
+
+## fishing_hook_progress
+
+Ein Fisch nähert sich, hat angebissen oder ist entkommen. Diese Meldung lässt sich nicht abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nein | Der Angelhaken. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Hakens. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nein | Was gerade am Haken passiert ist. |
+| `ticks` | `i32` | nein | Der neue Zähler für die Annäherung oder den Biss, bei einem verpassten Biss null. Regen und Überdachung beeinflussen die Geschwindigkeit der Annäherung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Angel, falls er noch in dieser Welt ist. Optional. |
