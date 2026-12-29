@@ -2026,6 +2026,159 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     return r
 }
 
+// Equal stacks must land in the same group. A match still needs next_merge
+// to check the full stack, including colors, inactive components and any hash collisions.
+fn merge_key(item: ItemEntity) -> i32 {
+    var key = 0
+    if let (hi, lo) = item.target {
+        let both = hi ^ lo
+        key = i32.wrap(both ^ (both >> 32))
+    }
+    let Tag.Compound(fields) = item.stack else return key
+    if let Tag.Str(id) = fields.find("id") {
+        if id != "minecraft:air" { key = key ^ id.java_hash() }
+    }
+    if let patch = fields.find("components") {
+        key = key.wrapping_add(merge_part(patch, 32))
+    }
+    return key
+}
+
+// Split the budget evenly to bound work on nested containers. Compounds can
+// come in any order, so neither the budget nor the sum depends on that order.
+// Ignore color values since "red" and "#FF5555" can describe the same text.
+fn merge_part(t: Tag, budget: usize) -> i32 {
+    return match t {
+        Tag.Str(s) => s.java_hash(),
+        Tag.Int(i) => i,
+        Tag.Long(n) => i32.wrap(n ^ (n >> 32)),
+        Tag.Byte(b) => i32(b),
+        Tag.Short(v) => i32(v),
+        Tag.Compound(m) => {
+            var sum = i32.wrap(m.len())
+            if not m.is_empty() and m.len() < budget {
+                let share = (budget - 1) / m.len()
+                for (k, v) in m {
+                    let part = if k == "color" { 0 } else { merge_part(v, share) }
+                    sum = sum.wrapping_add(k.java_hash().wrapping_mul(31) ^ part)
+                }
+            }
+            sum
+        },
+        Tag.List(values) => {
+            var h = i32.wrap(values.len())
+            let n = values.len().min(budget - 1)
+            if n > 0 {
+                let share = (budget - 1) / n
+                for j in 0usize..n {
+                    h = h.wrapping_mul(31).wrapping_add(merge_part(values[j], share))
+                }
+            }
+            h
+        },
+        _ => 0,
+    }
+}
+
+struct MergeBox {
+    id: i32
+    bounds: Aabb? = none
+    key: i32 = 0
+    count: i32 = 0
+    next: usize? = none
+}
+
+struct MergeGroup {
+    first: usize
+    last: usize
+    first_small: usize? = none
+    least: i32
+    ties: usize = 1usize
+}
+
+impl MergeGroup {
+    fn include(mut self, count: i32) {
+        if count < self.least {
+            self.least = count
+            self.ties = 1usize
+        } else if count == self.least {
+            self.ties += 1
+        }
+    }
+}
+
+struct MergeSection {
+    owner: usize?
+    boxes: List<MergeBox>
+    groups: Map<i32, MergeGroup> = Map<i32, MergeGroup>()
+}
+
+impl MergeSection {
+    fn link(mut self, pos: usize) {
+        let key = self.boxes[pos].key
+        let count = self.boxes[pos].count
+        if let g = mut self.groups.find(key) {
+            self.boxes[g.last].next = some(pos)
+            g.last = pos
+            if count < 64 and g.first_small == none { g.first_small = some(pos) }
+            g.include(count)
+        } else {
+            let small = if count < 64 { some(pos) } else { none }
+            self.groups.insert(key, MergeGroup { first: pos, last: pos, first_small: small, least: count })
+        }
+    }
+
+    // A partial pickup can lower the minimum. A merge can consume the
+    // last small stack in a pile of otherwise incompatible large ones.
+    fn recount(mut self, pos: usize, count: i32) {
+        let old = self.boxes[pos].count
+        if old == count { return }
+        self.boxes[pos].count = count
+        let group = mut self.groups.find(self.boxes[pos].key) else return
+        // Skip the full stacks and holes left by earlier pairs. A pickup
+        // can make one of those stacks eligible again.
+        if count >= 64 and group.first_small == some(pos) {
+            var next = self.boxes[pos].next
+            while let i = next {
+                if self.boxes[i].count < 64 { break }
+                next = self.boxes[i].next
+            }
+            group.first_small = next
+        } else if count < 64 and pos < (group.first_small ?? self.boxes.len()) {
+            group.first_small = some(pos)
+        }
+        if count < old {
+            group.include(count)
+        } else if old == group.least {
+            group.ties -= 1
+            if group.ties == 0 {
+                group.least = i32.MAX
+                var next = some(group.first)
+                while let i = next {
+                    group.include(self.boxes[i].count)
+                    next = self.boxes[i].next
+                }
+            }
+        }
+    }
+
+    fn stack_changed(mut self, pos: usize, item: ItemEntity) {
+        let key = merge_key(item)
+        if self.boxes[pos].key == key {
+            self.recount(pos, item.count())
+            return
+        }
+        self.boxes[pos].count = item.count()
+        // Replacing a stack in place must preserve its original section order.
+        self.boxes[pos].key = key
+        self.groups.clear()
+        for i in 0usize..self.boxes.len() {
+            self.boxes[i].next = none
+            self.link(i)
+        }
+    }
+}
+
 // The sections a search box takes in, both ends included.
 struct SectionSpan {
     x0: i32
@@ -2685,7 +2838,7 @@ pub struct Entities {
     section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     // Built only for crowded sections doing item merges this tick. Keep section order:
     // the first stack that fits can change which entity survives (CAL-1652).
-    merge_boxes: Map<i64, List<(i32, Aabb?)>> = Map<i64, List<(i32, Aabb?)>>()
+    merge_boxes: Map<i64, MergeSection> = Map<i64, MergeSection>()
     merge_place: Map<i32, usize> = Map<i32, usize>()
     // Live item entity IDs currently indexed in `sections` for O(1) empty-item short-circuits.
     item_in_section: OpenHashSet<i32> = OpenHashSet<i32>()
@@ -11667,18 +11820,33 @@ impl Entities {
 
     /// Puts back an item `lend` took out, moving it to the section it's in now.
     pub fn give_back(mut self, e: own ItemEntity) {
-        let id = e.body.id
-        if not self.at.contains(id) {
-            return
-        }
-        let i = self.at[id]
-        let key = section_key(e.body.x, e.body.y, e.body.z)
-        let removed = e.body.removed
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Item(e)))
+        let i = self.at.get(e.body.id) else return
+        self.put_item_box(i, box_entity(Entity.Item(e)), false)
+    }
+
+    // A merge only changes counts, age and pickup delay. Reuse the two
+    // boxes and their keys. A stack returned by a caller can be a new item.
+    fn put_item_box(mut self, i: usize, bx: own Box<Entity?>, merged: bool) {
+        let (id, key, removed) = if let Entity.Item(e) = bx.value {
+            let id = e.body.id
+            let key = section_key(e.body.x, e.body.y, e.body.z)
+            let removed = e.body.removed
+            if not removed and not self.merge_place.is_empty() {
+                if let pos = self.merge_place.get(id) {
+                    if self.section_of[id] == key {
+                        if merged {
+                            self.merge_boxes[key].recount(pos, e.count())
+                        } else {
+                            self.merge_boxes[key].stack_changed(pos, e)
+                        }
+                    }
+                }
+            }
+            (id, key, removed)
+        } else { panic("expected an item") }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
         self.hopper_gen += 1
-        if not removed {
-            self.move_section(id, key)
-        }
+        if not removed { self.move_section(id, key) }
     }
 
     /// Takes the orb `id` out to be worked on, as `lend` takes an item.
@@ -20085,9 +20253,10 @@ impl Entities {
                                 continue
                             }
                             if merging {
-                                if let boxes = self.merge_boxes.find(key) {
-                                    for (id, bounds) in boxes {
-                                        let other = bounds else continue
+                                if let cache = self.merge_boxes.find(key) {
+                                    for row in cache.boxes {
+                                        let id = row.id
+                                        let other = row.bounds else continue
                                         if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
                                             let idx = self.at.get(id) else continue
                                             if all_local {
@@ -35632,7 +35801,7 @@ impl Entities {
     fn item_rest<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes + Wearing>(mut self, i: usize, id: i32, due: bool, f: Facts, t: BodyFacts, codecs: S, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.heard = sounds.len()
         if due {
-            self.merge_near(i, codecs)
+            self.merge_near(i, id, codecs)
         }
         let idx = self.at.get(id) else return
         var bx = self.take_live_row(idx) else return
@@ -37375,7 +37544,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        self.merge_near(i, codecs)
+        self.merge_near(i, id, codecs)
     }
 
     fn merge_box(self, id: i32) -> Aabb? {
@@ -37385,45 +37554,127 @@ impl Entities {
         return some(item.body.bounding_box())
     }
 
+    fn merge_row(self, id: i32) -> MergeBox {
+        let index = self.at.get(id) else return MergeBox { id: id }
+        if self.nonlocal(index) { return MergeBox { id: id } }
+        let slot = self.stores[self.source(index)].rows[self.offset[index]] else return MergeBox { id: id }
+        let Entity.Item(item) = slot.value else return MergeBox { id: id }
+        return MergeBox { id: id, bounds: some(item.body.bounding_box()), key: merge_key(item), count: item.count() }
+    }
+
     fn refresh_merge_box(mut self, id: i32, key: i64) {
         let place = self.merge_place.get(id) else return
         let bounds = self.merge_box(id)
-        self.merge_boxes[key][place] = (id, bounds)
+        self.merge_boxes[key].boxes[place].bounds = bounds
     }
 
-    // Thousands of lookups in the same section otherwise chase a map and a boxed
-    // entity for every pair. Scan contiguous bounds and visit only hits in detail.
+    // Read boxes and stack keys independently. Link each group in arrival
+    // order on the tick thread, where pickups, moves and removals happen.
     fn prepare_merge_boxes(mut self, id: i32) {
         if self.end == 0 {
             return
         }
         let key = self.section_of.get(id) else return
-        if self.merge_boxes.contains(key) {
-            return
-        }
-        if (self.section_live.get(key) ?? 0usize) < 128 {
-            return
-        }
-        let ids = self.sections[key].copy()
-        var boxes = List<(i32, Aabb?)>()
-        for (other, _) in ids {
-            if other == i32.MIN or not self.item_ids.contains(other) {
-                continue
+        if (self.section_live.get(key) ?? 0usize) < 32 or self.merge_boxes.contains(key) { return }
+        var boxes = List<MergeBox>()
+        boxes.reserve(self.section_live[key].min(self.item_ids.len()))
+        for (other, _) in self.sections[key] {
+            if other != i32.MIN and self.item_ids.contains(other) {
+                boxes.push(MergeBox { id: other })
             }
-            self.merge_place.insert(other, boxes.len())
-            boxes.push((other, self.merge_box(other)))
         }
-        self.merge_boxes.insert(key, boxes)
+        // Waking workers for small sections costs more than reading the stacks.
+        if boxes.len() >= 2048 and unsafe { workers() > 1 } {
+            parallel for row in mut boxes {
+                row = self.merge_row(row.id)
+            }
+        } else {
+            for row in mut boxes {
+                row = self.merge_row(row.id)
+            }
+        }
+        let owner: usize? = if self.commanding { none } else { self.running }
+        var cache = MergeSection { owner: owner, boxes: boxes }
+        for pos in 0usize..cache.boxes.len() {
+            self.merge_place.insert(cache.boxes[pos].id, pos)
+            cache.link(pos)
+        }
+        self.merge_boxes.insert(key, cache)
     }
 
-    // Fast item-only section scan for `merge_near`: skips sections with zero items via
-    // `item_in_section` and reads `EntityHot` bounds directly from `non_player_sections` in exact
-    // vanilla section/entity order without `at.get` hash lookups or `Box<Entity?>` derefs.
-    fn found_items_for_merge(self, b: Aabb, except: i32) -> List<i32> {
+    fn scan_merge_group<S: StackSizes>(self, key: i64, item: ItemEntity, b: Aabb, codecs: S, out: mut List<i32>) -> bool {
+        let cache = self.merge_boxes.find(key) else return false
+        // Another owner may have seen an older copy of these stacks before
+        // handoff. Keep separate sections fast, and scan shared ones normally.
+        let owner: usize? = if self.commanding { none } else { self.running }
+        if cache.owner != owner { return false }
+        // Reuse the key the worker read when searching the item's own section.
+        let place = self.merge_place.get(item.body.id)
+        let mine = if let pos = place {
+            if pos < cache.boxes.len() and cache.boxes[pos].id == item.body.id and cache.boxes[pos].bounds != none {
+                cache.boxes[pos].key
+            } else { merge_key(item) }
+        } else { merge_key(item) }
+        let group = cache.groups.find(mine) else return true
+        if group.first == group.last and cache.boxes[group.first].id == item.body.id { return true }
+        // An earlier merge might shrink the stack. Only use its initial
+        // capacity until we find the first candidate.
+        let count = item.count()
+        let limit = if out.is_empty() { codecs.matching_stack_limit(item.stack) } else { none }
+        if let cap = limit {
+            if i64(count) + i64(group.least) > i64(cap) { return true }
+        }
+        // Up to 64, a matching pair always transfers the whole smaller stack.
+        // Track how many we would have left, so a full pile doesn't make
+        // each stack collect thousands of neighbours it can't use.
+        let cap = limit ?? i32.MAX
+        var expected = if count > 0 and cap <= 64 and group.least > 0 { count } else { 0 }
+        var following = if cap <= 64 { group.first_small } else { some(group.first) }
+        while let pos = following {
+            let row = cache.boxes[pos]
+            following = row.next
+            let other = row.bounds else continue
+            if expected > 0 {
+                if i64(expected) + i64(row.count) > i64(cap) { continue }
+            } else if out.is_empty() and limit != none and i64(count) + i64(row.count) > i64(cap) { continue }
+            if row.id == item.body.id or not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) { continue }
+            if not self.thrown_off.is_empty() and self.thrown_off.contains(row.id) { continue }
+            if owner != none {
+                let idx = self.at.get(row.id) else continue
+                if self.nonlocal(idx) { continue }
+            }
+            out.push(row.id)
+            if expected > 0 {
+                // For a short run let next_merge check the rest once.
+                if row.count < expected and group.ties < usize.wrap(cap) {
+                    expected = 0
+                    continue
+                }
+                var start = out.len() - 1usize
+                if self.next_merge(item.body.id, out, mut start, codecs) == none {
+                    _ = out.pop()
+                    continue
+                }
+                if row.count >= expected { return true }
+                expected += row.count
+                if expected == cap { return true }
+            }
+        }
+        return true
+    }
+
+    // Inflate by half a block horizontally. Both searches keep the same
+    // section and entity order, even across the edge of a crowded section.
+    fn found_items_for_merge<S: StackSizes>(self, i: usize, codecs: S) -> List<i32> {
         var out = List<i32>()
         if self.item_in_section.is_empty() or self.non_player_sections.is_empty() {
             return out
         }
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return out
+        let Entity.Item(item) = slot.value else return out
+        let except = item.body.id
+        let bb = item.body.bounding_box()
+        let b = Aabb { min_x: bb.min_x - 0.5, min_y: bb.min_y, min_z: bb.min_z - 0.5, max_x: bb.max_x + 0.5, max_y: bb.max_y, max_z: bb.max_z + 0.5 }
         let x0 = section(b.min_x - 2.0)
         let y0 = section(b.min_y - 4.0)
         let z0 = section(b.min_z - 2.0)
@@ -37452,21 +37703,7 @@ impl Entities {
                         if sy < y0 or sy > y1 {
                             continue
                         }
-                        if let boxes = self.merge_boxes.find(key) {
-                            for (id, bounds) in boxes {
-                                let other = bounds else continue
-                                if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
-                                    if all_local {
-                                        out.push(id)
-                                    } else if let idx = self.at.get(id) {
-                                        if not self.nonlocal(idx) {
-                                            out.push(id)
-                                        }
-                                    }
-                                }
-                            }
-                            continue
-                        }
+                        if not self.merge_boxes.is_empty() and self.scan_merge_group(key, item, b, codecs, mut out) { continue }
                         let sec = self.non_player_sections.find(key) else continue
                         for (id, _, cached_idx) in sec {
                             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
@@ -37493,8 +37730,8 @@ impl Entities {
                             if self.hot[idx].kind_bit != 1 or self.hot[idx].removed {
                                 continue
                             }
-                            if let bb = self.merge_box(id) {
-                                if bb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            if let other = self.merge_box(id) {
+                                if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                                     out.push(id)
                                 }
                             }
@@ -37508,25 +37745,14 @@ impl Entities {
 
     // `mergeWithNeighbours` for the item at `i`: each mergable item whose box meets its own, 0.5
     // bigger across, in the order they're found, until it's gone.
-    fn merge_near<S: StackSizes>(mut self, i: usize, codecs: S) {
-        let (id, near) = self.near_box(i) else return
+    fn merge_near<S: StackSizes>(mut self, i: usize, id: i32, codecs: S) {
         self.prepare_merge_boxes(id)
-        // Keep section order, but only look up the current stack again after
-        // a merge. It may have grown, shrunk or disappeared.
-        let neighbours = self.found_items_for_merge(near, id)
+        let neighbours = self.found_items_for_merge(i, codecs)
         var next = 0usize
         while next < neighbours.len() {
             let (to, from) = self.next_merge(id, neighbours, mut next, codecs) else break
             self.merge_into(to, from, codecs)
         }
-    }
-
-    // The ID of the item at `i` and its box, 0.5 bigger across, `inflate(0.5, 0, 0.5)`.
-    fn near_box(self, i: usize) -> (i32, Aabb)? {
-        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
-        let Entity.Item(e) = slot.value else return none
-        let b = e.body.bounding_box()
-        return some((e.body.id, Aabb { min_x: b.min_x - 0.5, min_y: b.min_y - 0.0, min_z: b.min_z - 0.5, max_x: b.max_x + 0.5, max_y: b.max_y + 0.0, max_z: b.max_z + 0.5 }))
     }
 
     fn mergable<S: StackSizes>(self, id: i32, codecs: S) -> bool {
@@ -37569,11 +37795,35 @@ impl Entities {
     // `merge`: as much of `from`'s stack as fits, to 64, goes to `to`'s, which keeps the longer
     // pickup delay and the younger age; `from` goes if it's none left.
     fn merge_into<S: StackSizes>(mut self, to: i32, from: i32, codecs: S) {
-        var source = self.lend(from) else return
-        var target = self.lend(to) else {
-            self.give_back(source)
+        let (i, a) = self.take_own_row(from) else return
+        let (j, b) = self.take_own_row(to) else {
+            self.put_item_box(i, a, false)
             return
         }
+        var sending = a
+        var receiving = b
+        let (moving, empty) = if let Entity.Item(source) = mut sending.value {
+            if let Entity.Item(target) = mut receiving.value {
+                self.transfer_stack(mut source, mut target, codecs)
+            } else { panic("expected an item") }
+        } else { panic("expected an item") }
+        self.put_item_box(j, receiving, true)
+        self.put_item_box(i, sending, true)
+        // Removal queues the empty source's own chunk; queue root vehicles for both stacks too.
+        if self.journaling and moving > 0 {
+            if let key = self.section_of.get(self.root_vehicle(to)) {
+                self.journal_moved.insert(section_chunk(key).pack())
+            }
+            if let key = self.section_of.get(self.root_vehicle(from)) {
+                self.journal_moved.insert(section_chunk(key).pack())
+            }
+        }
+        if empty {
+            self.remove(from)
+        }
+    }
+
+    fn transfer_stack<S: StackSizes>(mut self, source: mut ItemEntity, target: mut ItemEntity, codecs: S) -> (i32, bool) {
         let most = min(codecs.stack_most(target.stack), 64)
         let (have, offered) = (target.count(), source.count())
         let moving = min(most - have, offered)
@@ -37594,20 +37844,7 @@ impl Entities {
         if empty {
             source.body.removed = true
         }
-        self.give_back(target)
-        self.give_back(source)
-        // Removal queues the empty source's own chunk; queue root vehicles for both stacks too.
-        if self.journaling and moving > 0 {
-            if let key = self.section_of.get(self.root_vehicle(to)) {
-                self.journal_moved.insert(section_chunk(key).pack())
-            }
-            if let key = self.section_of.get(self.root_vehicle(from)) {
-                self.journal_moved.insert(section_chunk(key).pack())
-            }
-        }
-        if empty {
-            self.remove(from)
-        }
+        return (moving, empty)
     }
 
     // Moves the entity `id` to the section `key` if it isn't in it, last there, as `onMove` does;
@@ -37760,17 +37997,20 @@ impl Entities {
         if self.is_item(id) {
             self.item_in_section.insert(id)
         }
-        if self.merge_boxes.contains(key) {
-            let bounds = self.merge_box(id)
-            self.merge_place.insert(id, self.merge_boxes[key].len())
-            self.merge_boxes[key].push((id, bounds))
+        if self.merge_boxes.contains(key) and self.item_ids.contains(id) {
+            let row = self.merge_row(id)
+            let place = self.merge_boxes[key].boxes.len()
+            self.merge_place.insert(id, place)
+            self.merge_boxes[key].boxes.push(row)
+            self.merge_boxes[key].link(place)
         }
     }
 
     fn out_of_section(mut self, id: i32, key: i64) {
         self.item_in_section.remove(id)
         if let place = self.merge_place.remove(id) {
-            self.merge_boxes[key][place] = (id, none)
+            self.merge_boxes[key].boxes[place].bounds = none
+            self.merge_boxes[key].recount(place, i32.MAX)
         }
         if not self.sections.contains(key) {
             return
