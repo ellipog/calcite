@@ -12271,7 +12271,7 @@ pub struct Network {
     diag_profile_owned: bool = false
     diag_runs: List<(Source, i32?, bool, Writing)> = List<(Source, i32?, bool, Writing)>()
     // At most one command can be writing the next start's ore settings.
-    ore_run: (String, Writing)? = none
+    ore_run: (String, Writing, Instant)? = none
     // A long tick's snapshot being written, with how long the tick took, and when the last one was over,
     // on the caller's clock (CAL-2930).
     stall_run: (u64, Writing)? = none
@@ -14005,9 +14005,15 @@ impl Network {
 
     /// Whether a restart that was asked for may begin. While players configure again for a plugin's new
     /// registry entries it waits for them, as no other process can take them over partway.
-    /// Finish pending ore settings before the next process reads its configuration.
+    /// Pending ore settings are finished first, as the next process reads them, but a disk that hangs
+    /// doesn't hold the restart up for good.
     pub fn restart_due(self) -> bool {
-        return self.hot.asked != none and not self.registry_join_gate and self.ore_run == none
+        return self.hot.asked != none and not self.registry_join_gate and not self.ore_writing()
+    }
+
+    fn ore_writing(self) -> bool {
+        let (_, _, start) = self.ore_run else return false
+        return unsafe { Instant.now() }.nanos_since(start) < STOP_WAIT_NS
     }
 
     /// The restart asked for, taken, once it's `restart_due`.
@@ -41522,7 +41528,7 @@ impl Network {
         }
         if not ore_settings.is_empty() and result != none {
             let job = OreJob { folder: self.access.server_folder(), plugin: call.plugin.copy(), locale: self.locale, entries: ore_settings }
-            self.ore_run = some((call.plugin.copy(), Writing.start(job, write_ores)))
+            self.ore_run = some((call.plugin.copy(), Writing.start(job, write_ores), unsafe { Instant.now() }))
         }
         return result
     }
@@ -138399,14 +138405,14 @@ impl Network {
     }
 
     fn ore_write_in(mut self, stopping: bool) {
-        let (plugin, given) = self.ore_run.take() else return
+        let (plugin, given, start) = self.ore_run.take() else return
         var run = given
         let done = if stopping {
             run.wait(STOP_WAIT_NS) ?? Written { why: some(String("timed out while waiting for the write, check the file before starting again")) }
         } else if let ready = run.try_take() {
             ready
         } else {
-            self.ore_run = some((plugin, run))
+            self.ore_run = some((plugin, run, start))
             return
         }
         if let why = done.why {

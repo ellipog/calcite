@@ -43,7 +43,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## ore_setting
 
-Encola un ajuste desde el controlador de un comando. Si el comando termina sin errores ni respuestas de fallo, guarda todos los cambios juntos fuera del tick. El registro muestra los valores anteriores y nuevos o el error de escritura. Devuelve `wrong_phase` fuera de un comando, `denied` si no se puede escribir o al grabar o reproducir entradas, `conflict` si se repite una clave o hay una escritura pendiente, `bad_argument` si la clave o el valor no son válidos y `not_found` si se desconoce el bloque.
+Encola un ajuste desde el controlador de un comando. Si el comando termina sin errores ni respuestas de fallo, guarda todos los cambios juntos fuera del tick. El registro muestra los valores anteriores y nuevos o el error de escritura. Devuelve `wrong_phase` fuera de un comando o en uno `live`, `denied` si no se puede escribir o al grabar o reproducir entradas, `conflict` si se repite una clave o hay una escritura pendiente, `bad_argument` si la clave o el valor no son válidos y `not_found` si se desconoce el bloque.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -43,7 +43,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## ore_setting
 
-Enfileira uma configuração no manipulador de um comando. Se o comando for bem-sucedido e não responder com erro, as alterações são salvas juntas fora do tick. Consulte o log para ver os valores antigos e novos ou a falha de gravação. Retorna `wrong_phase` fora de um comando, `denied` com a gravação em disco desativada ou durante a gravação ou reprodução de entradas, `conflict` para chave repetida ou gravação pendente, `bad_argument` para chave ou valor inválido e `not_found` para bloco desconhecido.
+Enfileira uma configuração no manipulador de um comando. Se o comando for bem-sucedido e não responder com erro, as alterações são salvas juntas fora do tick. Consulte o log para ver os valores antigos e novos ou a falha de gravação. Retorna `wrong_phase` fora de um comando ou em um comando `live`, `denied` com a gravação em disco desativada ou durante a gravação ou reprodução de entradas, `conflict` para chave repetida ou gravação pendente, `bad_argument` para chave ou valor inválido e `not_found` para bloco desconhecido.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

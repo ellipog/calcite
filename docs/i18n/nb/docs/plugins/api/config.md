@@ -43,7 +43,7 @@ Returnerer 0 når kallet lykkes.
 
 ## ore_setting
 
-Legger én innstilling i kø fra en kommando. Lykkes kommandoen uten feilsvar, lagres endringene samlet utenfor tikket. Serverloggen viser gamle og nye verdier eller skrivefeil. Gir `wrong_phase` utenfor en kommando, `denied` når skriving er slått av eller inndata tas opp eller spilles av, `conflict` ved gjentatt nøkkel eller pågående skriving, `bad_argument` ved ugyldig nøkkel eller verdi og `not_found` ved ukjent blokk.
+Legger én innstilling i kø fra en kommando. Lykkes kommandoen uten feilsvar, lagres endringene samlet utenfor tikket. Serverloggen viser gamle og nye verdier eller skrivefeil. Gir `wrong_phase` utenfor en kommando eller i en `live`-kommando, `denied` når skriving er slått av eller inndata tas opp eller spilles av, `conflict` ved gjentatt nøkkel eller pågående skriving, `bad_argument` ved ugyldig nøkkel eller verdi og `not_found` ved ukjent blokk.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

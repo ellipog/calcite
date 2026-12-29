@@ -4614,9 +4614,9 @@ CALCITE_V1_IMPORT("player_set_enchantment_seed") int32_t calcite_v1_player_set_e
 CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
 /* Queues one setting from a command handler. A successful command with no failure reply saves its
  * changes together off the tick. Check the server log for the old and new values or a write
- * failure. Returns `wrong_phase` outside a command, `denied` when writes are off or inputs are
- * being recorded or replayed, `conflict` for a repeated key or a pending write, `bad_argument` for
- * an invalid key or value and `not_found` for an unknown block. (ID 450)
+ * failure. Returns `wrong_phase` outside a command or in a `live` one, `denied` when writes are
+ * off or inputs are being recorded or replayed, `conflict` for a repeated key or a pending write,
+ * `bad_argument` for an invalid key or value and `not_found` for an unknown block. (ID 450)
  */
 CALCITE_V1_IMPORT("ore_setting") int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 

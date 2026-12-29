@@ -43,7 +43,7 @@ Returnerar 0 vid framgång.
 
 ## ore_setting
 
-Köar en inställning från en kommandohanterare. Lyckas kommandot utan felsvar sparas alla ändringar tillsammans utanför ticken. Serverloggen visar gamla och nya värden eller skrivfel. Ger `wrong_phase` utanför ett kommando, `denied` när skrivning är avstängd eller indata spelas in eller upp, `conflict` vid upprepad nyckel eller pågående skrivning, `bad_argument` för ogiltig nyckel eller ogiltigt värde och `not_found` för okänt block.
+Köar en inställning från en kommandohanterare. Lyckas kommandot utan felsvar sparas alla ändringar tillsammans utanför ticken. Serverloggen visar gamla och nya värden eller skrivfel. Ger `wrong_phase` utanför ett kommando eller i ett `live`-kommando, `denied` när skrivning är avstängd eller indata spelas in eller upp, `conflict` vid upprepad nyckel eller pågående skrivning, `bad_argument` för ogiltig nyckel eller ogiltigt värde och `not_found` för okänt block.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
