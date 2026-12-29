@@ -713,7 +713,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 `"entity_spawn"` 在实体进入世界之前触发，不论由什么引起：生物、掉落物、箭、船、下落的方块或闪电。`reason` 是 [`SpawnReason`](api/types.md#spawnreason)。此时实体还不在世界中：只有此事件的处理函数能用 `entity_snapshot` 读取它，`entities_in_box` 找不到它。处理函数可以像更改其他实体一样更改它，更改会在它进入之后执行。对于下落的方块、TNT、傀儡或凋灵，`entities_in_box` 返回 `unsupported`。坐骑和骑乘者各触发一次。玩家、随已保存的区块或玩家一起回来的实体，以及穿过传送门的实体都不会触发。在 [live 实例](live-instance.md)的调用期间，以及插件调用所加载的区块，也不会触发。
 
-自 1.94 起，可用 `let source: u32? = e.get("orb_source")` 读取可选字段 `orb_source`。其只读值 [`OrbSource`](api/types.md#orbsource) 表示新经验球来自附魔之瓶（`bottle`）、交易（`trade`）、动物繁殖（`breeding`）或钓鱼收获（`fishing`）。`reason` 保持不变。其他生成情况会省略该字段，包括召唤的经验球和来源未知的奖励。取消事件只会阻止这个经验球生成。奖励直接并入已有经验球时不会触发生成事件。
+自 1.94 起，可用 `let source: u32? = e.get("orb_source")` 读取可选字段 `orb_source`。其只读值 [`OrbSource`](api/types.md#orbsource) 表示新经验球来自附魔之瓶（`bottle`）、交易（`trade`）、动物繁殖（`breeding`）或钓鱼收获（`fishing`）。`reason` 保持不变。其他生成情况会省略该字段，包括召唤的经验球和来源未知的奖励。取消事件只会阻止这个经验球生成。奖励直接并入已有经验球时不会触发生成事件。以后的版本可能会增加来源，并为更多经验球设置此字段，例如死亡或挖掘方块产生的经验球。请把缺失或不认识的值视为来源未知。
 
 取消后实体就不会出现。引起它的东西不会退还：刷怪蛋、船或箭已被消耗，亲代已完成繁殖，刷怪笼照常等待，掉落物或经验会丢失。要更改掉落，请使用 `"item_drop"` 以及 `"block_break"` 和 `"entity_death"` 的 `drops`。实体原本由之而来的东西会保留：即将转化为其他生物的生物保持原样并重新开始等待，下落的方块、TNT、傀儡或凋灵的方块留在原处。`/summon` 会失败。玩家破坏的 `unstable` TNT 无论如何都会消失，猪灵仍会掉落携带的物品，被拒绝的袭击者算作已被击败。
 
