@@ -95,6 +95,50 @@ Eles envolvem `load`, `save` e `forget` do SDK, que recebem qualquer tipo que im
 
 Quando os campos mudarem, aumente `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Um registro guardado em uma versão mais antiga é passado à função `@migrate` `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` antes de ser lido. Um campo renomeado pode continuar lendo o nome antigo com `@was("old")`. Um registro guardado em uma versão mais nova que a do plugin não é lido: `of` registra o motivo no log e falha com `bad_layout`.
 
+## Dados persistentes por chave {#persistent-data-by-key}
+
+Use `calcite.persistent_data` quando as chaves variarem em tempo de execução. `PersistentData.new()` cria um contêiner vazio. `load(ctx, per)` e `save(ctx, per)` usam um registro salvo por plugin e proprietário, separado de `@save`. Passe um `Per` de `calcite.kit`. É preciso ter a capacidade `persistence` e respeitar o limite de 1 MiB por registro. Na instância global, `load_player` e `save_player` usam um UUID e também funcionam com jogadores desconectados.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Use caminhos como `craft/rank` com letras ASCII minúsculas, dígitos, `_`, `-`, `.` ou `/`. Em itens, `write_item` substitui os caminhos válidos no espaço de nomes do seu plugin em `custom_data`. As outras chaves são preservadas. As chaves que seu plugin colocou no item depois de `from_item`, também com `put_data`, são removidas. Construa o [item editado](inventories.md) antes de gravá-lo em um slot. Os clientes podem ver esses dados. Mantenha os valores de referência no servidor.
+
+`set` e `get<T>` usam `Nbt`, que aceita listas e contêineres aninhados. Use `set_string` e `get_string` para strings, `set_tag` e `tag` para arrays e outras tags brutas. `keys()` retorna uma cópia das chaves naquele momento. `has` verifica a presença de uma chave e `has_type` verifica o `DataKind` armazenado. Se o caminho não existir, o resultado será `none` ou o valor padrão passado a `get_or`. Um tipo incorreto, mesmo que a diferença seja só a largura de um inteiro, resulta em `bad_layout`. Dentro de um registro `@nbt`, um inteiro menor é ampliado, como no resto da API.
+
+`copy_to(mut target, false)` mantém os valores existentes. Passe `true` para sobrescrever as chaves em comum. `bytes()` codifica um único composto NBT sem nome com caminhos relativos. `read_bytes(bytes)` substitui o conteúdo e `read_bytes(bytes, false)` mescla os dados, dando preferência aos valores recebidos em caso de conflito. O limite é de 64 contêineres aninhados e 2 MiB tanto para os dados codificados quanto para a memória contabilizada. Se a importação falhar, o conteúdo ficará intacto.
+
+### Dados de uma entidade de bloco personalizada {#data-on-a-custom-block-entity}
+
+Use `BlockIdentity` com um tipo registrado pelo seu plugin. Ao colocar o bloco, chame `initialize` com um novo número de série positivo. Em uma chamada de região posterior, `load_data(ctx, serial)` verifica o tipo, o mundo, a posição e o número de série. Se ainda não houver registro, retorna um `PersistentData` vazio.
+
+`save_data` exige `world_write` e substitui o registro inteiro quando a chamada termina com sucesso. Até lá, `load_data` retorna o antigo, então carregue uma vez, altere o registro e salve. Se você salvar várias vezes em uma chamada, vale a última. Use `remove` ou `clear` para tirar chaves. A entidade de bloco inteira deve caber em 1 MiB; caso contrário, a gravação falha com `budget_exceeded`. Um bloco que ocupe o lugar deste começa com um registro vazio. Um que não pode ser lido falha com `bad_layout`, e salvar um `PersistentData` vazio o redefine.
+
+A sincronização vem ativada por padrão. Registre o tipo com `sync:0b` para excluir o registro das atualizações normais enviadas ao cliente. Comandos e backups podem copiar os dados. Guarde segredos e verifique a propriedade separadamente.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Chamadas de dados {#data-calls}
 
 Estas funcionam em uma região e na instância global, e exigem `persistence`.
@@ -119,6 +163,30 @@ O host lê o arquivo quando o plugin carrega, e de novo quando um [recarregament
 | --- | --- | --- |
 | `config_read()` | O texto de `config.toml` como está neste tick. Região ou instância global. | |
 | `config_write_default(toml)` | Grava `toml` como a configuração se ainda não houver arquivo, ou acrescenta as chaves dele que faltam no arquivo. O arquivo é gravado quando o carregamento dá certo. `@config` a chama. Instância global, só na fase de carregamento. | `bad_argument` se `toml` não for TOML. `io_error` se o arquivo existente não puder ser lido. Um arquivo que não pode ser gravado é registrado no log. `wrong_phase` depois do carregamento. |
+
+## Seções de configuração {#config-sections}
+
+Use `calcite.configuration` para configurações aninhadas ou chaves conhecidas apenas em tempo de execução. Os caminhos seguem as regras de aspas do TOML. `quote` transforma qualquer nome em uma única parte do caminho, mesmo que ele contenha um ponto ou aspas. O valor 3 só é usado quando falta a configuração. Um caminho inválido, um tipo incorreto ou um valor fora do intervalo gera um erro.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` lista os nomes de uma seção, e `paths()`, o caminho de cada chave em todos os níveis. `set_defaults` e `add_default` fornecem valores alternativos. `is_set` os ignora e `has` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Durante o carregamento, `write_defaults` acrescenta ao `config.toml` os valores da seção que faltam no arquivo, inclusive os alternativos.
+
+`get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
 
 ## Configurações de minérios do servidor {#server-ore-settings}
 

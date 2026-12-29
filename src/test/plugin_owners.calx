@@ -43,8 +43,10 @@ const ID: str = "keeper"
 const CAPABILITIES: str = "\"commands\", \"world_write\", \"persistence\""
 
 const KEEPER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Uuid, Vec3, World}
 import calcite.attrs.{command, message, plugin, task}
+import calcite.dropped_items.{DropEdit, DropState, FROZEN_AGE, NEVER_PICKUP}
+import calcite.gossip.{VillagerGossip}
 import calcite.kit.{Delivery, Source, TaskOn, Text, To, from_bytes, schedule, to_bytes}
 import std.bytes.{i32_le, put_i32_le}
 import std.nbt.{Tag, parse_snbt}
@@ -52,8 +54,10 @@ import std.nbt.{Tag, parse_snbt}
 @plugin(id: "keeper", name: "Keeper", version: "1.0.0", api: "1.6")
 pub struct Keeper {
     hold: Hold
+    gossip: Gossip
     find: Find
     me: Me
+    checked_drop: CheckedDrop
     keep: Keep
     look: Look
     drop_saved: DropSaved
@@ -124,6 +128,75 @@ fn find_at(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> St
 @command("kfind")
 pub fn find(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> Text {
     return Text.plain(match find_at(ctx, src, slot, x, y, z) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+// Saved gossip can include a single point or a value above the cap for new gossip.
+fn reputation_at(ctx: RegionCtx, slot: i32) -> String ! AbiError {
+    let entity = Entity { raw: (try slot_of(ctx, slot)).raw }
+    let heard = (try VillagerGossip.read(ctx, entity)) else return String("no gossip field.")
+    let id = Uuid { most: 0xfffffffffffffffeu64, least: 0xfffffffd00000004u64 }
+    let mine = heard.by_target.get(id) else panic("lost the target")
+    assert(id.to_nbt() == Tag.IntArray([-1, -2, -3, 4]))
+    assert(mine.major_negative == 2 and mine.minor_negative == 3)
+    assert(mine.minor_positive == 26 and mine.major_positive == 4 and mine.trading == 1)
+    let other = heard.by_target.get(Uuid { least: 7 }) else panic("lost the second target")
+    assert(other.trading == 6 and other.weighted() == 6 and heard.by_target.get(Uuid {}) == none)
+    return "{heard.by_target.len()} targets, score {mine.weighted()}."
+}
+
+@command("kgossip")
+pub fn gossip(ctx: RegionCtx, slot: i32) -> Text {
+    return Text.plain(match reputation_at(ctx, slot) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+// One item in a chunk about to unload. The same player comes back and can collect it
+// only after both the delay has elapsed and the stored owner has changed.
+fn dropped(ctx: RegionCtx, src: Source, slot: i32, stage: i32) -> String ! AbiError {
+    let item = Entity { raw: (try slot_of(ctx, slot)).raw }
+    let sender_id = try ctx.player_uuid(src.player()!)
+    let other = Uuid { most: 0x8123456789abcdefu64, least: 0xff22446688224466u64 }
+    let before = try DropState.read(ctx, item)
+    if stage == 0 {
+        assert(before.health == 5 and before.owner == none and before.thrower == none and before.ready_for(sender_id))
+        for edit in [DropEdit {}, DropEdit { health: some(0) }, DropEdit { health: some(32768) }, DropEdit { age: some(-32769) }, DropEdit { age: some(32768) }, DropEdit { pickup_delay: some(-1) }, DropEdit { owner: some(sender_id), pickup_delay: some(32768) }, DropEdit { owner: some(sender_id), clear_owner: true }, DropEdit { thrower: some(sender_id), clear_thrower: true }] {
+            let err(bad) = edit.apply(ctx, item) else panic("accepted an invalid edit")
+            assert(bad.name() == "bad_argument")
+        }
+        let freeze = DropEdit { health: some(11), age: some(FROZEN_AGE), pickup_delay: some(NEVER_PICKUP), owner: some(other), thrower: some(sender_id) }
+        try freeze.apply(ctx, item)
+        assert((try DropState.read(ctx, item)) == before)
+        return String("frozen.")
+    }
+    if stage == 4 {
+        assert(before.health == 11 and before.owner == none and before.thrower == some(sender_id))
+        try (DropEdit { clear_thrower: true }).apply(ctx, item)
+        return String("forgot.")
+    }
+    if stage == 5 {
+        assert(before.health == 11 and before.owner == none and before.thrower == none)
+        try (DropEdit { owner: some(other), thrower: some(sender_id) }).apply(ctx, item)
+        return String("reserved.")
+    }
+    assert(before.health == 11 and before.owner == some(other) and before.thrower == some(sender_id))
+    if stage == 3 {
+        try (DropEdit { clear_owner: true }).apply(ctx, item)
+        return String("freed.")
+    }
+    if stage == 1 {
+        assert(not before.will_age() and before.pickup_delay == NEVER_PICKUP)
+        assert(not before.timers_allow_merge() and not before.ready_for(other))
+        try (DropEdit { age: some(0), pickup_delay: some(5) }).apply(ctx, item)
+        return String("resumed.")
+    }
+    assert(before.age > 0 and before.timers_allow_merge())
+    assert(before.ready_for(other) and not before.ready_for(sender_id))
+    try (DropEdit { owner: some(sender_id) }).apply(ctx, item)
+    return String("reassigned.")
+}
+
+@command("kitem")
+pub fn checked_drop(ctx: RegionCtx, src: Source, slot: i32, stage: i32) -> Text {
+    return Text.plain(match dropped(ctx, src, slot, stage) { ok(s) => s, err(e) => "error {e.code}." })
 }
 
 // The sender's own handle in `slot`, and their entity's in the next.
@@ -588,6 +661,25 @@ fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
     summon(mut rig, "sleeper", "{far}.5 -60 5.5")
     expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
     expect(mut rig, steve, String("kkeep 4 1 14"), String("kept."))
+    let who = "[I;-1,-2,-3,4]"
+    let rows = [
+        "\{Target:{who},Type:'major_negative',Value:2\}",
+        "\{Target:{who},Type:'minor_negative',Value:3\}",
+        "\{Target:{who},Type:'minor_positive',Value:26\}",
+        "\{Target:{who},Type:'major_positive',Value:4\}",
+        "\{Target:{who},Type:'trading',Value:1\}",
+        "\{Target:[I;0,0,0,7],Type:'trading',Value:6\}",
+    ]
+    rig.console("summon villager {far}.5 -60 12.5 \{NoAI:1b,Tags:['sleeper'],Gossips:[{rows.join(",")}]\}")
+    let drop_x = FAR * 16 + 12
+    rig.console("summon item {drop_x}.5 -60 12.5 \{Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Item:\{id:'minecraft:brick',count:1,components:\{'minecraft:custom_data':\{kept:718\}\}\}\}")
+    rig.tick_n(2)
+    expect(mut rig, steve, String("kgossip 4"), String("error -1."))
+    expect(mut rig, steve, "kfind 10 {far} -60 12", String("found."))
+    expect(mut rig, steve, String("kgossip 10"), String("2 targets, score 34."))
+    expect(mut rig, steve, String("kitem 4 0"), String("error -1."))
+    expect(mut rig, steve, "kfind 9 {drop_x} -60 12", String("found."))
+    expect(mut rig, steve, String("kitem 9 0"), String("frozen."))
     expect(mut rig, steve, String("ktimer 4 1 1 5 15"), String("set."))
     go(mut rig, steve, String("0.5 -60 0.5"))
     wait_chunk(mut rig, FAR, 0, false)
@@ -600,14 +692,27 @@ fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
     wait_chunk(mut rig, FAR, 0, true)
     rig.tick_n(20)
     expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
+    expect(mut rig, steve, "kfind 10 {far} -60 12", String("found."))
+    expect(mut rig, steve, String("kgossip 10"), String("2 targets, score 34."))
     expect(mut rig, steve, String("klook 4 1"), String("saved 14, session none."))
     let lines = logged(mut rig)
     check(heard(lines, String("ring 15")) == 0, "an unloaded pig's task went on: {lines}")
+    expect(mut rig, steve, "kfind 9 {drop_x} -60 12", String("found."))
+    expect(mut rig, steve, String("kitem 9 1"), String("resumed."))
+    // Freed, then without its thrower, then reserved as before.
+    expect(mut rig, steve, String("kitem 9 3"), String("freed."))
+    expect(mut rig, steve, String("kitem 9 4"), String("forgot."))
+    expect(mut rig, steve, String("kitem 9 5"), String("reserved."))
+    go(mut rig, steve, "{drop_x}.5 -60 12.5")
+    expect(mut rig, steve, String("kitem 9 2"), String("reassigned."))
+    let took = answer(mut rig, String("execute if items entity Steve container.* brick[custom_data~\{kept:718\}]"))
+    check(took.contains("Test passed"), "the owner collecting the same item after a reload: {took}")
+    expect(mut rig, steve, String("kitem 9 2"), String("error -3."))
     // Discarded, not killed, it's gone for good all the same.
     rig.console("tp @e[tag=sleeper] {far}.5 -200 5.5")
     rig.tick_n(40)
     saved(mut rig)
-    check(files(dir, "entities") == 0, "saved files after the sleeper fell out of the world: {files(dir, "entities")}")
+    check(files(dir, "entities") == 0, "saved files after the sleepers fell out of the world: {files(dir, "entities")}")
     go(mut rig, steve, String("0.5 -60 0.5"))
     wait_chunk(mut rig, FAR, 0, false)
 }

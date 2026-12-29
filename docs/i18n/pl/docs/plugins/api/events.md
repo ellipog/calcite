@@ -83,6 +83,7 @@ Gracz opuścił serwer.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `message` | `text` | tak | Wiadomość o opuszczeniu serwera. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nie | Dlaczego ta sesja się zakończyła. Od wersji 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Gracz ma zostać teleportowany.
 | `to` | `vec3` | tak | Docelowa pozycja gracza. |
 | `to_world` | [`handle:world`](README.md#handles) | tak | Świat docelowy gracza. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nie | Przyczyna teleportacji gracza. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nie | Początkowe flagi wartości względnych. Współrzędne w `to` są zawsze bezwzględne. |
 
 ## player_change_world
 
@@ -302,7 +304,7 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
-| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.62. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu. Od wersji 1.62. Opcjonalne. |
 | `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
 | `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
 | `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
@@ -368,6 +370,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
+| `parent` | [`handle:entity`](README.md#handles) | nie | Ustawione przy podziale shulkera: pierwotny shulker, który już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Późniejsze wersje mogą ustawiać je także dla innych bytów, więc sprawdź typ bytu. Opcjonalne. |
 
 ## entity_remove
 
@@ -1287,6 +1290,7 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 | `item` | `str` | nie | Identyfikator w rejestrze przedmiotu będącego pociskiem lub stosu, z którego pocisk powstał, np. `minecraft:arrow`. Brak w przypadku haczyka wędki. Opcjonalne. |
 | `pos` | `vec3` | nie | Miejsce wystrzelenia, w blokach. |
 | `velocity` | `vec3` | tak | Prędkość początkowa w blokach na tick. Każda zmieniona składowa musi być skończoną liczbą od -10 do 10 włącznie. |
+| `fishing_max_distance` | `f64` | tak | Tylko przy zarzucaniu wędki. Jak daleko od właściciela może być haczyk, w blokach, początkowo 32. Handler może ustawić wartość powyżej 0 i do 512 i nie może jej usunąć. Opcjonalne. |
 
 ## recipe_book_place
 
@@ -1517,3 +1521,177 @@ Stół kowalski ma wynik dla obecnych składników. Procedury obsługi mogą zmi
 | `result` | `item` | tak | Wynik, który otrzyma gracz. Pole jest pomijane, jeśli nie ma wyniku. Ustaw pustą sekwencję bajtów, aby go usunąć. Opcjonalne. |
 | `template_cost` | `i32` | tak | Liczba zużywanych szablonów, od zera do liczby w polu. |
 | `addition_cost` | `i32` | tak | Liczba zużywanych dodatków, od zera do liczby w polu. |
+
+## projectile_enter_liquid
+
+Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocisk znajdzie się w cieczy po przebyciu odcinka poza nią, także w blokach wypełnionych wodą. Nie występuje, gdy pocisk zaczyna ruch w cieczy lub w niej pozostaje. Serwer sprawdza do 256 bloków na odcinek ruchu. Zdarzenia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk. Powiąż go ze zdarzeniem `projectile_fired`, aby ustalić, z jakiego przedmiotu został wystrzelony. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się pocisk. |
+| `pos` | `block_pos` | nie | Pierwszy blok tego ciągłego odcinka cieczy. |
+| `fluid` | `str` | nie | `minecraft:water` lub `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywy byt będący właścicielem pocisku, jeśli jest dostępny w tym świecie. Opcjonalne. |
+
+## jukebox_playlist_advance
+
+Szafa grająca zaraz wymieni płytę z pojemnikiem nad nią. Anulowanie pozostawia oba stosy na miejscu. Wskaźnik zostaje na wybranym slocie. Jeśli stara płyta miała zagrać ponownie, zagra. Pusta szafa może spróbować ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Szafa grająca. |
+| `playlist` | `block_pos` | nie | Pojemnik nad nią. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Migawka listy odtwarzania tylko do odczytu, ważna jedynie w tej procedurze. W przypadku podwójnej skrzyni tylko połowa nad szafą. |
+| `slot` | `i32` | nie | Wybrany slot listy odtwarzania, liczony od zera. |
+| `next_disc` | `item` | nie | Płyta w tym slocie. |
+| `current_disc` | `item` | nie | Płyta w szafie. Pole pomijane, gdy szafa jest pusta. Opcjonalne. |
+
+## experience_orb_rules
+
+Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światach w tym takcie. Każdy takt zaczyna się od ustawień gry Vanilla.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | tak | Na ile bloków poza każdy bok swojej obwiedni kula szuka innych do połączenia, od 0 do 8. Domyślnie 0,5. |
+| `combine_values` | `bool` | tak | Czy kule o dowolnych wartościach łączą się w jedną o wartości równej sumie, do 32 767 punktów doświadczenia. Domyślnie false: łączą się tylko te kule, co w Vanilla. |
+| `pickup_limit` | `i32` | tak | Ile kul gracz zbiera naraz, od 1 do 1024. Domyślnie 1. Przy opóźnieniu 0 mogą pochodzić z wielu stosów, w przeciwnym razie tylko z pierwszego. |
+| `pickup_delay` | `i32` | tak | Liczba ticków do następnego zebrania, od 0 do 20. Domyślnie 2. |
+
+## player_client_tick_end
+
+Serwer przetwarza pakiet `client_tick_end`, zanim wyzeruje flagi ruchu gracza. W trakcie jednego ticku serwera klient może wysłać kilka takich pakietów albo nie wysłać żadnego.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+
+## player_sign_command
+
+Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli może ona wykonywać polecenia. Anulowanie zatrzymuje to polecenie i pozostałe działania przypisane do kliknięcia. Tylko wtyczka z uprawnieniem `console` może zmienić polecenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który kliknął tabliczkę. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się tabliczka. |
+| `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
+| `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
+| `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## player_natural_spawning
+
+Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed naturalnym pojawianiem się mobów i tylko wtedy, gdy któryś rodzaj mobów jest poniżej swojego limitu. Serwer nie pyta o gracza, który się rozłącza, i liczy go z domyślnym promieniem. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
+| `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |
+
+## fishing_hook_state
+
+Haczyk za chwilę zmieni stan. Zmiany nie można anulować. Zarzucenie wędki ani usunięcie haczyka nie wywołuje powiadomienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Obecny stan. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Następny stan. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |
+
+## entity_land
+
+Gracz lub żywa istota spadła na blok. Anuluj, aby pominąć reakcję bloku na upadek i obrażenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Istota, która wylądowała. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok pod istotą. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+| `distance` | `f64` | tak | Wysokość upadku w blokach, skończona i nieujemna. |
+
+## player_teleport_result
+
+Wynik trafia tylko do instancji wtyczki, która wywołała `player_teleport_request`. Wymaga `world_write`. Miejsce docelowe jest podane tylko po udanej teleportacji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Numer zwrócony przez wywołanie. |
+| `reason` | `str` | nie | `moved` po udanej teleportacji, `unavailable`, gdy gracz wyszedł, nie żyje lub się odradza albo brakuje świata, `unloaded` przy braku chunków lub `denied` w razie odmowy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat po teleportacji. Opcjonalne. |
+| `position` | `vec3` | nie | Położenie stóp po przekierowaniach. Opcjonalne. |
+| `yaw` | `f32` | nie | Końcowy kąt obrotu w poziomie w stopniach. Opcjonalne. |
+| `pitch` | `f32` | nie | Końcowy kąt nachylenia w stopniach. Opcjonalne. |
+
+## phantom_spawn
+
+Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utworzeniem grupy pyta o każdego fantoma z osobna. Anulowanie pomija jednego z nich. Każdy utworzony fantom nadal wywołuje entity_spawn.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, którego brak snu wywołał pojawienie się grupy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Proponowany blok wspólny dla całej grupy. |
+| `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
+| `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
+| `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |
+
+## entity_effect_tick
+
+Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas nadal upływa.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Gracz, mob lub stojak na zbroję objęty efektem. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Aktywny efekt statusu. |
+| `duration` | `i32` | nie | Liczba pozostałych ticków przed tym działaniem lub -1 dla efektu bez limitu czasu. |
+| `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
+| `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
+| `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |

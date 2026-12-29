@@ -379,6 +379,8 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `craft` | 45 | What a crafting grid makes by a recipe of one of the plugin's `recipe_serializer`s whose definition has `crafting`, `CustomRecipe`'s `matches` and `assemble`: in a crafting table, a player's own grid or a crafter, before the recipes after it in the recipe manager's order. Input: the grid's width and height as little-endian `u32`s, trimmed to what's in it as `CraftingInput` is, the recipe's ID with its length before it as a little-endian `u32`, then in the same way each slot's stack, row by row, with a count of 1. Answer the stack it makes, or nothing where it doesn't match. The answer is kept for the same grid until the recipes are read again or the instance starts anew, so it can depend on nothing else. |
 | `map_mark_check` | 46 | A map someone carries in a hand was drawn anew where one of the plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then its data. No answer. |
 | `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gives the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. Leave out a slot with no room for it now, which nothing would go into anyway: a hopper asks this first, and reads the container only where there's a slot. Where the block is no container at that side, answer the byte 1 alone. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
+| `storage_read` | 61 | Another plugin's live instance reads the resource storage of the plugin's block whose definition has `storage`, with `live_storage_read`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32`, the side as a little-endian `u32` (6 where none is named), and the resource kind as a little-endian `u32` (`StorageKind`). Answer nothing where the block has no storage of that kind at that side, else the byte 1, then each view with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. Every view, including empty ones, carries its capacity. |
+| `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, and empty only for energy. Only the same resource and components move. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `not_found` when this call fails, even if the resource moved before that. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ What `live_entity_watch` asks for, bits to combine.
 | `come` | 1 | `entity_load` and `entity_unload` for them, as for the plugin's own. |
 | `tick` | 2 | `entity_tick` before each of their ticks. |
 | `items` | 4 | For `minecraft:item`, and alone: `item_come` for each with one of the plugin's items. |
+
+### StorageKind
+
+What a storage holds, for `live_storage_read` and `live_storage_move`, and for the owner's `storage_read` and `storage_move` calls.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `item` | 1 | Items: a variant is an item's runtime ID and optional components, and amounts are counts. |
+| `fluid` | 2 | Fluids: a variant is a fluid's runtime ID and optional components, and amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy: variants are empty, and amounts and capacities are energy units. |
 
 ### LiveUpdate
 
@@ -528,6 +540,22 @@ Why a player moved. `player_move_block` only reports `walk` today.
 | `teleport` | 1 | A teleport. |
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
+
+### TeleportRelative
+
+Which parts of a teleport are relative when the event starts. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `x` | 1 | Move relative to the player's current X coordinate. |
+| `y` | 2 | Move relative to the player's current Y coordinate. |
+| `z` | 4 | Move relative to the player's current Z coordinate. |
+| `yaw` | 8 | Turn relative to the player's current yaw. |
+| `pitch` | 16 | Turn relative to the player's current pitch. |
+| `velocity_x` | 32 | Carry over velocity along X. |
+| `velocity_y` | 64 | Carry over velocity along Y. |
+| `velocity_z` | 128 | Carry over velocity along Z. |
+| `rotate_velocity` | 256 | Rotate the velocity with the change in yaw and pitch before carrying it over. |
 
 ### TeleportCause
 
@@ -968,6 +996,7 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
+| `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
 
 ### LiveSlot
 
@@ -983,7 +1012,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
+| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`. |
 
 ### LiveActKind
 
@@ -1050,6 +1079,43 @@ What the player is about to do with the item.
 | --- | --- | --- |
 | `load` | 0 | Load a crossbow. |
 | `launch` | 1 | Fire a volley or launch a single projectile. |
+
+### FishingHookState
+
+What a fishing hook is doing.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `flying` | 0 | The hook is flying. |
+| `hooked` | 1 | The hook is attached to an entity. |
+| `bobbing` | 2 | The hook is bobbing. |
+
+### LiveRaidStatus
+
+What has become of a raider's raid.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | In no raid. |
+| `ongoing` | 1 | Still going. |
+| `victory` | 2 | The players won. |
+| `loss` | 3 | The raiders won. |
+| `stopped` | 4 | Called off. |
+
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
 
 ## Layouts
 
@@ -1821,6 +1887,23 @@ What a block state is like, the same wherever it's placed. 96 bytes, aligned to 
 | `map_color` | `u32` | 84 | The base color maps show it in, 0 for none, 1 for grass and 12 for water. A map stores this times 4, plus its shade from 0 to 3. |
 | `reserved` | `u32[2]` | 88 | Zero. |
 
+### TaskInfo
+
+One of the calling plugin's pending tasks. 56 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | The task handle. |
+| `delay` | `u32` | 8 | Ticks until due, or 0 if due already. |
+| `period` | `u32` | 12 | Ticks between runs, or 0 for a single run. |
+| `callback` | `u32` | 16 | The callback number. |
+| `owner` | `u32` | 20 | The kind of owner, a `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | The most significant half of the player's or entity's UUID, or 0 for another owner. |
+| `uuid_least` | `u64` | 32 | The least significant half of the player's or entity's UUID, or 0 for another owner. |
+| `world` | `u64` | 40 | The handle of the chunk's world, or 0 for another owner and for a world that isn't loaded. |
+| `chunk_x` | `i32` | 48 | The chunk's X, or 0 for another owner. |
+| `chunk_z` | `i32` | 52 | The chunk's Z, or 0 for another owner. |
+
 ### DataFolderStat
 
 What `data_folder_stat` found. 24 bytes, aligned to 8.
@@ -1831,3 +1914,26 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### GameEventInfo
+
+How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | The radius in blocks used to find sections with listeners. Each listener also checks its own range. |
+| `frequency` | `i32` | 4 | The vibration frequency, 1 through 15, or 0 for an event with no vibration frequency. |
+
+### LiveRaider
+
+A raider's membership in its world's raids. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world handle in which the raid ID is meaningful. |
+| `raid` | `i32` | 8 | The raid ID. Check `raid_status` first since zero can be an ID. |
+| `wave` | `i32` | 12 | The wave the raider joined, or zero outside a raid. |
+| `raid_status` | `u32` | 16 | A `LiveRaidStatus`. It's `none` if no raid counts this raider. |
+| `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
+| `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
+| `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |

@@ -95,6 +95,50 @@ Envuelven `load`, `save` y `forget` del SDK, que aceptan cualquier tipo que impl
 
 Cuando cambian los campos, sube `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Un registro guardado con una versión anterior se pasa a la función `@migrate` `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` antes de leerlo. Un campo renombrado puede seguir leyendo su nombre anterior con `@was("old")`. Un registro guardado con una versión más nueva que la del plugin no se lee: `of` escribe el motivo en el log y falla con `bad_layout`.
 
+## Datos persistentes por clave {#persistent-data-by-key}
+
+Usa `calcite.persistent_data` cuando las claves varíen en tiempo de ejecución. `PersistentData.new()` crea un contenedor vacío. `load(ctx, per)` y `save(ctx, per)` usan un registro guardado por plugin y propietario, independiente de `@save`. Pasa un `Per` de `calcite.kit`. Se requiere la capacidad `persistence` y el límite es de 1 MiB por registro. En la instancia global, `load_player` y `save_player` usan un UUID y también funcionan con jugadores desconectados.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Usa rutas como `craft/rank` con letras ASCII minúsculas, dígitos, `_`, `-`, `.` o `/`. En los objetos, `write_item` reemplaza las rutas válidas del espacio de nombres de tu plugin en `custom_data`. Las demás claves se conservan. Se eliminan las claves que tu plugin haya puesto en el objeto después de `from_item`, también con `put_data`. Construye el [objeto editado](inventories.md) antes de escribirlo en una ranura. Los clientes pueden ver estos datos. Conserva los valores de referencia en el servidor.
+
+`set` y `get<T>` usan `Nbt`, que admite listas y contenedores anidados. Usa `set_string` y `get_string` para cadenas, `set_tag` y `tag` para arreglos y otras etiquetas sin procesar. `keys()` devuelve una instantánea. `has` comprueba si existe la ruta y `has_type` comprueba el `DataKind` almacenado. Una ruta ausente devuelve `none` o el valor predeterminado que se pasó a `get_or`. Si el tipo es incorrecto, incluso si solo cambia el ancho de un entero, se obtiene `bad_layout`. Dentro de un registro `@nbt`, un entero más pequeño se amplía, como en el resto de la API.
+
+`copy_to(mut target, false)` conserva los valores existentes. Pasa `true` para sobrescribir los que coincidan. `bytes()` codifica un único compuesto NBT sin nombre con rutas relativas. `read_bytes(bytes)` sustituye el contenido y `read_bytes(bytes, false)` lo combina dando prioridad a los valores entrantes en caso de conflicto. El límite es de 64 contenedores anidados y 2 MiB tanto para los datos codificados como para la memoria contabilizada. Si la importación falla, el contenido queda intacto.
+
+### Datos de una entidad de bloque propia {#data-on-a-custom-block-entity}
+
+Usa `BlockIdentity` con un tipo registrado por tu plugin. Al colocar el bloque, llama a `initialize` con un número de serie positivo nuevo. En una llamada de región posterior, `load_data(ctx, serial)` comprueba el tipo, el mundo, la posición y el número de serie. Devuelve un `PersistentData` vacío si aún no hay registro.
+
+`save_data` requiere `world_write` y sustituye el registro completo cuando la llamada termina bien. Hasta entonces `load_data` devuelve el anterior, así que carga una vez, modifica el registro y guárdalo. Si guardas varias veces en una llamada, vale la última. Usa `remove` o `clear` para quitar claves. La entidad de bloque completa debe caber en 1 MiB; si no, el guardado falla con `budget_exceeded`. Un bloque que ocupe el lugar de este empieza con un registro vacío. Uno que no se puede leer falla con `bad_layout`, y guardar un `PersistentData` vacío lo restablece.
+
+La sincronización está activada por defecto. Registra el tipo con `sync:0b` para excluir el registro de las actualizaciones normales del cliente. Los comandos y las copias de seguridad pueden copiar los datos. Guarda los secretos y verifica la propiedad por separado.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Llamadas de datos {#data-calls}
 
 Funcionan en una región y en la instancia global, y requieren `persistence`.
@@ -119,6 +163,30 @@ El host lee el archivo cuando se carga el plugin, y de nuevo cuando una [recarga
 | --- | --- | --- |
 | `config_read()` | El texto de `config.toml` tal como está en este tick. En una región o en la instancia global. | |
 | `config_write_default(toml)` | Escribe `toml` como configuración si aún no hay archivo, o añade las claves de él que le faltan al archivo. El archivo se escribe cuando la carga tiene éxito. `@config` la llama. Instancia global, solo durante la carga. | `bad_argument` si `toml` no es TOML. `io_error` si el archivo existente no se puede leer. Un archivo que no se puede escribir se registra en el log. `wrong_phase` después de la carga. |
+
+## Secciones de configuración {#config-sections}
+
+Usa `calcite.configuration` para ajustes anidados o claves que solo se conocen en tiempo de ejecución. Las rutas siguen las reglas de comillas de TOML. `quote` convierte cualquier nombre en una sola parte de la ruta, aunque contenga un punto o una comilla. El valor 3 solo se usa si falta el ajuste. Una ruta no válida, un tipo incorrecto o un valor fuera de rango producen un error.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` enumera los nombres de una sección y `paths()`, la ruta de cada clave en todos los niveles. `set_defaults` y `add_default` aportan valores de reserva. `is_set` los ignora y `has` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Durante la carga, `write_defaults` añade a `config.toml` los valores de la sección que falten en el archivo, incluidos los de reserva.
+
+`get_bools` lee un arreglo de booleanos y `get_numbers` uno de enteros o números de coma flotante. Basta un valor del tipo incorrecto para que falle la lectura. `fill_defaults` completa los valores predeterminados que faltan, incluso dentro de las tablas. Conserva intactos los arreglos existentes. Para combinar capas, llama a `set_defaults` con los valores que deben prevalecer y luego a `fill_defaults` con los siguientes. `get_defaults()` devuelve una copia independiente de los valores predeterminados, incluidos los que ocultan los ajustes actuales.
 
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 

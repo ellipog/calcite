@@ -457,6 +457,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 服务器先抽取再询问，因此声明不会改变原版的随机抽取。只能用原始输入委托一次。`provider_call_next` 调用下一层或返回原版结果，`provider_call_vanilla` 返回已经抽取的物品。
 
+添加 `import calcite.loot_roll.{LootRoll}` 后，在 `@override` 处理函数中使用 `try LootRoll.read(op, input)`，读取 `invocation_input` 的完整缓冲区时使用 `try LootRoll.from_input(input)`。快照中的已保存工具 `tool` 和各角色对应的实体都是可选的。例如，`attacking_player` 可能不存在，即使存在也可能没有 `player` 资料。读取时会忽略未知字段。操作 ID 错误、字段格式不正确或末尾有多余字节时会返回 `bad_layout`。委托时请原样传递输入字节。
+
 输入为小端 `u32` 操作 ID，后跟不含名称字段的 NBT 复合标签。本次抽取没有的字段会省略。
 
 | 字段 | 类型 | 含义 |
@@ -493,5 +495,25 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 仅在生成新交易报价时调用提供者 10 的操作 0 (`offers`)。可声明 `minecraft:villager` 或 `minecraft:wandering_trader`。包装层按优先级从高到低运行，同优先级按加载顺序，最后调用选中的替换层。只能用原始输入委托一次：`provider_call_next` 调用下一层或返回原版报价，`provider_call_vanilla` 直接返回同一批原版报价，不会重新抽取。
 
 小端 `u32` 操作 ID 后跟一个不含名称字段的 NBT 复合标签，其中 `trader` 和 `profession` 为字符串，`level` 为整数。流浪商人的职业为 `minecraft:none`，等级为 1。返回不含名称字段的 NBT 列表，每项为存档格式的报价（`buy`、`sell`、可选的 `buyB` 以及价格、库存和经验字段）。空列表取消本批报价；调用失败或列表无效时使用原版报价。补货、定价、付款和经验仍由服务器处理。
+
+在 `@override` 中，将 `op` 和 `input` 传给 `TradeDraw.read`。直接读取原始调用数据时，保留操作 ID 并使用 `TradeDraw.from_input`。下面的函数接收 `call_next` 的回复，在 2 级图书管理员的交易列表末尾添加一本书。
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` 按抽取顺序返回独立的副本。每个 `TradeItem` 的数量为 1 到 99。用于支付的物品必须与指定的组件值完全匹配。只有交易结果支持删除组件，方法是在以 `!` 开头的键下放置一个空的复合标签。`write_offers` 会检查保存的数值，并将编码后的大小和解码时计入的内存用量分别限制在 1 MiB 以内。服务器会验证物品和组件的名称，并为每位顾客计算价格。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

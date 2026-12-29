@@ -83,6 +83,7 @@ En spelare lämnade.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Meddelandet om att spelaren lämnat, utelämnat för att inte skicka något. Valfritt. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nej | Varför sessionen avslutades. Sedan 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nej | De ursprungliga flaggorna för relativa värden. Koordinaterna i `to` är alltid absoluta. |
 
 ## player_change_world
 
@@ -302,7 +304,7 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
-| `reserved_view` | `i64` | nej | Vynumret för den reserverade menyn där spelaren bara kan ta ut föremål. Från och med 1.62. Valfritt. |
+| `reserved_view` | `i64` | nej | Vynumret för den reserverade menyn. Från och med 1.62. Valfritt. |
 | `reserved_by` | `str` | nej | Insticksprogrammet som äger den reserverade vyn. Från och med 1.62. Valfritt. |
 | `loot_prepare` | `bool` | nej | Är `true` vid det andra anropet, som bara ägaren får när de övriga kontrollerna har godkänt klicket. Från och med 1.62. Valfritt. |
 | `loot_approve` | `bool` | ja | Bara ägaren kan godkänna klicket. Ägaren måste ange `true` i båda anropen och kan återkalla godkännandet med `false`. Från och med 1.62. Valfritt. |
@@ -368,6 +370,7 @@ En entitet är på väg in i en värld, vad den än kommer av. Att avbryta håll
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
+| `parent` | [`handle:entity`](README.md#handles) | nej | Satt när en shulker delar sig: den ursprungliga shulkern, som redan har teleporterat sig. Om du avbryter skapas ingen kopia och originalet stannar på målplatsen. Senare versioner kan ta med det för andra entiteter också, så kontrollera entitetens typ. Valfritt. |
 
 ## entity_remove
 
@@ -1287,6 +1290,7 @@ Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armbor
 | `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
 | `pos` | `vec3` | nej | Startpositionen i block. |
 | `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+| `fishing_max_distance` | `f64` | ja | Bara vid kast med fiskespö. Hur långt från ägaren kroken får vara, i block, 32 från början. En handler kan sätta det till över 0 och upp till 512, och kan inte ta bort det. Valfritt. |
 
 ## recipe_book_place
 
@@ -1517,3 +1521,177 @@ Smidesbordet har ett resultat för de aktuella ingredienserna. Hanterare kan än
 | `result` | `item` | ja | Resultatet som spelaren får, utelämnat när inget finns att ta. Ange en tom byteföljd för att ta bort resultatet. Valfritt. |
 | `template_cost` | `i32` | ja | Antalet smidesmallar som används, från noll till antalet på platsen. |
 | `addition_cost` | `i32` | ja | Antalet tillsatser som används, från noll till antalet på platsen. |
+
+## projectile_enter_liquid
+
+En projektil kom in i vatten eller lava. Varje gång projektilen kommer in i vätskan rapporteras det, även i vattenfyllda block. Det räknas inte om den startar eller stannar kvar i vätskan. Servern undersöker högst 256 block per rörelsesegment. Händelsen kan inte avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen. Matcha den mot `projectile_fired` för att hitta föremålet som sköt iväg den. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där projektilen finns. |
+| `pos` | `block_pos` | nej | Det första blocket i den här sammanhängande sträckan med vätska. |
+| `fluid` | `str` | nej | `minecraft:water` eller `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som äger projektilen, om den finns tillgänglig i den här världen. Valfritt. |
+
+## jukebox_playlist_advance
+
+En jukebox ska byta skiva med behållaren ovanför. Ett avbrott lämnar båda staplarna på plats. Markören står kvar på den valda platsen. Om den gamla skivan skulle spelas igen gör den det. En tom jukebox kan försöka igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Jukeboxen. |
+| `playlist` | `block_pos` | nej | Behållaren ovanför. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild av spellistan, endast giltig i den här hanteraren. För en dubbelkista bara halvan ovanför jukeboxen. |
+| `slot` | `i32` | nej | Den valda platsen i spellistan, räknat från noll. |
+| `next_disc` | `item` | nej | Skivan på den platsen. |
+| `current_disc` | `item` | nej | Skivan i jukeboxen, utelämnad om den är tom. Valfritt. |
+
+## experience_orb_rules
+
+Bestämmer hur erfarenhetsklot slås ihop och plockas upp i alla världar under detta tick. Varje tick börjar med standardvärdena från Vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | ja | Hur många block utanför varje sida av sin begränsningslåda ett klot letar efter andra att slås ihop med, från 0 till 8. Standard är 0,5. |
+| `combine_values` | `bool` | ja | Om klot med alla värden slås ihop till ett med summan, upp till 32 767 erfarenhetspoäng. Standard är false, och då slås bara samma klot ihop som i Vanilla. |
+| `pickup_limit` | `i32` | ja | Hur många klot en spelare plockar upp på en gång, från 1 till 1 024. Standard är 1. Med väntetid 0 kan de komma från flera staplar, annars bara från den första. |
+| `pickup_delay` | `i32` | ja | Tick till nästa upplockning, från 0 till 20. Standard är 2. |
+
+## player_client_tick_end
+
+Servern behandlar ett `client_tick_end`-paket innan den nollställer spelarens rörelseflaggor. Klienten kan skicka flera sådana paket under ett servertick eller inga alls.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## player_sign_command
+
+Utlöses före varje kommando på den sida som spelaren klickade på, om skylten får köra kommandon. Om du avbryter stoppas kommandot och resten av åtgärderna för klicket. Bara ett plugin med `console` kan ändra kommandot.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klickade på skylten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där skylten står. |
+| `pos` | `block_pos` | nej | Skyltens blockposition. |
+| `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
+| `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |
+
+## player_natural_spawning
+
+Anropas högst en gång per tick för varje spelare som inte är åskådare, före naturlig spawning och bara när någon sorts mob ligger under sin gräns. En spelare som håller på att koppla från tillfrågas inte och räknas med standardradien. Om händelsen avbryts utgår spelarens bidrag för den här ticken. En annan spelare kan fortfarande tillåta samma chunk.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, även i kreativt läge. |
+| `world` | [`handle:world`](README.md#handles) | nej | Spelarens värld. |
+| `radius` | `i32` | ja | Radien i chunkar, från början 8. Heltal från 0 till 8 godtas. Noll bidrar inte med några chunkar. En grupp kan bara börja i en tillåten chunk där det horisontella avståndet till mitten i block är mindre än 16 gånger radien. |
+
+## fishing_hook_state
+
+En fiskekrok är på väg att byta tillstånd. Ändringen kan inte avbrytas. Inget meddelande skickas när kroken kastas ut eller tas bort.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kroken finns. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Det aktuella tillståndet. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Nästa tillstånd. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |
+
+## entity_land
+
+En spelare eller levande entitet har fallit på ett block. Avbryt för att hindra blockets reaktion på fallet och skadan.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som landade. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket under entiteten. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning. |
+| `distance` | `f64` | ja | Fallhöjden i block, ändlig och minst noll. |
+
+## player_teleport_result
+
+Bara den plugininstans som anropade `player_teleport_request` får resultatet. Kräver `world_write`. Målet följer bara med efter en genomförd flytt.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Numret som anropet gav. |
+| `reason` | `str` | nej | `moved` vid genomförd flytt, `unavailable` om spelaren har lämnat, är död eller inte har återuppstått, eller om världen saknas, `unloaded` om chunkar saknas eller `denied` vid avslag. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen efter flytten. Valfritt. |
+| `position` | `vec3` | nej | Fötternas position efter omdirigeringar. Valfritt. |
+| `yaw` | `f32` | nej | Den slutliga horisontella vinkeln i grader. Valfritt. |
+| `pitch` | `f32` | nej | Den slutliga vertikala vinkeln i grader. Valfritt. |
+
+## phantom_spawn
+
+Servern har hittat en plats för en grupp fantomer på grund av sömnbrist. Den frågar en gång per medlem innan gruppen skapas. Avbryt för att hoppa över en medlem. Varje fantom som skapas utlöser fortfarande entity_spawn.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren vars sömnbrist gav upphov till gruppen. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Det föreslagna blocket som är gemensamt för hela gruppen. |
+| `index` | `i32` | nej | Medlemmens plats i den ursprungliga gruppen, räknat från noll. |
+| `count` | `i32` | nej | Antalet fantomer som lottades fram före eventuella avbrott. |
+| `abort_group` | `bool` | ja | Sätt till true och avbryt för att hoppa över resten av den här spelarens grupp. Standardvärdet är false. Övriga spelare får fortfarande sin tur. |
+
+## entity_effect_tick
+
+En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången över. Tiden fortsätter att gå.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Spelaren, varelsen eller rustningsstället som påverkas. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Den aktiva statuseffekten. |
+| `duration` | `i32` | nej | Återstående tick före den här verkan, eller -1 för en effekt utan tidsgräns. |
+| `amplifier` | `i32` | nej | Effektens nivå minus ett. |
+| `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |

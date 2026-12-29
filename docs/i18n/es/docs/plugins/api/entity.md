@@ -408,3 +408,86 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | El filtro, uno de este plugin. |
 
 Resultado: `bool`. Si pasa.
+
+## entity_swing
+
+Programa un movimiento de brazo si la llamada tiene éxito. La entidad debe ser un ser vivo. Conserva la fuerza del ataque. No ocurre nada durante la primera mitad de un movimiento anterior, ni si el objeto en la mano del jugador no permite moverla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura o un soporte para armaduras. |
+| `hand` | `u32` | 0 para la mano principal, 1 para la secundaria. |
+| `kind` | `u32` | 0 sin animación, 1 para un golpe, 2 para una estocada. |
+| `duration` | `i32` | Duración base en ticks, como mínimo cero. Un movimiento no se puede terminar antes. |
+| `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_hurt_animation
+
+Si la llamada tiene éxito, encola una animación de impacto sin causar daño ni empujar a la entidad. Solo la ven los jugadores que siguen a la entidad y, si se elige expresamente, el propio jugador afectado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El jugador, mob o soporte para armaduras que parecerá recibir el golpe. |
+| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. Solo la usa la cámara del jugador afectado. |
+| `viewer` | [`handle:player`](README.md#handles) | Un destinatario, que puede ser el propio jugador afectado. Si se omite, lo ven todos los jugadores que siguen a la entidad salvo el afectado. Puede ser un identificador nulo. |
+| `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## projectile_hit_entity
+
+Pone en cola el impacto de un proyectil contra una entidad. Aunque se acepte la petición, `projectile_hit` puede cancelar el impacto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Una flecha, un objeto lanzado, un anzuelo, una bola de fuego u otro proyectil en vuelo. |
+| `target` | [`handle:entity`](README.md#handles) | Otra entidad del mismo mundo. |
+| `use_point` | `bool` | Usa `at` para el evento de juego de aterrizaje. En caso contrario se usa la posición del proyectil al procesar el impacto. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Un punto finito dentro del mundo. Se ignora si `use_point` es falso. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_nbt_remove
+
+Elimina un campo NBT de primer nivel al aplicar el cambio. Si falta el campo, no hace nada. Devuelve `denied` para un jugador y para `id`, `UUID` y `Pos`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad de esta región. |
+| `name` | `str` | Nombre literal de campo de 1 a 65535 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.

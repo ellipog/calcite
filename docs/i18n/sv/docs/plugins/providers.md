@@ -457,6 +457,8 @@ Leverantör 8, åtgärd 0 (`roll`), körs efter att servern har slagit i en loot
 
 Servern slår innan den frågar, så ett anspråk ändrar aldrig vad vanilla drar. Delegera en gång med den ursprungliga indatan. `provider_call_next` går till nästa lager eller till vanilla, och `provider_call_vanilla` returnerar stackarna som redan har dragits.
 
+Efter `import calcite.loot_roll.{LootRoll}` använder du `try LootRoll.read(op, input)` i en `@override`-hanterare eller `try LootRoll.from_input(input)` för hela bufferten från `invocation_input`. Både det sparade verktyget `tool` och varje entitetsroll är valfria i ögonblicksbilden. Exempelvis kan `attacking_player` saknas, och även profilen `player` är valfri. Okända fält ignoreras. Fel åtgärd, felaktiga fält eller extra byte på slutet ger `bad_layout`. Skicka vidare de ursprungliga bytevärdena utan ändringar.
+
 Indatan är åtgärdens id som en little-endian `u32`, sedan ett namnlöst NBT-compound. Fält som slaget inte har utelämnas.
 
 | Fält | Typ | Vad det är |
@@ -493,5 +495,25 @@ Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `disp
 Leverantör 10, åtgärd 0 (`offers`), körs bara när servern drar nya erbjudanden. Gör anspråk på `minecraft:villager` eller `minecraft:wandering_trader`. Omslutningar körs efter fallande prioritet, sedan laddningsordning, följt av den vinnande ersättningen. Delegera en gång med den ursprungliga indatan: `provider_call_next` går till nästa lager eller till vanilla; `provider_call_vanilla` returnerar samma vanilla-omgång utan att dra igen.
 
 Åtgärdens id som en little-endian `u32` föregår ett NBT-compound som är namnlöst på tråden med strängarna `trader` och `profession` och en int `level`. Vandrande handlare använder `minecraft:none` och nivå 1. Returnera en namnlös NBT-lista med sparade erbjudande-compounds (`buy`, `sell`, valfri `buyB`, och sparade fält för pris, lager och XP). En tom lista undertrycker omgången; en krasch eller ogiltig lista faller tillbaka på vanilla. Servern äger fortfarande påfyllning, priser, betalningar och XP.
+
+I en `@override` skickar du `op` och `input` till `TradeDraw.read`. Vid ett direkt anrop använder du `TradeDraw.from_input` med operations-id:t kvar i indata. Den här funktionen tar emot svaret från `call_next` och lägger till en bok sist bland erbjudandena från en bibliotekarie på nivå 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` ger oberoende kopior i den ordning erbjudandena drogs. Antalet för varje `TradeItem` är 1 till 99. De komponenter som anges för betalningen måste stämma exakt. Endast i resultatet kan du ta bort en komponent med en tom sammansatt tagg under en nyckel som börjar med `!`. `write_offers` kontrollerar de sparade talen och begränsar både kodad storlek och beräknad minnesåtgång till 1 MiB vardera. Servern kontrollerar föremålens och komponenternas namn och beräknar priset för kunden.
 
 Referens: [provider](api/provider.md), [providers](api/providers.md).

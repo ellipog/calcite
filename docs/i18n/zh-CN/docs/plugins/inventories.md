@@ -61,6 +61,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 在同一次区域回调中，将 `inventory_get` 读取的当前物品传给 `spend`，仅在返回 `some` 时调用 `inventory_set`。`build` 验证整组物品，不修改背包。请勿写回上一次回调的快照。
 
 `change` 检查修改记录，`component` 读取实际生效的值。`unset` 屏蔽默认值，`reset` 恢复默认值，`copy_component` 复制一个解析后的值。`set` 可设置编解码器支持的持久化组件。`Tool` 按顺序分别判断挖掘速度和掉落资格。`modifier` 替换一个属性与 ID 的组合，`on_consume` 追加一个效果。
+
+`parry` 将普通攻击的最大距离设为四格，并在格挡时将符合条件的攻击伤害减半。没有 `attack_range` 的物品使用玩家的 `entity_interaction_range`。经过 `parry` 后改用该组件的值，碰撞箱边距为 0.3，创造模式的攻击距离为 5。`read` 会读取继承的值，若组件不存在则返回 `none`。`set` 只替换该组件。`damage_reductions` 中所有匹配的规则都会依次生效。列表为空时不会减免伤害。`types` 或 `bypassed_by` 使用 `REGISTRY_DAMAGE_TYPE` 的 `RegistrySet`，物品损耗使用 `BlockingWear`，音效使用 `SoundEvent`。
 
 `put_data` 和 `put_tag` 将带命名空间的数据存入客户端可见的 `custom_data`。请勿依赖这些值判定剩余次数或所有权。私有组件只保留在服务器上，其他服务器插件也可读取。
 
@@ -190,12 +204,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### 烟火之星与烟花火箭 {#firework-stars-and-rockets}
+
+`copy_star` 将烟火之星的效果追加到烟花火箭的效果列表末尾。两个槽位的内容都保持不变。如果任一组件缺失或已被屏蔽，函数会返回 `none`。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+使用 `FireworkExplosion` 创建烟火之星，并用 `FireworkShape` 指定形状。`colors` 和 `fade_colors` 会保留有符号整数值、重复项及原有顺序。`has_trail` 与 `has_twinkle` 可以单独设置。一枚火箭最多可有 256 个效果。`flight_duration` 的取值范围为 0 到 255。普通火箭继承的值为 1，空的 `Fireworks` 组件则使用 0。
+
 ## 不使用 SDK 构建堆叠 {#building-stacks-without-the-sdk}
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `item_make(item, count, components)` | 用 `item`（物品的注册表条目）构建一个数量为 `count` 的堆叠，并带上 `components`：一个数据组件补丁复合标签，格式与堆叠的 `components` 相同，ID 前加 `!` 表示移除该组件；不带组件时传入空字节。以 NBT 形式返回该堆叠，格式与 `inventory_set` 接受的相同。堆叠按原版检查由命令物品参数构建的堆叠的方式检查：每个组件按其编解码器检查，数量须在 1 到物品的最大堆叠数量之间。 | 条目不是物品时返回 `bad_handle`。空气、数量不在 1 到最大堆叠数量之间、组件类型不存在、值不被其编解码器接受、插件组件只发送而不保存、`custom_data` 设置了 `"calcite:item"`、堆叠的 NBT 超过 2 MiB，或 `components` 不是复合标签时返回 `bad_argument`。`components` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时（如在 `on_load` 中）返回 `wrong_phase`。 |
 | `item_component(stack, component)` | 根据组件类型的注册表条目，以 NBT 形式返回堆叠的某个数据组件：堆叠自身的值，否则为物品的默认值。两者都没有时，或堆叠为空时，返回空字节。 | 条目不是组件类型时返回 `bad_handle`。堆叠无法读取为堆叠时返回 `bad_argument`。`stack` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时返回 `wrong_phase`。 |
+| `item_crafting_remainder(item)` | 返回一份原料通常会在合成栏中留下的物品。留下的数量是一个，带有默认组件。 | 没有剩余物品或该物品不可用时返回 `not_found`。条目无效、物品已停用或条目属于其他注册表时返回 `bad_handle`。加载期间或物品注册表尚未就绪时返回 `wrong_phase`。 |
+
+水桶会留下空桶。注册自定义物品前，可将 `ItemType.crafting_remainder` 设为 `some(String("minecraft:bowl"))` 等值。复制书等配方可自行决定留下什么。`minecraft:use_remainder` 组件用于确定使用物品后留下的物品。
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -270,7 +310,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。对于只能取出物品的预留菜单，同一刻收到的连续 Shift 点击仍可作用于各个尚未改动的不同槽位。每次点击都需要单独批准。
+它申请 `commands`、`events`、`persistence`、`virtual` 和 `world_write`。[事件](events.md#blocks-items-and-inventories)进一步说明了各个阶段，以及 `"inventory_click"` 如何先一步阻止点击。如果客户端在看到第一次点击的结果之前又发送了第二次点击，第二次点击不会传给插件：服务器会改为重新发送界面。对于只能取出物品的预留菜单，同一刻收到的连续 Shift 点击仍可作用于各个尚未改动的不同槽位。设置 `reserved_loot_deposits = true` 后，这一例外也适用于从允许存取物品的预留菜单中取出物品的操作。存入物品时一律不适用。每次点击都需要单独批准。
 
 要让玩家在这样的界面中存放物品，请在 `inventory_track_virtual` 之后调用 `inventory_set_virtual_interactive`。对于箱子的前两行，`put` 和 `take` 都是 `(1u64 << 18) - 1`，其余槽位仍是按钮。物品在其中的移动方式与箱子相同，每次点击后都会触发 `"virtual_menu"`，并带有点击后的槽位。这些槽位中的物品属于插件，因此请在每次点击时保存。关闭界面只会把光标上的物品还给玩家，`closed` 会再次给出这些槽位。
 
@@ -335,6 +375,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 调用成功只表示计划已暂存。此后如果命令失败、使用被取消或有任何其他操作写入该玩家的物品栏，计划仍可能被丢弃，且不会另行通知。仅仅传送不会丢弃计划。成功使用后，冷却作用于原物品。
 
 从 `player_item_sequence(player)` 加一开始。每个插件对每名玩家只保留一个待确认的请求。在后续调用中检查编号，重试同一请求时使用相同编号。服务器会将回执和物品栏一起保存。保存前崩溃或恢复备份都可能使两者一起回退。原版会在保存时丢弃回执。插件数据、命令和外部支付彼此独立。
+
+### 规划部分转移 {#planning-a-partial-transfer}
+
+把同一名玩家的 `inventory_get` 原始快照传给 `StoragePlan.of`。按使用顺序选取 0 到 35 中互不重复的槽位，跳过预留槽位。这个例子只用三个槽位来装 80 个苹果。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` 先补满匹配的物品堆，再使用空槽。上限取物品的 `max_stack_size` 和可选的槽位上限（1 到 99，默认 99）中的较小值。`remove` 按槽位顺序取出匹配的物品。两者都使用请求的数量，忽略样本的数量，返回已转移的数量。私有数据、嵌套物品的数量和未激活的附魔都必须匹配。用 `stack(slot)` 查看规划结果。
+
+规划不会改变物品栏。如果没有变化，`transaction()` 返回 `none`。否则，构建请求并通过 `player_item_transaction` 为同一名玩家提交。只有发生变化的槽位会与快照核对。每份快照最多 262144 字节，完整请求仍须符合上面的限制。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

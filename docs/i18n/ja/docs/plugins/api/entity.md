@@ -408,3 +408,86 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | フィルター。このプラグインのもの。 |
 
 結果: `bool`. 通るかどうか。
+
+## entity_swing
+
+呼び出しが成功したときに生物の腕振りを予約する。攻撃力はリセットしない。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は何も起こらない。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、モブ、防具立てのいずれか。 |
+| `hand` | `u32` | メインハンドは 0、オフハンドは 1。 |
+| `kind` | `u32` | 動作なしは 0、振り下ろしは 1、突きは 2。 |
+| `duration` | `i32` | 基本時間。0 以上のティック数。腕振りは途中で終了できない。 |
+| `to_self` | `bool` | 腕を振るプレイヤー本人にも動作を送る。 |
+
+成功時は 0 を返します。
+
+## entity_hurt_animation
+
+呼び出しが成功すると、被ダメージのアニメーションをキューに入れます。ダメージもノックバックも発生しません。対象を追跡中のプレイヤーのほか、明示的に指定すれば本人にも見せられます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 攻撃を受けたように見せるプレイヤー、モブ、または防具立て。 |
+| `yaw` | `f32` | 攻撃が来た方向です。正面を 0 度として時計回りに、有限の値で指定します。本人の視点にだけ影響します。 |
+| `viewer` | [`handle:player`](README.md#handles) | 表示先のプレイヤー 1 人。本人も指定できます。省略すると、本人を除き、対象を追跡中の全員に表示します。 ヌルハンドルを指定できます。 |
+| `to_self` | `bool` | 表示先または追跡中のプレイヤーに加えて、攻撃を受けた本人にも表示します。ほかのエンティティでは無視されます。 |
+
+成功時は 0 を返します。
+
+## projectile_hit_entity
+
+飛び道具がエンティティに当たる処理をキューに入れます。要求が成功しても `projectile_hit` で取り消せます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 矢、投げたアイテム、釣り針、火の玉など、飛行中の飛び道具。 |
+| `target` | [`handle:entity`](README.md#handles) | 同じワールドの別のエンティティ。 |
+| `use_point` | `bool` | 着弾のゲームイベントに `at` を使います。偽なら命中を処理する時点の飛び道具の位置を使います。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | ワールド内の有限な座標。`use_point` が偽なら無視します。 |
+
+成功時は 0 を返します。
+
+## entity_nbt_remove
+
+変更の適用時に最上位の NBT フィールドを 1 つ削除します。存在しない場合は何もしません。プレイヤーと `id`、`UUID`、`Pos` には `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。 |
+| `name` | `str` | 1 から 65535 バイトのフィールド名。文字どおりに扱います。 |
+
+成功時は 0 を返します。

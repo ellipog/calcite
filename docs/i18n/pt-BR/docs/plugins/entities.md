@@ -47,6 +47,47 @@ Eventos regionais, tarefas que acompanham um jogador e comandos regionais podem 
 
 A chamada falha com `stale_handle` para uma entidade que não encontra e com `out_of_region` para uma em outra região.
 
+## Itens soltos {#dropped-items}
+
+Use `calcite.dropped_items` com um `minecraft:item` em uma região ou com `whole_world`. Os dois UUIDs opcionais têm funções diferentes. `owner` restringe a coleta a um jogador. `thrower` registra quem lançou o item. `ready_for` verifica apenas o dono e o tempo de espera. O vínculo da pilha, a proteção, os eventos e o espaço no inventário também influenciam a coleta. Funis ignoram o dono e o tempo de espera, e as criaturas ignoram o dono.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` coloca uma única alteração na fila com `world_write`. Os campos omitidos mantêm seus valores. `clear_owner` e `clear_thrower` removem um UUID. Um item gerado na mesma chamada ainda não pode ser alterado, então coloque os campos no NBT ao gerá-lo. A leitura obtém todo o NBT da entidade e uma alteração recarrega a pilha. Evite essas operações a cada tick.
+
+`health` define a vida restante do item no chão entre 1 e 32767. A durabilidade da pilha permanece a mesma.
+
+`age` aceita valores de -32768 a 32767. Aos 6000 ticks o item desaparece. `FROZEN_AGE` interrompe o envelhecimento. `pickup_delay` aceita de 0 a 32767 ticks. Algumas criaturas também verificam esse tempo de espera. `NEVER_PICKUP` interrompe a contagem regressiva. Os dois valores especiais impedem a união de pilhas. Defina o campo correspondente como 0 para reiniciar o tempo de vida ou encerrar a espera. Uma instância ao vivo pode alterar os tempos imediatamente com `live_set_age` e `live_set_pickup_delay`.
+
+## Fofocas dos aldeões {#villager-gossip}
+
+Leia os dados de um aldeão ou aldeão zumbi em uma região ou com `whole_world`. Uma instância ao vivo pode usar `VillagerGossip.live(ctx, entity)`. Ambas as chamadas leem o composto NBT completo da entidade uma vez. Guarde o resultado para consultar vários UUIDs.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` aceita um composto salvo que você já leu. Se o campo `Gossips` estiver ausente, o resultado será `none`. Uma lista vazia gera um mapa `by_target` vazio. Registros malformados geram `bad_layout`. Tipos de fofoca que o seu SDK não conhece são ignorados. Acima de 1 MiB, as funções de leitura retornam `budget_exceeded`.
+
+Cada `Reputation` contém os pontos originais. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 e `trading` por 1. A soma tem o tipo `i64`. Os preços também dependem da oferta e de outros efeitos.
+
 ## Chamadas {#calls}
 
 Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para uma que não existe mais e com `bad_handle` para um handle que não é de uma entidade. As chamadas que alteram algo exigem `world_write`, e uma entidade que uma chamada cria pode ser alterada mais adiante nessa mesma chamada.
@@ -54,19 +95,23 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. |
+| `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. `stale_handle` para um mundo que não está carregado. |
 | `entity_filter(spec)` | O filtro para o que `spec` pede, um composto NBT com `types`, `type_tag` e `category`, todos opcionais. O mesmo `spec` sempre dá o mesmo filtro. [`@entity_filter`](events.md#entity-filters) a chama. | `bad_argument` para uma chave ou categoria desconhecida ou um valor do tipo errado. `bad_layout` para bytes que não são um composto NBT. `budget_exceeded` acima de 64 filtros em um plugin. `not_found` depois do carregamento para um filtro que o plugin nunca criou. |
 | `entity_matches(entity, filter)` | Se uma entidade, jogador ou não, passa em um filtro. | `bad_handle` ou `stale_handle` para um filtro que não é do plugin. `out_of_region`. |
-| `entity_spawn(world, kind, at, nbt)` | Enfileira a invocação na região, como `/summon` faz, e retorna seu handle. `nbt` é um composto NBT com dados extras, ou vazio. | `denied` para um tipo que não pode ser invocado, ou um que a dificuldade pacífica não permite. `bad_argument` para uma posição fora do mundo ou um `nbt` com `Passengers`. `out_of_region`. `wrong_phase` em uma chamada `mob_ai`, e em um handler de `"player_death"` quando a morte acontece durante o tick das entidades. |
+| `entity_spawn(world, kind, at, nbt)` | Enfileira a invocação na região, como `/summon` faz, e retorna seu handle. `nbt` é um composto NBT com dados extras, ou vazio. | `denied` para um tipo que não pode ser invocado, ou um que a dificuldade pacífica não permite. `bad_argument` para uma posição fora do mundo, um `nbt` com `Passengers` ou uma tag que não é um composto. `bad_layout` para bytes que não são uma única tag NBT. `bad_handle` para um `kind` que não é um tipo de entidade. `stale_handle` para um mundo que não está carregado. `out_of_region`. `wrong_phase` em uma chamada `mob_ai`, e em um handler de `"player_death"` quando a morte acontece durante o tick das entidades. |
 | `entity_remove(entity)` | Remove uma entidade que não seja um jogador sem matá-la nem soltar itens. | `denied` para um jogador. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teletransporta uma entidade local. Se um jogador sai da região, a transferência passa pela barreira. | `bad_argument` para uma posição fora do mundo ou um ângulo que não é finito. `bad_handle` ou `stale_handle` para o mundo. `denied` em um handler de `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Define a velocidade, em blocos por tick. | `bad_argument` para um eixo que não é finito ou passa de 10 em qualquer sentido. `out_of_region`. |
+| `entity_swing(entity, hand, kind, duration, to_self)` | Agenda o movimento sem zerar a força do ataque. Mão principal 0, secundária 1. Tipo 0 sem animação, 1 para um golpe, 2 para uma estocada. Duração em ticks. Com `to_self` o próprio jogador vê o movimento. A chamada tem sucesso sem movimento durante a primeira metade de um anterior, ou se o item na mão do jogador não permitir. Um movimento não pode ser encerrado antes, então um longo esconde os outros da entidade por metade da sua duração. | `bad_argument` para uma entidade que não é um ser vivo, mão ou tipo desconhecido ou duração negativa. `out_of_region`. |
+| `projectile_hit_entity(projectile, target, use_point, at)` | Pede que um projétil atinja outra entidade. Antes de `projectile_hit`, o servidor verifica novamente ambas as entidades, seus chunks, a região e a proteção. O cancelamento deixa o projétil passar pelo alvo. Nada acontece se o projétil não pudesse atingir o alvo em voo: um item ou um marcador, um jogador que o dono não pode ferir, uma flecha presa em um bloco ou um tridente que já causou seu dano. O ponto indicado define o local do evento de jogo de pouso sem mover o projétil nem adiantar seu voo. | `bad_argument` se não for um projétil, se atingir a si mesmo ou se o ponto for inválido. `out_of_region` para mundos diferentes ou um ponto fora da região. |
 | `entity_damage(entity, amount, source, attacker)` | Causa dano conforme as regras do servidor, como `/damage` faz. `source` é um tipo de dano e `attacker`, um mob desta região, ou o handle nulo para nenhum. A morte não é creditada a nenhum jogador, embora um mob que um jogador feriu nos últimos 100 ticks ainda conte como morto por ele. | `bad_argument` para uma quantidade negativa ou não finita, um `source` que não é um tipo de dano, ou um atacante que é um jogador ou um animal domesticado com dono. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Coloca na fila um impacto visível sem causar dano nem empurrar a entidade. Escolha um destinatário por chamada ou use `none` para todos os jogadores que acompanham a entidade. Um jogador não acompanha a si mesmo, então ative `to_self` para mostrar o impacto também ao jogador atingido. `yaw` indica de onde vem o golpe, em graus no sentido horário a partir da frente. Ele inclina a câmera do jogador atingido, e os demais veem a mesma animação com qualquer ângulo. | `bad_argument` se a entidade não for um ser vivo ou o ângulo não for finito. `stale_handle` para um destinatário que saiu ou está morto. `out_of_region` se a entidade ou o destinatário estiver fora da região. |
 | `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument` para uma quantidade negativa ou não finita. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. `duration` é em ticks, ou -1 para não ter fim. `flags`: 1 ambiente, 2 mostra partículas, 4 mostra o ícone. | `bad_argument` para uma duração igual a 0 ou abaixo de -1, um amplificador fora de 0 a 255 ou outra flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument` para algo que não é um efeito. `out_of_region`. |
 | `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `out_of_region`. `budget_exceeded` acima de 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. | `denied` para um jogador. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um composto. `out_of_region`. `budget_exceeded` acima de 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Remove um campo ao aplicar a alteração. Por exemplo, `CustomName` tira o nome. Pontos fazem parte do nome. Se o campo não existir, nada muda. A entidade pode gravar um valor padrão na próxima vez. Remover o `Item` de um item no chão faz o item desaparecer. | `denied` para um jogador ou para `id`, `UUID` ou `Pos`. `bad_argument` se o nome estiver vazio ou passar de 65535 bytes. `out_of_region`. |
 
 As alterações também retornam `wrong_phase` onde uma chamada não pode alterar entidades, como em uma verificação de permissão. Em uma chamada `"mob_ai"`, as feitas em uma entidade que já existe só funcionam com o mob que age ([IA de mobs](providers.md#mob-ai)).
 
@@ -106,6 +151,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
 
+## Entidades de exibição e interação {#displays-and-interactions}
+
+`calcite.displays` edita entidades salvas para todos os jogadores que as veem. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Criar e editar exige `world_write` e as mudanças entram em vigor no fim da etapa. Para mostrar o objeto a apenas um jogador, use um objeto virtual.
+
+`DisplayState.read` fornece a transformação, a iluminação e o conteúdo. A largura e a altura de uma entidade de exibição determinam quando o cliente deixa de desenhá-la. Em uma interação, essas dimensões alteram a caixa de colisão. `Interaction.read` também informa o último ataque e o último uso, cada um com o UUID do jogador e o tick do jogo, quando registrados.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+O último argumento de `DisplayEdit.apply` define um novo atraso em ticks para o início da interpolação. O servidor o envia aos observadores e o omite ao salvar. `teleport_duration` aceita de 0 a 59 ticks. `Brightness` define a luz de bloco e a do céu, cada uma de 0 a 15. `clear_brightness` remove esse ajuste, e a entidade volta a usar a luz do mundo. O editor rejeita dimensões e durações negativas, transformações com valores não finitos e quatérnios de rotação de comprimento zero.
+
+Use `DisplayEdit.spawn` com `DisplayKind.Item(some(stack))` para um `ItemEdit`. Depois você pode alterar `item_display` e manter a pilha. Mesclar componentes de itens não garante a substituição da pilha inteira. Para exibir um bloco, forneça um `BlockData` resolvido.
+
 ## Ordens a mobs {#mob-orders}
 
 Um plugin pode dizer a um mob o que fazer sem substituir a IA dele. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` e `mob_attack` funcionam em qualquer mob da região a partir de eventos, tarefas e comandos, com a capacidade `providers`, em servidores a partir da 1.45. Este plugin manda golens de ferro atrás de um jogador que ataca outro:
@@ -142,6 +212,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain dele continuam rodando e podem mudar o caminho ou o alvo depois disso, então repita a ordem para mantê-la. Vale a última ordem de cada tipo. Se um [provedor `"mob_ai"`](providers.md#mob-ai) substitui ou encapsula o tipo, o que o `act` dele ordena vem antes de uma ordem do mesmo tipo dada aqui.
 
 Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
+
+## Suportes de armaduras {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` retorna as seis rotações, incluindo os valores padrão diferentes de zero dos braços e das pernas, e os indicadores `small`, `arms`, `base_plate`, `visible` e `marker`. Use um `RegionCtx` ou um `ServerCtx` com `whole_world`. As alterações exigem `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Informe valores finitos para os ângulos em graus. Cada parte que você definir receberá os três ângulos. Os eixos omitidos recebem o valor zero. As outras partes e os equipamentos permanecem como estavam. Use `edit.spawn(ctx, world, at)` para criar um suporte. Leia ou edite o suporte em uma chamada posterior. Voltas completas são descartadas, então 405 é lido como 45.
+
+`state.locked(slot, lock)` verifica um bloqueio explícito de um espaço de mão ou armadura. `Disabled` ignora o espaço ao escolher onde colocar um item. `Add` impede o preenchimento de um espaço vazio e `RemoveOrReplace` protege um espaço ocupado. Braços ocultos e o modo de marcador também afetam a interação do jogador. Os comandos ainda podem alterar os equipamentos. Os ejetores verificam só `Disabled`, que não segura um item na mão principal: use `RemoveOrReplace` para isso. Passe `false` para `set_lock` para remover um bloqueio. Agrupe as mudanças de bloqueio em uma só edição porque elas são salvas no mesmo número. Uma segunda edição na mesma chamada parte dos bloqueios antigos e desfaz as mudanças de bloqueio da primeira.
 
 ## Tipos de entidade personalizados {#custom-entity-types}
 

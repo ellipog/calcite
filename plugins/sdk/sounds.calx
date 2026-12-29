@@ -1,0 +1,291 @@
+/// Sound events, data-pack instruments and jukebox songs. Registry references stay
+/// distinct from inline definitions, even when they have the same sound ID.
+module sounds
+
+import calcite.{AbiError, GlobalCtx, LiveCtx, REGISTRY_SOUND_EVENT, RegistryEntry}
+import items.{ItemEdit}
+import kit.{Ctx, to_bytes}
+import pack_entries.{bad_entry, json_component, json_field, json_optional, json_whole, pack_value, resource_key, tag_component, tag_field}
+import std.json.{Json}
+import std.nbt.{Tag}
+
+fn check_range(distance: f32?) ! AbiError {
+    if let v = distance {
+        if not v.is_finite() or v < 0.0f32 { fail bad_entry() }
+    }
+}
+
+/// At load, with registries. The host checks ownership of the name. Leave
+/// range out for a sound whose audible distance depends on the volume.
+pub fn register_sound(ctx: GlobalCtx, name: String, range: f32? = none) -> RegistryEntry ! AbiError {
+    try check_range(range)
+    var m = LinkedMap<String, Tag>()
+    if let v = range { m.insert("range", Tag.Float(v)) }
+    return try ctx.registry_register(REGISTRY_SOUND_EVENT, name, to_bytes(Tag.Compound(m)))
+}
+
+pub enum SoundEvent {
+    Named(String)
+    Inline(String, f32?)
+}
+
+impl SoundEvent {
+    pub fn json(self) -> Json ! AbiError {
+        match self {
+            SoundEvent.Named(id) => return Json.Str(try resource_key(id)),
+            SoundEvent.Inline(id, distance) => {
+                try check_range(distance)
+                var m = LinkedMap<String, Json>()
+                m.insert("sound_id", Json.Str(try resource_key(id)))
+                if let v = distance { m.insert("range", Json.Float(f64(v))) }
+                return Json.Object(m)
+            },
+        }
+    }
+
+    pub fn read(value: Json) -> SoundEvent ! AbiError {
+        if let Json.Str(name) = value { return SoundEvent.Named(try resource_key(name)) }
+        let id = (try json_field(value, "sound_id")).as_str() else fail bad_entry()
+        var distance: f32? = none
+        if let v = json_optional(value, "range") { distance = some(try number(v.as_f64())) }
+        try check_range(distance)
+        return SoundEvent.Inline(try resource_key(id), distance)
+    }
+
+    /// Write a named or inline event for an item component.
+    pub fn as_tag(self) -> Tag ! AbiError {
+        match self {
+            SoundEvent.Named(id) => return Tag.String(try resource_key(id)),
+            SoundEvent.Inline(id, distance) => {
+                try check_range(distance)
+                var m = LinkedMap<String, Tag>()
+                m.insert("sound_id", Tag.String(try resource_key(id)))
+                if let v = distance { m.insert("range", Tag.Float(v)) }
+                return Tag.Compound(m)
+            },
+        }
+    }
+
+    /// Read a named or inline event from an item component. Fails with `bad_argument` for a range
+    /// that's negative or not finite, and for a sound path with an empty part.
+    pub fn from_tag(value: Tag) -> SoundEvent ! AbiError {
+        if let Tag.String(name) = value { return SoundEvent.Named(try resource_key(name)) }
+        let id = (try tag_field(value, "sound_id")).as_str() else fail bad_entry()
+        var distance: f32? = none
+        if let v = value.get("range") { distance = some(try number(v.as_float())) }
+        try check_range(distance)
+        return SoundEvent.Inline(try resource_key(id), distance)
+    }
+}
+
+fn number(v: f64?) -> f32 ! AbiError {
+    let n = v else fail bad_entry()
+    let out = f32.nearest(n)
+    if not out.is_finite() { fail bad_entry() }
+    return out
+}
+
+fn nonnegative(v: i64?) -> i32 ! AbiError {
+    let n = v else fail bad_entry()
+    if n < 0 or n > 2147483647 { fail bad_entry() }
+    return i32.wrap(n)
+}
+
+/// Description type D is Json in a data pack and Tag on an inline stack.
+pub struct Instrument<D> {
+    pub sound_event: SoundEvent
+    pub description: D
+    pub use_duration: f32
+    pub range: f32
+    pub durability_damage: i32 = 0
+}
+
+fn check_instrument<D>(value: Instrument<D>) ! AbiError {
+    if not value.use_duration.is_finite() or value.use_duration < 0.0f32 or not value.range.is_finite() or value.range <= 0.0f32 or value.durability_damage < 0 {
+        fail bad_entry()
+    }
+}
+
+impl Instrument<Json> {
+    /// The contents of data/<namespace>/instrument/<path>.json.
+    pub fn json(self) -> Json ! AbiError {
+        try check_instrument(self)
+        var m = LinkedMap<String, Json>()
+        m.insert("sound_event", try self.sound_event.json())
+        m.insert("description", try json_component(self.description))
+        m.insert("use_duration", Json.Float(f64(self.use_duration)))
+        m.insert("range", Json.Float(f64(self.range)))
+        if self.durability_damage != 0 { m.insert("durability_damage", Json.Int(i64(self.durability_damage))) }
+        return Json.Object(m)
+    }
+
+    pub fn read(value: Json) -> Instrument<Json> ! AbiError {
+        let damage = if let v = json_optional(value, "durability_damage") { try nonnegative(some(try json_whole(v))) } else { 0 }
+        let out = Instrument<Json> {
+            sound_event: try SoundEvent.read(try json_field(value, "sound_event")),
+            description: try json_component(try json_field(value, "description")),
+            use_duration: try number((try json_field(value, "use_duration")).as_f64()),
+            range: try number((try json_field(value, "range")).as_f64()),
+            durability_damage: damage,
+        }
+        try check_instrument(out)
+        return out
+    }
+
+    /// The highest-priority selected pack's file. A missing file is not_found.
+    pub fn live(ctx: LiveCtx, name: String) -> Instrument<Json> ! AbiError {
+        return try Instrument<Json>.read(try pack_value(ctx, "instrument", name))
+    }
+}
+
+pub struct JukeboxSong {
+    pub sound_event: SoundEvent
+    pub description: Json
+    pub length_in_seconds: f32
+    pub comparator_output: i32
+}
+
+impl JukeboxSong {
+    fn check(self) ! AbiError {
+        // Playback rounds up to a signed 32-bit number of ticks.
+        if not self.length_in_seconds.is_finite() or self.length_in_seconds <= 0.0f32 or f64(self.length_in_seconds * 20.0f32) > f64(i32.MAX) or self.comparator_output < 0 or self.comparator_output > 15 {
+            fail bad_entry()
+        }
+    }
+
+    /// The contents of data/<namespace>/jukebox_song/<path>.json.
+    pub fn json(self) -> Json ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Json>()
+        m.insert("sound_event", try self.sound_event.json())
+        m.insert("description", try json_component(self.description))
+        m.insert("length_in_seconds", Json.Float(f64(self.length_in_seconds)))
+        m.insert("comparator_output", Json.Int(i64(self.comparator_output)))
+        return Json.Object(m)
+    }
+
+    pub fn read(value: Json) -> JukeboxSong ! AbiError {
+        let out = JukeboxSong {
+            sound_event: try SoundEvent.read(try json_field(value, "sound_event")),
+            description: try json_component(try json_field(value, "description")),
+            length_in_seconds: try number((try json_field(value, "length_in_seconds")).as_f64()),
+            comparator_output: try nonnegative(some(try json_whole(try json_field(value, "comparator_output")))),
+        }
+        try out.check()
+        return out
+    }
+
+    /// The highest-priority selected pack's file. A missing file is not_found.
+    pub fn live(ctx: LiveCtx, name: String) -> JukeboxSong ! AbiError {
+        return try JukeboxSong.read(try pack_value(ctx, "jukebox_song", name))
+    }
+}
+
+/// An instrument can be named in a pack or defined on just one item.
+pub enum InstrumentRef {
+    Named(String)
+    Inline(Instrument<Tag>)
+}
+
+impl InstrumentRef {
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        match self {
+            InstrumentRef.Named(id) => try item.set("instrument", Tag.String(try resource_key(id))),
+            InstrumentRef.Inline(value) => {
+                try check_instrument(value)
+                var m = LinkedMap<String, Tag>()
+                m.insert("sound_event", try value.sound_event.as_tag())
+                m.insert("description", try tag_component(value.description))
+                m.insert("use_duration", Tag.Float(value.use_duration))
+                m.insert("range", Tag.Float(value.range))
+                if value.durability_damage != 0 { m.insert("durability_damage", Tag.Int(value.durability_damage)) }
+                try item.set("instrument", Tag.Compound(m))
+            },
+        }
+    }
+
+    /// The effective instrument, including the item's default.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> InstrumentRef? ! AbiError {
+        let value = try item.component(ctx, "instrument") else return none
+        if let Tag.String(id) = value { return some(InstrumentRef.Named(try resource_key(id))) }
+        let damage = if let v = value.get("durability_damage") { try nonnegative(v.as_int()) } else { 0 }
+        let out = Instrument<Tag> {
+            sound_event: try SoundEvent.from_tag(try tag_field(value, "sound_event")),
+            description: try tag_component(try tag_field(value, "description")),
+            use_duration: try number((try tag_field(value, "use_duration")).as_float()),
+            range: try number((try tag_field(value, "range")).as_float()),
+            durability_damage: damage,
+        }
+        try check_instrument(out)
+        return some(InstrumentRef.Inline(out))
+    }
+}
+
+/// A jukebox_playable is always a registry key. Building checks that it exists.
+pub fn set_song(item: mut ItemEdit, name: String) ! AbiError {
+    try item.set("jukebox_playable", Tag.String(try resource_key(name)))
+}
+
+/// The effective song key, including the item's default.
+pub fn song_of<C: Ctx>(ctx: C, item: ItemEdit) -> String? ! AbiError {
+    let value = try item.component(ctx, "jukebox_playable") else return none
+    let id = value.as_str() else fail bad_entry()
+    return some(try resource_key(id))
+}
+
+/// One data pack entry in block_sound_set. Each sound can be left out.
+pub struct BlockSoundSet {
+    pub volume: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    pub break_sound: SoundEvent? = none
+    pub step_sound: SoundEvent? = none
+    pub place_sound: SoundEvent? = none
+    pub hit_sound: SoundEvent? = none
+    pub fall_sound: SoundEvent? = none
+}
+
+fn block_sound(value: Json, field: String) -> SoundEvent? ! AbiError {
+    let sound = json_optional(value, field) else return none
+    return some(try SoundEvent.read(sound))
+}
+
+impl BlockSoundSet {
+    fn check(self) ! AbiError {
+        if not self.volume.is_finite() or self.volume < 0.00001f32 or self.volume > 10.0f32 { fail bad_entry() }
+        if not self.pitch.is_finite() or self.pitch < 0.00001f32 or self.pitch > 2.0f32 { fail bad_entry() }
+    }
+
+    /// The contents of data/<namespace>/block_sound_set/<path>.json.
+    pub fn json(self) -> Json ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Json>()
+        if self.volume != 1.0f32 { m.insert("volume", Json.Float(f64(self.volume))) }
+        if self.pitch != 1.0f32 { m.insert("pitch", Json.Float(f64(self.pitch))) }
+        if let event = self.break_sound { m.insert("break_sound", try event.json()) }
+        if let event = self.step_sound { m.insert("step_sound", try event.json()) }
+        if let event = self.place_sound { m.insert("place_sound", try event.json()) }
+        if let event = self.hit_sound { m.insert("hit_sound", try event.json()) }
+        if let event = self.fall_sound { m.insert("fall_sound", try event.json()) }
+        return Json.Object(m)
+    }
+
+    pub fn read(value: Json) -> BlockSoundSet ! AbiError {
+        let Json.Object(_) = value else fail bad_entry()
+        let out = BlockSoundSet {
+            volume: if let v = json_optional(value, "volume") { try number(v.as_f64()) } else { 1.0f32 },
+            pitch: if let v = json_optional(value, "pitch") { try number(v.as_f64()) } else { 1.0f32 },
+            break_sound: try block_sound(value, "break_sound"),
+            step_sound: try block_sound(value, "step_sound"),
+            place_sound: try block_sound(value, "place_sound"),
+            hit_sound: try block_sound(value, "hit_sound"),
+            fall_sound: try block_sound(value, "fall_sound"),
+        }
+        try out.check()
+        return out
+    }
+
+    /// Read the selected pack file by its key. This does not resolve a block state.
+    pub fn live(ctx: LiveCtx, name: String) -> BlockSoundSet ! AbiError {
+        return try BlockSoundSet.read(try pack_value(ctx, "block_sound_set", name))
+    }
+}

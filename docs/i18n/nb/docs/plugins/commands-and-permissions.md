@@ -57,7 +57,7 @@ Pluginen ber om rettigheten `commands` i `plugin.toml`. Den gis på forespørsel
 
 Sett `@command("name")` på en funksjon for å registrere den som `/name` når pluginen lastes inn. Parameterne bestemmer hvordan den kjøres.
 
-- Først kommer konteksten. Med `ctx: RegionCtx` kan bare spillere kjøre kommandoen, i regionen de befinner seg i. Med `ctx: GlobalCtx` kjøres den i den globale instansen, og både spillere, konsollen og RCON kan kjøre den.
+- Først kommer konteksten. Med `ctx: RegionCtx` kan bare spillere kjøre kommandoen, i regionen de befinner seg i. Med `ctx: GlobalCtx` kjøres den i den globale instansen, og både spillere, konsollen og RCON kan kjøre den. Med `ctx: ServerCtx` kjøres den i serverkonteksten for en plugin som har fått `whole_world`, og både spillere, konsollen og RCON kan kjøre den.
 - Deretter kan du ta med `src: Source` for å se hvem som kjørte kommandoen. Verdien er `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` gir deg spilleren hvis det var en spiller.
 - Resten er kommandoens argumenter i rekkefølge. Argumenter med valgfri type (`Player?`) eller standardverdi kan utelates. Alle etterfølgende argumenter må også være valgfrie.
 - `requires: "node"` angir hvilken tillatelsesnode som kreves, og `aliases: "a, b"` registrerer samme kommando under flere navn.
@@ -97,7 +97,7 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 | `need(value, name)` | Verdien eller feilen «missing argument» hvis et obligatorisk argument mangler. |
 | `reply(ctx, text, failure)` | Sender `text` til avsenderen, i rødt når `failure` er true. |
 | `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 256 forslagene sendes og erstatter hele argumentet. For å fullføre et senere ord i et `greedy`-argument setter du resultatet til en compound med `options` og `from`, antallet UTF-16-enheter før det ordet. |
-| `command_spec(path, args, optional_from, permission, scope)` | Bygger spesifikasjonen som `command_register` tar imot. `arg_spec` bygger hvert argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
 
 Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
 
@@ -116,13 +116,16 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 
-Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` og `word`.
+Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` og `word`.
 
 `props` avhenger av parseren:
 
 - `integer`, `long`, `float` og `double` tar `min` og `max` i samme type som parseren. Begge må være endelige, og `min` kan ikke være større enn `max`. Klienten avviser et tall utenfor grensene før det sendes.
 - `entity` tar bytene `single` (bare ett treff) og `players` (bare spillere).
 - `resource` tar `registry`, registeret ID-en må finnes i.
+- `pattern` kontrollerer `props.pattern` på klienten og serveren. Det valgfrie feltet `props.error` tar tekst med formatering på opptil 256 UTF-8-byte. SDK-funksjonen `pattern_arg(name, pattern, error, ask_server)` tar en `Text` eller `none` og ber som standard ikke om forslag. Klienten og serveren viser `props.error` når ingenting passer i starten av argumentet. Passer bare den første delen, som i `vault:main!`, viser de Minecrafts egen melding om et manglende mellomrom. Les treffet med `arg_text` eller konverter det med `arg_parsed<T>`. Svar på forespørsler om forslag før du tolker ufullstendig inndata.
+
+  Både mønsteret og det lengste treffet kan ha opptil 128 ASCII-tegn. Bruk bokstaver, sifre, `_`, `-`, `:`, `/` og `#`. En klasse `[...]` tillater også `.` og stigende intervaller innenfor `a-z`, `A-Z` eller `0-9`. Sett en bokstavelig bindestrek sist i klassen. Gjenta et tegn eller en klasse med `{n}` eller `{min,max}`. Bruk positive desimaltall uten innledende nuller, der `min` er høyst `max`. Etter en variabel gjentakelse kan ikke det neste tegnet eller den neste klassen ha tegn til felles med den. For eksempel godtar `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` verdien `vault:main/blue-2.0`.
 
 Denne delen registrerer `/kit give <player> <count>`, med et antall fra 1 til 64:
 
@@ -179,8 +182,11 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 | `command_run_console(line)` | Legger en kommando uten `/` i kø. Den kjøres som konsollen ved barrieren. Kommandoer fra en callback som gir feil, forkastes. Global instans, server og live. Krever `console`, som lar pluginen kjøre alle kommandoer som finnes. Med `require-trusted-plugins=true` må derfor en operatør [gi rettigheten](capabilities-and-budgets.md#capabilities) eller klarere pluginen. | `bad_argument` for tom linje eller linjeskift i kommandoen. `budget_exceeded` når kallet har brukt opp bytebudsjettet for effekter. |
 | `permission_register(node, granted_to)` | Registrerer en node med tilhørende `PermissionDefault`. Ny registrering endrer standarden. Kalles av `@permission`. Bare i den globale instansen ved innlasting. | `bad_argument` for ugyldig node eller standardverdi over 6. `conflict` for en node en annen plugin har registrert. `wrong_phase` etter innlasting. |
 | `permission_register_namespace(prefix, granted_to)` | Angir standarden for alle noder under `prefix`, også noder som først tas i bruk senere, for eksempel `homes.warp.spawn` under `homes.warp`. Selve prefikset er ikke med. Standarden gjelder til pluginen lastes ut. Bare i den globale instansen ved innlasting. | `bad_argument` for et prefiks som ikke er plugin-ID-en eller ligger under den, et prefiks over 126 byte eller en standardverdi over 6. `wrong_phase` etter innlasting. |
+| `permission_list(in_namespaces, after, limit)` | Lister først opp registrerte noder og deretter navnerom, med plugin-ID og oppgitt standardverdi for hver oppføring. SDK-funksjonen `calcite.permissions.registrations` leser opptil 128 rader om gangen i et globalt kall, et serverkall eller et live-kall. Begynn med `false` og et tomt navn. Send deretter inn `is_namespace` og `name` fra den siste raden til du får en tom side. Mens pluginene lastes inn, har listen bare det som er registrert så langt. | `bad_argument` hvis grensen er utenfor området fra 1 til 128 eller du oppgir et ugyldig navn som ikke er tomt. |
 | `permission_check(player, node)` | Sjekker om spilleren har noden. 1 betyr ja og 0 betyr nei. Spør en eventuell tillatelsesleverandør, ellers brukes standarden og spillerens operatørnivå. Regional instans, global instans, nettverk, server og live. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `denied` i tillatelsesleverandørens egen sjekk. |
 
 Når flere av disse gjelder, har svaret fra tillatelsesleverandøren forrang. Deretter kommer registreringen av selve noden, og så det lengste prefikset.
+
+For å finne deklarasjonen for `homes.edit` importerer du `PermissionLookup` fra `calcite.permissions` og starter med `var lookup = try PermissionLookup.new("homes.edit")`. Ugyldige navn, blant annet navn med store bokstaver, gir `bad_argument`. Kall `lookup.add(page)` for hver side med registreringer i samme tilbakekall. Etter siste side gir `lookup.found()` den tilhørende registreringen eller `none`. Et navnerom gjelder bare for navn der prefikset følges av et punktum. Den oppgitte standardverdien kan avvike fra spillerens faktiske tillatelse. Bruk `permission_check` for å avgjøre om spilleren har tilgang.
 
 Se referansen for [kommandoer](api/command.md) og [tillatelser](api/permission.md).

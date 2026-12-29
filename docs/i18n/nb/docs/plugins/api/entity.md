@@ -408,3 +408,86 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Filteret, et av pluginens egne. |
 
 Resultat: `bool`. Om den slipper gjennom.
+
+## entity_swing
+
+Legger en armbevegelse i kø når kallet lykkes. Figuren må være levende. Angrepsstyrken beholdes. Ingenting skjer i den første halvdelen av en tidligere bevegelse, eller hvis gjenstanden i spillerens hånd ikke kan svinges.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, skapning eller et rustningsstativ. |
+| `hand` | `u32` | 0 for hovedhånden, 1 for den andre hånden. |
+| `kind` | `u32` | 0 uten bevegelse, 1 for et slag, 2 for et stikk. |
+| `duration` | `i32` | Grunnvarighet i tikk, minst null. En bevegelse kan ikke avsluttes før tiden. |
+| `to_self` | `bool` | Send også bevegelsen til spilleren som svinger armen. |
+
+Returnerer 0 når kallet lykkes.
+
+## entity_hurt_animation
+
+Når kallet lykkes, legges en treffanimasjon i kø. Entiteten tar ingen skade og blir ikke skjøvet tilbake. Bare spillere som følger entiteten ser animasjonen, samt spilleren som treffes hvis du velger denne spilleren som mottaker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spilleren, moben eller rustningsstativet som skal se ut som om det blir truffet. |
+| `yaw` | `f32` | Retningen treffet kommer fra, i grader med klokken fra rett fram. Verdien må være endelig. Bare kameraet til spilleren som treffes, bruker den. |
+| `viewer` | [`handle:player`](README.md#handles) | Én mottaker, også spilleren som treffes. Uten mottaker vises treffet for alle som følger entiteten, unntatt spilleren som treffes. Nullhandlet er tillatt. |
+| `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
+
+Returnerer 0 når kallet lykkes.
+
+## projectile_hit_entity
+
+Legger et prosjektiltreff på en entitet i kø. Selv om forespørselen lykkes, kan `projectile_hit` avbryte treffet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | En pil, en kastet gjenstand, en fiskekrok, en ildkule eller et annet prosjektil i lufta. |
+| `target` | [`handle:entity`](README.md#handles) | En annen entitet i samme verden. |
+| `use_point` | `bool` | Bruk `at` for spillhendelsen ved nedslag. Ellers brukes prosjektilets posisjon når treffet behandles. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Et punkt med endelige koordinater i verdenen. Ignoreres når `use_point` er usann. |
+
+Returnerer 0 når kallet lykkes.
+
+## entity_nbt_remove
+
+Fjerner ett NBT-felt på øverste nivå når endringen utføres. Hvis feltet mangler, skjer ingenting. Returnerer `denied` for en spiller og for `id`, `UUID` og `Pos`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
+| `name` | `str` | Et bokstavelig feltnavn på 1 til 65535 byte. |
+
+Returnerer 0 når kallet lykkes.

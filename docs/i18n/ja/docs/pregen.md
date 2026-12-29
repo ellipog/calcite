@@ -17,8 +17,8 @@ pregen start
 これにより、自分がいるディメンション（コンソールからはオーバーワールド）で `(0, 0)` から半径 5000 ブロック以内の正方形に含まれるすべてのチャンクが生成されます。コンソールには 5 秒ごとに進捗が出力され、ダッシュボードには完了率と生成速度が表示されます。
 
 ```
-Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, 19 s spent, 13 s left, at 63, 30
-Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
+事前生成 minecraft:overworld：36466 / 62500 チャンク（58.35%）、2071 チャンク/秒、経過 19 秒、残り約 13 秒、現在地 63, 30
+minecraft:overworld の事前生成が完了しました：62500 チャンク（31 秒）、1956 チャンク/秒
 ```
 
 ## 生成範囲の指定 {#choosing-what-to-generate}

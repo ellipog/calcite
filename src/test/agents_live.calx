@@ -8,7 +8,7 @@ import calcite.{main as server_main}
 import std.env.{variable}
 import std.fs.{is_dir, read_text, temp_dir, write_text}
 import std.http.{Header, post}
-import std.json.{parse}
+import std.json.{Json, parse}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, Stdio, current_exe, exit}
@@ -36,12 +36,12 @@ fn start(startup: String, on: bool, host: str, port: u16) -> Console {
 }
 
 // The status a request with `key` gets, 0 where nothing listens, and its answer.
-fn ask(port: u16, key: String) -> (i32, String) {
+fn ask(port: u16, key: String, body: String = STATUS) -> (i32, String) {
     let headers: List<Header> = [Header { name: "Authorization", value: "Bearer {key}" }, Header { name: "Content-Type", value: "application/json" }]
-    var pending = post("http://127.0.0.1:{port}/mcp", headers, STATUS.to_bytes(), 20000, 1048576, redirects: 0)
+    var pending = post("http://127.0.0.1:{port}/mcp", headers, body.to_bytes(), 20000, 1048576, redirects: 0)
     return match pending.wait() {
         ok(r) => (i32.wrap(r.status), String.from_utf8(r.body) ?? String()),
-        err(_) => (0, String()),
+        err(e) => (0, "{e}"),
     }
 }
 
@@ -72,6 +72,32 @@ fn turned_off(startup: String) {
     console.stop()
 }
 
+// An agent with the level `full` runs a command, a setting and ticks, and one with `look`, `looks`, can't.
+fn changes_it(console: mut Console, startup: String, port: u16, looks: String) {
+    let from = console.lines.len()
+    console.enter("agents add builder full")
+    console.hear(from, "Added the agent builder (full)")
+    let key = read_text(join(startup.copy(), "agents/builder.key"))!!.trim().copy()
+    let asks: List<(str, str)> = [
+        (#"{"name":"run_command","arguments":{"command":"say built"}}"#, #""succeeded":1,"failed":0"#),
+        (#"{"name":"run_command","arguments":{"command":"agents add second full"}}"#, "Only a person can use /agents"),
+        (#"{"name":"change_setting","arguments":{"setting":"motd","value":"Changed by an agent"}}"#, #""value":"Changed by an agent""#),
+        (#"{"name":"run_ticks","arguments":{"ticks":10}}"#, #""ran":10"#),
+        (#"{"name":"run_command","arguments":{"command":"tick unfreeze"}}"#, #""succeeded":1,"failed":0"#),
+    ]
+    for (call, want) in asks {
+        let body = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":#{call}}"#
+        let (status, got) = ask(port, key, body)
+        if not got.contains(want) { console.give_up("{call} answered {status}: {got}") }
+        let (code, refused) = ask(port, looks, body)
+        if not refused.contains("needs the level full") { console.give_up("an agent that looks got {code}: {refused}") }
+    }
+    console.hear(from, "[Agent builder] built")
+    if not read_text(join(startup.copy(), "server.properties"))!!.contains("motd=Changed by an agent") { console.give_up("the setting isn't in the file") }
+    console.enter("agents remove builder")
+    console.hear(from, "Removed the agent builder")
+}
+
 fn turned_on(startup: String) {
     let port = free_port()
     var console = start(startup, true, "localhost", port)
@@ -84,11 +110,20 @@ fn turned_on(startup: String) {
     let key = read_text(join(startup.copy(), "agents/claude.key"))!!.trim().copy()
     asks_for(console, port, key, 200)
     asks_for(console, port, "{key}x", 401)
+    // The numbers a real server's ticks leave, and its own log and settings.
+    let (_, times) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tick_times"}}"#)
+    let ticks = parse(times.copy())!.pointer("/result/structuredContent/windows/0/ticks") ?? Json.Null
+    if (ticks.as_i64() ?? 0) < 1 { console.give_up("tick_times answered {times}") }
+    let (_, log) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_log","arguments":{"contains":"added the agent claude"}}}"#)
+    if not log.contains("Added the agent claude") { console.give_up("search_log answered {log}") }
+    let (_, settings) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_settings"}}"#)
+    if parse(settings.copy())!.pointer("/result/structuredContent/calcite.properties/agent-tools") != some(Json.Str(String("true"))) { console.give_up("server_settings answered {settings}") }
     let from = console.lines.len()
     console.enter("agents add claude full")
     console.hear(from, "There's already an agent named claude")
     console.enter("agents list")
     console.hear(from, "claude: look")
+    changes_it(mut console, startup, port, key)
 
     let again = console.lines.len()
     console.enter("restart")

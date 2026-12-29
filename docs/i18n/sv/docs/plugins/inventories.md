@@ -61,6 +61,7 @@ Registrera typen vid laddningen, med behörigheten `registries`. Både native- o
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` till `spend`. Anropa bara `inventory_set` om den returnerar `some`. `build` kontrollerar hela stacken utan att röra inventariet. Skriv aldrig tillbaka en ögonblicksbild från ett tidigare återanrop.
 
 `change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
+
+`parry` sätter den vanliga maximala räckvidden till fyra block och halverar skadan från träffar som uppfyller villkoren när spelaren blockerar. Ett föremål utan `attack_range` använder spelarens `entity_interaction_range`. Efter `parry` använder det komponentens värden, med en marginal på 0.3 runt entiteten och en räckvidd på 5 i kreativt läge. `read` tar med ärvda värden och returnerar `none` om komponenten saknas. `set` ersätter bara den komponenten. Alla matchande regler i `damage_reductions` tillämpas i ordning. En tom lista blockerar ingen skada. Använd ett `RegistrySet` med `REGISTRY_DAMAGE_TYPE` för `types` eller `bypassed_by`, `BlockingWear` för slitage på föremålet och `SoundEvent` för ljud.
 
 `put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
 
@@ -190,12 +204,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Fyrverkeristjärnor och raketer {#firework-stars-and-rockets}
+
+`copy_star` lägger till stjärnans effekt sist i raketens effektlista. Båda platserna lämnas orörda. Om någon av komponenterna saknas eller är dold returnerar funktionen `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`. Listorna `colors` och `fade_colors` behåller heltal med tecken, upprepningar och ordning. Ange `has_trail` och `has_twinkle` oberoende av varandra. En raket kan ha upp till 256 effekter. Värdet för `flight_duration` är mellan 0 och 255. En vanlig raket ärver 1. En tom `Fireworks`-komponent använder 0.
+
 ## Bygga stackar utan SDK:n {#building-stacks-without-the-sdk}
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Bygger en stack med `count` av `item`, ett föremåls registerpost, med `components`: ett compound med patchar för datakomponenter, som en stacks `components` håller dem, där `!` före ett id tar bort den komponenten, eller tomma bytes för inga. Returnerar stacken som NBT, som `inventory_set` tar den. Stacken kontrolleras som vanilla kontrollerar en som skapats från ett kommandos föremålsargument: varje komponent mot sin codec, och antalet från 1 till föremålets stackstorlek. | `bad_handle` för en post som inte är ett föremål. `bad_argument` för luft, ett antal utanför 1 till stackstorleken, en komponenttyp som inte finns, ett värde som dess codec inte tar, en pluginkomponent som skickas men aldrig sparas, en `custom_data` som sätter `"calcite:item"`, en stack som blir mer än 2 MiB NBT, eller `components` som inte är ett compound. `bad_layout` om `components` inte är NBT. `wrong_phase` innan världen har sina register, som i `on_load`. |
 | `item_component(stack, component)` | En datakomponent för en stack som NBT, givet komponenttypens registerpost: stackens eget värde, eller annars föremålets standard. Tomma bytes där ingen av dem har den, eller för en tom stack. | `bad_handle` för en post som inte är en komponenttyp. `bad_argument` för en stack som inte går att läsa som en. `bad_layout` om `stack` inte är NBT. `wrong_phase` innan världen har sina register. |
+| `item_crafting_remainder(item)` | Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhet av ingrediensen förbrukas. Ett blir kvar, med sina standardkomponenter. | `not_found` om inget blir kvar eller om föremålet som blir kvar inte är tillgängligt. `bad_handle` om posten är ogiltig, föremålet har tagits ur bruk eller posten hör till ett annat register. `wrong_phase` under inläsningen eller innan föremålsregistren är klara. |
+
+En vattenhink lämnar en tom hink. För egna föremål kan du sätta `ItemType.crafting_remainder` till exempelvis `some(String("minecraft:bowl"))` före registreringen. Receptet kan ha egna regler för vad som blir kvar, som när en bok kopieras. Komponenten `minecraft:use_remainder` gäller när ett föremål används.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -270,7 +310,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället. I en reserverad meny som bara tillåter uttag kan flera skiftklick som tas emot under samma tick nå olika platser som ännu är oförändrade. Varje klick måste godkännas för sig.
+Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället. I en reserverad meny som bara tillåter uttag kan flera skiftklick som tas emot under samma tick nå olika platser som ännu är oförändrade. Med `reserved_loot_deposits = true` gäller undantaget även uttag från reserverade menyer som tillåter insättningar. Det gäller aldrig insättningar. Varje klick måste godkännas för sig.
 
 För att spelare ska kunna lägga föremål i en sådan skärm anropar du `inventory_set_virtual_interactive` efter `inventory_track_virtual`. För de två första raderna i en kista är både `put` och `take` `(1u64 << 18) - 1`, och alla andra platser förblir knappar. Föremål flyttas där som i en kista, och `"virtual_menu"` kommer efter varje klick med platserna som klicket lämnade dem. Föremålen i de platserna är pluginens, så spara dem vid varje klick. När skärmen stängs får spelarna bara tillbaka det markören håller, och `closed` har platserna en gång till.
 
@@ -335,6 +375,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Ett lyckat anrop förbereder bara planen. Om kommandot misslyckas, användningen avbryts eller något annat skrivs till spelarens inventarium kan planen fortfarande förkastas utan besked. En teleportering i sig gör inte det. När användningen lyckas gäller nedkylningen det ursprungliga föremålet.
 
 Börja med `player_item_sequence(player)` plus ett. Ha bara en väntande begäran per insticksprogram och spelare. Kontrollera numret i ett senare anrop och använd samma nummer om du upprepar samma begäran. Servern sparar kvittot med inventariet. En krasch före nästa sparning eller återställning av en säkerhetskopia kan återställa båda till ett tidigare läge. Vanilla tar bort kvittona när spelet sparas. Insticksprogrammets data, kommandon och externa betalningar är separata.
+
+### Planera en del av en överföring {#planning-a-partial-transfer}
+
+Skicka oförändrade ögonblicksbilder från `inventory_get` för en och samma spelare till `StoragePlan.of`. Välj olika platser från 0 till 35 i den ordning de ska användas. Hoppa över reserverade platser. Exemplet försöker få plats med 80 äpplen på bara tre platser.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` fyller först på matchande staplar och använder sedan tomma platser. Det lägsta värdet av föremålets `max_stack_size` och den valfria gränsen per plats (1 till 99, normalt 99) gäller. `remove` tar matchande föremål i angiven ordning. Båda använder det begärda antalet, bortser från antalet i provet och returnerar antalet som flyttades. Privata data, antal i inneslutna staplar och inaktiva förtrollningar måste stämma. `stack(slot)` läser det planerade resultatet.
+
+Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` värdet `none`. Bygg annars begäran och skicka den med `player_item_transaction` för samma spelare. Bara ändrade platser jämförs med ögonblicksbilden. Varje ögonblicksbild får vara högst 262144 byte. Gränsen ovan gäller fortfarande hela begäran.
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

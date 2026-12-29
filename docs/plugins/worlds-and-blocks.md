@@ -48,7 +48,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `world_create(name, settings)` | Creates a world in the plugin's namespace, or opens the one already saved under that name. Returns a handle that starts pending. | `denied` for another plugin's namespace. `bad_argument` for a name over 255 bytes or one that can't be a folder, or settings with a key missing or of the wrong type. `conflict` for a world that's loaded or on its way. `unsupported` for a `source` with another `storage`. `wrong_phase` during load, in a service call or in an event handler run during a [live call](live-instance.md). |
+| `world_create(name, settings)` | Creates a world in the plugin's namespace, or opens the one already saved under that name. Returns a handle that starts pending. | `denied` for another plugin's namespace. `bad_argument` for a name over 255 bytes or one that can't be a folder, settings that aren't one compound, settings with a key missing or of the wrong type, or `like` together with `dimension_type`, `generator` or `seed`. `bad_layout` for settings that aren't one NBT tag. `not_found` for a `like` that names no loaded world. `conflict` for a world that's loaded or on its way. `unsupported` for a `source` with another `storage`. `wrong_phase` during load, in a service call or in an event handler run during a [live call](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` or `WORLD_OPEN_STATE_FAILED`, as of the last tick boundary. A failure's reason is in the server log. A world that isn't ready can't be found by name. | `stale_handle` for a handle that isn't one of these or a world that's gone. |
 | `world_unload(world, save)` | Saves and unloads a world the plugin created. `save` must be true. It fails with `pending` until it's done: call it again on later ticks. | `conflict` while a player is in the world or it's still loading or saving chunks. Nobody is moved, so teleport them out and call it again. `bad_argument` when `save` is false. `denied` for another plugin's world. `io_error` when it couldn't be saved. |
 | `world_snapshot(world)` | Saves and unloads the world, then keeps a copy of it, in place of the last one. | As `world_unload`, and see below. |
@@ -196,6 +196,26 @@ The calls that change them run in the global instance on any loaded world, need 
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
 | `world_set_weather(world, weather, ticks)` | 0 clear, 1 rain or 2 thunder, for that long. Fires `"weather_change"`. | `bad_argument` for another number or a duration below 1. `unsupported` for a world without weather. |
 
+### Clocks and timelines
+
+Use `calcite.clocks` to prepare data-pack files. Save the first JSON value below as `data/market/world_clock/bell.json` and the second as `data/market/timeline/day.json`. A clock file is an empty object. Its running time stays on the server. The last argument of `add_marker` makes `market:open` appear in command suggestions.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` and `Timeline.live` read the selected pack files. Use `Timeline.read` for JSON you already have. Keep marker keys unique per clock. Markers must fall before the period ends, while the last keyframe of a track can land on the boundary. Set `period_ticks` to `none` for one-time markers. Pass the driving clock's ticks to `occurs_at` and `resolve_to`. Use `WorldState.time` only for the world's default clock. At a repeating marker, `resolve_to` advances a full period.
+
 ## Looking at a place before a teleport
 
 `block_get` sees only the calling region. These see any loaded world, from a region or the global instance, so a plugin can find a safe spot before it teleports someone:
@@ -222,6 +242,64 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_read(world, pos)` | A block entity's NBT, as `/data get block` shows it. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
+
+### Placed banners
+
+`placed_banner_layers` reads the `BannerLayer` list on a standing or wall banner, in order. A plain banner gives an empty list. `set_placed_banner_layers` needs `world_write` and replaces just the patterns. Pass `[]` to clear them. The name, base color and facing stay the same.
+
+Before queuing a `block_entity_nbt_merge`, the SDK checks the entire nonempty list with the item codec, including named patterns from data packs. It leaves inventories alone. The whole banner must still fit in the 1 MiB read limit. In a region call you still read the old layers until the call succeeds. Another replacement can overwrite yours. A banner placed with `block_set` can be painted from the next call on. Without a block entity there you get `not_found`, and with one of another kind `bad_argument`. If another banner takes its place before the write runs, that one gets the patterns.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
+## Block data and faces
+
+`BlockFace.relative` counts grid steps and returns `none` on coordinate overflow. Only the six faces of a block have an `axis()` and an `id()`. This fills the oak stairs above a block with water, keeping their shape and facing.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+`BlockData.parse` lets the server fill in defaults. `matches` checks only the properties written in the pattern. `merge` applies just those properties and requires a parsed pattern for the same block. `text(true)` omits defaults you left out. A block that was read, edited, merged or transformed no longer counts as a pattern: it matches only its exact state, and `merge` refuses it. `transform` uses `blocks_transform` on one state. Only `place` writes to the world, with the same `world_write` requirement as `block_set`.
+
+## Beacons
+
+`Beacon.read` takes one snapshot in the current region, or on the server with `whole_world`. It leaves the menu and payment alone. `tier` is the last base measurement, from 0 to 4. A newly loaded beacon starts at zero. A blocked beam can leave the previous tier in place. `primary` and `secondary` hold the selected `BeaconPower` values, even if the base has since shrunk. A missing block entity gives `not_found` and another type gives `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` shows what a pulse would give. It cannot tell whether a beam is clear or who received an effect. Tier zero or a missing primary gives an empty list. Only tier four uses the second choice. Repeating the primary raises its `amplifier` from 0 to 1. A distinct secondary follows the primary. Each effect lasts `ticks` game ticks. `Beacon.decode(bytes)` reads one saved `minecraft:beacon` compound up to 1 MiB. Missing or unsupported powers become `none`. An absent `Levels` means zero and a malformed tier gives `bad_layout`.
 
 ## What a block is like
 
@@ -255,6 +333,43 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Fluid height
+
+`FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.
+
+`own_height()` gives the amount in ninths of a block. `height(above)` returns 1 if the block directly above holds the same fluid. Otherwise it returns the fluid's own height. A source and its flowing states share one registry entry. Water in a waterlogged block counts as water.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
+## Campfires
+
+`Campfire.read` reads a regular or soul campfire once in the current region, or on the server with `whole_world`. It checks each stack with the item codec. Use `slots` to inspect all four positions, or `slot(index)` for a checked index from 0 to 3. An empty position has `item == none` and can still have `elapsed` and `total` ticks. Editing an `ItemEdit` in the snapshot leaves the block alone.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` accepts one saved `minecraft:campfire` compound up to 1 MiB. `Items` can be absent or sparse. Each stack needs a distinct byte `Slot` from 0 to 3. Missing `CookingTimes` or `CookingTotalTimes` entries start at zero and only the first four integers in each array count. A different block entity gives `bad_argument`. Malformed slots or timers give `bad_layout`. Block and item errors pass through.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.
@@ -264,6 +379,27 @@ The blocks are set as the step that made the call ends. A step is a command, a p
 The `tick_end` handlers form a separate step after the worlds and connections have ticked. Their queued writes apply together after the global handler finishes.
 
 So neither the call nor the handlers after it in the same step read its writes: `block_get` right after `block_set` gives the old state. The host can't show a write before it's set, because what `setBlock` leaves can differ from the state asked for. Sand set in the air falls, a torch with nothing under it pops, and a block's `onPlace` can change it. Setting blocks only after the call succeeds also means a call that fails partway leaves the world as it was.
+
+## Trial spawners and vaults
+
+`TrialSpawner.read` and `Vault.read` each read a loaded block and its saved block entity in the current region, or on the server with `whole_world`. The block supplies `phase` and `ominous`. The snapshots keep only these, the clocks and the ranges. No player lists or rewards are returned.
+
+`cooldown_ends_at`, `next_mob_spawns_at` and the vault's `state_updating_resumes_at` are absolute game ticks. Zero means unset. Pass one `server_tick()` value to `ticks_until` for every deadline. An expired timer returns zero. A deadline alone cannot predict a spawn or a payout.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+The spawner's `target_cooldown_length` defaults to 36,000 ticks and `required_player_range` to 14 blocks (1–128). A vault's `activation_range` and `deactivation_range` default to 4 and 4.5 blocks. For `decode(state, bytes)` use a matching `BlockData` and full saved tag from the same tick, up to 1 MiB. A mismatched type gives `bad_argument`. Invalid timers or ranges give `bad_layout`.
 
 ## Restoring changes
 
@@ -455,6 +591,10 @@ Each world has a log of its own, with its own numbers, and it isn't saved. A new
 `Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
 `copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. With `stream: true`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
+
+For each row from `rows_in`, keep it with `edit.row(row)` or skip it. Skip `ROW_ADD_ENTITY` to leave out a copied entity. In a line of at least five blocks, `edit.row(try row.block_span(3, 2))` keeps the fourth and fifth blocks going east before any turn. Use `edit.row(try row.block_span(3, 1, some(stone)))` to replace the fourth. A single block starts at offset 0. The result keeps `expect` and drops the block entity data only if the state changes. To turn a chest and keep its items, put the data back with `data: row.data.copy()`.
+
+`tree_rows(bytes, origin)` in `calcite.world_tools` reads an existing `live_tree` result in order, including air. Give the sapling's position as `origin` for world coordinates or omit it for offsets. Calling `live_tree` advances the world's random generator. Reading the rows leaves it alone. The rows hold block states only, so a bee nest comes out empty.
 
 To put an area back as it was first generated, open a scratch world with `world_like`, which sets `like` in the settings above, and use `copy_area` on it for the same box. Paste the rows into the real world without moving them, then remove the scratch world with `world_delete`. This needs the `dynamic_worlds` capability.
 
@@ -843,12 +983,18 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, or a section above or below the world. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, a section above or below the world, or a block state or biome number that doesn't exist. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
+
+`calcite.chunk_view.ChunkView` keeps a copy of a loaded chunk in a region or `whole_world` call. Use `ChunkView.section(ctx, world, cx, sy, cz)` for one section at `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` reads all sections in turn. Neither loads terrain. A failed read stops the capture.
+
+`state(x, y, z)` and `biome(x, y, z)` take local X and Z from 0 to 15 and a world Y. They return `none` outside the copy. `section_non_air(sy)` counts blocks other than air in that section. `contains_state` and `contains_biome` search the copy. These reads never consult the world again.
+
+For column heights, pass `some(HEIGHTMAP_WORLD_SURFACE)` as the last argument to `capture`. This adds 256 reads. `top_y(x, z)` gives the Y one above the highest matching block, or `none` without a map or outside the chunk.
 
 ## Mirror and rotate a selection
 

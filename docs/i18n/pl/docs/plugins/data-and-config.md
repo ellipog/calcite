@@ -95,6 +95,50 @@ Te metody korzystają z funkcji SDK `load`, `save` i `forget`. Funkcje te obsłu
 
 Po zmianie pól zwiększ wartość `version`, np. `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Przed odczytem rekord zapisany w starszej wersji trafia do funkcji z atrybutem `@migrate`. W tym przykładzie jest to `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Po zmianie nazwy pola możesz nadal odczytywać je pod starą nazwą dzięki `@was("old")`. Jeśli wersja zapisanego rekordu jest nowsza niż obsługiwana przez wtyczkę, odczyt się nie powiedzie. Metoda `of` zapisze przyczynę w dzienniku i zwróci błąd `bad_layout`.
 
+## Trwałe dane według klucza {#persistent-data-by-key}
+
+Użyj `calcite.persistent_data`, gdy klucze zmieniają się w trakcie działania wtyczki. `PersistentData.new()` tworzy pusty kontener. `load(ctx, per)` i `save(ctx, per)` używają jednego trwałego rekordu na wtyczkę i właściciela, niezależnie od `@save`. Przekaż `Per` z `calcite.kit`. Wymagane jest uprawnienie `persistence`, a limit wynosi 1 MiB na rekord. W instancji globalnej `load_player` i `save_player` przyjmują UUID i działają również dla graczy offline.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Używaj ścieżek takich jak `craft/rank`, złożonych z małych liter ASCII, cyfr oraz znaków `_`, `-`, `.` lub `/`. W przedmiotach `write_item` zastępuje prawidłowe ścieżki w przestrzeni nazw twojej wtyczki w `custom_data`. Pozostałe klucze zostają zachowane. Klucze, które twoja wtyczka dodała do przedmiotu po `from_item`, także przez `put_data`, zostają usunięte. Zbuduj [zmodyfikowany przedmiot](inventories.md), zanim zapiszesz go w slocie. Klienci widzą te dane. Wiążące wartości przechowuj na serwerze.
+
+`set` i `get<T>` korzystają z `Nbt`, również w przypadku list i zagnieżdżonych kontenerów. Do napisów służą `set_string` i `get_string`, a do tablic i innych surowych znaczników `set_tag` i `tag`. `keys()` zwraca kopię bieżącej listy kluczy. `has` sprawdza istnienie ścieżki, a `has_type` sprawdza zapisany `DataKind`. Gdy ścieżki brakuje, otrzymasz `none` lub wartość domyślną przekazaną do `get_or`. Błędny typ daje `bad_layout`, nawet gdy różni się tylko szerokość liczby całkowitej. Wewnątrz rekordu `@nbt` mniejsza liczba całkowita jest rozszerzana, tak jak wszędzie indziej.
+
+`copy_to(mut target, false)` zachowuje istniejące wartości. Przekaż `true`, aby nadpisać wartości o tych samych kluczach. `bytes()` koduje pojedynczy bezimienny znacznik złożony NBT ze ścieżkami względnymi. `read_bytes(bytes)` zastępuje zawartość, a `read_bytes(bytes, false)` scala dane, zachowując w razie konfliktu wczytane wartości. Limit to 64 zagnieżdżone kontenery i po 2 MiB dla zakodowanych danych oraz rozliczanej pamięci. Nieudany import pozostawia zawartość bez zmian.
+
+### Dane własnej encji bloku {#data-on-a-custom-block-entity}
+
+Użyj `BlockIdentity` dla typu zarejestrowanego przez twoją wtyczkę. Przy stawianiu bloku wywołaj `initialize` z nowym dodatnim numerem seryjnym. W kolejnym wywołaniu regionu `load_data(ctx, serial)` sprawdza typ, świat, pozycję i numer seryjny. Jeśli nie ma jeszcze rekordu, zwraca pusty obiekt `PersistentData`.
+
+`save_data` wymaga `world_write` i zastępuje cały rekord po udanym wywołaniu. Do tego czasu `load_data` zwraca poprzedni, więc wczytaj go raz, zmień i zapisz. Przy kilku zapisach w jednym wywołaniu liczy się ostatni. Klucze usuwa się przez `remove` lub `clear`. Cała encja bloku musi zmieścić się w 1 MiB, inaczej zapis kończy się błędem `budget_exceeded`. Blok, który zajmie miejsce tego bloku, zaczyna z pustym rekordem. Rekord, którego nie da się odczytać, daje błąd `bad_layout`, a zapisanie pustego `PersistentData` go resetuje.
+
+Synchronizacja jest domyślnie włączona. Zarejestruj typ z `sync:0b`, aby pominąć rekord w zwykłych aktualizacjach wysyłanych do klienta. Polecenia i kopie zapasowe mogą powielać dane. Poufne informacje przechowuj oddzielnie i niezależnie sprawdzaj własność.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Dostęp do danych {#data-calls}
 
 Poniższe funkcje działają w regionie i w instancji globalnej. Wymagają uprawnienia `persistence`.
@@ -119,6 +163,30 @@ Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wer
 | --- | --- | --- |
 | `config_read()` | Zwraca treść pliku `config.toml` obowiązującą w bieżącym ticku. Dostępne w regionie i w instancji globalnej. | |
 | `config_write_default(toml)` | Jeśli plik jeszcze nie istnieje, zapisuje `toml` jako konfigurację. W przeciwnym razie dopisuje tylko te klucze, których brakuje w pliku. Zapis następuje po pomyślnym wczytaniu wtyczki. Z tej funkcji korzysta `@config`. Dostępne tylko w instancji globalnej w fazie wczytywania. | `bad_argument`, jeśli `toml` nie jest poprawnym dokumentem TOML. `io_error`, jeśli nie można odczytać istniejącego pliku. Jeśli pliku nie można zapisać, host odnotowuje to w dzienniku. `wrong_phase` po zakończeniu wczytywania. |
+
+## Sekcje konfiguracji {#config-sections}
+
+Użyj `calcite.configuration` dla zagnieżdżonych ustawień lub kluczy poznawanych dopiero w czasie działania programu. W ścieżkach obowiązują zasady cytowania TOML. `quote` zamienia dowolną nazwę w jedną część ścieżki, nawet jeśli zawiera ona kropkę lub cudzysłów. Wartość 3 jest używana tylko wtedy, gdy brakuje ustawienia. Nieprawidłowa ścieżka, błędny typ lub wartość poza zakresem powodują błąd.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
+
+`get_bools` odczytuje tablicę wartości logicznych, a `get_numbers` tablicę liczb całkowitych lub zmiennoprzecinkowych. Jedna wartość niewłaściwego typu przerywa odczyt. `fill_defaults` uzupełnia brakujące wartości domyślne również wewnątrz tabel. Istniejące tablice pozostają bez zmian. Aby nałożyć kilka warstw, wywołaj `set_defaults` z wartościami, które mają pierwszeństwo, a potem `fill_defaults` z następnymi. `get_defaults()` zwraca osobną kopię wartości domyślnych, również tych przesłoniętych przez bieżące ustawienia.
 
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 

@@ -11,7 +11,7 @@ Suscripción a eventos, modificación y cancelación del evento actual y eventos
 
 ## event_subscribe
 
-Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores. Algunos eventos requieren otra capacidad además de `events`, y sin ella devuelven `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` y `world_restore_result`, `protect_mining` para `player_break_check` con una prioridad anterior a `observe`, `mine_as_player` para `player_mined` y `player_break_result`, y `virtual` para `virtual_menu`.
+Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores. Algunos eventos requieren otra capacidad además de `events`, y sin ella devuelven `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` y `world_restore_result`, `protect_mining` para `player_break_check` con una prioridad anterior a `observe`, `mine_as_player` para `player_mined` y `player_break_result`, y `virtual` para `virtual_menu`. `player_teleport_result` también requiere `world_write`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Resultado: [`handle:subscription`](README.md#handles). La suscripción.
 
 ## event_cancel
 
-Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final. El veto de `player_break_check` o `block_break_check` es definitivo, e intentar retirarlo devuelve `denied`.
+Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final. El veto de `player_break_check`, `block_break_check` o `player_sign_command` es definitivo, e intentar retirarlo devuelve `denied`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
 
 ## event_subscribe_filtered
 
-Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` y `portal_use`, y devuelve `bad_argument` para otros eventos. Con `projectile_hit`, el filtro mira el proyectil, no aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
+Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` y `portal_use`, y devuelve `bad_argument` para otros eventos. En ambos eventos de proyectil, el filtro se aplica al proyectil, no a aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

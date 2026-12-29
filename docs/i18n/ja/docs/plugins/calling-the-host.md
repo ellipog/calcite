@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | ワールド作成からのティック数（バニラのゲーム内時間）。 | ワールド生成ワーカーでは `unsupported`。 |
 | `server_now_millis` | Unix エポックからのミリ秒。ティックの開始時に 1 回読み取って記録するため、そのティック内のすべての呼び出し元が同じ時刻を得ます。ワールド生成では使えません。 | |
 | `server_players` | ティック開始時点でオンラインの各プレイヤーの `PlayerInfo`。順序は固定です。ワールド生成では使えません。 | 読み込み中など、ホストにプレイヤーディレクトリがない場合は `wrong_phase`。 |
-| `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | バイト列がテキストコンポーネントでないか、パーミッションが有効なノードでなければ `bad_argument`。 |
+| `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。 |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
@@ -82,6 +82,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `block_state_name` | すべてのプロパティを書き出したブロックステート（`minecraft:chest[facing=north,type=single,waterlogged=false]` など）。 | 最後のステートより後の ID には `bad_argument`。 |
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
 | `text_plain` | コンポーネントのプレーンテキスト。翻訳は、サーバーのログと同じく英語になります。バニラにないキーでは、コンポーネントのフォールバック、またはキーそのものになります。起動時のプラグインの読み込み中は、バニラのテキストがまだ読み込まれていないため、翻訳は常にフォールバックかキーになります。 | バイト列がテキストコンポーネントでなければ `bad_argument`。ワールド生成ワーカーでは `unsupported`。 |
+
+## ベクトルと直方体 {#vectors-and-boxes}
+
+`calcite.geometry` を使うと、サーバーを呼び出さずに `Vec3`、`Location`、`Aabb` の値を使って計算できます。`rotate` の角度はラジアンです。`direction` はヨーとピッチを度単位で読み取ります。ワールドが異なる場合、`location_distance` は `none` を返します。
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` は各座標が最小の面を含み、最大の面を含みません。`ray_trace` は射程内で最初に当たる面を返します。内側から始めると、外に出るときの面を返します。どの面にも当たらない場合や方向がゼロベクトルの場合は `none` を返します。判定の対象は指定した直方体だけです。途中にブロックがあっても光線は止まりません。`player_location` はプレイヤーの足元の位置なので、狙う前に `y` を目の高さまで上げてください。立っているプレイヤーなら 1.62 ブロックです。
+
+`block_path(start, end, limit)` は、両端のブロックを含めてブロック単位で線分をたどります。座標が無効な場合やブロック数が `limit` を超える場合は `none` を返します。`for` でたどるか、`next()` で次の位置を取得します。`remaining()` は残りの数を返します。複数の面を同時に通過するときは Z、Y、X の順に進みます。面の上の点は、座標が大きい側のブロックに属します。そのため、`live_clip` が東、南、上の面に当たった位置を終点にすると、当たったブロックは含まれません。ブロックの読み取りもチャンクの読み込みも行いません。
 
 ## ワールド全体 {#the-whole-world}
 
@@ -120,7 +137,8 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
 | `server_worlds` | ロード済みのワールドごとの `WorldInfo`。ハンドル、最も低い Y、高さを含みます。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
-| `chunk_loaded` | 任意のワールドのチャンクがロード済みかどうか。リージョンとグローバルのスコープでも使えます。ロードされていないチャンクは [`terrain_request`](worlds-and-blocks.md) で要求でき、数ティック後に届きます。 | ロードされていないワールドには `stale_handle`。 |
+| `chunk_loaded` | 任意のワールドのチャンクがロード済みかどうか。リージョンとグローバルのスコープでも使えます。ロードされていないチャンクは [`terrain_request`](worlds-and-blocks.md) で要求でき、数ティック後に届きます。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。ロードされていないワールドには `stale_handle`。 |
+| `chunk_entities_loaded` | チャンクが完全に読み込まれ、エンティティの準備ができているかを返します。一時停止中のチャンクや空のチャンクでも準備ができている場合があります。この確認でチャンクをロードしたり、読み込みを開始したりすることはありません。どのワールドでも、リージョンとグローバルのスコープでも使えます。保存されたエンティティを読み込めないチャンクでは、ずっと false のままです。チャンクがロードされたままでもエンティティがいったん消えて読み直されることがあるため、確認と検索は同じ呼び出しの中で行ってください。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。ロードされていないワールドには `stale_handle`。 |
 | `entity_world` | エンティティがいるワールド。リージョンスコープでも使えます。 | `stale_handle` |
 | `entity_by_uuid` | ロード済みのエンティティ、またはオンラインプレイヤーのエンティティを UUID で取得します。サーバースコープ専用です。 | `not_found` |
 | `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。サーバースコープ専用です。 | |
@@ -128,7 +146,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
-| `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | `stale_handle` |
+| `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。6 を超える既定値は `bad_argument`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

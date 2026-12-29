@@ -457,6 +457,8 @@ Provider 8, op 0 (`roll`), runs after the server rolls a loot table that a plugi
 
 The server rolls the table before it asks, so a claim never changes what vanilla draws. Delegate once with the original input. `provider_call_next` goes to the next layer or to vanilla, and `provider_call_vanilla` returns the stacks already rolled.
 
+With `import calcite.loot_roll.{LootRoll}`, use `try LootRoll.read(op, input)` in an `@override` handler or `try LootRoll.from_input(input)` for the full `invocation_input` buffer. The snapshot keeps the saved `tool` and each entity role optional. For example, `attacking_player` can be absent, and its `player` profile is optional too. Unknown fields are ignored. A wrong op, malformed fields or trailing bytes give `bad_layout`. Pass the original bytes on unchanged.
+
 The input is the little-endian `u32` op ID, then a nameless NBT compound. A field the roll doesn't have is left out.
 
 | Field | Type | What it is |
@@ -493,5 +495,25 @@ Claiming a vanilla table under `blocks/`, `chests/`, `barrels/`, `dispensers/` o
 Provider 10, op 0 (`offers`), runs only when the server draws new offers. Claim `minecraft:villager` or `minecraft:wandering_trader`. Wrappers run by descending priority, then load order, followed by the winning replacement. Delegate once with the original input: `provider_call_next` goes to the next layer or to vanilla; `provider_call_vanilla` returns the same vanilla batch without drawing again.
 
 The little-endian `u32` op ID precedes an unnamed-on-the-wire NBT compound with `trader` and `profession` strings and a `level` int. Wandering traders use `minecraft:none` and level 1. Return a nameless NBT list of saved offer compounds (`buy`, `sell`, optional `buyB`, and saved price, stock and XP fields). An empty list suppresses the batch; a fault or invalid list falls back to vanilla. The server still owns restock, prices, payments and XP.
+
+In an `@override`, pass `op` and `input` to `TradeDraw.read`. For a raw invocation use `TradeDraw.from_input` with the op still attached. This helper takes the reply from `call_next` and appends a book to a level 2 librarian’s offers.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` returns independent copies in draw order. Each `TradeItem` has a count from 1 to 99. Costs match the listed components exactly. Only the result allows removal with an empty compound under a `!` key. `write_offers` checks the saved numbers and a 1 MiB limit on both encoded and accounted size. The server validates item and component names and calculates the customer’s price.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

@@ -379,6 +379,8 @@ Para que o servidor chama uma instância live, além das chamadas que todo plugi
 | `craft` | 45 | O que uma grade de fabricação produz com uma receita de um dos `recipe_serializer` do plugin cuja definição tem `crafting`, `matches` e `assemble` de `CustomRecipe`: em uma bancada de trabalho, na grade do próprio jogador ou em um fabricador, antes das receitas que vêm depois dela na ordem do gerenciador de receitas. Entrada: a largura e a altura da grade como `u32` little-endian, recortada ao que há nela como em `CraftingInput`, o ID da receita precedido do seu tamanho como `u32` little-endian e, do mesmo modo, a pilha de cada slot, linha por linha, com quantidade 1. Responda com a pilha que ela produz, ou nada se não corresponde. A resposta é guardada para a mesma grade até as receitas serem lidas de novo ou a instância recomeçar, então não pode depender de mais nada. |
 | `map_mark_check` | 46 | Um mapa que alguém leva na mão foi redesenhado onde está uma das marcas do plugin, `checkBanners`: o plugin pode mudá-la com `live_map_mark` ou tirá-la com `live_map_unmark` se o que ela representava já não está ali. Vem pela coluna de blocos em que a marca foi posta, logo depois de ela ser desenhada, para um mapa que não está bloqueado e em uma dimensão sem teto. Entrada: o identificador do mundo como `u64` little-endian, o ID do mapa como `i32` little-endian, a chave da marca precedida do seu tamanho como `u32` little-endian e seus dados. Sem resposta. |
 | `container_fits` | 60 | `container_may` para uma pilha a colocar, perguntado uma só vez para todos os slots: em quais dos que `container_read` dá a pilha pode entrar, segundo `canPlaceItem` e `canPlaceItemThroughFace`. Entrada como em `container_read`, seguida da pilha. Responda o byte 1 e depois os números desses slots como `u32` little-endian em qualquer ordem, nenhum se não entra em nenhum. Deixe de fora um slot sem espaço para ela agora, no qual nada entraria mesmo: um funil pergunta isto primeiro e só lê o contêiner se há um slot. Se o bloco não é um contêiner por esse lado, responda só o byte 1. A um plugin que não responde nada, ou 0, passa-se a perguntar `container_may` para cada slot, até sua instância recomeçar, então responda para todos os contêineres do plugin ou para nenhum. |
+| `storage_read` | 61 | A instância de outro plugin lê com `live_storage_read` o armazenamento de recursos de um bloco do plugin cuja definição tem `storage`. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado do bloco como `u32` little-endian, o lado como `u32` little-endian (6 quando nenhum é indicado) e o tipo de recurso como `u32` little-endian (`StorageKind`). Não responda nada se o bloco não tiver armazenamento desse tipo nesse lado; se tiver, responda o byte 1 e depois cada visão precedida do seu tamanho como `u32` little-endian: o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian. Uma variante fica vazia quando não há recurso, e sempre para energia; nos outros casos é o ID em tempo de execução do recurso como `u32` little-endian seguido, se houver componentes, de um composto NBT binário sem nome. |
+| `storage_move` | 62 | A instância de outro plugin coloca ou retira um recurso com `live_storage_move` em um bloco do plugin cuja definição tem `storage`. Entrada como em `storage_read`, depois a quantidade máxima a mover como `i64` little-endian, 1 para retirar ou 0 para colocar como `u32` little-endian, 1 para apenas simular ou 0 para mover como `u32` little-endian, e a variante. Só o mesmo recurso com os mesmos componentes é movido. Responda a quantidade movida, ou que seria movida, como `i64` little-endian. Não altere nada ao simular. Verifique primeiro e escreva por último: quem chama recebe `not_found` quando esta chamada falha, mesmo que o recurso já tenha sido movido. Compare os componentes como NBT, não byte a byte, porque as chaves podem vir em qualquer ordem. Sem componentes não há composto, e um composto vazio é inválido. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ O que `live_entity_watch` pede, bits a combinar.
 | `come` | 1 | `entity_load` e `entity_unload` para elas, como para as do próprio plugin. |
 | `tick` | 2 | `entity_tick` antes de cada um dos seus ticks. |
 | `items` | 4 | Para `minecraft:item`, e sozinho: `item_come` para cada uma com um dos itens do plugin. |
+
+### StorageKind
+
+O que um armazenamento contém, para `live_storage_read` e `live_storage_move`, e para as chamadas `storage_read` e `storage_move` do dono.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `item` | 1 | Itens: uma variante é o ID em tempo de execução do item com componentes opcionais, e as quantidades são unidades. |
+| `fluid` | 2 | Fluidos: uma variante é o ID em tempo de execução do fluido com componentes opcionais, e as quantidades são droplets, 81000 por balde. |
+| `energy` | 3 | Energia: as variantes são vazias, e as quantidades e capacidades são unidades de energia. |
 
 ### LiveUpdate
 
@@ -528,6 +540,22 @@ Por que um jogador se moveu. Hoje `player_move_block` só informa `walk`.
 | `teleport` | 1 | Um teletransporte. |
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
+
+### TeleportRelative
+
+Quais partes do teletransporte são relativas no início do evento. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Mover em relação à coordenada X atual do jogador. |
+| `y` | 2 | Mover em relação à coordenada Y atual do jogador. |
+| `z` | 4 | Mover em relação à coordenada Z atual do jogador. |
+| `yaw` | 8 | Girar em relação à orientação horizontal atual do jogador. |
+| `pitch` | 16 | Girar em relação à inclinação vertical atual do jogador. |
+| `velocity_x` | 32 | Manter a velocidade no eixo X. |
+| `velocity_y` | 64 | Manter a velocidade no eixo Y. |
+| `velocity_z` | 128 | Manter a velocidade no eixo Z. |
+| `rotate_velocity` | 256 | Antes de manter os componentes da velocidade, girar o vetor de acordo com a mudança dos ângulos horizontal e vertical. |
 
 ### TeleportCause
 
@@ -968,6 +996,7 @@ Um número de uma entidade que `live_entity_set` define. O que diz se algo é ou
 | `heavy` | 79 | Se um jogador debaixo d'água conta como se não estivesse, `isUnderWater`, de modo que anda ali e não começa a nadar. Sua respiração e a velocidade com que cava não seguem isso. Não é salvo. |
 | `damage_cooldown` | 80 | Por quantos ticks mais uma entidade viva só recebe o dano que passa do último que sofreu, `damageCooldownTime`: conta enquanto está acima de 10. |
 | `needs_sync` | 81 | Se sua posição e seu movimento são enviados na próxima atualização, `needsSync`, mesmo que ainda não fosse a vez. |
+| `fishing_max_distance` | 82 | O quanto este anzol pode ficar longe de quem o lançou, em blocos, acima de 0 e até 512. Começa em 32. O novo limite é verificado no próximo tick ou ao recolher a linha. |
 
 ### LiveSlot
 
@@ -983,7 +1012,7 @@ Onde uma entidade tem uma pilha.
 | `head` | 5 | Sua cabeça. |
 | `body` | 6 | Seu corpo, como a armadura de um cavalo. |
 | `saddle` | 7 | Sua sela. |
-| `item` | 8 | A pilha que uma entidade de item é, ou o primeiro `item` no `data` de um dos tipos do plugin. |
+| `item` | 8 | Um item solto, o item de um mostrador ou de uma moldura, a pilha recolhida de uma flecha ou de um tridente, a de uma bola de fogo pequena ou grande ou o primeiro campo `item` de um tipo do plugin. Antes de 1.93, só o item solto e o tipo do plugin: os demais davam `bad_argument`. |
 
 ### LiveActKind
 
@@ -1050,6 +1079,43 @@ O que o jogador está prestes a fazer com o item.
 | --- | --- | --- |
 | `load` | 0 | Carregar uma besta. |
 | `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
+
+### FishingHookState
+
+O estado do anzol.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | O anzol está no ar. |
+| `hooked` | 1 | O anzol fisgou uma entidade. |
+| `bobbing` | 2 | O anzol está boiando. |
+
+### LiveRaidStatus
+
+A situação da invasão de um invasor.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Fora de uma invasão. |
+| `ongoing` | 1 | Ainda em andamento. |
+| `victory` | 2 | Os jogadores venceram. |
+| `loss` | 3 | Os invasores venceram. |
+| `stopped` | 4 | Cancelada. |
+
+### QuitCause
+
+Por que um jogador saiu.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | A outra ponta fechou a conexão ou a causa exata é desconhecida. |
+| `kicked` | 1 | Uma expulsão, um banimento ou a remoção da lista de jogadores permitidos encerrou a sessão. |
+| `timed_out` | 2 | O prazo de leitura ou de resposta ao keep-alive expirou. |
+| `fault` | 3 | Houve uma falha ao ler, processar ou codificar um pacote. |
+| `server` | 4 | O servidor encerrou a sessão por outro motivo, como o envio de mensagens demais. |
+| `transferred` | 5 | O gateway liberou o jogador para outro servidor. |
+| `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
+| `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
 ## Layouts {#layouts}
 
@@ -1821,6 +1887,23 @@ Como é um estado de bloco, igual onde quer que ele seja colocado. 96 bytes, com
 | `map_color` | `u32` | 84 | A cor base com que os mapas o mostram, 0 para nenhuma, 1 para a grama e 12 para a água. Um mapa guarda este número vezes 4, mais o tom de 0 a 3. |
 | `reserved` | `u32[2]` | 88 | Zero. |
 
+### TaskInfo
+
+Uma tarefa pendente do plugin que fez a chamada. 56 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | O identificador da tarefa. |
+| `delay` | `u32` | 8 | Ticks até a execução, 0 se a hora já chegou. |
+| `period` | `u32` | 12 | Ticks entre execuções, 0 para uma execução única. |
+| `callback` | `u32` | 16 | O número do callback. |
+| `owner` | `u32` | 20 | O tipo de proprietário, um `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | A metade mais significativa do UUID do jogador ou da entidade, ou 0 com outro dono. |
+| `uuid_least` | `u64` | 32 | A metade menos significativa do UUID do jogador ou da entidade, ou 0 com outro dono. |
+| `world` | `u64` | 40 | O handle do mundo do chunk, ou 0 com outro dono e se o mundo não estiver carregado. |
+| `chunk_x` | `i32` | 48 | A coordenada X do chunk, ou 0 com outro dono. |
+| `chunk_z` | `i32` | 52 | A coordenada Z do chunk, ou 0 com outro dono. |
+
 ### DataFolderStat
 
 O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
@@ -1831,3 +1914,26 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 | `modified` | `i64` | 8 | Quando foi alterado pela última vez, em milissegundos desde 1970. |
 | `kind` | `u32` | 16 | Um `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### GameEventInfo
+
+Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Raio em blocos usado para encontrar seções com ouvintes. Cada ouvinte também verifica o próprio alcance. |
+| `frequency` | `i32` | 4 | Frequência de vibração de 1 a 15, ou 0 para um evento sem frequência de vibração. |
+
+### LiveRaider
+
+Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo no qual o ID da invasão é válido. |
+| `raid` | `i32` | 8 | O ID da invasão. Verifique `raid_status` primeiro, pois zero também pode ser um ID. |
+| `wave` | `i32` | 12 | A onda à qual o invasor se juntou, ou zero fora de uma invasão. |
+| `raid_status` | `u32` | 16 | Um `LiveRaidStatus`. É `none` se nenhuma invasão contar com esse invasor. |
+| `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
+| `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
+| `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |

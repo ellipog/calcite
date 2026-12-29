@@ -57,7 +57,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `@command("name")` は関数に付け、プラグインの読み込み時にその関数を `/name` として登録します。パラメーターで実行のされ方が決まります：
 
-- 最初のパラメーターはコンテキストです。`ctx: RegionCtx` の場合、プレイヤーだけが実行でき、そのプレイヤーがいるリージョンで実行されます。`ctx: GlobalCtx` の場合はグローバルインスタンスで実行され、プレイヤーに加えてコンソールと RCON も実行できます。
+- 最初のパラメーターはコンテキストです。`ctx: RegionCtx` の場合、プレイヤーだけが実行でき、そのプレイヤーがいるリージョンで実行されます。`ctx: GlobalCtx` の場合はグローバルインスタンスで実行され、プレイヤーに加えてコンソールと RCON も実行できます。`ctx: ServerCtx` の場合は `whole_world` を持つプラグインでサーバースコープで実行され、プレイヤー、コンソール、RCON のいずれも実行できます。
 - 次の省略可能な `src: Source` は、誰が実行したかを表します：`Source.Player(p)`、`Source.Console`、`Source.Rcon`。プレイヤーが実行した場合、`src.player()` でそのプレイヤーが得られます。
 - 残りのパラメーターはコマンドの引数で、順番どおりです。型が省略可能（`Player?`）な引数や既定値を持つ引数は省略でき、その後に続く引数もすべて省略可能でなければなりません。
 - `requires: "node"` は必要なパーミッションノードを指定し、`aliases: "a, b"` は同じコマンドを別の名前でも登録します。
@@ -97,7 +97,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `need(value, name)` | 値。必須の引数がない場合は「missing argument」という失敗。 |
 | `reply(ctx, text, failure)` | 送信者に `text` を送ります。`failure` が true の場合は赤字です。 |
 | `suggest(ctx, options)` | 補完要求に応答します。先頭の 256 個の候補が送られ、引数全体を置き換えます。`greedy` の引数の後ろの単語を補完するには、`options` と、その単語より前の UTF-16 単位の数 `from` を持つコンパウンドを出力に設定します。 |
-| `command_spec(path, args, optional_from, permission, scope)` | `command_register` が受け取る仕様を組み立てます。各引数は `arg_spec` で組み立てます。 |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | `command_register` が受け取る仕様を組み立てます。`replace` は省略可能で、true にすると下の仕様キーと同様にバニラの `/<name>` を取ります。各引数は `arg_spec` で組み立てます。 |
 
 `arg_` で始まるヘルパーは、指定されなかった引数には `none` を返し、その型として読み取れない引数には `Text` で失敗します。
 
@@ -116,13 +116,16 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 
-各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
+各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
 
 `props` はパーサーによって異なります：
 
 - `integer`、`long`、`float`、`double` は、パーサー自身の型の `min` と `max` を受け取ります。どちらも有限で、`min` は `max` 以下でなければなりません。範囲外の数値は、送信前にクライアントが拒否します。
 - `entity` は、バイトの `single`（一致は 1 つだけ）と `players`（プレイヤーのみ）を受け取ります。
 - `resource` は、ID が属していなければならないレジストリ `registry` を受け取ります。
+- `pattern` はクライアントとサーバーで `props.pattern` を検証します。省略可能な `props.error` には UTF-8 で最大 256 バイトのマークアップ付きテキストを指定できます。SDK の `pattern_arg(name, pattern, error, ask_server)` は `Text` または `none` を受け取り、既定では補完候補を要求しません。クライアントとサーバーが `props.error` を表示するのは、引数の先頭で何も一致しないときです。`vault:main!` のように最初の部分だけが一致した場合は、空白がないことを示す Minecraft 自体のメッセージを表示します。一致した文字列は `arg_text` で読み取り、`arg_parsed<T>` で変換できます。入力途中の文字列を解析する前に、補完要求に応答してください。
+
+  パターンと一致する最長の文字列はそれぞれ ASCII 128 文字までです。英字、数字、`_`、`-`、`:`、`/`、`#` を使えます。文字クラス `[...]` 内では `.` と、`a-z`、`A-Z`、`0-9` のいずれかに収まる昇順の範囲も使えます。ハイフン自体を指定するときはクラスの末尾に置きます。文字やクラスの繰り返しは `{n}` または `{min,max}` で指定します。回数は先頭にゼロのない正の十進整数で、`min` は `max` 以下です。回数が可変の場合、直後の文字やクラスと一致する文字が重なってはいけません。たとえば `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` は `vault:main/blue-2.0` に一致します。
 
 次の部品は、個数が 1 から 64 の `/kit give <player> <count>` を登録します：
 
@@ -179,8 +182,11 @@ impl Part for KitCommand {
 | `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。グローバルインスタンス、server、live。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 6 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 6 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
+| `permission_list(in_namespaces, after, limit)` | 登録済みのノード、名前空間の順に、それぞれの登録元プラグインの ID と宣言された既定値を添えて列挙します。SDK の `calcite.permissions.registrations` をグローバル、サーバー、ライブのいずれかの呼び出しで使うと、1 回につき最大 128 行を読み取れます。最初は `false` と空の名前を指定し、以降は空のページが返るまで、最後の行の `is_namespace` と `name` を渡します。プラグインの読み込み中は、その時点までに登録されたものだけが含まれます。 | 上限が 1～128 の範囲外の場合、または空でない名前が無効な場合は `bad_argument`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net、server、live。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 
 複数が当てはまる場合は、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
+
+`homes.edit` の宣言を調べるには、`calcite.permissions` から `PermissionLookup` をインポートし、`var lookup = try PermissionLookup.new("homes.edit")` で検索を始めます。大文字を含む名前など、無効な名前では `bad_argument` になります。同じコールバック内で登録情報の各ページに対して `lookup.add(page)` を呼びます。最後のページまで処理すると、`lookup.found()` は該当する登録情報を返し、見つからなければ `none` を返します。名前空間は、接頭辞の直後にドットがある名前にだけ適用されます。宣言された既定値とプレイヤーの実際の権限は異なる場合があります。アクセスの判定には `permission_check` を使ってください。
 
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。

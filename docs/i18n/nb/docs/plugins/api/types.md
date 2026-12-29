@@ -379,6 +379,8 @@ Det serveren kaller en live-instans for, ved siden av kallene alle plugins får.
 | `craft` | 45 | Det et craftingrutenett lager etter en oppskrift av en av pluginens `recipe_serializer`-typer som har `crafting` i definisjonen, `matches` og `assemble` i `CustomRecipe`: på en craftingbenk, i spillerens eget rutenett eller i en crafter, før oppskriftene etter den i oppskriftsbehandlerens rekkefølge. Inndata: bredden og høyden på rutenettet som `u32` i little-endian-format, beskåret til innholdet slik `CraftingInput` er, oppskriftens ID med lengden foran som en `u32` i little-endian-format, og deretter på samme måte stabelen i hver plass, rad for rad, med antallet 1. Svar med stabelen den lager, eller ingenting når den ikke passer. Svaret beholdes for det samme rutenettet til oppskriftene leses på nytt eller instansen starter på nytt, så det kan ikke avhenge av noe annet. |
 | `map_mark_check` | 46 | Et kart noen har i hånden, ble tegnet på nytt der et av pluginens merker er, `checkBanners`. Pluginen kan endre merket med `live_map_mark` eller fjerne det med `live_map_unmark` når det merket sto for, ikke er der lenger. Kallet følger kolonnen av blokker merket ble satt på, og kommer like etter at den er tegnet, for et kart som ikke er låst, i en dimensjon uten tak. Inndata: verdenens handle som en `u64` i little-endian-format, kartets ID som en `i32` i little-endian-format, merkets nøkkel med lengden foran som en `u32` i little-endian-format, og deretter dataene. Ingen svar. |
 | `container_fits` | 60 | `container_may` for en stabel som skal legges inn, spurt én gang for alle plassene: hvilke av dem `container_read` gir, kan stabelen legges i, etter `canPlaceItem` og `canPlaceItemThroughFace`. Inndata er som for `container_read`, og deretter stabelen. Svar med byten 1, og deretter numrene på de plassene som `u32` i little-endian-format i valgfri rekkefølge, eller ingen hvis den ikke kan legges noe sted. Utelat en plass som ikke har rom for den nå, siden ingenting ville gått dit uansett. En hopper spør om dette først, og leser bare beholderen når det finnes en plass. Der blokken ikke er en beholder på den siden, svarer du bare med byten 1. En plugin som svarer med ingenting eller 0, blir fra da av spurt med `container_may` for hver plass i stedet, til instansen starter på nytt. Svar derfor for alle beholderne til pluginen eller for ingen av dem. |
+| `storage_read` | 61 | Instansen til en annen plugin leser ressurslageret til en av pluginens blokker, der definisjonen har `storage`, med `live_storage_read`. Inndata: verdenens handle som `u64`, X, Y og Z som `i32`, blokktilstanden som `u32`, siden som `u32` (6 når ingen er oppgitt) og ressurstypen som `u32` (`StorageKind`), alle i little-endian-format. Svar ingenting når blokken ikke har et lager av den typen på den siden, ellers byten 1 og deretter hver visning med lengden foran som `u32`: lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`. En variant er tom når det ikke er noen ressurs, og alltid for energi. Ellers er den ressursens kjøretids-ID som `u32`, etterfulgt av et navnløst binært NBT-compound hvis den har komponenter. |
+| `storage_move` | 62 | Instansen til en annen plugin legger en ressurs i, eller tar den ut av, en av pluginens blokker der definisjonen har `storage`, med `live_storage_move`. Inndata som for `storage_read`, deretter det meste som skal flyttes som `i64`, 1 for å ta ut eller 0 for å legge inn som `u32`, 1 for bare å simulere eller 0 for å flytte som `u32`, og varianten, alle tall i little-endian-format. Bare samme ressurs med samme komponenter flyttes. Svar mengden som ble flyttet, eller ville blitt flyttet, som `i64`. Endre ingenting når det simuleres. Sjekk først og skriv sist: Kalleren får `not_found` når dette kallet feiler, selv om ressursen alt er flyttet. Sammenlign komponenter som NBT, ikke byte for byte, fordi nøklene kan komme i hvilken som helst rekkefølge. Uten komponenter er det ikke noe compound, og et tomt compound er ugyldig. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ Det `live_entity_watch` ber om, biter som kan kombineres.
 | `come` | 1 | `entity_load` og `entity_unload` for dem, som for pluginens egne. |
 | `tick` | 2 | `entity_tick` før hver av tickene deres. |
 | `items` | 4 | For `minecraft:item`, og alene: `item_come` for hver med et av pluginens items. |
+
+### StorageKind
+
+Hva et lager inneholder, for `live_storage_read` og `live_storage_move`, og for eierens kall `storage_read` og `storage_move`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `item` | 1 | Gjenstander: En variant er gjenstandens kjøretids-ID med valgfrie komponenter, og mengder er antall. |
+| `fluid` | 2 | Væsker: En variant er væskens kjøretids-ID med valgfrie komponenter, og mengder er droplets, 81000 i en bøtte. |
+| `energy` | 3 | Energi: Varianter er tomme, og mengder og kapasiteter er energienheter. |
 
 ### LiveUpdate
 
@@ -528,6 +540,22 @@ Hvorfor en spiller flyttet seg. Foreløpig melder `player_move_block` bare `walk
 | `teleport` | 1 | Teleportering. |
 | `vehicle` | 2 | Et kjøretøy eller ridedyr spilleren sitter på. |
 | `pushed` | 3 | Skyvet av en entitet, et stempel eller vann. |
+
+### TeleportRelative
+
+Hvilke deler av teleporteringen som er relative når hendelsen starter. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `x` | 1 | Flytt i forhold til spillerens nåværende X-koordinat. |
+| `y` | 2 | Flytt i forhold til spillerens nåværende Y-koordinat. |
+| `z` | 4 | Flytt i forhold til spillerens nåværende Z-koordinat. |
+| `yaw` | 8 | Snu i forhold til retningen spilleren ser i vannrett. |
+| `pitch` | 16 | Vipp i forhold til vinkelen spilleren ser i loddrett. |
+| `velocity_x` | 32 | Behold hastigheten langs X-aksen. |
+| `velocity_y` | 64 | Behold hastigheten langs Y-aksen. |
+| `velocity_z` | 128 | Behold hastigheten langs Z-aksen. |
+| `rotate_velocity` | 256 | Roter hastighetsvektoren etter endringen i vannrett og loddrett synsvinkel før hastigheten videreføres. |
 
 ### TeleportCause
 
@@ -968,6 +996,7 @@ Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer,
 | `heavy` | 79 | Om en spiller under vann ikke skal regnes som under vann, `isUnderWater`, slik at spilleren går der og ikke begynner å svømme. Pusten og gravefarten følger ikke dette. Lagres ikke. |
 | `damage_cooldown` | 80 | Hvor mange tick til en levende entitet bare tar den skaden som overstiger den forrige, `damageCooldownTime`: det gjelder så lenge tallet er over 10. |
 | `needs_sync` | 81 | Om stedet og farten sendes ved neste oppdatering, `needsSync`, selv om det ikke er tid for det ennå. |
+| `fishing_max_distance` | 82 | Hvor langt denne fiskekroken kan være fra fiskeren, i blokker, over 0 og opptil 512. Den starter på 32. Den nye grensen sjekkes neste tick eller når snøret sveives inn. |
 
 ### LiveSlot
 
@@ -983,7 +1012,7 @@ Hvor en entitet har en stabel.
 | `head` | 5 | Hodet. |
 | `body` | 6 | Kroppen, for eksempel rustningen til en hest. |
 | `saddle` | 7 | Salen. |
-| `item` | 8 | Stabelen en item-entitet er, eller den første `item` i `data` for en av pluginens typer. |
+| `item` | 8 | En sluppet gjenstand, gjenstanden i en visning eller ramme, stabelen som plukkes opp fra en pil eller trefork, stabelen til en liten eller stor ildkule eller det første `item`-feltet i en plugintype. Før 1.93 bare den slupne gjenstanden og plugintypen: de andre ga `bad_argument`. |
 
 ### LiveActKind
 
@@ -1050,6 +1079,43 @@ Hva spilleren skal gjøre med gjenstanden.
 | --- | --- | --- |
 | `load` | 0 | Lade en armbrøst. |
 | `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
+
+### FishingHookState
+
+Hva fiskekroken gjør.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `flying` | 0 | Kroken er i lufta. |
+| `hooked` | 1 | Kroken har festet seg i en entitet. |
+| `bobbing` | 2 | Kroken flyter i vannet. |
+
+### LiveRaidStatus
+
+Hvordan det står til med raidet til en angriper.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ikke med i noe raid. |
+| `ongoing` | 1 | Pågår fortsatt. |
+| `victory` | 2 | Spillerne vant. |
+| `loss` | 3 | Angriperne vant. |
+| `stopped` | 4 | Avlyst. |
+
+### QuitCause
+
+Hvorfor en spiller forlot serveren.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andre enden lukket forbindelsen, eller den nøyaktige årsaken er ukjent. |
+| `kicked` | 1 | Spilleren ble kastet ut, utestengt eller fjernet fra listen over tillatte spillere. |
+| `timed_out` | 2 | Fristen for lesing eller svar på en keep-alive-melding gikk ut. |
+| `fault` | 3 | Lesing, behandling eller koding av en pakke mislyktes. |
+| `server` | 4 | Serveren avsluttet økten av en annen grunn, for eksempel for mange meldinger. |
+| `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
+| `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
+| `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
 
 ## Minneoppsett {#layouts}
 
@@ -1821,6 +1887,23 @@ Hvordan en blokktilstand er, likt uansett hvor den plasseres. 96 byte, justert t
 | `map_color` | `u32` | 84 | Grunnfargen kart viser den i, 0 for ingen, 1 for gress og 12 for vann. Et kart lagrer dette ganger 4, pluss nyansen fra 0 til 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
 
+### TaskInfo
+
+En ventende oppgave fra programtillegget som kaller. 56 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Oppgavens håndtak. |
+| `delay` | `u32` | 8 | Tikk til kjøring, 0 når tiden er inne. |
+| `period` | `u32` | 12 | Tikk mellom kjøringer, 0 for én kjøring. |
+| `callback` | `u32` | 16 | Nummeret til tilbakekallet. |
+| `owner` | `u32` | 20 | Typen eier, en `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Den mest signifikante halvdelen av UUID-en til spilleren eller entiteten, eller 0 for en annen eier. |
+| `uuid_least` | `u64` | 32 | Den minst signifikante halvdelen av UUID-en til spilleren eller entiteten, eller 0 for en annen eier. |
+| `world` | `u64` | 40 | Handlet til chunkens verden, eller 0 for en annen eier og for en verden som ikke er lastet. |
+| `chunk_x` | `i32` | 48 | Chunkens X-koordinat, eller 0 for en annen eier. |
+| `chunk_z` | `i32` | 52 | Chunkens Z-koordinat, eller 0 for en annen eier. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
@@ -1831,3 +1914,26 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### GameEventInfo
+
+Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radiusen i blokker som serveren bruker for å finne seksjoner med lyttere. Hver lytter sjekker også sin egen rekkevidde. |
+| `frequency` | `i32` | 4 | Vibrasjonsfrekvensen fra 1 til 15, eller 0 for en hendelse uten vibrasjonsfrekvens. |
+
+### LiveRaider
+
+En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Håndtaket til verdenen der raidets ID gjelder. |
+| `raid` | `i32` | 8 | Raidets ID. Sjekk `raid_status` først, siden null også kan være en ID. |
+| `wave` | `i32` | 12 | Bølgen angriperen ble med i, eller null utenfor et raid. |
+| `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Er `none` hvis ingen raid regner med denne angriperen. |
+| `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
+| `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
+| `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |

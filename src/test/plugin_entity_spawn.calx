@@ -19,8 +19,9 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.common.{ClientboundPostEffects}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSetEntityData, ClientboundSystemChat}
+import protocol.play.{ClientboundAddEntity, ClientboundSetEntityData, ClientboundSwingAnimation, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -47,12 +48,15 @@ const SEEDS: i64 = 7919
 const MAPPED: u32 = 7777
 
 const SPAWNER: str = ##"
-import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
 import calcite.attrs.{command, entity, on, plugin, task}
+import calcite.block_data.{BlockData}
+import calcite.displays.{Billboard, Brightness, DisplayContent, DisplayEdit, DisplayKind, DisplayState, Interaction, InteractionEdit, TextStyle, Transformation}
+import calcite.items.{Change, edit_item, new_item}
 import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "spawner", name: "Spawner", version: "1.0.0")
+@plugin(id: "spawner", name: "Spawner", version: "1.0.0", api: "1.98")
 pub struct Spawner {
     wisp: Wisp
     quiet: Quiet
@@ -65,10 +69,13 @@ pub struct Spawner {
     joined: Joined
     later: Later
     ordered: Ordered
+    swinger: Swinger
     health: CheckHealth
     handover: Handover
     died: Died
     nbt: EntityNbt
+    free_item: FreeItem
+    displays: DisplayProbe
 }
 
 @entity("spawner:wisp")
@@ -163,6 +170,7 @@ pub fn joined(ctx: RegionCtx, event: Event) ! AbiError {
     nbt.insert(String("NoAI"), Tag.Byte(1i8))
     nbt.insert(String("Tags"), Tag.List([Tag.String(String("entity_probe"))]))
     let mob = try ctx.entity_spawn(world, kind, Vec3 { x: at.x, y: at.y, z: at.z }, to_bytes(Tag.Compound(nbt)))
+    try ctx.entity_swing(mob, 1, 2, 8, false)
     try ctx.entity_teleport(mob, Location { world: at.world, x: at.x + 1.0, y: at.y, z: at.z, yaw: 0.0f32, pitch: 0.0f32 })
     let avatar = try ctx.player_entity(player)
     let err(denied) = ctx.entity_remove(avatar) else panic("removed the player")
@@ -209,6 +217,11 @@ pub fn later(ctx: RegionCtx, _data: List<u8>) ! AbiError {
     assert(found.health == 8.0f32, "pig health: {found.health}")
     let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
     let source = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    try ctx.entity_swing(avatar, 1, 2, 12, true)
+    let shaders = to_bytes(Tag.List([Tag.String("creeper"), Tag.String("spawner:glow"), Tag.String("minecraft:creeper")]))
+    assert(try ctx.player_set_post_effects(player, shaders))
+    assert(not (try ctx.player_change_post_effect(player, "creeper", true)))
+    try ctx.player_resend_post_effects(player)
     try ctx.entity_damage(avatar, 3.0f32, source, none)
     try ctx.entity_heal(avatar, 1.0f32)
     try ctx.entity_add_effect(avatar, effect, 100, 0, 6)
@@ -225,6 +238,10 @@ pub fn check_health(ctx: RegionCtx, _data: List<u8>) ! AbiError {
     let avatar = try ctx.player_entity(player)
     let health = (try ctx.entity_snapshot(avatar)).health
     assert(health == 18.0f32, "player health: {health}")
+    let saved = to_bytes(Tag.List([Tag.String("minecraft:creeper"), Tag.String("spawner:glow")]))
+    assert((try ctx.player_post_effects(player)) == saved)
+    try ctx.player_resend_post_effects(player)
+    assert(try ctx.player_change_post_effect(player, "creeper", false))
     let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
     try ctx.entity_remove_effect(avatar, effect)
 }
@@ -238,6 +255,14 @@ pub fn ordered(ctx: RegionCtx, at: Vec3) -> Text {
     return Text.plain("ordered")
 }
 
+@command("swinger")
+pub fn swinger(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let mob = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")!, at, [])!
+    ctx.entity_swing(mob, 1, 2, 9, false)!
+    return Text.plain("swinger")
+}
+
 @command("handover")
 pub fn handover(ctx: RegionCtx, handle: String) -> Text {
     let player = ctx.player_by_name("Steve")!
@@ -247,11 +272,41 @@ pub fn handover(ctx: RegionCtx, handle: String) -> Text {
     assert(read.code == STATUS_OUT_OF_REGION)
     let err(merge) = ctx.entity_nbt_merge(remote, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged an entity in another region")
     assert(merge.code == STATUS_OUT_OF_REGION)
+    let err(remove) = ctx.entity_nbt_remove(remote, "Owner") else panic("edited an entity in another region")
+    assert(remove.code == STATUS_OUT_OF_REGION)
     let at = ctx.player_location(player)!
     ctx.entity_teleport(avatar, Location { world: at.world, x: 4098.5, y: -60.0, z: 4096.5 })!
     let still = ctx.player_location(player)!
     assert(still.x == at.x and still.y == at.y and still.z == at.z)
     return Text.plain("handover queued")
+}
+
+@command("free-item")
+pub fn free_item(ctx: RegionCtx) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let item = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")!
+    let box = BlockBox { min_x: 2, min_y: -62, min_z: 3, max_x: 3, max_y: -58, max_z: 4 }
+    let born = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:interaction")!
+    var nameless = false
+    for e in ctx.entities_in_box(world, box)! {
+        if e.kind != born.raw { continue }
+        let text = from_bytes(ctx.entity_nbt_read(Entity { raw: e.entity })!)!.to_snbt()
+        assert(text.contains("born") and not text.contains("CustomName"))
+        nameless = true
+    }
+    assert(nameless)
+    for e in ctx.entities_in_box(world, box)! {
+        if e.kind != item.raw { continue }
+        let saved = from_bytes(ctx.entity_nbt_read(Entity { raw: e.entity })!)!
+        let Tag.Compound(fields) = saved else panic("missing drop")
+        assert(not fields.contains("Owner") and not fields.contains("Silent"))
+        assert(fields.contains("Glowing"))
+        assert(fields.contains("Thrower") and fields.contains("Item") and fields.contains("UUID"))
+        let Tag.Short(delay) = fields["PickupDelay"] else panic("missing pickup delay")
+        assert(delay > 1100i16 and delay <= 1200i16)
+        return Text.plain("item released")
+    }
+    return Text.plain("item missing")
 }
 
 @command("entity-nbt")
@@ -262,8 +317,12 @@ pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
     let stale = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!, Vec3 { x: here.x, y: here.y, z: here.z }, [])!
     let err(read) = ctx.entity_nbt_read(stale) else panic("read a not yet published entity")
     assert(read.code == STATUS_STALE_HANDLE)
+    let err(swing) = ctx.entity_swing(stale, 1, 2, 8, false) else panic("swung a marker")
+    assert(swing.code == STATUS_BAD_ARGUMENT)
     ctx.entity_remove(stale)!
     assert(from_bytes(ctx.entity_nbt_read(avatar)!)!.to_snbt().contains("Inventory"))
+    let err(edit) = ctx.entity_nbt_remove(avatar, "Inventory") else panic("removed player NBT")
+    assert(edit.code == STATUS_DENIED)
     let err(denied) = ctx.entity_nbt_merge(avatar, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged player NBT")
     assert(denied.code == STATUS_DENIED)
     let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
@@ -279,12 +338,141 @@ pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
             patch.insert(String("Tags"), Tag.List([Tag.String(String("wisp")), Tag.String(String("nbt_probe"))]))
             ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
             assert(from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt() == before)
+        } else if e.kind == ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")!.raw {
+            for name in ["id", "UUID", "Pos"] {
+                let err(refused) = ctx.entity_nbt_remove(target, name) else panic("removed a required field")
+                assert(refused.code == STATUS_DENIED)
+            }
+            let err(bad) = ctx.entity_nbt_remove(target, "") else panic("removed an empty key")
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+            assert(before.contains("Owner") and before.contains("Thrower"))
+            patch.insert(String("PickupDelay"), Tag.Short(1200i16))
+            patch.insert(String("Silent"), Tag.Byte(1i8))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+            ctx.entity_nbt_remove(target, "Owner")!
+            ctx.entity_nbt_remove(target, "Owner")!
+            ctx.entity_nbt_remove(target, "Silent")!
+            ctx.entity_nbt_remove(target, "Item.id")!
+            // Changes keep their order both ways, and an entity born in this call takes them too.
+            ctx.entity_nbt_remove(target, "Glowing")!
+            var glow = LinkedMap<String, Tag>()
+            glow.insert(String("Glowing"), Tag.Byte(1i8))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(glow)))!
+            var named = LinkedMap<String, Tag>()
+            named.insert(String("CustomName"), Tag.String(String("born")))
+            named.insert(String("Tags"), Tag.List([Tag.String(String("born"))]))
+            let born = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:interaction")!, Vec3 { x: at.x + 2.0, y: at.y, z: at.z }, to_bytes(Tag.Compound(named)))!
+            ctx.entity_nbt_remove(born, "CustomName")!
+            assert(from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt() == before)
         } else if e.kind == ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!.raw {
             patch.insert(String("Tags"), Tag.List([Tag.String(String("nbt_probe"))]))
             ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
         }
     }
     return Text.plain("entity NBT queued")
+}
+
+fn check_display_edits(ctx: RegionCtx, panel: Entity, item: Entity, block: Entity, button: Entity) {
+    let current = DisplayState.read(ctx, panel)!
+    assert(current.brightness == none)
+    assert(current.billboard == Billboard.Center and current.teleport_duration == 59)
+    let DisplayContent.Block(log) = DisplayState.read(ctx, block)!.content else panic("wrong display")
+    assert(log.get("axis") == some(String("x")))
+    let history = Interaction.read(ctx, button)!
+    assert(not history.response and history.attack!.timestamp == 120)
+    let err(wrong) = DisplayState.read(ctx, button) else panic("interaction as a display")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    let err(hit) = InteractionEdit { response: some(true) }.apply(ctx, panel) else panic("display as a button")
+    assert(hit.code == STATUS_BAD_ARGUMENT)
+    let err(mixed) = DisplayEdit { text: some(Text.plain("wrong")) }.apply(ctx, item, 0) else panic("text on an item")
+    assert(mixed.code == STATUS_BAD_ARGUMENT)
+    for edit in [
+        DisplayEdit { teleport_duration: some(60) },
+        DisplayEdit { brightness: some(Brightness { block: 16, sky: 0 }) },
+        DisplayEdit { brightness: some(Brightness { block: 1, sky: 0 }), clear_brightness: true },
+        DisplayEdit { transformation: some(Transformation { left_rotation: [0.0, 0.0, 0.0, 0.0] }) },
+        DisplayEdit { view_range: some(f32.from_bits(0x7f800000u32)) },
+    ] {
+        let err(e) = edit.apply(ctx, panel, 0) else panic("invalid display edit accepted")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(size) = InteractionEdit { width: some(-1.0f32) }.apply(ctx, button) else panic("negative width")
+    assert(size.code == STATUS_BAD_ARGUMENT)
+
+    let pose = Transformation { translation: [0.5, 1.0, -0.5], scale: [2.0, 1.0, 1.0], right_rotation: [0.0, 2.0, 0.0, 0.0] }
+    DisplayEdit {
+        text: some(Text.parse("<bold>after")), transformation: some(pose),
+        brightness: some(Brightness { block: 0, sky: 15 }), interpolation_duration: some(9),
+    }.apply(ctx, panel, 7)!
+    DisplayEdit { block: some(BlockData.parse(ctx, "birch_log")!) }.apply(ctx, block, 0)!
+    DisplayEdit { item_display: some(String("head")) }.apply(ctx, item, 0)!
+    InteractionEdit { width: some(2.5f32), response: some(true) }.apply(ctx, button)!
+    assert(DisplayState.read(ctx, panel)!.interpolation_duration == 0)
+    assert(not Interaction.read(ctx, button)!.response)
+}
+
+@command("display-probe")
+pub fn display_probe(ctx: RegionCtx, step: i32) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    if step == 0 {
+        let origin = Vec3 { x: 3.5, y: -59.0, z: 7.5 }
+        let style = TextStyle { shadow: true, alignment: "right", opacity: 128, line_width: 96 }
+        let panel = DisplayEdit {
+            text: some(Text.parse("<red>before</red> tail")), style: some(style),
+            billboard: some(Billboard.Center), teleport_duration: some(59),
+            width: some(3.0f32), view_range: some(2.0f32), glow_color_override: some(0x102030),
+        }.spawn(ctx, DisplayKind.Text, world, origin)!
+        let err(stale) = DisplayState.read(ctx, panel) else panic("read a queued spawn")
+        assert(stale.code == STATUS_STALE_HANDLE)
+        var badge = new_item("minecraft:diamond", 2)!
+        badge.named("Badge")!
+        _ = DisplayEdit { item_display: some(String("on_shelf")) }.spawn(ctx, DisplayKind.Item(some(badge)), world, origin)!
+        _ = DisplayEdit { block: some(BlockData.parse(ctx, "oak_log[axis=x]")!) }.spawn(ctx, DisplayKind.Block, world, origin)!
+        _ = InteractionEdit { height: some(0.5f32) }.spawn(ctx, world, origin)!
+        return Text.plain("props created")
+    }
+    let all = ctx.entities_in_box(world, BlockBox { min_x: 3, max_x: 4, min_y: -60, max_y: -58, min_z: 7, max_z: 8 })!
+    let kinds = ["minecraft:text_display", "minecraft:item_display", "minecraft:block_display", "minecraft:interaction"]
+    var ids = List<Entity>()
+    for name in kinds {
+        let kind = ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(name))!
+        let row = all.find(|e| e.kind == kind.raw) else panic("missing {name}")
+        ids.push(Entity { raw: row.entity })
+    }
+    if step == 1 {
+        check_display_edits(ctx, ids[0], ids[1], ids[2], ids[3])
+        return Text.plain("props queued")
+    }
+    let panel = DisplayState.read(ctx, ids[0])!
+    if step == 3 {
+        let DisplayContent.Text(_, last) = panel.content else panic("text expected")
+        assert(panel.brightness == none and last.line_width == -1 and last.shadow)
+        return Text.plain("world light back")
+    }
+    assert(panel.brightness!.block == 0 and panel.brightness!.sky == 15 and panel.interpolation_duration == 9)
+    assert(panel.billboard == Billboard.Center and panel.teleport_duration == 59)
+    assert(panel.width == 3.0f32 and panel.view_range == 2.0f32 and panel.glow_color_override == 0x102030)
+    assert(panel.transformation.translation[0] == 0.5f32 and panel.transformation.scale[0] == 2.0f32)
+    assert(panel.transformation.right_rotation[1] == 1.0f32)
+    let DisplayContent.Text(text, style) = panel.content else panic("text expected")
+    assert(style.shadow and style.opacity == 128 and style.line_width == 96 and style.alignment == "right")
+    assert(ctx.text_plain(text)! == "after" and not from_bytes(text)!.to_snbt().contains("red"))
+    let DisplayContent.Item(view, bytes) = DisplayState.read(ctx, ids[1])!.content else panic("item expected")
+    let badge = edit_item(ctx, bytes)!
+    assert(view == "head" and badge.item_id() == "minecraft:diamond" and badge.amount() == 2)
+    let Change.Value(name) = badge.change("custom_name")! else panic("lost badge name")
+    assert(name == Tag.String("Badge"))
+    let DisplayContent.Block(log) = DisplayState.read(ctx, ids[2])!.content else panic("block expected")
+    assert(log.name() == "minecraft:birch_log" and log.get("axis") == some(String("y")))
+    let button = Interaction.read(ctx, ids[3])!
+    assert(button.width == 2.5f32 and button.height == 0.5f32 and button.response)
+    assert(button.attack!.player.most == 5 and button.attack!.timestamp == 120)
+    assert(button.interaction!.player.least == 8 and button.interaction!.timestamp == 121)
+    // The server keeps a negative line width, so a style read with one goes back as it is.
+    var narrow = style.copy()
+    narrow.line_width = -1
+    DisplayEdit { style: some(narrow), clear_brightness: true }.apply(ctx, ids[0], 0)!
+    return Text.plain("props verified")
 }
 "##
 
@@ -474,8 +662,10 @@ fn handover_tape(dir: String, runtime: String) {
     let destination = rig.server.chunk_owner_for_test(0, 256, 256)
     assert(origin != GLOBAL and destination != GLOBAL and origin != destination, "Steve and Alex must start in distinct regions")
     rig.console(#"summon spawner:wisp 0.5 -60 3.5 {"spawner:charge":7}"#)
+    rig.console("summon item 2.5 -60 3.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Owner:[I;1,2,3,4],Thrower:[I;8,7,6,5],Item:\{id:'minecraft:brick',count:1\}\}")
     rig.tick_n(1)
     check(said(mut rig, steve, "entity-nbt 0.5 -60 3.5").contains("entity NBT queued"), "recording did not merge NBT")
+    check(said(mut rig, steve, "free-item").contains("item released"), "recording did not clear only the owner and silent flag")
     let wisp = rig.server.entity_turns(0).find(|row| row.0.kind == "spawner:wisp")!.0.id
     rig.console("summon marker 4096.5 -60 4096.5")
     rig.tick_n(1)
@@ -579,6 +769,31 @@ fn replay_death(dir: String, runtime: String, threads: usize) {
     check(not recorded.is_empty() and recorded == read(packets)!, "{runtime} death replay packets differ on {threads} workers")
     if let d = mut server.driver.value { d.host.shutdown() }
     println("{runtime} death replay on {threads} workers: {report.to_string()}, {recorded.len()} raw packet bytes identical")
+}
+
+// The same display has a tracked client, an entity snapshot and a later save.
+fn display_edits(rig: mut Rig, viewer: usize) {
+    check(said(mut rig, 0, "display-probe 0").contains("props created"), "display spawn")
+    let text = rig.server.entity_turns(0).find(|row| row.0.kind == "minecraft:text_display")!.0
+    rig.console(String(#"data merge entity @e[type=interaction,limit=1] {attack:{player:[I;0,5,0,6],timestamp:120L},interaction:{player:[I;0,7,0,8],timestamp:121L}}"#))
+    rig.tick_n(5)
+    rig.clients[viewer].play_bytes = some([])
+    check(said(mut rig, 0, "display-probe 1").contains("props queued"), "display edits")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let sent = rig.clients[viewer].play_bytes!.any(|row| {
+        if names[usize.wrap(row.0)] == "set_entity_data" {
+            var r = Reader.new(row.1.copy())
+            let update = ClientboundSetEntityData.read(mut r)!
+            // Fields 8 and 9, both VarInts. Delay goes to viewers but isn't saved.
+            update.entity_id == text.id and update.items.len() >= 6 and update.items[0..6] == [8u8, 1u8, 7u8, 9u8, 1u8, 9u8]
+        } else { false }
+    })
+    check(sent and uuid_of(rig, text.id) == text.uuid, "display metadata or identity")
+    let hit = rig.server.entity_turns(0).find(|row| row.0.kind == "minecraft:interaction")!.0.bounds
+    check(hit.max_x - hit.min_x == 2.5 and hit.max_y - hit.min_y == 0.5, "interaction hit box")
+    check(said(mut rig, 0, "display-probe 2").contains("props verified"), "read back display edits")
+    check(said(mut rig, 0, "display-probe 3").contains("world light back"), "brightness override removed")
+    check(not faulted(mut rig), "display probe faulted")
 }
 
 fn exercise(dir: String, runtime: String) {
@@ -687,8 +902,15 @@ fn exercise(dir: String, runtime: String) {
     check(entities(b).any(|e| e.starts_with("{pig} minecraft:pig ")), "kill selected a vanilla pig")
     a.console(String(#"summon tnt 2.5 -59.5 3.5 {fuse:1s,NoGravity:1b,Motion:[0.0d,0.0d,0.0d]}"#))
     a.tick_n(5)
+    display_edits(mut b, twin_alex)
     stopped(mut a)
     stopped(mut b)
+
+    let panel = saved(join(dir.copy(), "world-b"), "minecraft:text_display")
+    check(panel["interpolation_duration"] == Tag.Int(9) and panel["text_opacity"] == Tag.Byte(-128i8), "display duration and opacity")
+    check(not panel.contains("start_interpolation") and not panel.contains("brightness"), "transient delay or removed brightness saved")
+    let button = saved(join(dir.copy(), "world-b"), "minecraft:interaction")
+    check(button["width"] == Tag.Float(2.5f32) and button["response"] == Tag.Byte(1i8) and button.contains("attack") and button.contains("interaction"), "interaction save")
 
     // Saved with the plugin's key, and loaded again by a server started on the save.
     let folder = join(dir.copy(), "world-a")
@@ -720,9 +942,45 @@ fn exercise(dir: String, runtime: String) {
     let seen = regional.clients[probe].play_bytes!.map(|p| names[usize.wrap(p.0)].copy())
     check(seen.contains("damage_event") and seen.contains("set_health") and seen.contains("set_entity_motion"), "missing player damage, health or velocity")
     check(seen.contains("update_mob_effect") and seen.contains("remove_mob_effect"), "missing player effect update")
+    let me = regional.clients[probe].id
+    let swung = regional.clients[probe].play_bytes!.any(|row| {
+        if names[usize.wrap(row.0)] == "swing_animation" {
+            var r = Reader.new(row.1.copy())
+            let swing = ClientboundSwingAnimation.read(mut r)!
+            swing.entity_id == me and swing.hand == 1 and swing.kind == 2 and swing.duration == 12
+        } else { false }
+    })
+    check(swung, "missing player swing")
+    var effects = List<List<String>>()
+    for row in regional.clients[probe].play_bytes! {
+        if names[usize.wrap(row.0)] == "post_effects" {
+            var r = Reader.new(row.1.copy())
+            let shaders = ClientboundPostEffects.read(mut r)!
+            if not shaders.effects.is_empty() { effects.push(shaders.effects.map(|id| id.to_string())) }
+        }
+    }
+    let shader_pair: List<String> = [String("minecraft:creeper"), String("spawner:glow")]
+    check(effects == [shader_pair.copy(), shader_pair, [String("spawner:glow")]], "post effects sent out of order")
     check(not entities(regional).any(|e| e.contains("entity_probe")), "the task did not remove the pig")
     check(said(mut regional, probe, "ordered 0.5 -60 3.5").contains("ordered"), "ordered command did not complete")
     check(not faulted(mut regional) and entities(regional).is_empty(), "spawn then remove was not applied in order")
+    // Someone already there sees a mob appear, and then the swing its spawner gave it.
+    regional.clients[probe].play_bytes = some([])
+    check(said(mut regional, probe, "swinger 0.5 -60 3.5").contains("swinger"), "swinger command did not complete")
+    var appeared: i32? = none
+    var mob_swings = List<String>()
+    for row in regional.clients[probe].play_bytes! {
+        let sent = names[usize.wrap(row.0)].copy()
+        if sent == "add_entity" {
+            var r = Reader.new(row.1.copy())
+            appeared = some(ClientboundAddEntity.read(mut r)!.entity_id)
+        } else if sent == "swing_animation" {
+            var r = Reader.new(row.1.copy())
+            let swing = ClientboundSwingAnimation.read(mut r)!
+            mob_swings.push("{some(swing.entity_id) == appeared} {swing.hand} {swing.kind} {swing.duration}")
+        }
+    }
+    check(mob_swings == [String("true 1 2 9")], "a spawned pig's swing: {mob_swings}")
     stopped(mut regional)
     death_draws(dir.copy(), wasm)
     handover_tape(dir, runtime.copy())
@@ -747,7 +1005,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\", \"events\"", runtime == "wasm"), String("building spawner needs calx"))
+            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\", \"events\"", runtime == "wasm", "1.98"), String("building spawner needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。 |
+| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。API 1.97 以降、振動の `destination` にはエンティティも指定できます。古いサーバーは `bad_argument` で拒否します。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
 | `speed` | `f32` | パーティクルの速さ。 |
@@ -2406,3 +2406,268 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` で一時停止、`false` で再開します。 |
 
 成功時は 0 を返します。
+
+## live_storage_read
+
+ある位置にあるほかのプラグインのリソースストレージを、面を通して読み取ります。Fabric の Transfer API が `Storage<T>` を読むのと同じ形です。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_read` に応答します。その種類のストレージがない、ブロックのインスタンスが応答しない、3 つ目のプラグインのストレージに届いてしまう、リソース ID が不明、またはほかのプラグインのストレージに使えるティック内の時間を使い切った場合は `not_found` を返します。プラグイン自身のストレージとバニラのブロックも `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | 面。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東、6 は指定なし。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
+
+結果: `bytes`. その面から届く各ビューを順に並べたもの。ビューの長さ（リトルエンディアンの `u32`）、バリアントの長さ（リトルエンディアンの `u32`）、バリアント、量と容量（リトルエンディアンの `i64`）です。
+
+## live_storage_move
+
+ある位置にあるほかのプラグインのストレージにリソースを入れるか、そこから取り出します。Fabric の Transfer API の `Storage.insert` と `Storage.extract` と同じです。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_move` に応答します。リソースとコンポーネントが同じものだけが移動します。`simulate` が true なら何も変更せず、移動するはずの量だけを返します。量が負、面が 6 より大きい、種類やリソースが不明、バリアントの形式が不正、またはアイテムや液体のバリアントが空の場合は `bad_argument`、実際の移動でブロックがほかのプラグインに保護されている場合は `conflict`、そのストレージがない、ブロックのインスタンスが失敗した、3 つ目のプラグインのストレージに届いてしまう、またはティック内で使える時間を使い切った場合は `not_found` を返します。オーナーがリソースを移動してから失敗することがあり、それを取り消すトランザクションはありません。プラグイン自身のストレージとバニラのブロックは `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | 面。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東、6 は指定なし。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
+| `variant` | `bytes` | リソースのバリアント。エネルギーでは空で、アイテムと液体ではランタイム ID（リトルエンディアンの `u32`）に、コンポーネントがあれば名前のないバイナリ NBT の compound が続きます。 |
+| `amount` | `i64` | 移動する量の上限。アイテムの個数、液体の droplet 数、またはエネルギー単位。 |
+| `take` | `bool` | 取り出すかどうか。そうでなければ入れます。 |
+| `simulate` | `bool` | 移動するはずの量だけを返すかどうか。 |
+
+結果: `i64`. 移動した量。`simulate` のときは移動するはずの量。アイテムの個数、液体の droplet 数、またはエネルギー単位。
+
+## live_entity_swing_animation
+
+生物の腕をすぐに振る。`live_entity_swing` と同じ規則で、動作と基本時間を指定できる。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、モブ、防具立てのいずれか。 |
+| `hand` | `u32` | メインハンドは 0、オフハンドは 1。 |
+| `kind` | `u32` | 動作なしは 0、振り下ろしは 1、突きは 2。 |
+| `duration` | `i32` | 基本時間。0 以上のティック数。 |
+| `to_self` | `bool` | 腕を振るプレイヤー本人にも動作を送る。 |
+
+成功時は 0 を返します。
+
+## live_entity_get
+
+`live_entity_set` が設定するエンティティの数値を 1 つ読み取ります。現在読み取れるのは `fishing_max_distance` だけで、ほかは `unsupported` を返します。その数値を持たないエンティティや存在しない数値には `bad_argument`、もういないエンティティには `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。 |
+| `what` | [`enum:LiveField`](types.md#livefield) | どの数値か。 |
+
+結果: `f64`. その数値。真偽を表すものでは 0 か 1。
+
+## live_entity_hurt_animation
+
+被ダメージのアニメーションをすぐに表示します。表示先と方向の指定は `entity_hurt_animation` と同じです。ダメージもノックバックも発生しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 攻撃を受けたように見せるプレイヤー、モブ、または防具立て。 |
+| `yaw` | `f32` | 攻撃が来た方向です。正面を 0 度として時計回りに、有限の値で指定します。本人の視点にだけ影響します。 |
+| `viewer` | [`handle:player`](README.md#handles) | 表示先のプレイヤー 1 人。本人も指定できます。省略すると、本人を除き、対象を追跡中の全員に表示します。 ヌルハンドルを指定できます。 |
+| `to_self` | `bool` | 表示先または追跡中のプレイヤーに加えて、攻撃を受けた本人にも表示します。ほかのエンティティでは無視されます。 |
+
+成功時は 0 を返します。
+
+## live_minecart_explode
+
+TNT 付きトロッコを直ちに爆発させます。爆発すると true を返します。威力はトロッコが決めます。点火済みのトロッコはレールやその下のブロックを壊しません。`tnt_explodes` が無効なら爆発せず、点火済みのトロッコだけを削除します。保護ルールが拒否した場合、トロッコがすでに爆発中の場合、このティックで別のリージョンに属している場合、トロッコ自身の動きや威力が有限でない場合は `conflict` になります。完全に読み込まれていないチャンクでは `not_found` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | TNT 付きトロッコ。 |
+| `igniter` | [`handle:entity`](README.md#handles) | ダメージの帰属先。0 の場合はトロッコに点火した者です。 ヌルハンドルを指定できます。 |
+| `speed` | `f64` | 1 ティックあたりのブロック数で表した速度。5 までは、速いほど爆発が強くなります。-1 を渡すとトロッコ自身の水平速度を使います。そのほかの負の値や有限でない値は `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_raider
+
+読み込み済みの襲撃者が参加している襲撃を読み取ります。変更が処理中の場合は `conflict` になることがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ウィッチ、邪悪な村人、またはラヴェジャー。 |
+
+結果: [`layout:LiveRaider`](types.md#liveraider). 襲撃者のワールドと参加状況。
+
+## live_raider_join
+
+ゲームが襲撃者を加えるときと同じように、襲撃の最後のウェーブに参加させます。ウェーブの隊長にはなりません。すでにその襲撃の参加者なら false を返します。襲撃が見つからない場合や、襲撃者または襲撃の中心のチャンクが完全に読み込まれていない場合は `not_found` になります。保護ルールが拒否した場合、別の襲撃に参加中の場合、襲撃が終了しているか、アクティブでないか、96 ブロック以内で最も近い襲撃でない場合、`raids` ルールが無効な場合、襲撃者が別のワールドにいるか、参加できない設定か、2,400 ティックを超えて待機している場合、リージョンが処理中の場合は `conflict` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生存している襲撃者。 |
+| `world` | [`handle:world`](README.md#handles) | 襲撃者と襲撃の両方が属するワールド。 |
+| `raid` | `i32` | 襲撃 ID。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_raider_leave
+
+襲撃者を襲撃から離脱させます。誰の功績にもなりません。どの襲撃にも参加していなければ false を返します。チャンクが完全に読み込まれていない場合は `not_found`、襲撃者の位置か襲撃の中心の保護ルールが拒否した場合や、リージョンが処理中の場合は `conflict` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生存している襲撃者。 |
+| `may_rejoin` | `bool` | 再び襲撃に参加できるかどうか。true の場合、近くの襲撃が 1 秒以内に再び参加させることがあります。襲撃に参加していない襲撃者にも適用されます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_player_hook
+
+このワールドでプレイヤーが投げている釣り針を探します。糸を垂らしていない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 釣りをしているプレイヤー。 |
+
+結果: [`handle:entity`](README.md#handles). 今回投げた釣り針。
+
+## live_hook_pull
+
+糸を巻き取らずに、針に掛かったものをプレイヤーの方へ引きます。何も掛かっていないときは false を返します。糸が最大の長さを超えている場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | プレイヤーとつながっている釣り針。保護されている場合や対象にアクセスできない場合は `conflict` を返します。釣り針がもうない場合は `stale_handle`、別のエンティティには `bad_argument` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_hook_retrieve
+
+針を回収し、消費するはずの耐久値を返します。釣竿の耐久値は変わりません。釣竿がない場合は `conflict` を返します。糸が最大の長さを超えている場合は、釣果なしで終わり 0 を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | プレイヤーとつながっている釣り針。保護されている場合や対象にアクセスできない場合は `conflict` を返します。釣り針がもうない場合は `stale_handle`、別のエンティティには `bad_argument` を返します。 |
+| `hand` | `u32` | 釣竿を持っている手。メインハンドが 0、オフハンドが 1 です。 |
+
+件数を返します。 消費する耐久値のポイント数。
+
+## live_craft_preview
+
+インベントリを変更せず、レシピの順に 1 回分のクラフト結果を調べます。結果がない場合は `not_found`、先に調べたレシピが所有プラグインの回答待ちなら `pending` を返します。コールバックは実行しません。クラフターではなく、プレイヤーのクラフト欄や作業台でのクラフトです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。地図のレシピはこのワールドの地図を読みます。 |
+| `width` | `u32` | グリッドの幅。1 から 16。 |
+| `height` | `u32` | 高さ。1 から 16。 |
+| `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
+
+結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。

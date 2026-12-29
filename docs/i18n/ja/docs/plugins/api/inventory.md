@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | before と after の両方を含めて最大 262144 バイトの無名の NBT コンパウンドです。changes リストには 1～41 個の異なるスロットを指定します。各行に Int の slot が必要で、before と after のスタックは省略できます。省略したスタックは空を表します。任意の give リストは置換後に 1～36 スタックを追加します。コマンドは give だけでも送れます。 |
 
 成功時は 0 を返します。
+
+## item_crafting_remainder
+
+材料を 1 個使うと通常クラフト欄に残るアイテムを返します。残るのは 1 個で、コンポーネントは既定のままです。 何も残らない場合や残るアイテムが利用できない場合は `not_found`、エントリが無効、廃止済み、または別のレジストリに属する場合は `bad_handle`、ロード中やアイテムレジストリの準備が整う前は `wrong_phase`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | 材料のアイテムレジストリエントリ。 |
+
+結果: [`handle:registry_entry`](README.md#handles). 残るアイテムのレジストリエントリ。

@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. |
+| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. Från API 1.97 kan `destination` för en vibration också vara en entitet. En äldre server nekar det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `speed` | `f32` | Deras hastighet. |
@@ -2406,3 +2406,268 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` för att pausa den, `false` för att låta den fortsätta. |
 
 Returnerar 0 vid framgång.
+
+## live_storage_read
+
+Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där, när blockets instans inte svarar, när en tredje plugins lager skulle nås, när resurs-ID:na inte är kända eller när tiden i ticken för andra plugins lager är slut. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Sidan: 0 ner, 1 upp, 2 norr, 3 söder, 4 väst, 5 öst, eller 6 för ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Vad lagret innehåller. |
+
+Resultat: `bytes`. Varje vy som sidan når, i ordning: dess längd som `u32`, variantens längd som `u32`, varianten, och mängden och kapaciteten som `i64`, alla little-endian.
+
+## live_storage_move
+
+Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, och `not_found` när det inte finns ett sådant lager, när blockets instans misslyckas, när en tredje plugins lager skulle nås eller när tiden i ticken är slut. En ägare kan flytta resursen och sedan misslyckas, och ingen transaktion ångrar det. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Sidan: 0 ner, 1 upp, 2 norr, 3 söder, 4 väst, 5 öst, eller 6 för ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Vad lagret innehåller. |
+| `variant` | `bytes` | Resursvarianten: tom för energi. För ett föremål eller en vätska är den körtids-ID:t som little-endian `u32` och, om den har komponenter, en namnlös binär NBT-compound. |
+| `amount` | `i64` | Det mesta som ska flyttas: antal föremål, droplets av en vätska eller energienheter. |
+| `take` | `bool` | Om den tas ut, annars läggs den in. |
+| `simulate` | `bool` | Om bara mängden som skulle flyttas ska anges. |
+
+Resultat: `i64`. Mängden som flyttades, eller skulle flyttas med `simulate`: antal föremål, droplets av en vätska eller energienheter.
+
+## live_entity_swing_animation
+
+Svingar genast armen på en levande entitet. Följer reglerna för `live_entity_swing` med vald rörelse och grundtid.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, varelse eller ett rustningsställ. |
+| `hand` | `u32` | 0 för huvudhanden, 1 för den andra. |
+| `kind` | `u32` | 0 utan rörelse, 1 för slag, 2 för stick. |
+| `duration` | `i32` | Grundtid i tick, minst noll. |
+| `to_self` | `bool` | Skicka även rörelsen till spelaren som svingar armen. |
+
+Returnerar 0 vid framgång.
+
+## live_entity_get
+
+Läser ett av de tal hos en entitet som `live_entity_set` sätter. Hittills är det bara `fishing_max_distance`, och alla andra ger `unsupported`. Ger `bad_argument` för en entitet som inte har talet och för ett tal som inte finns, och `stale_handle` för en entitet som är borta.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Vilket. |
+
+Resultat: `f64`. Talet, 0 eller 1 för ett som är sant eller falskt.
+
+## live_entity_hurt_animation
+
+Visar träffanimationen direkt. Mottagare och riktning anges som för `entity_hurt_animation`. Entiteten tar ingen skada och knuffas inte bort.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spelaren, moben eller rustningsstället som ska se ut att bli träffad. |
+| `yaw` | `f32` | Riktningen som träffen kommer från, i grader medurs från rakt fram. Värdet måste vara ändligt. Bara den träffade spelarens kamera använder det. |
+| `viewer` | [`handle:player`](README.md#handles) | En mottagare, även den träffade spelaren själv. Utan mottagare visas träffen för alla som följer entiteten utom den träffade spelaren. Kan vara nollhandtaget. |
+| `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
+
+Returnerar 0 vid framgång.
+
+## live_minecart_explode
+
+Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort. Ger `conflict` om en skyddsregel nekar, vagnen redan exploderar, en annan region äger den under den här ticken eller vagnens egen rörelse eller styrka inte är ändlig. Ger `not_found` i en chunk som inte är helt inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvvagn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Vem skadan tillskrivs, eller 0 för den som tände stubinen. Kan vara nollhandtaget. |
+| `speed` | `f64` | Hastigheten i block per tick. Högre hastighet ger en kraftigare explosion, upp till 5. Ange -1 för vagnens egen horisontella hastighet. Ett annat negativt värde, eller ett som inte är ändligt, ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_raider
+
+Läser vilken räd en inläst angripare deltar i. En väntande ändring kan ge `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En häxa, en illager eller en ödeläggare. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriparens värld och deltagande i räden.
+
+## live_raider_join
+
+Sätter en angripare i den sista vågen i en räd, som spelet gör när det rekryterar. Den blir aldrig vågens ledare. Ger false om räden redan räknar med den. Ger `not_found` om räden inte finns, eller om angriparens eller rädmittens chunk inte är helt inläst. Ger `conflict` om en skyddsregel nekar, en annan räd räknar med angriparen, räden är över, inte är aktiv eller inte är den närmaste inom 96 block, spelregeln `raids` är avstängd, angriparen är i en annan värld, inte får rekryteras eller har varit inaktiv i över 2 400 ticks, eller en region håller på med den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `world` | [`handle:world`](README.md#handles) | Den värld där både angriparen och räden finns. |
+| `raid` | `i32` | Rädens id. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_raider_leave
+
+Tar en angripare ur sin räd utan att någon får äran för det. Ger false om ingen räd räknade med den. Ger `not_found` om dess chunk inte är helt inläst, och `conflict` om en skyddsregel vid angriparen eller rädens mitt nekar eller en region håller på med den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `may_rejoin` | `bool` | Om den får rekryteras igen. Med true kan en räd i närheten ta tillbaka den inom en sekund. Gäller även en angripare utanför en räd. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_player_hook
+
+Hittar spelarens fiskekrok i den här världen. Ger `not_found` om spelaren inte har kastat ut linan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Fiskaren. |
+
+Resultat: [`handle:entity`](README.md#handles). Kroken från det här kastet.
+
+## live_hook_pull
+
+Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom. En lina som är längre än sin största längd ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_retrieve
+
+Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`. En lina som är längre än sin största längd slutar utan fångst och ger 0.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+| `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
+
+Returnerar antalet. Kostnaden i hållbarhetspoäng.
+
+## live_craft_preview
+
+Förhandsvisar en tillverkning i receptordning utan att ändra något inventarium. Ger `not_found` om inget tillverkas eller `pending` om ett tidigare recept väntar på svar från sin plugin. Inget återanrop körs. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord, inte i en tillverkare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen vars kartor ett kartrecept läser. |
+| `width` | `u32` | Hur brett rutnätet är, 1 till 16. |
+| `height` | `u32` | Hur högt det är, 1 till 16. |
+| `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
+
+Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.

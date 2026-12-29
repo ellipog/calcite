@@ -408,3 +408,86 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | The filter, one of this plugin's. |
 
 Result: `bool`. Whether it passes.
+
+## entity_swing
+
+Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack strength alone. Nothing happens during the first half of an earlier swing, or if the item in a player's hand doesn't swing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand. |
+| `hand` | `u32` | 0 for the main hand, 1 for the off hand. |
+| `kind` | `u32` | 0 for no animation, 1 for a whack, 2 for a stab. |
+| `duration` | `i32` | Base duration in ticks, zero or more. A swing can't be ended early. |
+| `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
+
+Returns 0 on success.
+
+## entity_hurt_animation
+
+Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only players tracking the entity see it, unless the player is shown their own animation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
+| `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
+
+Returns 0 on success.
+
+## projectile_hit_entity
+
+Queues an entity hit for a projectile. A successful request can still be cancelled in `projectile_hit`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | An arrow, a thrown item, a fishing hook, a fireball or another projectile in flight. |
+| `target` | [`handle:entity`](README.md#handles) | Another entity in the same world. |
+| `use_point` | `bool` | Use `at` for the landing game event. Otherwise use the projectile's position when the hit is dealt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A finite point within the world, ignored when `use_point` is false. |
+
+Returns 0 on success.
+
+## entity_nbt_remove
+
+Removes one top-level NBT field when the change runs. A missing field does nothing. Returns `denied` for a player and for `id`, `UUID` and `Pos`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity in this region. |
+| `name` | `str` | A literal field name, 1 to 65535 bytes. |
+
+Returns 0 on success.

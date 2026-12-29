@@ -113,7 +113,93 @@ struct Store {
 /// What hoppers keep unsaved (CAL-277): the game time each last ticked, `tickedGameTime`, by its
 /// place packed as `BlockPos.asLong`, none for 0, one that hasn't.
 pub struct Hoppers {
-    pub ticked: Map<i64, i64> = Map<i64, i64>()
+    ticked: Map<i64, i64> = Map<i64, i64>()
+    per_chunk: Map<i64, usize> = Map<i64, usize>()
+}
+
+impl Hoppers {
+    pub fn len(self) -> usize {
+        return self.ticked.len()
+    }
+
+    @inline
+    pub fn last(self, p: i64) -> i64? {
+        return self.ticked.get(p)
+    }
+
+    /// Count places once, including when waking a hopper restores its last turn.
+    @inline
+    pub fn record(mut self, p: i64, time: i64) {
+        if let now = mut self.ticked.find(p) {
+            now = time
+            return
+        }
+        self.add(p, time)
+    }
+
+    fn add(mut self, p: i64, time: i64) {
+        self.ticked.insert(p, time)
+        let k = BlockPos.unpack(p).chunk().pack()
+        if let count = mut self.per_chunk.find(k) {
+            count += 1
+        } else {
+            self.per_chunk.insert(k, 1)
+        }
+    }
+
+    pub fn set_all(mut self, tick: i64) {
+        for time in mut self.ticked.values() {
+            time = tick
+        }
+    }
+
+    pub fn forget(mut self, p: i64) {
+        if self.ticked.remove(p) == none { return }
+        let k = BlockPos.unpack(p).chunk().pack()
+        let count = self.per_chunk[k]
+        if count == 1 {
+            _ = self.per_chunk.remove(k)
+        } else {
+            self.per_chunk.insert(k, count - 1)
+        }
+    }
+
+    /// Most chunks that unload have no turns to forget, even when other chunks
+    /// hold many hoppers. Where there are turns, collect them in the same order.
+    pub fn collect_in(self, k: i64, out: mut List<i64>) {
+        if not self.per_chunk.contains(k) { return }
+        for (p, _) in self.ticked {
+            if BlockPos.unpack(p).chunk().pack() == k {
+                out.push(p)
+            }
+        }
+    }
+}
+
+@test
+fn hopper_turns_count_places_once() {
+    let a = BlockPos { x: -1, y: 63, z: 16 }
+    let b = BlockPos { x: -16, y: -1, z: 31 }
+    let c = BlockPos { x: -1, y: 63, z: 32 }
+    let k = a.chunk().pack()
+    var h = Hoppers()
+    for p in [a, b, c, b] {
+        h.record(p.pack(), 5)
+    }
+    h.set_all(6)
+    h.record(b.pack(), 7)
+    assert(h.last(a.pack()) == some(6) and h.last(b.pack()) == some(7))
+    assert(h.per_chunk[k] == 2 and h.per_chunk.len() == 2)
+    h.forget(a.pack())
+    h.forget(a.pack())
+    var gone: List<i64> = [c.pack()]
+    h.collect_in(k, mut gone)
+    assert(gone == [c.pack(), b.pack()])
+    h.forget(b.pack())
+    assert(not h.per_chunk.contains(k) and h.last(c.pack()) == some(6))
+    h.record(a.pack(), 8)
+    h.collect_in(k, mut gone)
+    assert(gone == [c.pack(), b.pack(), a.pack()])
 }
 
 /// `HopperBlockEntity.pushItemsTick` of the hopper `state` at x, y, z: its cooldown, saved as
@@ -133,7 +219,7 @@ pub fn hopper_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
 /// or disabled.
 pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, hoppers: mut Hoppers) -> bool? ! Thrown {
     let pos = BlockPos { x: x, y: y, z: z }
-    hoppers.ticked.insert(pos.pack(), level.time_now())
+    hoppers.record(pos.pack(), level.time_now())
     let occupied = level.tick_hopper_cooldown(pos) else return none
     if not f.state_enabled(state) {
         return none
@@ -154,7 +240,7 @@ pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
         if not moved { return some(false) }
         // tryMoveInItem and ejectItems each call setChanged
         try touch(f, mut level, into.x, into.y, into.z)
-        if level.has_nearby_comparator(into.x, into.y, into.z) {
+        if not level.old_hopper_signals() or level.has_nearby_comparator(into.x, into.y, into.z) {
             try touch(f, mut level, into.x, into.y, into.z)
         }
         return some(true)
@@ -983,12 +1069,16 @@ fn all_slots(s: Store) -> List<usize> {
     return out
 }
 
-// `inventoryFull`: whether each of a hopper's slots holds just as many as its item stacks to,
-// `getCount() != getMaxStackSize()`, so one holding more, as `/data` or a smaller
-// `max_stack_size` leaves it, isn't full, where `isFullContainer`, `full_opening`, counts it so
-// (CAL-1108); an empty one isn't.
 fn hopper_full(s: Store, loot: Loot) -> bool {
-    for slot in s.slots {
+    return hopper_slots_full(s.slots, loot)
+}
+
+/// `inventoryFull`: whether each of a hopper's slots holds just as many as its item stacks to,
+/// `getCount() != getMaxStackSize()`, so one holding more, as `/data` or a smaller
+/// `max_stack_size` leaves it, isn't full, where `isFullContainer`, `full_opening`, counts it so
+/// (CAL-1108); an empty one isn't.
+pub fn hopper_slots_full(slots: List<Tag?>, loot: Loot) -> bool {
+    for slot in slots {
         let stack = slot else return false
         if count_of(slot) != loot.items.max_stack_size(stack) {
             return false
@@ -1357,7 +1447,8 @@ pub fn touch<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32
     level.touch_block_entity(x, y, z)
     let state = try level.state(f, x, y, z)
     if not f.is_air(state) {
-        try update_output_signal(f, mut level, f.block(state), x, y, z)
+        let edges = not level.old_hopper_signals()
+        try update_output_signal(f, mut level, f.block(state), x, y, z, keep_edge_reads: edges)
     }
 }
 
@@ -1438,6 +1529,29 @@ fn min(a: i32, b: i32) -> i32 {
 pub fn container_size<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> usize? ! Thrown {
     let s = try own_store(f, mut level, x, y, z) else return none
     return some(s.slots.len())
+}
+
+/// A decoded single-block container snapshot held open across consecutive slot reads of the same
+/// block position (never spanning the other half of a double chest) so multi-slot commands
+/// (`container.*`) decode the block entity once instead of once per slot. Reading a slot still
+/// materializes any pending loot table on that block entity.
+pub struct ContainerRead {
+    store: Store
+}
+
+/// Opens the single block-entity container at x, y, z for consecutive slot reads.
+pub fn open_container_read<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> ContainerRead? ! Thrown {
+    let s = try own_store(f, mut level, x, y, z) else return none
+    return some(ContainerRead { store: s })
+}
+
+/// Reads `slot` from an open `ContainerRead`, materializing pending loot on that container if needed.
+pub fn container_read_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, read: mut ContainerRead, slot: usize) -> Tag? ! Thrown {
+    if slot >= read.store.slots.len() {
+        return none
+    }
+    try open_slot(f, mut level, mut read.store, slot)
+    return read.store.slots[slot].copy()
 }
 
 /// `getItem(slot)` of the container at x, y, z, as `item` reads a slot it picked: the loot still

@@ -34,7 +34,7 @@ pub struct LampItem {
 | 属性 | 注册的内容 |
 | --- | --- |
 | `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，从 `i32` 范围内开始时不得超过 2,147,483,647，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
-| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）以及 `callbacks`（字面量组成的 `List<String>`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
+| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（字面量组成的 `List<String>`）、`reloadable` 和 `retired`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
 | `@entity(id)` | 一个实体类型，方式相同，键为 `template` 和 `display`（`String`），`width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable` 和 `ignore_rider_moves`（`bool`），`pick_item`（`String`），`held`（含 3 个数字的列表的 SNBT 文本，`String`），`mob`（复合标签的 SNBT 文本，`String`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
 
 字段无法给出的键，例如方块的 `resistance` 或它在某些状态下的红石信号，要在单独的部件中通过 `registry_register` 和 `block_states_register` 注册。下面是同一盏灯，抗爆性与石头相同，点亮时发出强度 15 的红石信号：
@@ -87,6 +87,50 @@ grant = ["registries"]
 
 `id_resolve` 按名称查找自定义条目，与查找原版条目相同。
 
+`calcite.registry_sets.RegistrySet` 按添加顺序保存同一注册表中的条目。遇到重复条目时，`add` 和 `add_entry` 返回 false。`names` 返回名称快照，`entries` 在当前调用中解析这些名称。
+
+对于接受单个名称、名称列表或 `#minecraft:logs` 等标签的谓词，请使用 `from_nbt` 和 `to_nbt`。标签会原样保留。`contains` 通过 `id_in_tag` 查询当前数据包。加载期间或标签未知时，查询可能失败。对于标签，`names` 返回 `none`，`entries` 返回 `unsupported`。如果重新加载后其中某个名称不再存在，`entries` 会返回 `not_found`，而 `contains` 对其余名称仍然有效。在[live 实例](live-instance.md)中，`live_tag` 可列出标签的内容。在 `"feature"` 回调中只能检查方块标签，不存在的标签视为空。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## 游戏事件 {#game-events}
+
+在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
+
+范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。查询插件自定义的事件会返回 `unsupported`。
+
+## 标签文件 {#tag-files}
+
+使用 `calcite.tag_files` 在数据包中编写标签。将 `tools_file` 返回的 JSON 保存到它返回的路径 `data/garden/tags/item/tools.json`。填写 `TagEntry.id` 时省略开头的 `#`。要引用同一注册表中的其他标签，请设置 `tag: true`。要在引用的目标不存在时跳过该项，请设置 `required: false`。
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` 和 `TagFile.json` 会保留单个文件中的顺序和重复引用。省略命名空间时使用 `minecraft`。服务器会依次合并数据包，展开嵌套标签，并且只保留每个条目第一次出现的位置。设置 `replace: true` 可丢弃先前数据包提供的条目。使用 `live_tag` 可读取当前成员。
+
 ## 可以注册的内容 {#what-can-be-registered}
 
 | 注册表 | 定义键 |
@@ -108,6 +152,8 @@ grant = ["registries"]
 条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
+
+定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
 
 ### 会旋转的方块 {#blocks-that-turn}
 
@@ -285,6 +331,64 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 自定义方块通过 `block_entity` 指定方块实体类型。若该类型设置了 `ticks: 1b`，每当该实体可以进行刻更新时，服务器就按方块实体的顺序回调注册它的插件。目标是该类型的条目句柄；输入为 `BLOCK_CALLBACK_TICK`，其后是 `BlockTickCall`，响应必须为空。使用 `block_entity_nbt_read` 和 `block_entity_nbt_merge` 读写其保存数据。启用 `sync: 1b`（默认值）时，变更数据和区块初始数据会发送给具有该类型重映射或原版显示的客户端。
 
+## 硫磺怪原型 {#sulfur-cube-archetypes}
+
+使用 `calcite.sulfur` 描述硫磺怪吞下方块后产生的效果。将 `cube_file` 返回的 JSON 写入同时返回的数据包路径。`Archetype.read` 直接接受 JSON。`Archetype.live` 通过 `live` 从已选数据包中优先级最高的包读取文件，如果找不到文件，则返回 `not_found`。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+传给 `Items.Tag` 的标签名不带开头的 `#`。硫磺怪可以吞下哪些物品由单独的物品标签 `#minecraft:sulfur_cube_swallowable` 决定。同一物品可以匹配多个原型。
+
+`ExplosionSettings.fuse` 表示引信时长，单位为游戏刻，值必须为正整数。`SoundSettings.push_sound_cooldown` 的单位是秒。使用 `DamageAmount` 设置固定的接触伤害，或选择均匀分布、限定上下界的正态分布或梯形分布。`location_based_effects` 保留每种效果及其可选条件的 JSON。服务器会在加载数据包时检查其内容和注册表引用。
+
+## 伤害类型 {#damage-types}
+
+使用 `calcite.damage_types` 制作数据包。将 `frost_file` 返回的 JSON 保存到它返回的路径 `data/bells/damage_type/frost.json`。服务器加载数据包后，即可将 `bells:frost` 传给 `live_entity_hurt`。`message_id` 是死亡消息翻译键的后缀。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` 读取 JSON，`DamageType.live` 读取选中的数据包文件。两者都不会修改注册表。`exhaustion` 必须是 `f32` 可表示的有限数。当 `effects` 和 `death_message_type` 分别取默认值 `hurt` 和 `default` 时，`DamageType.json` 会省略对应的字段。伤害类型标签应单独保存到其他文件中。
+
 ## 客户端 {#clients}
 
 生物群系、维度类型、魔咒和伤害类型是同步注册表：服务器在每个客户端配置时把它们发送给客户端，自定义条目会加入发送的内容中。
@@ -326,6 +430,44 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 与原版一样，创造模式下 `custom_data` 由客户端写入，因此创造模式玩家可以给基础物品的堆叠加上标记，制造任意自定义物品的堆叠。服务器会把它变回自定义物品，但不带插件自己的组件，因为这些组件从不发送给客户端。`creative` 为 false（默认 true）的物品不能这样制造。服务器会忽略将放入它的创造模式槽位操作，在创造模式下也不能移动或移除该物品或装有它的堆叠：服务器会把该槽位重新发给客户端。
 
 `custom_data` 中的 `"calcite:item"` 归服务器所有：`registry_register` 拒绝组件中设置了它的物品定义，`item_make` 拒绝设置了它的组件。
+
+## 纹样和画作 {#patterns-and-paintings}
+
+使用 `calcite.artwork` 准备数据包条目。打包前，将 `gallery_file` 返回的 JSON 写入 `data/gallery/painting_variant/dawn.json`。纹理由资源包提供。画作的宽和高都在 1 到 16 个方块之间。标题和作者均可省略。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| 数据包文件夹 | 生成 JSON | 读取 JSON | 通过 `live` 读取 |
+| --- | --- | --- | --- |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+实时调用会从已选数据包中优先级最高的包读取文件。如果找不到文件，则返回 `not_found`。盔甲纹饰的描述、画作标题和作者名会保留文本样式。省略 `decal` 时，其值为 false。
+
+在 `ItemEdit` 中，`ArmorTrim.set` 和 `ArmorTrim.read` 支持按名称引用条目，也支持内联定义。`set_banner_layers` 和 `banner_layers` 同样支持这两种方式。内联纹饰描述使用 `Tag`。使用 `TrimMaterialRef.set` 设置锻造材料。`set_painting` 和 `set_pottery_pattern` 接受注册表键。调用 `build` 可检查引用。
 
 ## 配方 {#recipes}
 
@@ -384,11 +526,62 @@ impl Part for Recipes {
 
 每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
 
+使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为直接列出物品的非空 `RegistrySet`。注册时配方读取器无法访问物品标签，因此空气和标签都会返回 `bad_argument`。
+
+使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
+
 数据包中的同名配方优先。默认情况下，插件重载时必须声明与之前相同的配方。
 
 设置 `plugin-reload-registry-policy=reconfigure` 后，请在 `on_load` 中声明完整的配方列表。要修改配方，请保留原名。要新增配方，请使用新名称。要删除配方，请省略该配方。重载成功后，插件顺序保持不变，服务器会更新配方书和已打开的合成界面中的结果预览。如果服务器拒绝重载，原有配方会继续生效。
 
 定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
+
+## 乐器和唱片机曲目 {#instruments-and-jukebox-songs}
+
+用 `calcite.sounds` 构建数据包的 JSON。打包前，将 `song_file()` 的结果保存为 `data/bells/jukebox_song/chime.json`。对于乐器，将 `Instrument<Json>` 传给 `Instrument.json`，并将结果保存为 `data/bells/instrument/chime.json`。时长以秒为单位。具备 `registries` 权限时，可在加载期间用 `register_sound` 注册声音事件。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+具备 `live` 权限时，`JukeboxSong.live` 和 `Instrument.live` 会在包含该文件的已选数据包中，读取优先级最高的那个包里的文件。如果文件不存在，则返回 `not_found`。已有 JSON 可以用 `JukeboxSong.read` 或 `Instrument.read` 读取。在 `ItemEdit` 上，`set_song` 接受曲目键，`song_of` 读取实际生效的键。`InstrumentRef.set` 和 `InstrumentRef.read` 还支持直接在物品中定义的 `Instrument<Tag>`。构建物品时会检查引用。
+
+## 方块音效集 {#block-sound-sets}
+
+`BlockSoundSet` 可分别指定破坏方块、在方块上行走、放置方块、敲击方块和落在方块上时的音效。每个音效均可省略，也可以按名称引用或内联定义 `SoundEvent`。`volume`（0.00001 到 10）与 `pitch`（0.00001 到 2）的默认值均为 1。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+拥有 `live` 权限时，`BlockSoundSet.live` 会读取指定键对应的最高优先级文件。如果文件不存在，则返回 `not_found`。已有的 JSON 可以用 `BlockSoundSet.read` 读取。请将此示例的输出保存到数据包中的 `data/minecraft/block_sound_set/amethyst_block.json`。编辑定义不会改变运行中的世界。按键查找文件无法确定某个方块状态使用的音效集。
 
 ## 在数据包中 {#in-a-data-pack}
 

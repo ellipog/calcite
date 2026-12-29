@@ -457,6 +457,8 @@ El proveedor 8, operación 0 (`roll`), se ejecuta después de que el servidor ti
 
 El servidor tira la tabla antes de preguntar, así que una reclamación nunca cambia los sorteos de vanilla. Delega una sola vez con la entrada original. `provider_call_next` pasa a la siguiente capa o a vanilla, y `provider_call_vanilla` devuelve las pilas que ya salieron.
 
+Con `import calcite.loot_roll.{LootRoll}`, usa `try LootRoll.read(op, input)` en un manejador `@override` o `try LootRoll.from_input(input)` para el búfer completo de `invocation_input`. La instantánea puede omitir la herramienta guardada en `tool` y las entidades que intervienen en la tirada. Por ejemplo, puede faltar `attacking_player` y también su perfil `player`. Se ignoran los campos desconocidos. Una operación incorrecta, campos mal formados o bytes sobrantes al final producen `bad_layout`. Al delegar, conserva los bytes originales sin cambios.
+
 La entrada es el ID `u32` en little-endian y luego un compuesto NBT sin nombre. Los campos que la tirada no tiene se omiten.
 
 | Campo | Tipo | Qué es |
@@ -493,5 +495,25 @@ Reclamar una tabla de vanilla de `blocks/`, `chests/`, `barrels/`, `dispensers/`
 El proveedor 10, operación 0 (`offers`), solo se ejecuta al generar ofertas. Reclama `minecraft:villager` o `minecraft:wandering_trader`. Las capas se ejecutan por prioridad descendente y orden de carga, antes del reemplazo elegido. Delega una sola vez con la entrada original: `provider_call_next` llama a la siguiente capa o devuelve las ofertas de vanilla; `provider_call_vanilla` devuelve ese mismo lote sin volver a generarlo.
 
 Tras el ID `u32` en little-endian viene un compuesto NBT sin nombre con `trader` y `profession` como cadenas y `level` como entero. El comerciante ambulante usa `minecraft:none` y nivel 1. Devuelve una lista NBT sin nombre de ofertas guardadas (`buy`, `sell`, `buyB` opcional y los campos de precio, existencias y XP). Una lista vacía suprime el lote; un fallo o una lista inválida conserva vanilla. La reposición, los precios, el pago y la XP siguen a cargo del servidor.
+
+En un `@override`, pasa `op` e `input` a `TradeDraw.read`. Para una llamada directa usa `TradeDraw.from_input` con el identificador de la operación incluido. Esta función añade un libro a las ofertas de un bibliotecario de nivel 2 a partir de la respuesta de `call_next`.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` devuelve copias independientes en el orden del sorteo. Cada `TradeItem` admite de 1 a 99 unidades. Los componentes indicados para el pago deben coincidir exactamente. Solo en el resultado puedes eliminar un componente con un compuesto vacío bajo una clave que empiece por `!`. `write_offers` comprueba los valores numéricos guardados y limita a 1 MiB tanto el tamaño codificado como la memoria contabilizada. El servidor valida los nombres de los objetos y componentes y calcula el precio para el cliente.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

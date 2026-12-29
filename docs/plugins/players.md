@@ -9,6 +9,10 @@ A plugin names a player with a `Player` handle. Handlers get one from the event 
 
 A player on the death screen is still online. Their inventory, food, XP and advancements can be read, but calls that change these or use the player's entity fail with `stale_handle` until they respawn. Older versions of Calcite refuse the reads too.
 
+For a snapshot of a living player, import `calcite.player_history.{PlayerHistory}` and call `try PlayerHistory.read(ctx, player)` in a region, server or live handler. It gives the death screen score, sleep timer, exhaustion, previous game mode if known, whether the player has seen the credits and their shrieker warnings. The last death and chosen spawn can each be absent. Their dimension IDs and block positions do not tell you whether it is safe to respawn there.
+
+This reads the full entity compound once, with the same region and 1 MiB limits as `entity_nbt_read`. Keep the result for the call. If you have the compound already, use `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -78,17 +82,37 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_selected_slot(player)` | The player's selected hotbar slot index, `0` through `8` (matching the hotbar slots of `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | A `Merchant` for the trading menu the player has open: the merchant's `entity`, a villager's trading `xp` and `level`, and `flags` (1 a villager, not a wandering trader; 2 it has a job site). A wandering trader's `xp` and `level` are 0. | `not_found` when no trading menu is open. `out_of_region`, `stale_handle`. |
 
+For one chunk use `player_chunk_sent(player, chunk_x, chunk_z)`. For several, call `player_sent_chunks(player)` once and use `contains(x, z)`, `contains_key(key)` or `next()`. A chunk waiting for its first batch is absent even if the server already tracks its entities. Neither call loads chunks or waits for the client. The snapshot stays as it was until you take another one. A chunk that has to be sent anew counts as not sent while it waits. In a live instance's `chunk_watch`, the chunks about to go out don't count yet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 bits and Z in the high 32. Use `rewind()` to start over. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
+
 ## Changing a player
 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Sends a system message, or a line over the hotbar when `overlay` is true. `text` is an NBT text component, which `Text.component` makes. `tell` wraps it. | `bad_layout` if `text` isn't NBT, `bad_argument` if it isn't a text component or is over 1 MiB. `stale_handle` for a player who is leaving. |
 | `player_teleport(player, to)` | Moves the player to a `Location`. Within the region it happens at once. Otherwise the player is handed over to the destination's region after its chunks load. Needs `world_write`. | `bad_argument` if a coordinate, the yaw or the pitch isn't finite, if X or Z isn't from -30,000,000 up to but not including 30,000,000, or if Y isn't from -20,000,000 up to but not including 20,000,000. `bad_handle` if `to.world` isn't a world. `stale_handle` for a world that isn't loaded, or for a player who is dead, respawning or leaving. `denied` in a `"player_teleport"` handler, where the event's own `to` is changed instead. |
+| `player_teleport_request(player, to)` | Ask to teleport a player once the destination chunks are ready. Requires a `player_teleport_result` subscription. The request waits at the barrier even within one region. Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded` with 8 trips waiting for this player or 256 on the server, all plugins counted. | Same destination and player checks as `player_teleport`. Needs `world_write`. |
 | `player_move_by(player, by)` | Moves the player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their game adds it to wherever it is by then, so they keep walking and looking around, which `player_teleport` stops. Use it between two places that look alike. Needs `world_write`. | The errors of `player_teleport`, with `bad_argument` if a part of the distance isn't finite or if it leads outside those limits. |
 | `player_teleport_cost(player, to, levels)` | Queues a move for `levels` experience levels. Requires `world_write`. Zero works like `player_teleport`. A paid move checks the balance again and charges only on arrival. Changing coordinates in the requested world is allowed. Cancellation, a world redirect, an unloaded destination chunk or insufficient levels at the move costs nothing. | The errors of `player_teleport`, plus `bad_argument` for a negative cost, `denied` for too few levels when requested and `wrong_phase` if the experience snapshot is unavailable. |
 | `player_teleport_cost_points(player, to, points)` | Queues a move for `points` experience points, which are worth the same at every level. The points up to the player's level and those in their bar count, not `total`. Otherwise it works like `player_teleport_cost`: it charges only on arrival and requires `world_write`. | The errors of `player_teleport_cost`, with `denied` for too few points when requested. |
 | `player_set_game_mode(player, mode)` | Changes the game mode, as `/gamemode` does. Needs `player_admin`. | `bad_argument` for an unknown mode. |
 | `player_heal(player, amount)` | Heals a living player in this region after a successful call, up to their current maximum. Needs `world_write`. The normal health packet reports the change. It can be called from `item_consumed`. | `bad_argument` for a negative or non-finite amount. It does not revive a dead player. |
+| `player_spin_attack(player, ticks, damage, item)` | Starts a spin on a living player after the call succeeds, for 1 to 1200 ticks. A new spin replaces the one before it, a trident's too, and 0 ticks ends it. Use finite, nonnegative base damage. Send an NBT stack or empty bytes for an unarmed spin. The copy cannot wear either hand's item. An axe sent this way doesn't disable a shield, and in an unarmed spin a sword in the main hand can still sweep. The player gets no push, lift or sound from this call. The spin ends on impact, when time runs out or when the player becomes a spectator. Needs `world_write`. | `denied` for a spectator or a riding player, unless `ticks` is 0. `bad_argument` for invalid values, `bad_layout` for bytes that aren't NBT. `stale_handle` for a dead or leaving player, `out_of_region` for one who isn't here, `unsupported` for one without an entity. `wrong_phase` if the server can't read a stack yet. A failed call, respawn or change of world discards the request. |
 | `player_give_experience(player, points)` | Gives a living player in this region experience points after a successful call, as `/xp add <player> <points> points` does: their level, bar and total update and the client is sent them again. A negative `points` takes points away, down to 0. Needs `world_write`. | `stale_handle` or `out_of_region` for a player who is not here or has no entity. |
 | `player_give_levels(player, levels)` | Gives whole levels after a successful call, as `/xp add <player> <levels> levels` does. The bar keeps how full it is. Negative `levels` takes levels away, down to level 0 and an empty bar. Needs `world_write`. | `stale_handle` or `out_of_region` for a player who is not here or has no entity. |
 | `player_set_experience(player, experience)` | Replaces the level, bar and stored total. Pass an `ExperienceStatus` read earlier to put it back exactly, such as after a minigame. Plays no level-up sound. Needs `world_write`. | `bad_argument` for a level outside 0 to 238609311, a progress that isn't from 0 up to but not including 1, or a negative total. |
@@ -222,6 +246,10 @@ These need an API 1.1 manifest and work on a player in the calling region.
 | `player_food(player)` | A `FoodStatus`: `food` (0 to 20) and `saturation` (0 up to `food`), with changes made earlier in this call. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Sets both and tells the client. Exhaustion stays. Needs `world_write`. | `bad_argument` outside those ranges. |
 | `player_open_book(player, book)` | Opens a written book on the player's screen without giving it to them. `book` is an NBT item stack. The client doesn't say when a page is turned or the book is closed, so use a [dialog](virtual-objects.md) to confirm something. Needs `virtual`. | `bad_argument` unless the stack is a `minecraft:written_book` with `written_book_content`, or over 1 MiB. |
+
+`player_post_effects` reads the ordered list of shaders a client applies to the world. To change it, use `player_set_post_effects` with a list of IDs or `player_change_post_effect` with a single ID and a flag. Both return whether the list changed. Send an empty list to clear it. Changes normally reach the client at the end of the tick. `player_resend_post_effects` requests a fresh packet when the call succeeds. Changing or resending requires `world_write`.
+
+Use an unnamed NBT list of strings, at most 1,024 IDs and 1 MiB before and after adding missing namespaces. A full ID can be at most 32,767 ASCII bytes. Malformed NBT gives `bad_layout`, an invalid ID or a list outside the limits gives `bad_argument`. If a saved list exceeds the limits, reading, changing one entry or resending gives `budget_exceeded`. You can still replace or clear the list.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

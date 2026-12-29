@@ -457,6 +457,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 サーバーは問い合わせる前に抽選するため、取得してもバニラの乱数の引き方は変わりません。元の入力で一度だけ委譲できます。`provider_call_next` は次の層かバニラへ進み、`provider_call_vanilla` は抽選済みのスタックを返します。
 
+`import calcite.loot_roll.{LootRoll}` を追加し、`@override` ハンドラーでは `try LootRoll.read(op, input)`、`invocation_input` のバッファ全体には `try LootRoll.from_input(input)` を使います。スナップショットには保存形式の道具 `tool` や各役割のエンティティが含まれないことがあります。たとえば `attacking_player` は省略可能で、存在してもプロフィール `player` がない場合があります。未知のフィールドは無視されます。操作 ID が違う場合、フィールドの形式が不正な場合、末尾に余分なバイトがある場合は `bad_layout` になります。委譲する際は元のバイト列をそのまま渡してください。
+
 入力はリトルエンディアンの `u32` 操作 ID と、それに続く名前なし NBT コンパウンドです。その抽選にないフィールドは省かれます。
 
 | フィールド | 型 | 内容 |
@@ -493,5 +495,25 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 プロバイダー 10 の操作 0 (`offers`) は、新しい取引を生成するときだけ呼ばれます。対象は `minecraft:villager` または `minecraft:wandering_trader` です。ラッパーは優先度の降順、同順位なら読み込み順に実行され、その後に選ばれた置換が実行されます。元の入力で一度だけ委譲できます。`provider_call_next` は次の層かバニラへ進み、`provider_call_vanilla` は再抽選せず同じバニラの取引一覧を返します。
 
 リトルエンディアンの `u32` 操作 ID の後に、文字列 `trader` と `profession`、整数 `level` を含む名前なし NBT コンパウンドが続きます。行商人は `minecraft:none` でレベル 1 です。結果は保存形式の取引 (`buy`、`sell`、任意の `buyB`、価格・在庫・経験値) を並べた名前なし NBT リストです。空のリストはその回の取引を省き、失敗または無効なリストではバニラに戻ります。在庫補充、価格、支払い、経験値はサーバーが処理します。
+
+`@override` では `op` と `input` を `TradeDraw.read` に渡します。呼び出しデータを直接扱う場合は、操作 ID を付けたまま `TradeDraw.from_input` に渡します。この例では `call_next` の応答を受け取り、レベル 2 の司書の取引一覧の末尾に本を追加します。
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` は抽選順に独立したコピーを返します。各 `TradeItem` の個数は 1～99 です。支払いに指定したコンポーネントは完全に一致する必要があります。コンポーネントを削除できるのは取引結果のみです。`!` で始まるキーに空の複合タグを指定します。`write_offers` は保存する数値を検証し、エンコード後のサイズとデコード時の計上サイズをそれぞれ 1 MiB に制限します。サーバーがアイテムとコンポーネントの名前を検証し、購入者ごとの価格を計算します。
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

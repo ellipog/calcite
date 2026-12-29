@@ -313,13 +313,32 @@ Com `agent-tools=true`, agentes de IA como Claude Code e Codex podem usar o serv
 2. Digite `agents add <name> <level>` no console. A chave é gravada em `agents/<name>.key`.
 3. Passe ao agente o endereço, e a chave como bearer token: `Authorization: Bearer <key>`.
 
-O nível é `look`, `play` ou `full`. Por enquanto só existem ferramentas de `look`, que todos os níveis têm: como está o servidor e quem está online. Elas não mudam nada.
+O nível é `look`, `play` ou `full`. Cada um também tem as ferramentas dos anteriores.
+
+- **`look`** mostra como está o servidor e quem está online, os tempos de tick, a memória e quanto cada plugin custa, o log e as configurações, e os blocos, as entidades e um mapa de uma área. Não muda nada.
+- **`play`** também tem um jogador próprio, chamado `AI-<name>`, que entra, olha em volta, anda, conversa no chat, quebra e coloca blocos, usa itens, luta, abre recipientes e fabrica. Ele não precisa de conta do Minecraft nem é conferido na lista de permissões, mas você pode expulsá-lo e bani-lo. Ele não ocupa a vaga de nenhum jogador e não precisa dormir para a noite passar. No máximo 8 jogam ao mesmo tempo. Ele sai quando o agente fica 10 minutos sem usá-lo e quando o servidor reinicia ou volta a um momento. O jogador não vê através das paredes, mas as ferramentas de `look` veem.
+- **`full`** executa comandos como o console, muda configurações e roda ticks. Dê esse nível só a um agente a quem você confiaria o console. Os operadores ficam sabendo o que os comandos dele fazem. Ele não pode usar `/agents`. Como pelo RCON, só pode atualizar o Calcite e mudar plugins com `restart-into-from-rcon=true`. Também pode [salvar um momento](#moments) do servidor e voltar a ele.
 
 - **Quem pode se conectar:** Só programas deste computador. Para outros, defina em `management-server-host` um endereço que eles alcancem e em `management-server-tls-keystore` o seu certificado. Sem TLS, os agentes não conseguem se conectar por ali.
 - **Com o servidor de gerenciamento ativado:** Os agentes usam o endereço e a porta dele. Defina `management-server-port`, pois 0 escolhe uma nova a cada início.
 - **Log:** O que cada agente faz fica em `logs/agents/<name>.log`.
-- **Segredos:** Os agentes nunca veem senhas nem chaves. O texto que os jogadores escreveram vem marcado como deles, para o agente não confundir com o seu.
+- **Segredos:** Os agentes nunca veem senhas nem chaves. O texto que os jogadores escreveram vem marcado como deles, para o agente não confundir com o seu. Eles veem o resto do log e das configurações, como os endereços IP dos jogadores e a seed do mundo.
 - **Remover um:** `agents remove <name>`. A chave para de funcionar na hora.
+
+### Momentos {#moments}
+
+`/moment save <name>` guarda o servidor inteiro como está agora: todas as dimensões, os jogadores e o que os plugins guardam. `/moment back <name>` leva o servidor de volta a esse ponto com os jogadores conectados, que veem uma tela de carregamento. Serve para testar algo e desfazer, e exige nível de permissão 4 ou o console.
+
+- **Depois de voltar:** O jogo fica congelado até `/tick unfreeze`. Para que ele siga na hora, use `/moment back <name> run`.
+- **O que fica como está:** O Calcite, os plugins e seus `config.toml`, as configurações, os operadores, a lista de permissões, os banimentos e os agentes.
+- **Desfazer:** O servidor de antes fica guardado como o momento `before-going-back`. A próxima volta o substitui.
+- **O que não dá para desfazer:** O que um plugin fez pela rede e os arquivos que um plugin nativo guarda por conta própria. `save_moment` e `list_moments` dizem a um agente quais plugins podem ter feito isso.
+- **O que recomeça:** O que um mob perseguia, um baú aberto ou um bloco meio quebrado, como depois de reiniciar.
+- **Espaço:** Os momentos ficam na pasta `moments`, no máximo 10, além do `before-going-back`. Os arquivos que não mudaram são compartilhados entre eles quando o disco permite. É preciso sobrar 1 GB livre.
+- **Quando é recusado:** Um plugin de armazenamento guarda o mundo do servidor, as entradas estão sendo gravadas, o disco está cheio demais, ou uma pasta que precisa ser movida contém um link ou é um disco à parte. Voltar também é recusado se o momento é de outro mundo ou de outra versão do Minecraft, ou se falta um plugin que gerou o terreno dele.
+- **No Windows e com `hot-restart=false`:** O servidor para e inicia de novo para voltar, então os jogadores precisam entrar outra vez. Com `crash-guard=false` ele não consegue.
+
+Momentos não são backups, pois ficam no mesmo disco que o mundo.
 
 ### O diretório de plugins {#the-plugin-directory}
 

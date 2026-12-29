@@ -39,12 +39,12 @@ import world.random_sequences.{RandomSequences}
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\", \"files\", \"action_audit\""
 
 const SMITH: str = #"
-import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BlockBox, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BIOME, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, Uuid, World}
 import calcite.abi
 import calcite.attrs.{Owner, command, every, io, plugin, save, session}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Text, to_bytes}
-import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, ROW_SLOTS, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, unwatch_changes, watch_changes}
+import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, ROW_SLOTS, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, tree_rows, unwatch_changes, watch_changes}
 import std.nbt.{Tag}
 
 @plugin(id: "smith", api: "1.34")
@@ -632,8 +632,53 @@ pub fn alike(ctx: RegionCtx, mirror: i32, rotation: i32, x: i32, y: i32, z: i32)
     return Text.plain(match compared_box(ctx, mirror, rotation, x, y, z) { ok(n) => "apart {n}.", err(e) => "failed {e.code}." })
 }
 
+// Relative tree records and compressed rows are read before anything is queued.
+fn placement_rows() ! AbiError {
+    assert((try tree_rows([])).is_empty())
+    var bytes = List<u8>()
+    put_all(mut bytes, [-1, -2, 1, 0, 0, 0, 0, 12, 1, 3, -1, 13])
+    let rows = try tree_rows(bytes, at(-16, -60, 15))
+    assert(rows.len() == 3 and rows[0].pos == at(-17, -62, 16) and rows[0].state == 0)
+    assert(rows[1].pos == at(-16, -60, 15) and rows[1].state == 12)
+    assert(rows[2].pos == at(-15, -57, 14) and rows[2].state == 13)
+    for pos in [at(i32.MIN, 0, 0), at(0, i32.MAX, 0), at(0, 0, i32.MAX)] {
+        let err(overflow) = tree_rows(bytes, pos) else panic("wrapped a tree coordinate")
+        assert(overflow.code == STATUS_BAD_ARGUMENT)
+    }
+    bytes.push(1)
+    let err(tail) = tree_rows(bytes) else panic("read a partial tree row")
+    assert(tail.code == STATUS_BAD_LAYOUT)
+
+    let line = EditRow { pos: at(i32.MAX - 1048575, 0, 0), state: 7, expect: 8, kind: ROW_LINE, count: 1048576 }
+    let last = try line.block_span(1048575)
+    assert(last.kind == ROW_BLOCK and last.pos.x == i32.MAX and last.expect == 8 and last.state == 7)
+    assert((try line.block_span(0, line.count)) == line)
+    for (start, n) in [(-1, 1), (0, 0), (0, -1), (1048575, 2), (1048576, 1), (i32.MAX, i32.MAX)] {
+        let err(bounds) = line.block_span(start, n) else panic("accepted a span outside its line")
+        assert(bounds.code == STATUS_BAD_ARGUMENT)
+    }
+    let block = EditRow { pos: at(-1, 0, -1), state: 4, expect: 5, data: [10, 0] }
+    assert((try block.block_span(0)) == block and (try block.block_span(0, 1, some(4))) == block)
+    let changed = try block.block_span(0, 1, some(6))
+    assert(changed.state == 6 and changed.expect == 5 and changed.data.is_empty() and block.data == [10u8, 0])
+    for kind in [ROW_BIOME, ROW_ADD_ENTITY, ROW_SLOTS] {
+        let other = EditRow { pos: block.pos, state: 0, kind: kind }
+        let err(wrong) = other.block_span(0) else panic("read a non-block as a block")
+        assert(wrong.code == STATUS_BAD_ARGUMENT)
+    }
+    for bad in [
+        EditRow { pos: block.pos, state: 0, count: 2 },
+        EditRow { pos: block.pos, state: 0, kind: ROW_LINE, data: [10, 0] },
+        EditRow { pos: at(i32.MAX, 0, 0), state: 0, kind: ROW_LINE, count: 2 },
+    ] {
+        let err(layout) = bad.block_span(0) else panic("accepted a malformed line")
+        assert(layout.code == STATUS_BAD_LAYOUT)
+    }
+}
+
 // A line, a mix and a set placed by one turn, then a block by the next.
 fn line_turned(ctx: GlobalCtx) -> String ! AbiError {
+    try placement_rows()
     let world = try overworld(ctx)
     let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
     let stairs = try ctx.block_state_resolve(String("minecraft:oak_stairs[facing=north]"))
@@ -642,6 +687,14 @@ fn line_turned(ctx: GlobalCtx) -> String ! AbiError {
     let mix = try e.mix([(stairs, 1)])
     e.turn(Turn { rotation: 1 }, at(10, -30, 0))
     e.set_line(at(0, 0, 0), 40, mix, some(air))
+    // A second line keeps the same mix and mask, skips one block and changes
+    // the next. The two sides of the gap land in different chunks.
+    var bytes = List<u8>()
+    put_all(mut bytes, [0, 0, -1, i32.wrap(air), i32.wrap(mix), ROW_LINE, 40])
+    let line = (try rows_in(bytes))[0].copy()
+    e.row(try line.block_span(0, 15))
+    e.row(try line.block_span(16, 1, some(gold)))
+    e.row(try line.block_span(17, 23))
     e.turn(Turn { mirror: 4 }, at(12, -30, 0))
     e.set(at(0, 1, 0), gold)
     e.set(at(1, 1, 0), stairs)
@@ -1715,10 +1768,15 @@ fn turns(rig: mut Rig) {
     assert(got.contains("changed 1 conflicts 0") and not test_passes(mut rig, there.copy()), got.copy())
 
     // A line that then goes south, and a turn that takes the place of the one before.
+    rig.console("setblock 11 -30 17 stone")
     let line = number_after(says(mut rig, "turnedline", "line "), "line")
     got = until_ended(mut rig, line)
-    assert(got.contains("changed 42 conflicts 0"), got.copy())
+    assert(got.contains("changed 80 conflicts 0"), got.copy())
     for z in [0, 20, 39] { assert(test_passes(mut rig, "execute if block 10 -30 {z} oak_stairs[facing=east]"), "the line at {z}") }
+    for z in [0, 14, 18, 39] { assert(test_passes(mut rig, "execute if block 11 -30 {z} oak_stairs[facing=east]"), "the second line at {z}") }
+    for (z, block) in [(15, "air"), (16, "gold_block"), (17, "stone")] {
+        assert(test_passes(mut rig, "execute if block 11 -30 {z} {block}"), "expected {block} at {z}")
+    }
     assert(test_passes(mut rig, "execute if block 12 -31 0 gold_block") and test_passes(mut rig, "execute if block 13 -31 0 oak_stairs[facing=north]"), "the blocks after it")
     rig.console("fill 40 -24 40 47 -17 47 air")
     rig.console("kill @e[type=!player]")
@@ -1896,6 +1954,9 @@ fn serve(dir: String, way: i32, stop: i32) {
         rig.settle()
         n += 1
         if n == 25 { rig.console("save-all") }
+        // The edit's first journal batch, handed over by now, written before the earliest kill: these ticks
+        // don't take 50 ms each, so the saver may not have come to it (CAL-3601).
+        if n == 6 { wait_saves(mut rig) }
         println("tick {n}")
         flush()
         if n == stop {

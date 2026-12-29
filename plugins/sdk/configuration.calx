@@ -1,0 +1,428 @@
+/// A snapshot of a plugin's TOML settings. Paths use TOML keys, including quoted parts for a
+/// name with a dot in it. Reads check types. A missing key gives `none` after trying its default.
+module configuration
+
+import abi
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8}
+import kit.{TickCtx, checked}
+import std.toml.{Toml, parse as parse_toml, write as write_toml}
+
+// Bound recursion on constructed tables and paths as well as parsed arrays and inline tables.
+const MAX_DEPTH: usize = 512
+
+// Bytes in a path. The TOML reader recurses once for each part, before the depth is known.
+const MAX_PATH: usize = 4096
+
+/// One name as a part of a path, quoted if it needs to be. Use it for a name that is only known
+/// at runtime, such as a world's.
+pub fn quote(key: String) -> String {
+    if bare(key) { return key.copy() }
+    return "{Toml.Str(key.copy())}"
+}
+
+pub struct Section {
+    fields: LinkedMap<String, Toml>
+    defaults: LinkedMap<String, Toml>
+}
+
+impl Section {
+    pub fn new() -> Section {
+        return Section { fields: LinkedMap<String, Toml>(), defaults: LinkedMap<String, Toml>() }
+    }
+
+    pub fn parse(text: String) -> Section ! String {
+        let doc = match parse_toml(text) {
+            ok(d) => d,
+            err(e) => fail "line {e.line}: {e.message}",
+        }
+        let Toml.Table(fields) = doc else fail "isn't a table"
+        try check_depth(fields, 0)
+        return Section { fields: fields.copy(), defaults: LinkedMap<String, Toml>() }
+    }
+
+    /// The config in force this tick. Keep the snapshot for as many reads as needed. What is
+    /// wrong with a config that doesn't read is logged.
+    pub fn read<C: TickCtx>(ctx: C) -> Section ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.config_read(ctx.tick_token(), mut bytes))
+        let text = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+        return match Section.parse(text) {
+            ok(s) => s,
+            err(e) => {
+                _ = try checked(abi.log(ctx.tick_token(), LOG_LEVEL_WARN, "config.toml: {e}"))
+                fail AbiError { code: STATUS_BAD_ARGUMENT }
+            },
+        }
+    }
+
+    /// Fallbacks for missing keys. They stay separate from the file's settings.
+    pub fn set_defaults(mut self, other: Section) {
+        self.defaults = other.values(true)
+    }
+
+    /// Add the defaults this section still lacks, so what `set_defaults` gave wins. In a table, keep existing keys and add
+    /// missing ones. A scalar or array already in place wins as a whole.
+    pub fn fill_defaults(mut self, other: Section) {
+        fill(mut self.defaults, other.values(true))
+    }
+
+    /// A separate copy of the defaults, including any the local values hide.
+    pub fn get_defaults(self) -> Section {
+        return Section { fields: self.defaults.copy(), defaults: LinkedMap<String, Toml>() }
+    }
+
+    pub fn add_default(mut self, path: String, value: own Toml) ! String {
+        let parts = try path_parts(path)
+        try check_value(value, parts.len())
+        try assign(mut self.defaults, parts, 0, value)
+    }
+
+    /// A key in this section itself, ignoring defaults.
+    pub fn is_set(self, path: String) -> bool ! String {
+        return try visit(self.fields, LinkedMap<String, Toml>(), try path_parts(path), 0, present)
+    }
+
+    /// A key in this section or its defaults.
+    pub fn has(self, path: String) -> bool ! String {
+        return try visit(self.fields, self.defaults, try path_parts(path), 0, present)
+    }
+
+    /// A copy, including missing fields from defaults when the value is a table.
+    pub fn get(self, path: String) -> Toml? ! String {
+        return try visit(self.fields, self.defaults, try path_parts(path), 0, copied)
+    }
+
+    /// A detached subsection. Edits to it don't change the parent.
+    pub fn section(self, path: String) -> Section? ! String {
+        return try visit(self.fields, self.defaults, try path_parts(path), 0, subsection)
+    }
+
+    pub fn get_string(self, path: String) -> String? ! String {
+        let v = try self.get(path) else return none
+        let s = v.as_str() else fail "`{path}` should be a string"
+        return some(s)
+    }
+
+    pub fn get_bool(self, path: String) -> bool? ! String {
+        let v = try self.get(path) else return none
+        let b = v.as_bool() else fail "`{path}` should be true or false"
+        return some(b)
+    }
+
+    pub fn get_int(self, path: String, min: i64 = i64.MIN, max: i64 = i64.MAX) -> i64? ! String {
+        if min > max { fail "empty range for `{path}`" }
+        let v = try self.get(path) else return none
+        let n = v.as_i64() else fail "`{path}` should be an integer"
+        if n < min or n > max { fail "`{path}` should be from {min} to {max}" }
+        return some(n)
+    }
+
+    pub fn get_number(self, path: String) -> f64? ! String {
+        let v = try self.get(path) else return none
+        let n = v.as_f64() else fail "`{path}` should be a number"
+        return some(n)
+    }
+
+    pub fn get_strings(self, path: String) -> List<String>? ! String {
+        let v = try self.get(path) else return none
+        let Toml.Array(items) = v else fail "`{path}` should be an array"
+        var out = List<String>()
+        for item in items {
+            let s = item.as_str() else fail "`{path}` should hold strings"
+            out.push(s)
+        }
+        return some(out)
+    }
+
+    pub fn get_ints(self, path: String) -> List<i64>? ! String {
+        let v = try self.get(path) else return none
+        let Toml.Array(items) = v else fail "`{path}` should be an array"
+        var out = List<i64>()
+        for item in items {
+            let n = item.as_i64() else fail "`{path}` should hold integers"
+            out.push(n)
+        }
+        return some(out)
+    }
+
+    pub fn get_bools(self, path: String) -> List<bool>? ! String {
+        let v = try self.get(path) else return none
+        let Toml.Array(items) = v else fail "`{path}` should be an array"
+        var out = List<bool>()
+        for item in items {
+            let b = item.as_bool() else fail "`{path}` should hold booleans"
+            out.push(b)
+        }
+        return some(out)
+    }
+
+    /// Like `get_number`, accepts both integers and floating-point values.
+    pub fn get_numbers(self, path: String) -> List<f64>? ! String {
+        let v = try self.get(path) else return none
+        let Toml.Array(items) = v else fail "`{path}` should be an array"
+        var out = List<f64>()
+        for item in items {
+            let n = item.as_f64() else fail "`{path}` should hold numbers"
+            out.push(n)
+        }
+        return some(out)
+    }
+
+    /// Each table in an array of tables, in order.
+    pub fn sections(self, path: String) -> List<Section>? ! String {
+        let v = try self.get(path) else return none
+        let Toml.Array(items) = v else fail "`{path}` should be an array"
+        var out = List<Section>()
+        for item in items {
+            let Toml.Table(t) = item else fail "`{path}` should hold tables"
+            out.push(Section { fields: t.copy(), defaults: LinkedMap<String, Toml>() })
+        }
+        return some(out)
+    }
+
+    /// The names in this section itself, in document order. A name isn't a path: give it to
+    /// `quote` before using it in one. Missing defaults come last if requested.
+    pub fn keys(self, include_defaults: bool = false) -> List<String> {
+        var out = List<String>()
+        for (k, _) in self.fields { out.push(k.copy()) }
+        if include_defaults {
+            for (k, _) in self.defaults {
+                if not self.fields.contains(k) { out.push(k.copy()) }
+            }
+        }
+        return out
+    }
+
+    /// The path of every key at every depth, in document order, each table before its keys. An
+    /// array counts as one value. Missing defaults come last in each table if requested.
+    pub fn paths(self, include_defaults: bool = false) -> List<String> {
+        var out = List<String>()
+        if include_defaults {
+            collect(self.values(true), String(), mut out)
+        } else {
+            collect(self.fields, String(), mut out)
+        }
+        return out
+    }
+
+    pub fn values(self, include_defaults: bool = false) -> LinkedMap<String, Toml> {
+        var fields = self.fields.copy()
+        if include_defaults { fill(mut fields, self.defaults) }
+        return fields
+    }
+
+    /// Set one local value. Create missing tables on the way. Never replace an intervening
+    /// scalar or array with a table.
+    pub fn set(mut self, path: String, value: own Toml) ! String {
+        let parts = try path_parts(path)
+        try check_value(value, parts.len())
+        if parts.len() > 1 and not self.defaults.is_empty() {
+            _ = try visit(self.fields, self.defaults, parts, 0, present)
+        }
+        try assign(mut self.fields, parts, 0, value)
+    }
+
+    /// Remove an explicit value. A default at that key becomes visible again.
+    pub fn remove(mut self, path: String) -> bool ! String {
+        return try erase(mut self.fields, try path_parts(path), 0)
+    }
+
+    /// TOML for this snapshot. Formatting and comments of the original file aren't retained.
+    pub fn encode(self, include_defaults: bool = false) -> String ! String {
+        let doc = Toml.Table(self.values(include_defaults))
+        let text = write_toml(doc)
+        let back = match parse_toml(text) {
+            ok(parsed) => parsed,
+            err(e) => fail "line {e.line}: {e.message}",
+        }
+        if not same(doc, back) { fail "these settings don't round-trip through TOML" }
+        return text
+    }
+
+    /// Only during load. Add this section's values and defaults to config.toml where the file
+    /// lacks them. Existing keys keep their values, so this can't save an edit over the
+    /// operator's choice.
+    pub fn write_defaults(self, ctx: GlobalCtx) ! AbiError {
+        let ok(text) = self.encode(true) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        try ctx.config_write_default(text)
+    }
+}
+
+// Ordinary dotted paths need no TOML document. For quoted or spaced keys, let the TOML reader
+// decode the parts. Its path lookup also requires the whole input to be a key, so comments,
+// assignments or extra tables can't turn into edits.
+fn path_parts(path: String) -> List<String> ! String {
+    if path.is_empty() or path.starts_with(".") or path.ends_with(".") or path.contains("\n") or path.contains("\r") { fail "invalid config path" }
+    if path.len() > MAX_PATH { fail "config path is too long" }
+    let split = path.split(".")
+    if not split.is_empty() and split.all(|k| bare(k)) {
+        if split.len() > MAX_DEPTH { fail "config path is too deep" }
+        return split
+    }
+    let ok(probe) = parse_toml("{path} = true") else fail "invalid config path `{path}`"
+    if probe.path(path) != some(Toml.Bool(true)) { fail "invalid config path `{path}`" }
+    var out = List<String>()
+    try collect_path(probe, mut out)
+    return out
+}
+
+fn collect_path(probe: Toml, parts: mut List<String>) ! String {
+    if let Toml.Table(table) = probe {
+        if parts.len() >= MAX_DEPTH { fail "config path is too deep" }
+        for (k, v) in table {
+            parts.push(k.copy())
+            try collect_path(v, mut parts)
+        }
+    }
+}
+
+fn bare(key: String) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let b = key.byte_at(i)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-') { return false }
+    }
+    return true
+}
+
+fn collect(fields: LinkedMap<String, Toml>, prefix: String, out: mut List<String>) {
+    for (k, v) in fields {
+        let path = "{prefix}{quote(k)}"
+        out.push(path.copy())
+        if let Toml.Table(child) = v { collect(child, "{path}.", mut out) }
+    }
+}
+
+// Traverse both tables by reference. At each level a scalar in the file masks a table of
+// defaults, and a table in the file masks a scalar. Only the requested value needs copying.
+fn visit<T>(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, parts: List<String>, at: usize, read: fn(LinkedMap<String, Toml>, LinkedMap<String, Toml>, String) -> T ! String) -> T ! String {
+    let key = parts[at].copy()
+    if at + 1 == parts.len() { return try read(fields, defaults, key) }
+    let empty = LinkedMap<String, Toml>()
+    if let value = fields.find(key) {
+        let Toml.Table(child) = value else fail "`{key}` should be a table"
+        if let Toml.Table(other) = defaults.find(key) {
+            return try visit(child, other, parts, at + 1, read)
+        }
+        return try visit(child, empty, parts, at + 1, read)
+    }
+    if let fallback = defaults.find(key) {
+        let Toml.Table(other) = fallback else fail "`{key}` should be a table"
+        return try visit(empty, other, parts, at + 1, read)
+    }
+    return try read(empty, empty, parts[parts.len() - 1])
+}
+
+fn present(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> bool ! String {
+    return fields.contains(key) or defaults.contains(key)
+}
+
+fn copied(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> Toml? ! String {
+    if let value = fields.find(key) {
+        if let Toml.Table(table) = value {
+            if let Toml.Table(extra) = defaults.find(key) {
+                var combined = table.copy()
+                fill(mut combined, extra)
+                return some(Toml.Table(combined))
+            }
+        }
+        return some(value.copy())
+    }
+    let other = defaults.find(key) else return none
+    return some(other.copy())
+}
+
+fn subsection(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> Section? ! String {
+    var out = Section.new()
+    if let value = fields.find(key) {
+        let Toml.Table(table) = value else fail "`{key}` should be a table"
+        out.fields = table.copy()
+    } else if not defaults.contains(key) {
+        return none
+    }
+    if let Toml.Table(extra) = defaults.find(key) {
+        out.defaults = extra.copy()
+    } else if not fields.contains(key) {
+        fail "`{key}` should be a table"
+    }
+    return some(out)
+}
+
+fn fill(fields: mut LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>) {
+    for (key, value) in defaults {
+        if not fields.contains(key) {
+            fields.insert(key.copy(), value.copy())
+        } else if let Toml.Table(more) = value {
+            if let Toml.Table(child) = mut fields[key] { fill(mut child, more) }
+        }
+    }
+}
+
+fn assign(fields: mut LinkedMap<String, Toml>, parts: List<String>, at: usize, value: own Toml) ! String {
+    let key = parts[at].copy()
+    if at + 1 == parts.len() {
+        fields.insert(key, value)
+        return
+    }
+    if not fields.contains(key) { fields.insert(key.copy(), Toml.Table(LinkedMap<String, Toml>())) }
+    let Toml.Table(child) = mut fields[key] else fail "`{key}` should be a table"
+    try assign(mut child, parts, at + 1, value)
+}
+
+fn erase(fields: mut LinkedMap<String, Toml>, parts: List<String>, at: usize) -> bool ! String {
+    let key = parts[at].copy()
+    if not fields.contains(key) { return false }
+    if at + 1 == parts.len() {
+        _ = fields.remove(key)
+        return true
+    }
+    let Toml.Table(child) = mut fields[key] else fail "`{key}` should be a table"
+    return try erase(mut child, parts, at + 1)
+}
+
+fn check_depth(fields: LinkedMap<String, Toml>, depth: usize) ! String {
+    for (_, v) in fields { try check_value(v, depth + 1) }
+}
+
+fn check_value(v: Toml, depth: usize) ! String {
+    if depth > MAX_DEPTH { fail "config is too deep" }
+    match v {
+        Toml.Table(m) => try check_depth(m, depth),
+        Toml.Array(items) => {
+            for item in items { try check_value(item, depth + 1) }
+        },
+        Toml.OffsetDateTime(m) => {
+            if m.offset < -86340 or m.offset > 86340 or m.offset % 60 != 0 { fail "invalid TOML time offset" }
+        },
+        _ => {},
+    }
+}
+
+// A writer may move child tables after scalar keys. Compare by key, preserving array order,
+// numeric types and the sign of zero. TOML has just one NaN value.
+fn same(a: Toml, b: Toml) -> bool {
+    match a {
+        Toml.Table(fields) => {
+            let Toml.Table(other) = b else return false
+            if fields.len() != other.len() { return false }
+            for (k, v) in fields {
+                let w = other.find(k) else return false
+                if not same(v, w) { return false }
+            }
+            return true
+        },
+        Toml.Array(items) => {
+            let Toml.Array(other) = b else return false
+            if items.len() != other.len() { return false }
+            for i in 0..items.len() {
+                if not same(items[i], other[i]) { return false }
+            }
+            return true
+        },
+        Toml.Float(f) => {
+            let Toml.Float(g) = b else return false
+            return f.to_bits() == g.to_bits() or (f.is_nan() and g.is_nan())
+        },
+        _ => return a == b,
+    }
+}

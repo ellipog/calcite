@@ -1,0 +1,133 @@
+/// The inputs of the `loot` provider's roll. Read them without another roll
+/// and pass the original bytes on if the next layer should answer.
+module loot_roll
+
+import calcite.{AbiError, Entity, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PROVIDER_LOOT_OP_ROLL, Player, STATUS_BAD_LAYOUT, Uuid, Vec3, World}
+import kit.{one_tag}
+import std.bytes.{u32_le}
+import std.nbt.{Tag}
+import std.uuid.{Uuid as ParsedUuid}
+
+/// The player the server could identify for one of the roll's entities.
+pub struct LootPlayer {
+    pub handle: Player
+    pub uuid: Uuid
+    /// Can be empty on a server in offline mode.
+    pub name: String
+}
+
+/// What the roll knows about one entity. Its position, entity handle and
+/// player profile can be absent independently.
+pub struct LootParty {
+    pub kind: String
+    pub pos: Vec3?
+    pub entity: Entity?
+    pub player: LootPlayer?
+}
+
+/// A snapshot of a completed roll. Each role can be absent. Two roles
+/// can refer to the same entity, as on a direct attack. Numbers are as the
+/// server had them, so a command can make a coordinate infinite.
+pub struct LootRoll {
+    pub table: String
+    /// Zero for a roll from a random sequence or the world's random.
+    pub seed: i64
+    pub world: World
+    pub luck: f32
+    pub origin: Vec3?
+    /// The saved stack as supplied, including its components.
+    pub tool: Tag?
+    pub state: u32?
+    pub damage_type: String?
+    pub this: LootParty?
+    pub attacker: LootParty?
+    pub direct_attacker: LootParty?
+    pub attacking_player: LootParty?
+    pub interacting_entity: LootParty?
+    pub target_entity: LootParty?
+}
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn text(fields: LinkedMap<String, Tag>, key: str) -> String ! AbiError {
+    let Tag.String(value) = fields.find(String(key)) else fail bad()
+    if value.is_empty() { fail bad() }
+    return value.copy()
+}
+
+fn handle(fields: LinkedMap<String, Tag>, key: str, kind: u32) -> u64 ! AbiError {
+    let Tag.Long(value) = fields.find(String(key)) else fail bad()
+    let raw = u64.wrap(value)
+    if u32.wrap(raw >> 56) != kind { fail bad() }
+    return raw
+}
+
+fn position(fields: LinkedMap<String, Tag>, key: str) -> Vec3? ! AbiError {
+    let tag = fields.find(String(key)) else return none
+    let Tag.List(values) = tag else fail bad()
+    if values.len() != 3 { fail bad() }
+    let Tag.Double(x) = values[0] else fail bad()
+    let Tag.Double(y) = values[1] else fail bad()
+    let Tag.Double(z) = values[2] else fail bad()
+    return some(Vec3 { x, y, z })
+}
+
+fn party(fields: LinkedMap<String, Tag>, key: str) -> LootParty? ! AbiError {
+    let tag = fields.find(String(key)) else return none
+    let Tag.Compound(m) = tag else fail bad()
+    let kind = try text(m, "type")
+    var entity: Entity? = none
+    if m.contains("entity") {
+        entity = some(Entity { raw: try handle(m, "entity", HANDLE_ENTITY) })
+    }
+    var player: LootPlayer? = none
+    // Without the handle, a UUID or a name is another entity's, which a later server might send.
+    if m.contains("player") {
+        let id = ParsedUuid.parse(try text(m, "uuid")) else fail bad()
+        let Tag.String(name) = m.find("name") else fail bad()
+        player = some(LootPlayer {
+            handle: Player { raw: try handle(m, "player", HANDLE_PLAYER) },
+            uuid: Uuid { most: id.high, least: id.low },
+            name: name.copy(),
+        })
+    }
+    return some(LootParty { kind, pos: try position(m, "pos"), entity, player })
+}
+
+impl LootRoll {
+    /// Read the op and payload given to an `@override` handler. Unknown fields
+    /// are ignored. A different op, wrong layout or extra bytes fail with `bad_layout`.
+    pub fn read(op: u32, input: List<u8>) -> LootRoll ! AbiError {
+        if op != PROVIDER_LOOT_OP_ROLL { fail bad() }
+        let Tag.Compound(data) = try one_tag(input) else fail bad()
+        // Keep the decoded tool itself, which can contain a large component tree.
+        var fields = data
+        let tool = fields.remove("tool")
+        if let tag = tool {
+            let Tag.Compound(_) = tag else fail bad()
+        }
+        let Tag.Long(seed) = fields.find("seed") else fail bad()
+        let Tag.Float(luck) = fields.find("luck") else fail bad()
+        var state: u32? = none
+        if let tag = fields.find("state") {
+            let Tag.Int(value) = tag else fail bad()
+            state = some(u32.wrap(value))
+        }
+        var damage_type: String? = none
+        if fields.contains("damage_type") { damage_type = some(try text(fields, "damage_type")) }
+        return LootRoll {
+            table: try text(fields, "table"), seed,
+            world: World { raw: try handle(fields, "world", HANDLE_WORLD) }, luck,
+            origin: try position(fields, "origin"), tool, state, damage_type,
+            this: try party(fields, "this"), attacker: try party(fields, "attacker"),
+            direct_attacker: try party(fields, "direct_attacker"), attacking_player: try party(fields, "attacking_player"),
+            interacting_entity: try party(fields, "interacting_entity"), target_entity: try party(fields, "target_entity"),
+        }
+    }
+
+    /// Read the entire `invocation_input` buffer, including its little-endian op.
+    pub fn from_input(input: List<u8>) -> LootRoll ! AbiError {
+        if input.len() < 4 { fail bad() }
+        return try Self.read(u32_le(input, 0), input[4..])
+    }
+}

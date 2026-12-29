@@ -329,19 +329,26 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | --- | --- |
 | `live_entities`, `live_entity` | Liefern die nach `LIVE_ENTITIES_*` gefilterten Entitäten in einem Quader oder eine einzelne Entität als `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Suchen eine Entität anhand ihrer UUID oder der Netzwerk-ID aus einem Clientpaket. |
+| `live_player_hook`, `live_hook_pull` | Suche den Haken des Spielers und ziehe an der Leine, ohne sie einzuholen. Ohne Fang ergibt das false. |
+| `live_hook_retrieve` | Hole diesen Wurf mit der Angel in Hand 0 oder 1 ein. Der Aufruf verarbeitet den Fang und gibt den Haltbarkeitsverlust zurück. Wende die Abnutzung bei Bedarf selbst an. Es wird nie neu ausgeworfen. Dabei wird kein Geräusch abgespielt. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
+| `live_entity_get` | Liest über `LIVE_FIELD_*` einen Zahlenwert der Entität. Bisher ist das nur `LIVE_FIELD_FISHING_MAX_DISTANCE`, der größte Abstand eines Angelhakens vom Angler. Die meisten anderen liefern `live_entity` und `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
+| `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
-| `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Vor der Verwendung der Überfall-ID `raid_status` prüfen. Vor einem Wechsel erst den bisherigen Überfall verlassen. Mit false bei `live_raider_leave` holt ein naher Überfall den Angreifer nicht zurück. Eine Schutzregel beim Angreifer oder im Zentrum des Überfalls kann die Änderung verhindern. |
+| `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. `LIVE_SLOT_ITEM` liest oder ersetzt den ganzen Stapel samt Komponenten. Ein Rahmen oder ein kleiner oder großer Feuerball nimmt einen Gegenstand an. Beim Leeren bekommt ein Feuerball wieder eine Feuerkugel. Bei einem Pfeil oder Dreizack wird der aufhebbare Stapel auf den Standard zurückgesetzt. Bei einer Gegenstandsanzeige bleiben die anderen Einstellungen erhalten. Dieser Platz öffnet kein Fahrzeuginventar. Vor 1.93 erreichte er nur fallengelassene Gegenstände und Plugin-Typen. Alle anderen ergeben `bad_argument`, auch andere geworfene Gegenstände. Ein Dreizack im Flug behält die Treue und den Glanz, mit denen er geworfen wurde. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Bestimmen, was Clients über die Entität erfahren. Dazu gehören synchronisierte Werte, Daten beim ersten Sichtkontakt, ein eigenes Spawn-Paket der Mod und synchronisierte Werte für fremde Entitäten. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Betreffen den Begrenzungsquader, einen Block, den die Entität durchquert, und die Wirkung der Blöcke, in denen sie sich befindet. |
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
 | `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` hat dieselben Argumente wie `entity_swing` und wirkt sofort. In der ersten Hälfte eines Schwungs ist kein weiterer möglich. Auch der Gegenstand in der Hand des Spielers kann ihn verhindern. `live_entity_swing` führt weiterhin einen Schlag von sechs Ticks aus.
 
 Eigene Entitätstypen [registrierst](registries.md#what-can-be-registered) du beim Laden. Wie bei einer Blockentität hältst du den Zustand in einem Struct im Arbeitsspeicher und speicherst dauerhafte Daten mit `live_entity_keep`. Bei `entity_unload` ist es dafür schon zu spät. Speichere die Daten entweder bei jeder Änderung oder antworte auf `entity_save` mit den zu speichernden NBT-Daten. Dieser Aufruf erfolgt unmittelbar vor dem Speichern oder Auslesen der Entität.
 
@@ -377,6 +384,25 @@ Von den Ereignissen anderer Plugins werden während eines Live-Aufrufs nur `"ent
 
 Klicks erreichen die Instanz, bevor der Server sie verarbeitet. Mit der Antwort 1 gilt der Klick als erledigt. Der Server benutzt keinen Block, platziert keinen Gegenstand und fragt keine weitere Live-Instanz eines anderen Plugins. Antworte daher nur bei Klicks mit 1, die dein Plugin selbst verarbeitet.
 
+### Spielerstatistiken {#player-statistics}
+
+`StatisticKind.Mined` zählt Blöcke. `Crafted`, `Used`, `Broken`, `PickedUp` und `Dropped` zählen Gegenstände. `Killed` und `KilledBy` zählen Entitätstypen. `from_entry` prüft die Registry auch dann, wenn Block und Gegenstand denselben Namen haben.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` nimmt eine kurze ID oder eine ID mit Namensraum an. Für eingebaute Zähler geht nur der Name, etwa `StatisticKind.Custom.named("jump")`. Der Server prüft den Namen bei jedem Lesen oder Erhöhen. Ein unbekannter Name ergibt `not_found`. Eine bekannte Statistik beginnt bei null.
+
+`award` addiert standardmäßig eins. Bei null oder einem negativen Betrag meldet es `bad_argument`. Der Server begrenzt den Zähler auf `2147483647` und aktualisiert die passenden Scoreboard-Ziele wie gewohnt.
+
 ## Behälter und Stapel {#containers-and-stacks}
 
 Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl als `i32`, jeweils in Little-Endian-Reihenfolge. Falls vorhanden, folgen die Komponenten als namenlose NBT-Daten. Eine leere Bytefolge steht für einen leeren Stapel. Die Laufzeit-ID entspricht den unteren 32 Bit des Handles, das `id_resolve(REGISTRY_ITEM, ...)` zurückgibt.
@@ -385,14 +411,38 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | --- | --- |
 | `live_container`, `live_container_read`, `live_container_set` | Ermitteln bei einer Truhe, einem Ofen oder einem anderen Behälter an einer Position die Anzahl der Slots, lesen deren Inhalt oder setzen den Inhalt eines Slots. |
 | `live_container_side`, `live_container_may` | Ermitteln, welche Slots von einer Seite aus erreichbar sind und ob sich ein Stapel einlegen oder entnehmen lässt. |
+| `live_storage_read`, `live_storage_move` | Greifen über eine Seite auf den Ressourcenspeicher eines anderen Plugins zu, so wie `Storage<T>` der Transfer API von Fabric ihn liest: Ansichten von Gegenständen, Flüssigkeiten oder Energie, Einlegen oder Entnehmen bis zu einer Menge oder nur ermitteln, wie viel bewegt würde. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
 | `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
+| `live_craft_preview` | Übergib die Live-Stapel zeilenweise an `calcite.crafting.preview(ctx, world, width, height, grid)`. Du erhältst `recipe`, `result`, das Feld `matrix` nach einer Herstellung und `overflow` für Rückgaben, die keinen Platz hatten, jeweils mit ihrem `slot`. Der Aufruf bewegt keine Gegenstände und löst keine Spielerereignisse aus. Er steht für eine Herstellung im Feld eines Spielers oder an einer Werkbank: Ein Werker wirft alles aus, was ein Rezept zurückgibt, und stellt nie ein mit `player_only` markiertes Rezept her. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |
 
 Damit Trichter, Spender und Werker auf deinen Block zugreifen können, muss seine Definition `container: 1b` enthalten und die Instanz drei Aufrufe verarbeiten. Antworte auf `container_read` mit dem Byte 1 und den von dieser Seite erreichbaren Slots. Gib bei `container_may` an, ob der Stapel eingelegt oder entnommen werden darf. Bei `container_set` übernimmst du den neuen Stapel des Slots. Antworte auch auf `container_fits` mit dem Byte 1 und allen Slots, in die der Stapel gelegt werden darf und in denen dafür Platz ist. So genügt ein Aufruf für alle Slots anstelle eines eigenen `container_may` pro Slot. Ein Trichter über einem vollen Behälter benötigt nur diesen einen Aufruf. Die Live-Instanz eines anderen Plugins erreicht ihn nur, wenn die Definition zusätzlich `container_shared: 1b` hat; ohne diesen Schlüssel geben ihre Aufrufe `not_found` und ihre Instanz wird nicht gefragt, während Trichter weiter funktionieren.
 
 Auch die Instanzen anderer Plugins erreichen den Block über die `live_container`-Funktionen. Ihre Aufrufe kommen wie die eines Trichters an, mit 6 als Seite, wenn sie über keine Seite zugreifen. Während die Instanz antwortet, kann sie nicht in die Behälter eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Behälter des eigenen Plugins. Besitzer sollten zuerst prüfen und zuletzt schreiben: Ein Aufrufer darf `not_found` von `live_container_set` nicht als Beweis nehmen, dass der Stapel nicht abgelegt wurde, denn ein Besitzer kann ihn ablegen und dann scheitern. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein älterer Server liefert dort `not_found`, ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `ctx.abi_version()` mindestens `0x10040` (1.64) ist. Ein `not_found` kann auch bedeuten, dass die in diesem Tick für die Behälter anderer Plugins verfügbare Zeit aufgebraucht war; versuche es in einem späteren Tick erneut.
+
+Damit die Instanz eines anderen Plugins den Ressourcenspeicher des Plugins erreicht, hat die Definition des Blocks `storage: 1b` und die Instanz beantwortet zwei Aufrufe, `storage_read` und `storage_move`, so wie die Transfer API von Fabric einen `Storage<T>` liest und einlegt oder entnimmt. Die Art ist ein `StorageKind`: Gegenstand, Flüssigkeit oder Energie. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. Eine Ansicht besteht aus der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Alle Zahlen stehen in Little-Endian-Reihenfolge. Mengen sind Stückzahlen von Gegenständen, Droplets einer Flüssigkeit (81000 je Eimer) oder Energieeinheiten. `storage_read` antwortet nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und jeder über die Seite erreichbaren Ansicht mit vorangestellter Länge als `u32`. `storage_move` erhält die Art, die Höchstmenge, `take`, `simulate` und die Variante und antwortet mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Mit `simulate` ändert sich nichts. Ein Block ohne `storage` ergibt `not_found` und wird nicht gefragt. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig.
+
+Die Instanzen anderer Plugins erreichen den Speicher über `live_storage_read` und `live_storage_move`, mit 6 als Seite, wenn sie keine angeben, und einem `StorageKind`. Eine echte Bewegung (`simulate` ist falsch) an einem geschützten Block ergibt `conflict`, bevor der Besitzer gefragt wird. Beim Lesen und Simulieren ist das nicht so. Während die Instanz antwortet, kann sie nicht in den Speicher eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Speicher des eigenen Plugins. `not_found` kann auch bedeuten, dass die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Versuche es dann in einem späteren Tick erneut. Besitzer sollten zuerst prüfen und zuletzt schreiben: Ein Aufrufer darf `not_found` von `live_storage_move` nicht als Beweis nehmen, dass nichts bewegt wurde, denn ein Besitzer kann die Ressource bewegen und danach fehlschlagen, und keine Transaktion macht das rückgängig. Der Zugriff auf den Speicher eines anderen Plugins ist ab Plugin-API 1.69 möglich. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` (1.69) ist.
+
+Ein Plugin, das auf den Speicher eines anderen Plugins zugreift, kann statt der Bytes `calcite.transfer` verwenden. `ItemStorage`, `FluidStorage` und `EnergyStorage` nennen einen Block und eine Seite, und `views`, `insert` und `extract` arbeiten mit typisierten Werten. Vergleiche Varianten mit `same`, denn ihre Komponenten kommen in beliebiger Reihenfolge. Um eine Flüssigkeit von einem Tank in einen anderen zu bewegen, simuliere zuerst beide Enden:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Das Simulieren prüft den Schutz anderer Plugins nicht. Frage deshalb `guarded`, bevor du etwas entnimmst. Nimmt das letzte `insert` weniger auf, als entnommen wurde, oder schlägt es fehl, muss das Plugin den Rest zurücklegen oder behalten. Für Energie übernimmt das `calcite.energy`: `move(ctx, from, to, most)` gibt den angekommenen `amount` zurück und wie viel `unconfirmed` ist, also was keines der beiden Enden bestätigt. Es legt Energie nur zurück, wenn das Ziel sie sicher nicht gespeichert hat.
 
 ## Menüs {#menus}
 
@@ -433,13 +483,33 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_light`, `live_biome` | Ermitteln Licht und Biom an einer Position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Übermitteln Spielern in der Nähe Geräusche, Partikel, Weltereignisse und Abbaurisse. |
 | `live_game_event`, `live_explode` | Benachrichtigen Sculk-Sensoren oder lösen eine Explosion aus. |
+| `live_minecart_explode` | Lässt eine TNT-Lore explodieren. Der Schaden wird `igniter` zugerechnet, bei `none` dem, der die Lore gezündet hat. `speed` gibt Blöcke pro Tick an, `-1.0` steht für die eigene horizontale Geschwindigkeit der Lore. Ist `tnt_explodes` aus, gibt der Aufruf false zurück und entfernt nur gezündete Loren. Schadenshandler können laufen. Ein verschachteltes `explosion`-Ereignis wird nicht ausgelöst. |
 | `live_loot` | Ermittelt zufällige Beute anhand einer Beutetabelle. |
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 
+Ab API 1.97 kann eine Vibration mit `live_particles` einer bewegten Entität folgen. Setze `destination` auf `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` mit ihrer UUID und `arrival_in_ticks` auf eine positive ganze Zahl. Sie führt zu den Füßen. Mit `y_offset` in `destination` kannst du eine Höhe darüber angeben, zum Beispiel 1.62 für die Augen eines stehenden Spielers. Das Ziel muss in dieser Welt sein. Auch mit `far` oder `only` sehen nur Spieler, die das Ziel verfolgen, und der Zielspieler selbst das Partikel.
+
 Für `live_portal_exit` muss der Server unter Umständen Chunks laden. Während eines Aufrufs ist das nicht möglich. Beim ersten Versuch erhältst du dann `conflict`. Ab dem Ende dieses Ticks liefert derselbe Aufruf 100 Ticks lang das Ergebnis. Merke dir daher die Anfrage und wiederhole sie im nächsten Tick.
+
+### Blockeffekte {#block-effects}
+
+Ein `BlockCue` zeigt mit `live_level_event` einen Effekt, ohne die Welt zu verändern. Seine `BlockData` können vom Block an `pos` abweichen.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen die Abbaupartikel, außer `player`. Lass `silent` weg, um auch das Geräusch abzuspielen. Ohne `some(player)` sehen alle in der Nähe den Effekt. `BlockCue.brush_complete(state)` und `BlockCue.bone_meal()` sendest du genauso. Beide spielen auch ein Geräusch ab. Die Partikel des Knochenmehls hängen vom Block ab, den der Client an `pos` hat: Es muss Wasser oder ein Block sein, auf den Knochenmehl wirkt. Im Paket kann `pos.y` Werte von -2048 bis 2047 annehmen.
 
 ### Markierungen auf Karten {#marks-on-maps}
 
@@ -471,6 +541,36 @@ Der Ordner `data/` deines Plugins ist ein [Datenpaket](registries.md#in-a-data-p
 
 Lies die benötigten Daten bei `start` und erneut bei `reload` ein. So sparst du dir das Einlesen in jedem Tick. Bei beiden Aufrufen kannst du auch eigene Dateien des Plugins lesen, die Vanilla nicht verwendet, etwa Rezepte für deine Maschinen. Ein unbekannter Name liefert `not_found`. Solche Fehler übersieht man im Protokoll leicht. Lass deshalb einen Test alle Tags, Geräusche und Fortschritte nachschlagen, die im Code vorkommen.
 
+In `calcite.pack_entries` listet `pack_files(ctx, "recipe")` jede ausgewählte Datei einschließlich der Unterordner einmal auf, sortiert nach Datei-ID. Übergib eine vollständige ID wie `probe:recipe/turning/cog.json` an `ctx.live_resource`, um die Datei aus dem höchstpriorisierten Paket zu lesen, das sie enthält.
+
+`pack_keys(ctx, "recipe")` listet gültige Schlüssel der JSON-Einträge in derselben Reihenfolge auf, ohne den Inhalt zu lesen. Im Beispiel ergibt das `probe:turning/cog`. Mit `pack_keys(ctx, "recipe/turning")` lautet der Schlüssel `probe:cog`. Verwende ihn in `pack_value(ctx, "recipe/turning", "probe:cog")`. Nur das letzte `.json` entfällt. Ein leerer Ordner ergibt eine leere Liste.
+
+### Tiervarianten {#animal-variants}
+
+Mit `calcite.variants` erstellst du Varianten für Katzen, Hühner, Kühe, Frösche, Schweine, Wölfe und Zombie-Nautilusse. Frösche und Zombie-Nautilusse haben nur Texturvarianten. Wölfe verwenden `Assets.Wolf` mit Texturen für wilde, gezähmte und wütende Tiere. Speichere den ersten JSON-Wert unter `Animal.Pig.skin_path("farm:reed")` und den zweiten unter `Animal.Pig.sound_path("farm:reed")`. Lege die Textur ins Ressourcenpaket.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Für das natürliche Spawnen fügst du `SpawnRule`-Einträge zu `spawn_conditions` hinzu. Eine Regel ohne Bedingung gilt überall. Beim Erstellen werden fehlende, aber erforderliche Werte für Jungtiere von den erwachsenen Tieren übernommen. Eine ausdrücklich leere Klanggruppe bleibt leer. Kühe verwenden eine gemeinsame Klanggruppe. `SkinVariant.read` und `SoundVariant.read` lesen JSON. Ihre `live`-Methoden lesen die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Beim Lesen sind beide Gruppen erforderlich, wenn das Format sie verlangt.
+
 ## Die reguläre API {#the-ordinary-api}
 
 In einem Live-Aufruf kannst du auch Funktionen aus dem regionalen und globalen Gültigkeitsbereich verwenden, die an keine bestimmte Region gebunden sind. Dazu gehören `log`, `id_resolve`, `player_send`, `data_read` und `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` und weitere. Sie funktionieren unabhängig vom Aufenthaltsort des Spielers und erfordern dieselben Berechtigungen wie sonst. Ihre Änderungen werden erst nach Ende des Aufrufs wirksam. Schlägt er fehl, entfallen sie ganz.
@@ -482,6 +582,7 @@ Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Varia
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Auch ein mit `command_run_console` ausgeführter Befehl läuft erst nach Ende des Aufrufs. Seine Wirkung kannst du daher im selben Aufruf noch nicht auslesen.
 
@@ -558,7 +659,7 @@ Die meisten dieser Probleme traten bei der Umsetzung der Create-Mod als Plugin a
 - **Clients können das Plugin dazu bringen, zu viele Daten zu speichern.** Nutzdaten können beliebige Positionen, Spieler oder Zahlen enthalten. Begrenze die gespeicherte Datenmenge pro Spieler und lösche sie bei `player_leave`.
 - **Ein Handle ist veraltet.** Nach einem Weltwechsel hat eine Entität ein anderes Handle. Speichere für dauerhafte Verweise die UUID und schlage die Entität mit `live_entity_by_uuid` nach.
 - **Die Antwort auf `craft` hängt von mehr als dem Inhalt des Handwerksfelds ab.** Der Server speichert jede Antwort zwischen.
-- **Du verwendest `live_craft` für ein im Plugin programmiertes Rezept.** Live-Aufrufe lassen sich nicht verschachteln. Deshalb fragt `live_craft` den Callback `craft` nicht ab und findet keine Rezepte, deren `recipe_serializer` die Angabe `crafting` enthält. Ein Plugin, das selbst Gegenstände herstellt, muss auch diese Rezepte prüfen. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
+- **Rezepte mit einem `craft`-Handler.** Beide Aufrufe verwenden die vom Server gespeicherten Antworten. `live_craft` überspringt unbeantwortete Rezepte. `live_craft_preview` hält beim ersten davon an und liefert `pending`. Die normale Herstellung liefert die Antwort. Bis jemand dieses Feld ausprobiert, kann es daher bei `pending` bleiben. Live-Aufrufe lassen sich nicht verschachteln. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
 - **Das Plugin läuft als Debug-Build.** Siehe [Grenzwerte](#limits).
 
 ## Tests {#testing}

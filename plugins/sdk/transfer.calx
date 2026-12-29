@@ -1,0 +1,361 @@
+/// Reads and moves what another plugin's block stores, in the shape of Fabric's Transfer API.
+/// `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side. Amounts are item
+/// counts, fluid droplets (81000 a bucket) or energy units.
+///
+/// This is the calling side only: a block's own instance answers `storage_read` and
+/// `storage_move` itself. A plugin's own storage and vanilla blocks give `not_found`. The calls are
+/// from plugin API 1.69, so a plugin for older servers checks `ctx.abi_version()` is at least
+/// `0x10045` first.
+module transfer
+
+import calcite.{AbiError, HANDLE_REGISTRY_ENTRY, LiveCtx, REGISTRY_FLUID, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM, World}
+import item_nbt.{same_item_tag}
+import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+/// The side that names none.
+pub const SIDE_NONE: u32 = 6
+
+fn bad_layout() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+/// An item with the components that tell stacks apart.
+pub struct ItemVariant {
+    pub id: u32
+    /// A nameless binary NBT compound, or nothing. Its keys come in any order, so compare
+    /// variants with `same`.
+    pub components: List<u8> = []
+}
+
+impl ItemVariant {
+    /// The item `item`, without components. Gives `bad_handle` for an entry of another registry,
+    /// or for the plugin's own item resolved while loading, when it has no ID yet.
+    pub fn of(item: RegistryEntry) -> ItemVariant ! AbiError {
+        return ItemVariant { id: try id_in(REGISTRY_ITEM, item) }
+    }
+
+    /// The same item with `components`, a nameless binary NBT compound.
+    pub fn with_components(self, components: List<u8>) -> ItemVariant {
+        return ItemVariant { id: self.id, components: settled(components) }
+    }
+
+    pub fn is_empty(self) -> bool { return self.id == 0 }
+
+    /// Whether `other` is the same item with the same components.
+    pub fn same(self, other: ItemVariant) -> bool {
+        return self.id == other.id and same_components(self.components, other.components)
+    }
+}
+
+/// A fluid with the components that tell fluids apart.
+pub struct FluidVariant {
+    pub id: u32
+    /// A nameless binary NBT compound, or nothing. Its keys come in any order, so compare
+    /// variants with `same`.
+    pub components: List<u8> = []
+}
+
+impl FluidVariant {
+    /// The fluid `fluid`, without components. Gives `bad_handle` for an entry of another registry,
+    /// or for the plugin's own fluid resolved while loading, when it has no ID yet.
+    pub fn of(fluid: RegistryEntry) -> FluidVariant ! AbiError {
+        return FluidVariant { id: try id_in(REGISTRY_FLUID, fluid) }
+    }
+
+    /// The same fluid with `components`, a nameless binary NBT compound.
+    pub fn with_components(self, components: List<u8>) -> FluidVariant {
+        return FluidVariant { id: self.id, components: settled(components) }
+    }
+
+    pub fn is_empty(self) -> bool { return self.id == 0 }
+
+    /// Whether `other` is the same fluid with the same components.
+    pub fn same(self, other: FluidVariant) -> bool {
+        return self.id == other.id and same_components(self.components, other.components)
+    }
+}
+
+/// One part of a storage: what it holds and how much it can hold. An empty one has amount 0.
+pub struct StorageView<T> {
+    pub variant: T
+    pub amount: i64
+    pub capacity: i64
+}
+
+/// One part of an energy storage.
+pub struct EnergyView {
+    pub amount: i64
+    pub capacity: i64
+}
+
+/// The items a block stores, reached from one side.
+pub struct ItemStorage {
+    spot: Spot
+}
+
+impl ItemStorage {
+    pub fn at(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> ItemStorage {
+        return ItemStorage { spot: Spot { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_ITEM } }
+    }
+
+    /// Reads what the side reaches. Gives `not_found` where there's no item storage.
+    pub fn views(self, ctx: LiveCtx) -> List<StorageView<ItemVariant>> ! AbiError {
+        var out = List<StorageView<ItemVariant>>()
+        for v in try self.spot.read(ctx) {
+            out.push(StorageView { variant: ItemVariant { id: v.id, components: v.components.copy() }, amount: v.amount, capacity: v.capacity })
+        }
+        return out
+    }
+
+    /// Puts in up to `amount` and gives how many went in. With `simulate` nothing moves and it
+    /// gives how many would. A real move can fail with `not_found` after the block took something.
+    pub fn insert(self, ctx: LiveCtx, item: ItemVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        return try self.spot.move(ctx, encoded(item.id, item.components), amount, false, simulate)
+    }
+
+    /// Takes out up to `amount` and gives how many came out, or would with `simulate`. A real move
+    /// can fail with `not_found` after the block gave something.
+    pub fn extract(self, ctx: LiveCtx, item: ItemVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        return try self.spot.move(ctx, encoded(item.id, item.components), amount, true, simulate)
+    }
+
+    /// Whether another plugin guards the block, so a real `insert` or `extract` gives `conflict`.
+    /// Simulating doesn't check this. Ask before taking out of one storage what goes into another.
+    pub fn guarded(self, ctx: LiveCtx) -> bool ! AbiError { return try self.spot.guarded(ctx) }
+}
+
+/// The fluids a block stores, reached from one side.
+pub struct FluidStorage {
+    spot: Spot
+}
+
+impl FluidStorage {
+    pub fn at(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> FluidStorage {
+        return FluidStorage { spot: Spot { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_FLUID } }
+    }
+
+    /// Reads what the side reaches. Gives `not_found` where there's no fluid storage.
+    pub fn views(self, ctx: LiveCtx) -> List<StorageView<FluidVariant>> ! AbiError {
+        var out = List<StorageView<FluidVariant>>()
+        for v in try self.spot.read(ctx) {
+            out.push(StorageView { variant: FluidVariant { id: v.id, components: v.components.copy() }, amount: v.amount, capacity: v.capacity })
+        }
+        return out
+    }
+
+    /// Puts in up to `amount` droplets and gives how many went in, or would with `simulate`. A
+    /// real move can fail with `not_found` after the block took something.
+    pub fn insert(self, ctx: LiveCtx, fluid: FluidVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        return try self.spot.move(ctx, encoded(fluid.id, fluid.components), amount, false, simulate)
+    }
+
+    /// Takes out up to `amount` droplets and gives how many came out, or would with `simulate`. A
+    /// real move can fail with `not_found` after the block gave something.
+    pub fn extract(self, ctx: LiveCtx, fluid: FluidVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        return try self.spot.move(ctx, encoded(fluid.id, fluid.components), amount, true, simulate)
+    }
+
+    /// Whether another plugin guards the block, so a real `insert` or `extract` gives `conflict`.
+    /// Simulating doesn't check this. Ask before taking out of one storage what goes into another.
+    pub fn guarded(self, ctx: LiveCtx) -> bool ! AbiError { return try self.spot.guarded(ctx) }
+}
+
+/// The energy a block stores, reached from one side.
+pub struct EnergyStorage {
+    spot: Spot
+}
+
+impl EnergyStorage {
+    pub fn at(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> EnergyStorage {
+        return EnergyStorage { spot: Spot { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_ENERGY } }
+    }
+
+    /// Reads what the side reaches. Gives `not_found` where there's no energy storage.
+    pub fn views(self, ctx: LiveCtx) -> List<EnergyView> ! AbiError {
+        var out = List<EnergyView>()
+        for v in try self.spot.read(ctx) { out.push(EnergyView { amount: v.amount, capacity: v.capacity }) }
+        return out
+    }
+
+    /// Puts in up to `amount` and gives how much went in, or would with `simulate`. A real move
+    /// can fail with `not_found` after the block took something.
+    pub fn insert(self, ctx: LiveCtx, amount: i64, simulate: bool) -> i64 ! AbiError {
+        return try self.spot.move(ctx, [], amount, false, simulate)
+    }
+
+    /// Takes out up to `amount` and gives how much came out, or would with `simulate`. A real move
+    /// can fail with `not_found` after the block gave something.
+    pub fn extract(self, ctx: LiveCtx, amount: i64, simulate: bool) -> i64 ! AbiError {
+        return try self.spot.move(ctx, [], amount, true, simulate)
+    }
+
+    /// Whether another plugin guards the block, so a real `insert` or `extract` gives `conflict`.
+    /// Simulating doesn't check this. Ask before taking out of one storage what goes into another.
+    pub fn guarded(self, ctx: LiveCtx) -> bool ! AbiError { return try self.spot.guarded(ctx) }
+}
+
+// A side of a block and the kind of storage asked for there.
+struct Spot {
+    world: World
+    x: i32
+    y: i32
+    z: i32
+    side: u32
+    kind: u32
+}
+
+impl Spot {
+    fn read(self, ctx: LiveCtx) -> List<RawView> ! AbiError {
+        return try parse_views(try ctx.live_storage_read(self.world, self.x, self.y, self.z, self.side, self.kind), self.kind)
+    }
+
+    fn guarded(self, ctx: LiveCtx) -> bool ! AbiError {
+        return try ctx.live_guarded(self.world, self.x, self.y, self.z) == 2
+    }
+
+    fn move(self, ctx: LiveCtx, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> i64 ! AbiError {
+        return try ctx.live_storage_move(self.world, self.x, self.y, self.z, self.side, self.kind, variant, amount, take, simulate)
+    }
+}
+
+struct RawView {
+    id: u32
+    components: List<u8>
+    amount: i64
+    capacity: i64
+}
+
+// A handle's upper half is its kind and one more than its registry, its lower half the entry's
+// ID. An entry of a plugin's own has no ID while it loads, which the lower half's top bit says.
+fn id_in(registry: u32, entry: RegistryEntry) -> u32 ! AbiError {
+    let id = u32.wrap(entry.raw)
+    if u32.wrap(entry.raw >> 32) != (HANDLE_REGISTRY_ENTRY << 24) | (registry + 1) or id & 0x8000_0000 != 0 { fail AbiError { code: STATUS_BAD_HANDLE } }
+    return id
+}
+
+// No components have no compound, so an empty one is none.
+fn settled(components: List<u8>) -> List<u8> {
+    return if components == [10, 0] { [] } else { components.copy() }
+}
+
+fn same_components(a: List<u8>, b: List<u8>) -> bool {
+    let x = settled(a)
+    let y = settled(b)
+    if x == y { return true }
+    if x.is_empty() or y.is_empty() { return false }
+    let left = compound(x) else return false
+    let right = compound(y) else return false
+    return same_item_tag(left, right)
+}
+
+fn compound(bytes: List<u8>) -> Tag? {
+    var at = 0usize
+    return match decode_any(bytes, mut at) { ok(tag) => some(tag), err(_) => none }
+}
+
+fn encoded(id: u32, components: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    if id != 0 {
+        put_u32_le(mut out, id)
+        out.extend(settled(components))
+    }
+    return out
+}
+
+fn parse_views(bytes: List<u8>, kind: u32) -> List<RawView> ! AbiError {
+    var out = List<RawView>()
+    var at = 0usize
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { fail bad_layout() }
+        let size = usize(u32_le(bytes, at))
+        at += 4
+        if size < 20 or bytes.len() - at < size { fail bad_layout() }
+        let view = bytes[at..at + size]
+        at += size
+        let variant_len = usize(u32_le(view, 0))
+        if variant_len != size - 20 { fail bad_layout() }
+        let variant = view[4..4 + variant_len]
+        let amount = i64_le(view, 4 + variant_len)
+        let capacity = i64_le(view, 12 + variant_len)
+        if amount < 0 or capacity < 0 or amount > capacity { fail bad_layout() }
+        var id = 0u32
+        var components = List<u8>()
+        if variant_len > 0 {
+            if variant_len < 4 { fail bad_layout() }
+            id = u32_le(variant, 0)
+            if kind == STORAGE_KIND_ENERGY or id == 0 { fail bad_layout() }
+            if variant_len > 4 { components = variant[4..].copy() }
+        } else if kind != STORAGE_KIND_ENERGY and amount != 0 {
+            fail bad_layout()
+        }
+        out.push(RawView { id: id, components: components, amount: amount, capacity: capacity })
+    }
+    return out
+}
+
+@test
+fn variants() {
+    let snbt_bytes = |snbt: str| {
+        var out = List<u8>()
+        encode_any(parse_snbt(String(snbt))!, mut out)
+        out
+    }
+    let handle = |registry: u32, id: u32| RegistryEntry { raw: (6u64 << 56) | (u64(registry + 1) << 32) | u64(id) }
+    let stone = ItemVariant.of(handle(REGISTRY_ITEM, 3))!
+    assert(stone.id == 3 and not stone.is_empty() and encoded(stone.id, stone.components) == [3, 0, 0, 0])
+    let water = FluidVariant.of(handle(REGISTRY_FLUID, 2))!
+    assert(water.id == 2 and FluidVariant.of(handle(REGISTRY_FLUID, 0))!.is_empty())
+    for wrong in [handle(REGISTRY_FLUID, 3), handle(REGISTRY_ITEM, 0x8000_0003)] {
+        assert(match ItemVariant.of(wrong) { ok(_) => false, err(e) => e.code == STATUS_BAD_HANDLE })
+    }
+
+    // An empty compound is no components, set through either way.
+    let bare = stone.with_components([10, 0])
+    assert(bare.components.is_empty() and bare.same(stone))
+    assert(encoded(3, [10, 0]) == [3, 0, 0, 0])
+
+    // Keys come in any order.
+    let one = water.with_components(snbt_bytes("\{grade:1,heat:2\}"))
+    let two = water.with_components(snbt_bytes("\{heat:2,grade:1\}"))
+    let other = water.with_components(snbt_bytes("\{grade:1,heat:3\}"))
+    assert(one.components != two.components and one.same(two))
+    assert(not one.same(other) and not one.same(water) and not water.same(one))
+    assert(not one.same(FluidVariant { id: 4, components: one.components.copy() }))
+}
+
+@test
+fn views_parse() {
+    let snbt_bytes = |snbt: str| {
+        var out = List<u8>()
+        encode_any(parse_snbt(String(snbt))!, mut out)
+        out
+    }
+    let view_bytes = |variant: List<u8>, amount: i64, capacity: i64| {
+        var out = List<u8>()
+        put_u32_le(mut out, u32.wrap(20 + variant.len()))
+        put_u32_le(mut out, u32.wrap(variant.len()))
+        out.extend(variant.copy())
+        put_i64_le(mut out, amount)
+        put_i64_le(mut out, capacity)
+        out
+    }
+    let refused = |bytes: List<u8>, kind: u32| match parse_views(bytes, kind) { ok(_) => false, err(e) => e.code == STATUS_BAD_LAYOUT }
+    let components = snbt_bytes("\{grade:1\}")
+    let plain = view_bytes(encoded(7, []), 100, 1000)
+    var both = plain.copy()
+    both.extend(view_bytes(encoded(7, components.copy()), i64.MAX, i64.MAX))
+    both.extend(view_bytes([], 0, 64))
+    let views = parse_views(both, STORAGE_KIND_FLUID)!
+    assert(views.len() == 3)
+    assert(views[0].id == 7 and views[0].components.is_empty() and views[0].amount == 100 and views[0].capacity == 1000)
+    assert(views[1].components == components and views[1].amount == i64.MAX and views[1].capacity == i64.MAX)
+    assert(views[2].id == 0 and views[2].amount == 0 and views[2].capacity == 64)
+    let energy = parse_views(view_bytes([], 5, 64), STORAGE_KIND_ENERGY)!
+    assert(energy.len() == 1 and energy[0].amount == 5 and energy[0].capacity == 64)
+
+    assert(refused(plain.copy(), STORAGE_KIND_ENERGY), "energy with a variant")
+    assert(refused(view_bytes([], 5, 64), STORAGE_KIND_ITEM), "an amount of nothing")
+    assert(refused(view_bytes(encoded(7, []), 100, 50), STORAGE_KIND_FLUID), "more than fits")
+    assert(refused(view_bytes([1, 2], 1, 2), STORAGE_KIND_FLUID), "half an ID")
+    assert(refused([0, 0], STORAGE_KIND_FLUID), "half a length")
+    assert(refused(plain[..plain.len() - 1].copy(), STORAGE_KIND_FLUID), "a view cut short")
+}

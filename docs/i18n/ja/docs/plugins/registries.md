@@ -34,7 +34,7 @@ pub struct LampItem {
 | アトリビュート | 登録するもの |
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
-| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
+| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
 | `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable`、`ignore_rider_moves`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`mob`（コンパウンドの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 
 ブロックの `resistance` や一部のステートでのレッドストーン信号など、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、石と同じ爆発耐性にし、点灯時に強さ 15 のレッドストーン信号を出すようにしたものです：
@@ -87,6 +87,50 @@ grant = ["registries"]
 
 `id_resolve` は、バニラのエントリと同じようにカスタムエントリを名前で検索します。
 
+`calcite.registry_sets.RegistrySet` は一つのレジストリのエントリを追加順に保持します。重複すると `add` と `add_entry` は false を返します。`names` はその時点の名前の一覧を返し、`entries` は現在の呼び出しで名前を解決します。
+
+名前、名前のリスト、または `#minecraft:logs` のようなタグを受け取る述語には `from_nbt` と `to_nbt` を使います。タグはそのまま保持されます。`contains` は `id_in_tag` で現在のパックを調べます。ロード中やタグが不明な場合は失敗することがあります。タグの場合、`names` は `none`、`entries` は `unsupported` を返します。リロードで名前の一つがなくなると、`entries` は `not_found` を返します。`contains` は残りの名前に対して引き続き使えます。[live インスタンス](live-instance.md)では、`live_tag` でタグの内容を一覧できます。`"feature"` コールバックで調べられるのはブロックのタグだけで、存在しないタグは空として扱われます。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## ゲームイベント {#game-events}
+
+どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
+
+範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
+
+## タグファイル {#tag-files}
+
+`calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
@@ -108,6 +152,8 @@ grant = ["registries"]
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
+
+定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
 
 ### 回転するブロック {#blocks-that-turn}
 
@@ -285,6 +331,64 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 カスタムブロックは `block_entity` でブロックエンティティの種類を指定します。その種類を `ticks: 1b` にすると、登録したプラグインは、対象がティック可能な各ティックで、ブロックエンティティの順序どおりに呼び出されます。ターゲットは種類のエントリーハンドル、入力は `BLOCK_CALLBACK_TICK` に続く `BlockTickCall` で、応答は空にします。保存データには `block_entity_nbt_read` と `block_entity_nbt_merge` を使用します。既定の `sync: 1b` では、その種類のリマップかバニラ表示を持つクライアントに、変更データとチャンクの初期データが送信されます。
 
+## 硫黄キューブのアーキタイプ {#sulfur-cube-archetypes}
+
+`calcite.sulfur` を使って、硫黄キューブがブロックを飲み込んだときの効果を定義します。`cube_file` が返す JSON を、同時に返されるデータパック内のパスに保存してください。`Archetype.read` は JSON を直接受け取ります。`Archetype.live` は `live` で選択されたパックのうち最も優先度の高いものからファイルを読み取り、見つからなければ `not_found` を返します。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` には先頭の `#` を除いたタグ名を渡します。キューブが飲み込めるアイテムは、別のアイテムタグ `#minecraft:sulfur_cube_swallowable` で決まります。1 つのアイテムに複数のアーキタイプが一致することもあります。
+
+`ExplosionSettings.fuse` は正のティック数です。`SoundSettings.push_sound_cooldown` の単位は秒です。接触ダメージには `DamageAmount` で固定値、一様分布、上下限を設けた正規分布、台形分布のいずれかを指定します。`location_based_effects` は各効果と任意の条件の JSON を保持します。パックの読み込み時にサーバーが内容とレジストリ参照を検証します。
+
+## ダメージタイプ {#damage-types}
+
+`calcite.damage_types` でデータパックを作成できます。`frost_file` が返す JSON を、戻り値のパス `data/bells/damage_type/frost.json` に保存します。サーバーがパックを読み込んだら、`live_entity_hurt` に `bells:frost` を渡せます。`message_id` は死亡メッセージの翻訳キーの末尾に付く文字列です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` は JSON を、`DamageType.live` は選択されたパックのファイルを読み込みます。どちらもレジストリを変更しません。`exhaustion` には `f32` で表せる有限の値を指定します。`DamageType.json` は `effects` と `death_message_type` がそれぞれ既定値の `hurt` と `default` なら、その項目を省略します。ダメージタイプのタグは別ファイルに記述します。
+
 ## クライアント {#clients}
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
@@ -326,6 +430,44 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 クリエイティブモードでは、バニラと同じく `custom_data` はクライアントが書けるものです。そのためクリエイティブのプレイヤーは、ベースのスタックにマーカーを付けて任意のカスタムアイテムのスタックを作れます。サーバーはそれをカスタムアイテムに戻しますが、クライアントに送られないプラグイン自身のコンポーネントは付きません。`creative` が false（既定値 true）のアイテムはこの方法では作れません。サーバーはそれが入るクリエイティブのスロット操作を無視し、クリエイティブではそのアイテムやそれを含むスタックを動かすことも消すこともできません：クライアントにはそのスロットが送り直されます。
 
 `custom_data` の `"calcite:item"` はサーバーのものです：`registry_register` はコンポーネントでこれを設定するアイテムの定義を拒否し、`item_make` はこれを設定するコンポーネントを拒否します。
+
+## 模様と絵画 {#patterns-and-paintings}
+
+`calcite.artwork` でデータパックのエントリを作成できます。パッケージ化する前に、`gallery_file` が返す JSON を `data/gallery/painting_variant/dawn.json` に保存してください。テクスチャはリソースパックで提供します。絵画の幅と高さはそれぞれ 1～16 ブロックです。タイトルと作者はどちらも省略できます。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| データパックのフォルダー | JSON の作成 | JSON の読み取り | `live` での読み取り |
+| --- | --- | --- | --- |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+ライブ呼び出しは、選択したパックのうち最も優先度の高いものからファイルを読み取ります。ファイルが見つからない場合は `not_found` を返します。防具の装飾の説明、絵画のタイトルと作者にはテキストの書式が保持されます。`decal` を省略すると false になります。
+
+`ItemEdit` の `ArmorTrim.set` と `ArmorTrim.read` は、名前による参照とインライン定義の両方に対応しています。`set_banner_layers` と `banner_layers` も同様です。インラインの装飾の説明には `Tag` を使います。鍛冶の材料には `TrimMaterialRef.set` を使ってください。`set_painting` と `set_pottery_pattern` はレジストリキーを受け取ります。`build` を呼び出すと参照を検証できます。
 
 ## レシピ {#recipes}
 
@@ -384,11 +526,62 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+
+`std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
+
+## 楽器とジュークボックスの曲 {#instruments-and-jukebox-songs}
+
+`calcite.sounds` でデータパック用の JSON を作れます。パッケージ化する前に `song_file()` の結果を `data/bells/jukebox_song/chime.json` に保存します。楽器の場合は `Instrument<Json>` を `Instrument.json` に渡し、`data/bells/instrument/chime.json` に保存します。時間の単位は秒です。`registries` があれば、読み込み時に `register_sound` でサウンドイベントを登録できます。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+`live` があれば、`JukeboxSong.live` と `Instrument.live` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `Instrument.read` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
+
+## ブロックのサウンドセット {#block-sound-sets}
+
+`BlockSoundSet` では、ブロックの破壊、歩行、設置、打撃、着地の音を個別に指定できます。いずれも省略可能で、`SoundEvent` を名前で参照するか、その場で定義します。`volume`（0.00001～10）と `pitch`（0.00001～2）の既定値はどちらも 1 です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+`live` 権限があると、`BlockSoundSet.live` は指定したキーに対して最も優先度の高いファイルを読みます。ファイルがなければ `not_found` を返します。手元の JSON には `BlockSoundSet.read` を使います。この例の出力はデータパックの `data/minecraft/block_sound_set/amethyst_block.json` に保存します。定義を編集しても実行中のワールドは変わりません。キーでファイルを取得するだけでは、ブロックの状態がどのセットを使用するかは分かりません。
 
 ## データパックの中 {#in-a-data-pack}
 

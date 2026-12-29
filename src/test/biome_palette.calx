@@ -307,6 +307,92 @@ fn test_packed_limits() {
     }
 }
 
+fn check_biome_reads(c: BiomeContainer) {
+    // Both readers use the same XYZ order.
+    for i in 0usize..BIOME_ENTRIES {
+        let x = i32.wrap(i & 15usize)
+        let y = i32.wrap(i >> 8)
+        let z = i32.wrap((i >> 4) & 15usize)
+        assert(c.get_at(i) == c.get(x, y, z))
+    }
+}
+
+fn test_mixed_biome_edits() {
+    var c = BiomeContainer.new(255, 256)
+    c.set_at(63, 201)
+    c.set_at(4095, 201)
+    check_biome_reads(c)
+    let pair = c.copy()
+    c.set_at(63, 255)
+    c.set_at(4095, 255)
+    // The second entry is unused. Resizing can change the order without
+    // changing the number of entries.
+    assert(c.get_and_set_at(64, 0) == 255)
+    assert(c.get_at(64) == 0 and pair.get_at(64) == 255 and pair.get_at(4095) == 201)
+    check_biome_reads(c)
+    check_biome_reads(pair)
+    c.fill_region(0, 1, 2, 2, 3, 4, 128)
+    c.set_at(31, 254)
+    assert(c.get_at(31) == 254 and c.get_at(biome_index(0, 1, 2)) == 128)
+    check_biome_reads(c)
+    verify_roundtrips(c, 256, 2, 2, 4, "mixed high IDs")
+    assert(c.get_and_set_at(31, 13) == 254)
+    assert(c.get_at(31) == 13)
+    check_biome_reads(c)
+    c.fill(201)
+    assert(c.get_at(31) == 201)
+    check_biome_reads(c)
+    var high = BiomeContainer.new(256, 257)
+    high.set_at(32, 0)
+    high.set_at(4095, 255)
+    assert(high.get_at(0) == 256 and high.get_at(32) == 0)
+    check_biome_reads(high)
+
+    // An over-wide wire palette can have fewer entries than its width allows.
+    var bytes: List<u8> = [2, 2, 240, 1, 181, 1]
+    for _ in 0usize..128 {
+        for _ in 0usize..8 { bytes.push(85) }
+    }
+    var pos = 0usize
+    let ok(wire) = BiomeContainer.read(256, bytes, mut pos) else panic("two-bit biome palette rejected")
+    assert(wire.get_at(0) == 181 and wire.get_at(4095) == 181)
+    check_biome_reads(wire)
+
+    // Compare all four byte lanes with the original values. Edits can
+    // replace the palette in place or promote to a wider one.
+    for top in [255u32, 256u32] {
+        let distinct = [top, 0u32, 202u32, 73u32]
+        for count in 2usize..=4usize {
+            var values = List<u32>()
+            for i in 0usize..BIOME_ENTRIES { values.push(distinct[i % count]) }
+            var sample = BiomeContainer.from_values(top, 257, values)
+            let kept = sample.copy()
+            if count == 3usize {
+                // Insert a fourth value through each writer without growing
+                // the width or clearing the cache through some other edit.
+                var one = sample.copy()
+                var area = sample.copy()
+                one.set_at(64, 13)
+                area.fill_region(1, 2, 3, 2, 3, 4, 14)
+                assert(one.get_at(64) == 13 and area.get_at(64) == values[64])
+                assert(area.get_at(biome_index(1, 2, 3)) == 14 and area.get(2, 3, 4) == 14)
+                var encoded = List<u8>()
+                area.write_exact(mut encoded)
+                var at = 0usize
+                let ok(decoded) = BiomeContainer.read_exact(257, encoded, mut at) else panic("edited biomes")
+                assert(at == encoded.len())
+                for j in 0usize..BIOME_ENTRIES { assert(decoded.get_at(j) == area.get_at(j)) }
+            }
+            for j in 0usize..BIOME_ENTRIES { assert(sample.get_at(j) == values[j]) }
+            assert(sample.get_and_set_at(4095, 200) == values[4095])
+            sample.set_at(0, 13)
+            sample.fill_region(2, 2, 2, 3, 3, 3, 5)
+            assert(sample.get_at(0) == 13 and sample.get_at(4095) == 200 and sample.get(2, 2, 2) == 5)
+            assert(kept.get_at(0) == top and kept.get_at(4095) == values[4095])
+        }
+    }
+}
+
 fn test_chunk_per_block_fillbiome_and_noise_biomes() {
     let table = BlockStates.new([1], [1], 67)
     var chunk = Chunk.new(table, -64, 4, 0)
@@ -429,6 +515,7 @@ pub fn main() {
     }
     check(pos == 2, "oversized biome palette read past its count")
     test_all_tiers()
+    test_mixed_biome_edits()
     test_from_values_and_helpers()
     test_unpack_entries()
     test_packed_limits()

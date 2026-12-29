@@ -1,0 +1,150 @@
+/// Explicit registry entries or one of their tags, as used in block and item predicates.
+/// Names survive a reload. Resolve them in the invocation that will use them.
+module registry_sets
+
+import abi
+import calcite.{AbiError, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8, STATUS_UNSUPPORTED}
+import kit.{Ctx, checked}
+import std.nbt.{Tag}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn resolve<C: Ctx>(ctx: C, registry: u32, name: String) -> RegistryEntry ! AbiError {
+    var raw = 0u64
+    _ = try checked(abi.id_resolve(ctx.token_of(), registry, name, mut raw))
+    return RegistryEntry { raw: raw }
+}
+
+fn name_of<C: Ctx>(ctx: C, entry: RegistryEntry) -> String ! AbiError {
+    var bytes = List<u8>()
+    _ = try checked(abi.id_name(ctx.token_of(), entry.raw, mut bytes))
+    let name = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+    return name
+}
+
+// A block and an item can have the same name. Ask the host for the entry in this
+// registry. The upper half of a handle is its kind and registry. The lower half may
+// differ, as an entry of the plugin's own keeps the handle it had while loading.
+/// Returns the name only after checking that the handle belongs to this registry.
+pub fn checked_name<C: Ctx>(ctx: C, registry: u32, entry: RegistryEntry) -> String ! AbiError {
+    let name = try name_of(ctx, entry)
+    if (try resolve(ctx, registry, name)).raw >> 32 != entry.raw >> 32 { fail invalid() }
+    return name
+}
+
+fn tag_key(text: String) -> String ! AbiError {
+    let split = text.find(":")
+    let first = if let i = split { i + 1 } else { 0usize }
+    if first >= text.len() or text.starts_with("..:") { fail invalid() }
+    for i in 0..text.len() {
+        if split == some(i) { continue }
+        let c = text.byte_at(i)
+        if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') { continue }
+        if c == b'_' or c == b'-' or c == b'.' or (i >= first and c == b'/') { continue }
+        fail invalid()
+    }
+    return if first <= 1 { "minecraft:{text[first..]}" } else { text.copy() }
+}
+
+/// A set of names in insertion order, or a reference to a tag in the current data packs.
+pub struct RegistrySet {
+    kind: u32
+    named: String? = none
+    keys: LinkedMap<String, bool> = LinkedMap<String, bool>()
+}
+
+impl RegistrySet {
+    /// Starts an explicit set using a `REGISTRY_*` constant.
+    pub fn empty(registry: u32) -> RegistrySet {
+        return RegistrySet { kind: registry }
+    }
+
+    /// Names a tag without the `#`. The host looks it up when the set is tested.
+    pub fn tag(registry: u32, name: String) -> RegistrySet ! AbiError {
+        return RegistrySet { kind: registry, named: some(try tag_key(name)) }
+    }
+
+    pub fn registry(self) -> u32 { return self.kind }
+
+    pub fn tag_name(self) -> String? { return self.named.copy() }
+
+    /// The explicit names, each once. A tag has no explicit list.
+    pub fn names(self) -> List<String>? {
+        if self.named != none { return none }
+        var out = List<String>()
+        for (key, _) in self.keys { out.push(key.copy()) }
+        return some(out)
+    }
+
+    fn insert(mut self, name: own String) -> bool {
+        if self.keys.contains(name) { return false }
+        self.keys.insert(name, true)
+        return true
+    }
+
+    /// Resolves the name. Returns false for an entry already in the set.
+    pub fn add<C: Ctx>(mut self, ctx: C, name: String) -> bool ! AbiError {
+        if self.named != none { fail invalid() }
+        let entry = try resolve(ctx, self.kind, name)
+        return self.insert(try name_of(ctx, entry))
+    }
+
+    /// Accepts only an entry in this registry. A tag can't be edited.
+    pub fn add_entry<C: Ctx>(mut self, ctx: C, entry: RegistryEntry) -> bool ! AbiError {
+        if self.named != none { fail invalid() }
+        let name = try checked_name(ctx, self.kind, entry)
+        return self.insert(name)
+    }
+
+    /// Resolves the explicit names again, in insertion order. One that a reload took away
+    /// gives `not_found`. A tag gives `unsupported`: a live instance lists it with `live_tag`.
+    pub fn entries<C: Ctx>(self, ctx: C) -> List<RegistryEntry> ! AbiError {
+        if self.named != none { fail AbiError { code: STATUS_UNSUPPORTED } }
+        var out = List<RegistryEntry>()
+        for (key, _) in self.keys { out.push(try resolve(ctx, self.kind, key)) }
+        return out
+    }
+
+    /// Tests a current entry. For tags this has the same phase and registry limits
+    /// as `id_in_tag`. An unknown tag is an error, but holds nothing in a "feature" callback.
+    pub fn contains<C: Ctx>(self, ctx: C, entry: RegistryEntry) -> bool ! AbiError {
+        let name = try checked_name(ctx, self.kind, entry)
+        if let tag = self.named {
+            return try checked(abi.id_in_tag(ctx.token_of(), entry.raw, tag)) != 0
+        }
+        return self.keys.contains(name)
+    }
+
+    /// Reads a name, a list of names, or a tag beginning with `#`. Explicit
+    /// names are resolved here. A malformed list never yields a partial set.
+    pub fn from_nbt<C: Ctx>(ctx: C, registry: u32, data: Tag) -> RegistrySet ! AbiError {
+        var out = RegistrySet.empty(registry)
+        match data {
+            Tag.String(s) => {
+                if s.starts_with("#") { return try RegistrySet.tag(registry, s[1..]) }
+                _ = try out.add(ctx, s)
+            },
+            Tag.List(values) => {
+                for v in values {
+                    let Tag.String(name) = v else fail invalid()
+                    if name.starts_with("#") { fail invalid() }
+                    _ = try out.add(ctx, name)
+                }
+            },
+            _ => fail invalid(),
+        }
+        return out
+    }
+
+    /// Writes names, never invocation handles, as block and item predicates have them: a
+    /// single entry as its name alone. Placed feature lists and ingredients differ.
+    pub fn to_nbt(self) -> Tag {
+        if let tag = self.named { return Tag.String("#{tag}") }
+        var out = List<Tag>()
+        for (key, _) in self.keys {
+            if self.keys.len() == 1 { return Tag.String(key.copy()) }
+            out.push(Tag.String(key.copy()))
+        }
+        return Tag.List(out)
+    }
+}

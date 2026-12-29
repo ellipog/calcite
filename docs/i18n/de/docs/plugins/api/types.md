@@ -379,6 +379,8 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `craft` | 45 | Ergebnis eines Rezepts, dessen `recipe_serializer` im Plugin mit `crafting` definiert ist. Der Aufruf entspricht bei `CustomRecipe` den Methoden `matches` und `assemble`. Er erfolgt für Werkbank, Spielerinventar oder Werker vor den nachfolgenden Rezepten in der Reihenfolge der Rezeptverwaltung. Die Eingabe enthält Breite und Höhe des Rasters als `u32`. Das Raster ist wie bei `CraftingInput` auf den belegten Bereich zugeschnitten. Es folgen die Rezept-ID mit vorangestellter Länge als `u32` und dann zeilenweise im selben Format der Stapel jedes Slots mit Anzahl 1. Zahlen sind im Little-Endian-Format kodiert. Gib den Ergebnisstapel zurück oder nichts, wenn das Rezept nicht passt. Die Antwort wird für dasselbe Raster bis zum erneuten Einlesen der Rezepte oder zum Neustart der Instanz gespeichert und darf daher nur vom Raster abhängen. |
 | `map_mark_check` | 46 | Eine in der Hand gehaltene Karte wurde an einer Markierung des Plugins neu gezeichnet (`checkBanners`). Das Plugin kann die Markierung mit `live_map_mark` ändern oder mit `live_map_unmark` entfernen, wenn das markierte Objekt nicht mehr existiert. Der Aufruf erfolgt kurz nach dem Zeichnen der Blocksäule, an der die Markierung gesetzt wurde, nur bei nicht gesperrten Karten in Dimensionen ohne Decke. Die Eingabe enthält das Welt-Handle als `u64`, die Karten-ID als `i32`, den Schlüssel der Markierung mit vorangestellter Länge als `u32` und dann ihre Daten. Alle Zahlen sind im Little-Endian-Format kodiert. Keine Antwort. |
 | `container_fits` | 60 | Sammelabfrage von `container_may` für alle Slots beim Einlegen eines Stapels. Welche von `container_read` gelieferten Slots nehmen den Stapel gemäß `canPlaceItem` und `canPlaceItemThroughFace` an? Eingabe wie bei `container_read`, gefolgt vom Stapel. Antworte mit dem Byte 1 und den Slotnummern als Little-Endian-`u32` in beliebiger Reihenfolge. Passt der Stapel nirgends hinein, entfallen die Nummern. Lass Slots ohne freien Platz aus. Ein Trichter fragt zuerst hier nach und liest den Container nur, wenn ein Slot infrage kommt. Ist der Block von dieser Seite kein Container, antworte nur mit dem Byte 1. Bei leerer Antwort oder 0 fragt der Server bis zum Neustart der Instanz stattdessen für jeden Slot einzeln `container_may` ab. Beantworte die Sammelabfrage daher für alle Container des Plugins oder für keinen. |
+| `storage_read` | 61 | Die Instanz eines anderen Plugins liest mit `live_storage_read` den Ressourcenspeicher eines Blocks dieses Plugins, dessen Definition `storage` hat. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32`, den Blockzustand als `u32`, die Seite als `u32` (6 ohne Seitenangabe) und die Ressourcenart als `u32` (`StorageKind`), alle in Little-Endian-Reihenfolge. Antworte nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und danach jeder Ansicht mit vorangestellter Länge als `u32`: der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. |
+| `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `not_found`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ Mit `live_entity_watch` angeforderte Benachrichtigungen. Die Bits lassen sich ko
 | `come` | 1 | `entity_load` und `entity_unload` für die beobachteten Entitäten wie für eigene Entitäten des Plugins. |
 | `tick` | 2 | `entity_tick` vor jedem ihrer Ticks. |
 | `items` | 4 | Nur für `minecraft:item` und nur einzeln verwendbar. Löst `item_come` für jede Gegenstandsentität mit einem Gegenstand des Plugins aus. |
+
+### StorageKind
+
+Was ein Speicher enthält, für `live_storage_read` und `live_storage_move` sowie für die Aufrufe `storage_read` und `storage_move` des Besitzers.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `item` | 1 | Gegenstände: Eine Variante ist die Laufzeit-ID des Gegenstands mit optionalen Komponenten, Mengen sind Stückzahlen. |
+| `fluid` | 2 | Flüssigkeiten: Eine Variante ist die Laufzeit-ID der Flüssigkeit mit optionalen Komponenten, Mengen sind Droplets, 81000 je Eimer. |
+| `energy` | 3 | Energie: Varianten sind leer, Mengen und Kapazitäten sind Energieeinheiten. |
 
 ### LiveUpdate
 
@@ -528,6 +540,22 @@ Grund für die Bewegung eines Spielers. `player_move_block` meldet derzeit nur `
 | `teleport` | 1 | Eine Teleportation. |
 | `vehicle` | 2 | Ein Fahrzeug, in dem der Spieler mitfährt. |
 | `pushed` | 3 | Durch eine Entität, einen Kolben oder Wasser verschoben. |
+
+### TeleportRelative
+
+Welche Teile der Teleportation zu Beginn des Ereignisses relativ sind. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `x` | 1 | Die Bewegung bezieht sich auf die aktuelle X-Koordinate des Spielers. |
+| `y` | 2 | Die Bewegung bezieht sich auf die aktuelle Y-Koordinate des Spielers. |
+| `z` | 4 | Die Bewegung bezieht sich auf die aktuelle Z-Koordinate des Spielers. |
+| `yaw` | 8 | Die Drehung bezieht sich auf den aktuellen Gierwinkel des Spielers. |
+| `pitch` | 16 | Die Neigung bezieht sich auf den aktuellen Nickwinkel des Spielers. |
+| `velocity_x` | 32 | Die Geschwindigkeit entlang der X-Achse beibehalten. |
+| `velocity_y` | 64 | Die Geschwindigkeit entlang der Y-Achse beibehalten. |
+| `velocity_z` | 128 | Die Geschwindigkeit entlang der Z-Achse beibehalten. |
+| `rotate_velocity` | 256 | Den Geschwindigkeitsvektor vor der Übernahme entsprechend der Änderung von Gier- und Nickwinkel drehen. |
 
 ### TeleportCause
 
@@ -968,6 +996,7 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `heavy` | 79 | Ob ein Spieler unter Wasser für `isUnderWater` als außerhalb des Wassers gilt, sodass er dort läuft und nicht zu schwimmen beginnt. Atmung und Abbaugeschwindigkeit bleiben unverändert. Wird nicht gespeichert. |
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
+| `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
 
 ### LiveSlot
 
@@ -983,7 +1012,7 @@ Wo sich ein Stapel an einer Entität befindet.
 | `head` | 5 | Kopf. |
 | `body` | 6 | Körper, etwa für eine Pferderüstung. |
 | `saddle` | 7 | Sattel. |
-| `item` | 8 | Der Stapel einer Gegenstandsentität oder der erste Eintrag `item` in `data` eines vom Plugin definierten Typs. |
+| `item` | 8 | Ein fallengelassener Gegenstand, der Gegenstand einer Anzeige oder eines Rahmens, der aufhebbare Stapel eines Pfeils oder Dreizacks, der Stapel eines kleinen oder großen Feuerballs oder das erste `item`-Feld eines Plugin-Typs. Vor 1.93 nur der fallengelassene Gegenstand und der Plugin-Typ: die anderen ergaben `bad_argument`. |
 
 ### LiveActKind
 
@@ -1050,6 +1079,43 @@ Was der Spieler mit dem Gegenstand vorhat.
 | --- | --- | --- |
 | `load` | 0 | Eine Armbrust laden. |
 | `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
+
+### FishingHookState
+
+Was der Angelhaken gerade tut.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `flying` | 0 | Der Haken fliegt. |
+| `hooked` | 1 | Der Haken hängt an einer Entität. |
+| `bobbing` | 2 | Der Haken schwimmt im Wasser. |
+
+### LiveRaidStatus
+
+Wie es um den Überfall eines Angreifers steht.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `none` | 0 | In keinem Überfall. |
+| `ongoing` | 1 | Noch im Gange. |
+| `victory` | 2 | Die Spieler haben gewonnen. |
+| `loss` | 3 | Die Angreifer haben gewonnen. |
+| `stopped` | 4 | Abgebrochen. |
+
+### QuitCause
+
+Warum ein Spieler den Server verlassen hat.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `disconnected` | 0 | Die Gegenseite hat die Verbindung geschlossen oder der genaue Grund ist unbekannt. |
+| `kicked` | 1 | Ein Rauswurf, eine Sperre oder der Entzug der Zugangsberechtigung beendete die Sitzung. |
+| `timed_out` | 2 | Die Frist für das Lesen oder die Antwort auf ein Keep-alive lief ab. |
+| `fault` | 3 | Das Lesen, Verarbeiten oder Kodieren eines Pakets ist fehlgeschlagen. |
+| `server` | 4 | Der Server beendete die Sitzung aus einem anderen Grund, etwa wegen zu vieler Nachrichten. |
+| `transferred` | 5 | Das Gateway gab den Spieler für den Wechsel auf einen anderen Server frei. |
+| `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
+| `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
 
 ## Layouts {#layouts}
 
@@ -1821,6 +1887,23 @@ Die Eigenschaften eines Blockzustands, unabhängig davon, wo er platziert ist. 9
 | `map_color` | `u32` | 84 | Die Grundfarbe auf Karten. 0 für keine, 1 für Gras und 12 für Wasser. Eine Karte speichert diesen Wert mal 4 plus die Schattierung von 0 bis 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
 
+### TaskInfo
+
+Eine ausstehende Aufgabe des aufrufenden Plugins. 56 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Das Handle der Aufgabe. |
+| `delay` | `u32` | 8 | Ticks bis zur Fälligkeit, 0 wenn bereits fällig. |
+| `period` | `u32` | 12 | Ticks zwischen Ausführungen, 0 für eine einmalige Aufgabe. |
+| `callback` | `u32` | 16 | Die Callback-Nummer. |
+| `owner` | `u32` | 20 | Die Art des Besitzers als `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Die höherwertige Hälfte der UUID des Spielers oder der Entität, 0 bei einem anderen Besitzer. |
+| `uuid_least` | `u64` | 32 | Die niederwertige Hälfte der UUID des Spielers oder der Entität, 0 bei einem anderen Besitzer. |
+| `world` | `u64` | 40 | Das Handle der Welt des Chunks, 0 bei einem anderen Besitzer und bei einer nicht geladenen Welt. |
+| `chunk_x` | `i32` | 48 | Die X-Koordinate des Chunks, 0 bei einem anderen Besitzer. |
+| `chunk_z` | `i32` | 52 | Die Z-Koordinate des Chunks, 0 bei einem anderen Besitzer. |
+
 ### DataFolderStat
 
 Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
@@ -1831,3 +1914,26 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 | `modified` | `i64` | 8 | Zeitpunkt der letzten Änderung in Millisekunden seit 1970. |
 | `kind` | `u32` | 16 | Ein Wert vom Typ `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### GameEventInfo
+
+Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radius in Blöcken, in dem der Server Abschnitte mit Empfängern sucht. Jeder Empfänger prüft zusätzlich seine eigene Reichweite. |
+| `frequency` | `i32` | 4 | Schwingungsfrequenz von 1 bis 15, oder 0 für ein Ereignis ohne Schwingungsfrequenz. |
+
+### LiveRaider
+
+Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handle der Welt, in der die Überfall-ID gilt. |
+| `raid` | `i32` | 8 | ID des Überfalls. Erst `raid_status` prüfen, da auch null eine gültige ID ist. |
+| `wave` | `i32` | 12 | Die Welle, der sich der Angreifer angeschlossen hat, sonst null. |
+| `raid_status` | `u32` | 16 | Ein `LiveRaidStatus`. `none`, wenn kein Überfall diesen Angreifer mitzählt. |
+| `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
+| `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
+| `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |

@@ -57,7 +57,7 @@ The plugin requests the `commands` capability in `plugin.toml`, which is granted
 
 `@command("name")` goes on a function and registers it as `/name` when the plugin loads. Its parameters say how it runs:
 
-- The first is the context. With `ctx: RegionCtx`, only players run it, in the region they're in. With `ctx: GlobalCtx`, it runs in the global instance, and the console and RCON can run it as well as players.
+- The first is the context. With `ctx: RegionCtx`, only players run it, in the region they're in. With `ctx: GlobalCtx`, it runs in the global instance, and the console and RCON can run it as well as players. With `ctx: ServerCtx`, for a plugin granted `whole_world`, it runs in the server scope, and players, the console and RCON can run it.
 - An optional `src: Source` next says who ran it: `Source.Player(p)`, `Source.Console` or `Source.Rcon`. `src.player()` gives the player, if a player ran it.
 - The rest are the command's arguments, in order. An argument whose type is optional (`Player?`) or that has a default may be left out, and every argument after it must be optional too.
 - `requires: "node"` names the permission node it needs, and `aliases: "a, b"` registers the same command under other names.
@@ -97,7 +97,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 | `need(value, name)` | The value, or the failure "missing argument" for a required one that's absent. |
 | `reply(ctx, text, failure)` | Sends `text` to the sender, in red when `failure` is true. |
 | `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. |
-| `command_spec(path, args, optional_from, permission, scope)` | Builds the spec `command_register` takes. `arg_spec` builds each argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Builds the spec `command_register` takes. `replace` is optional; when true, takes `/<name>` from vanilla, like the spec's `replace` key below. `arg_spec` builds each argument. |
 
 The `arg_` helpers return `none` for an argument that wasn't given, and fail with a `Text` for one that doesn't read as the type.
 
@@ -116,13 +116,16 @@ A spec gives commands more than `@command` can, such as a path of several words 
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
 
-Each argument has a `name`, a `parser`, optional `props` and, with `suggest: "ask_server"`, completions from the plugin. The parsers are vanilla's: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` and `word`.
+Each argument has a `name`, a `parser`, optional `props` and, with `suggest: "ask_server"`, completions from the plugin. The parsers are vanilla's: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` and `word`.
 
 `props` depends on the parser:
 
 - `integer`, `long`, `float` and `double` take `min` and `max`, as the parser's own type. Both must be finite, and `min` no more than `max`. The client refuses a number outside them before it's sent.
 - `entity` takes the bytes `single` (one match only) and `players` (players only).
 - `resource` takes `registry`, the registry the ID must be in.
+- `pattern` checks `props.pattern` on the client and server. Optional `props.error` is text markup up to 256 UTF-8 bytes. The SDK helper `pattern_arg(name, pattern, error, ask_server)` takes a `Text` or `none` and defaults to no suggestions. The client and server show `props.error` when nothing matches at the start of the argument. If only the first part matches, as in `vault:main!`, they show Minecraft's own message about a missing space. Use `arg_text` to read the match or `arg_parsed<T>` to convert it. Answer completion requests before parsing partial input.
+
+  Both the pattern and its longest match are limited to 128 ASCII characters. Use letters, digits, `_`, `-`, `:`, `/` and `#`. A class `[...]` also accepts `.` and ascending ranges within `a-z`, `A-Z` or `0-9`. Put a literal hyphen last in a class. Repeat a character or class with `{n}` or `{min,max}` using positive decimal counts without leading zeros, with `min` at most `max`. After a variable repeat, the next character or class must share no characters with it. For example, `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` accepts `vault:main/blue-2.0`.
 
 This part registers `/kit give <player> <count>`, with a count from 1 to 64:
 
@@ -179,8 +182,11 @@ Answers are cached in each region for the rest of the tick, so checking the same
 | `command_run_console(line)` | Queues a command, without the `/`, to run as the console at the barrier. Commands queued by a failed callback are discarded. Global instance, server and live. Needs `console`, which runs any command there is, so with `require-trusted-plugins=true` an operator has to [grant it](capabilities-and-budgets.md#capabilities) or trust the plugin. | `bad_argument` for an empty line or one containing a newline; `budget_exceeded` when the call runs out of effect bytes. |
 | `permission_register(node, granted_to)` | Registers a node with its `PermissionDefault`. Registering it again changes its default. `@permission` calls it. Global instance, load phase only. | `bad_argument` for a node that isn't valid or a default above 6. `conflict` for a node another plugin registered. `wrong_phase` after load. |
 | `permission_register_namespace(prefix, granted_to)` | Sets the default for every node under `prefix`, including ones first used later, such as `homes.warp.spawn` under `homes.warp`. The prefix itself isn't covered. It lasts until the plugin unloads. Global instance, load phase only. | `bad_argument` for a prefix that isn't the plugin's ID or under it, one over 126 bytes or a default above 6. `wrong_phase` after load. |
+| `permission_list(in_namespaces, after, limit)` | Lists registered nodes, then namespaces, with each plugin ID and declared default. The SDK's `calcite.permissions.registrations` reads up to 128 rows at a time in a global, server or live call. Start with `false` and an empty name, then pass the last row's `is_namespace` and `name` until the page is empty. While plugins load, the list has only what has been registered so far. | `bad_argument` for a limit outside 1 to 128 or an invalid nonempty name. |
 | `permission_check(player, node)` | Whether the player has the node: 1 for yes, 0 for no. It asks the permissions provider, if one is claimed, and otherwise goes by the default and the player's operator level. Region, global instance, net, server and live. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `denied` inside a permissions provider's own check. |
 
 Where several apply, the permissions provider's answer wins, then the node's own registration, then the longest prefix.
+
+To find the declaration for `homes.edit`, import `PermissionLookup` from `calcite.permissions` and start with `var lookup = try PermissionLookup.new("homes.edit")`. Invalid names, including uppercase letters, give `bad_argument`. Call `lookup.add(page)` for each page of registrations in the same callback. After the last page, `lookup.found()` gives the matching registration or `none`. A namespace covers only names that follow it with a dot. The declared default can differ from a player's actual permission. Use `permission_check` for access decisions.
 
 Reference: [command](api/command.md), [permission](api/permission.md).

@@ -313,13 +313,32 @@ Med `agent-tools=true` kan KI-agenter som Claude Code og Codex bruke serveren ov
 2. Skriv `agents add <name> <level>` i konsollen. Nøkkelen skrives til `agents/<name>.key`.
 3. Gi agenten adressen, og nøkkelen som bearer-token: `Authorization: Bearer <key>`.
 
-Nivået er `look`, `play` eller `full`. Foreløpig finnes det bare verktøy for `look`, og dem har alle nivåene: hvordan det går med serveren, og hvem som er på. De endrer ingenting.
+Nivået er `look`, `play` eller `full`. Hvert nivå har også verktøyene til nivåene før.
+
+- **`look`** viser hvordan det går med serveren og hvem som er på, ticktider, minne og hva hver plugin koster, loggen og innstillingene, og blokkene, entitetene og et kart over et område. Det endrer ingenting.
+- **`play`** har også sin egen spiller, som heter `AI-<name>`, og som blir med, ser seg rundt, går, chatter, bryter og setter ut blokker, bruker gjenstander, slåss, åpner beholdere og lager ting. Den trenger ingen Minecraft-konto og sjekkes ikke mot hvitelisten, men du kan sparke den ut og utestenge den. Den tar ingen spillers plass, og ingen må vente på at den sover. Høyst 8 spiller samtidig. Den drar når agenten ikke har brukt den på 10 minutter, og når serveren starter på nytt eller går tilbake til et øyeblikk. Spilleren ser ikke gjennom vegger, men verktøyene i `look` gjør det.
+- **`full`** kjører kommandoer slik konsollen gjør, endrer innstillinger og kjører ticks. Gi det bare til en agent du ville latt bruke konsollen. Operatører får vite hva kommandoene gjør. Agenten kan ikke bruke `/agents`. Som over RCON kan den bare oppdatere Calcite og endre plugins med `restart-into-from-rcon=true`. Den kan også [lagre et øyeblikk](#moments) av serveren og gå tilbake til det.
 
 - **Hvem som kan koble til:** Bare programmer på denne maskinen. Skal andre slippe til, setter du `management-server-host` til en adresse de når, og `management-server-tls-keystore` til sertifikatet ditt. Uten TLS kan ikke agenter koble til der.
 - **Når administrasjonsserveren er på:** Agentene bruker adressen og porten dens. Sett `management-server-port`, for 0 velger en ny ved hver oppstart.
 - **Logg:** Det hver agent gjør, står i `logs/agents/<name>.log`.
-- **Hemmeligheter:** Agenter ser aldri passord eller nøkler. Tekst som spillere har skrevet, er merket som deres, så en agent kan skille den fra din.
+- **Hemmeligheter:** Agenter ser aldri passord eller nøkler. Tekst som spillere har skrevet, er merket som deres, så en agent kan skille den fra din. Resten av loggen og innstillingene ser de, for eksempel IP-adressene til spillerne og seeden til verdenen.
 - **Fjerne en:** `agents remove <name>`. Nøkkelen slutter å virke med en gang.
+
+### Øyeblikk {#moments}
+
+`/moment save <name>` lagrer hele serveren slik den er nå: alle dimensjoner, spillerne og det plugins lagrer. `/moment back <name>` setter serveren tilbake dit mens spillerne fortsatt er koblet til. De ser en lasteskjerm. Det er for å prøve noe og angre det, og krever tillatelsesnivå 4 eller konsollen.
+
+- **Etterpå:** Spillet er fryst til `/tick unfreeze`. Bruk `/moment back <name> run` for å la det gå med en gang.
+- **Dette blir som det er nå:** Calcite, plugins og deres `config.toml`, innstillingene, operatører, hvitelisten, utestengelser og agenter.
+- **Angre:** Serveren slik den var før, beholdes som øyeblikket `before-going-back`. Neste gang du går tilbake, erstattes det.
+- **Dette kan ikke angres:** Det en plugin gjorde over nettet, og filer en native plugin har for seg selv. `save_moment` og `list_moments` forteller en agent hvilke plugins som kan ha gjort det.
+- **Dette begynner på nytt:** Hva en mob var ute etter, en åpen kiste eller en halvt ødelagt blokk, som etter en omstart.
+- **Plass:** Øyeblikkene ligger i mappen `moments`, høyst 10, og `before-going-back` i tillegg. Filer som ikke er endret, deles mellom dem der disken kan det. 1 GB må være ledig etterpå.
+- **Når det blir avslått:** En lagringsplugin har serverens verden, inndata tas opp, disken er for full, eller en mappe som må flyttes, har en lenke i seg eller er en egen disk. Å gå tilbake blir også avslått hvis øyeblikket er fra en annen verden eller Minecraft-versjon, eller hvis en plugin som laget terrenget, mangler.
+- **På Windows, og med `hot-restart=false`:** Serveren stopper og starter igjen for å gå tilbake, så spillerne må koble til på nytt. Med `crash-guard=false` kan den ikke det.
+
+Øyeblikk er ikke sikkerhetskopier, siden de ligger på samme disk som verdenen.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

@@ -379,6 +379,8 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `craft` | 45 | Wynik wytwarzania według receptury obsługiwanej przez jeden z serializatorów `recipe_serializer` wtyczki z polem `crafting` w definicji. Wywołanie odpowiada metodom klasy `CustomRecipe` o nazwach `matches` i `assemble`. Dotyczy siatki stołu rzemieślniczego, gracza lub wytwarzacza i następuje przed sprawdzeniem dalszych receptur w kolejności ustalonej przez menedżera receptur. Na wejściu wtyczka otrzymuje szerokość i wysokość siatki jako `u32` w porządku little-endian po przycięciu siatki do zajętego obszaru jak w `CraftingInput`, a następnie ID receptury poprzedzone jego długością jako `u32` w porządku little-endian. Dalej w ten sam sposób zakodowane są stosy z kolejnych slotów, wiersz po wierszu, każdy z liczbą przedmiotów równą 1. Zwróć wynikowy stos albo nie zwracaj nic, jeśli receptura nie pasuje. Serwer zachowuje odpowiedź dla takiej samej zawartości siatki do ponownego wczytania receptur lub ponownego uruchomienia instancji, więc wynik nie może zależeć od innych czynników. |
 | `map_mark_check` | 46 | Na mapie trzymanej w ręce ponownie narysowano obszar, w którym znajduje się jeden ze znaczników wtyczki (`checkBanners`). Wtyczka może zmienić znacznik za pomocą `live_map_mark` lub usunąć go za pomocą `live_map_unmark`, jeśli oznaczonego obiektu już nie ma. Wywołanie następuje krótko po narysowaniu kolumny bloków, w której umieszczono znacznik. Dotyczy tylko niezablokowanych map w wymiarach bez stropu. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, ID mapy jako `i32`, klucz znacznika poprzedzony jego długością jako `u32`, a następnie dane znacznika. Wszystkie liczby są zapisane w porządku little-endian. Bez odpowiedzi. |
 | `container_fits` | 60 | Odpowiednik `container_may` przy wkładaniu stosu, z jednym zapytaniem obejmującym wszystkie sloty. Wskaż, do których slotów zwróconych przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie stos. Zwróć bajt o wartości 1, a po nim numery odpowiednich slotów jako `u32` w porządku little-endian, w dowolnej kolejności. Jeśli żaden slot nie pasuje, nie podawaj numerów. Pomiń sloty, w których obecnie nie ma miejsca na ten stos, bo i tak nic do nich nie trafi. Lej najpierw wysyła to zapytanie i odczytuje kontener tylko wtedy, gdy znajdzie się odpowiedni slot. Jeśli z danej strony blok nie udostępnia kontenera, zwróć sam bajt o wartości 1. Jeśli wtyczka nie zwróci nic lub zwróci 0, serwer będzie odtąd pytać o każdy slot osobno przez `container_may` aż do ponownego uruchomienia instancji. Dlatego obsługuj to zapytanie dla wszystkich kontenerów wtyczki albo dla żadnego. |
+| `storage_read` | 61 | Instancja innej wtyczki odczytuje za pomocą `live_storage_read` magazyn zasobów bloku tej wtyczki, którego definicja ma `storage`. Dane wejściowe: uchwyt świata jako `u64`, X, Y i Z jako `i32`, stan bloku jako `u32`, strona jako `u32` (6, gdy jej nie podano) i rodzaj zasobu jako `u32` (`StorageKind`), wszystkie w formacie little-endian. Nie zwracaj niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwróć bajt 1, a potem każdy widok poprzedzony jego długością jako `u32`: długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `storage_move` | 62 | Instancja innej wtyczki za pomocą `live_storage_move` wkłada zasób do bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_read`, a dalej największa ilość do przeniesienia jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, 1, aby tylko zasymulować, lub 0, aby przenieść, jako `u32`, oraz wariant. Wszystkie liczby są w formacie little-endian. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Zwróć ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Podczas symulacji niczego nie zmieniaj. Najpierw sprawdzaj, a zapisuj na końcu: gdy to wywołanie się nie powiedzie, wywołujący otrzyma `not_found`, nawet jeśli zasób został już przeniesiony. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ Rodzaje powiadomień, o które wtyczka może poprosić za pomocą `live_entity_w
 | `come` | 1 | Wywołania `entity_load` i `entity_unload` dla obserwowanych bytów, tak jak dla własnych bytów wtyczki. |
 | `tick` | 2 | Wywołanie `entity_tick` przed każdym tickiem obserwowanego bytu. |
 | `items` | 4 | Tylko dla `minecraft:item`, bez łączenia z innymi bitami. Wywołanie `item_come` dla każdego bytu zawierającego jeden z przedmiotów wtyczki. |
+
+### StorageKind
+
+Zawartość magazynu na potrzeby `live_storage_read` i `live_storage_move` oraz wywołań `storage_read` i `storage_move` właściciela.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `item` | 1 | Przedmioty: wariant to identyfikator przedmiotu z czasu działania z opcjonalnymi komponentami, a ilości to liczba sztuk. |
+| `fluid` | 2 | Płyny: wariant to identyfikator płynu z czasu działania z opcjonalnymi komponentami, a ilości podaje się w jednostkach droplet, 81000 na wiadro. |
+| `energy` | 3 | Energia: warianty są puste, a ilości i pojemności to jednostki energii. |
 
 ### LiveUpdate
 
@@ -528,6 +540,22 @@ Przyczyna ruchu gracza. Obecnie `player_move_block` zgłasza tylko `walk`.
 | `teleport` | 1 | Teleportacja. |
 | `vehicle` | 2 | Ruch pojazdu, którym podróżuje gracz. |
 | `pushed` | 3 | Popchnięcie przez byt, tłok lub wodę. |
+
+### TeleportRelative
+
+Które składowe teleportacji są względne na początku zdarzenia. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `x` | 1 | Przesuń względem bieżącej współrzędnej X gracza. |
+| `y` | 2 | Przesuń względem bieżącej współrzędnej Y gracza. |
+| `z` | 4 | Przesuń względem bieżącej współrzędnej Z gracza. |
+| `yaw` | 8 | Obróć względem bieżącego kierunku patrzenia gracza w poziomie. |
+| `pitch` | 16 | Obróć względem bieżącego kąta patrzenia gracza w pionie. |
+| `velocity_x` | 32 | Zachowaj prędkość wzdłuż osi X. |
+| `velocity_y` | 64 | Zachowaj prędkość wzdłuż osi Y. |
+| `velocity_z` | 128 | Zachowaj prędkość wzdłuż osi Z. |
+| `rotate_velocity` | 256 | Przed zachowaniem składowych prędkości obróć jej wektor zgodnie ze zmianą kierunku patrzenia w poziomie i w pionie. |
 
 ### TeleportCause
 
@@ -968,6 +996,7 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `heavy` | 79 | Czy gracz pod wodą ma być traktowany tak, jakby nie był zanurzony (`isUnderWater`), dzięki czemu chodzi po dnie i nie zaczyna pływać. Nie wpływa to na oddychanie ani szybkość kopania. Ustawienie nie jest zapisywane. |
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
+| `fishing_max_distance` | 82 | Jak daleko od wędkarza może być ten haczyk, w blokach, powyżej 0 i do 512. Początkowo 32. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
 
 ### LiveSlot
 
@@ -983,7 +1012,7 @@ Miejsce, w którym byt przechowuje stos.
 | `head` | 5 | Głowa. |
 | `body` | 6 | Ciało, np. miejsce na zbroję konia. |
 | `saddle` | 7 | Siodło. |
-| `item` | 8 | Stos reprezentowany przez byt przedmiotu lub pierwsze pole `item` w sekcji `data` jednego z typów wtyczki. |
+| `item` | 8 | Upuszczony przedmiot, przedmiot na wyświetlaczu lub w ramce, stos podnoszony ze strzały lub trójzębu, stos małej lub dużej kuli ognia albo pierwsze pole `item` typu wtyczki. Przed 1.93 tylko upuszczony przedmiot i typ wtyczki: pozostałe dawały `bad_argument`. |
 
 ### LiveActKind
 
@@ -1050,6 +1079,43 @@ Co gracz zamierza zrobić z przedmiotem.
 | --- | --- | --- |
 | `load` | 0 | Załadować kuszę. |
 | `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
+
+### FishingHookState
+
+Stan haczyka wędki.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `flying` | 0 | Haczyk jest w locie. |
+| `hooked` | 1 | Haczyk zaczepił się o byt. |
+| `bobbing` | 2 | Haczyk unosi się na wodzie. |
+
+### LiveRaidStatus
+
+Stan najazdu, w którym bierze udział najeźdźca.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `none` | 0 | Poza najazdem. |
+| `ongoing` | 1 | Nadal trwa. |
+| `victory` | 2 | Wygrali gracze. |
+| `loss` | 3 | Wygrali najeźdźcy. |
+| `stopped` | 4 | Przerwany. |
+
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
 
 ## Układy rekordów {#layouts}
 
@@ -1821,6 +1887,23 @@ Właściwości stanu bloku, takie same niezależnie od miejsca, w którym się z
 | `map_color` | `u32` | 84 | Podstawowy kolor bloku na mapach. 0 oznacza brak, 1 trawę, a 12 wodę. Mapa zapisuje tę wartość pomnożoną przez 4 i powiększoną o odcień od 0 do 3. |
 | `reserved` | `u32[2]` | 88 | Zera. |
 
+### TaskInfo
+
+Oczekujące zadanie wywołującej wtyczki. Rozmiar 56 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Uchwyt zadania. |
+| `delay` | `u32` | 8 | Liczba ticków do terminu, 0 gdy termin już nadszedł. |
+| `period` | `u32` | 12 | Liczba ticków między wykonaniami, 0 dla zadania jednorazowego. |
+| `callback` | `u32` | 16 | Numer funkcji zwrotnej. |
+| `owner` | `u32` | 20 | Rodzaj właściciela jako `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Bardziej znacząca połowa UUID gracza lub bytu albo 0 przy innym właścicielu. |
+| `uuid_least` | `u64` | 32 | Mniej znacząca połowa UUID gracza lub bytu albo 0 przy innym właścicielu. |
+| `world` | `u64` | 40 | Uchwyt świata chunka albo 0 przy innym właścicielu i gdy świat nie jest wczytany. |
+| `chunk_x` | `i32` | 48 | Współrzędna X chunka albo 0 przy innym właścicielu. |
+| `chunk_z` | `i32` | 52 | Współrzędna Z chunka albo 0 przy innym właścicielu. |
+
 ### DataFolderStat
 
 Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
@@ -1831,3 +1914,26 @@ Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
 | `modified` | `i64` | 8 | Czas ostatniej zmiany w milisekundach od początku 1970 roku. |
 | `kind` | `u32` | 16 | Rodzaj wpisu typu `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Wartość zerowa. |
+
+### GameEventInfo
+
+Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Promień w blokach, w którym serwer szuka sekcji z odbiorcami. Każdy odbiorca sprawdza też własny zasięg. |
+| `frequency` | `i32` | 4 | Częstotliwość wibracji od 1 do 15 lub 0 dla zdarzenia bez częstotliwości wibracji. |
+
+### LiveRaider
+
+Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Uchwyt świata, w którym obowiązuje identyfikator najazdu. |
+| `raid` | `i32` | 8 | Identyfikator najazdu. Najpierw sprawdź `raid_status`, bo zero też może być identyfikatorem. |
+| `wave` | `i32` | 12 | Fala, do której dołączył najeźdźca, lub zero poza najazdem. |
+| `raid_status` | `u32` | 16 | Wartość `LiveRaidStatus`. Wynosi `none`, jeśli żaden najazd nie uwzględnia tego najeźdźcy. |
+| `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
+| `active` | `u32` | 24 | 1, jeśli najazd trwa. Przez pewien czas po jego zakończeniu nadal wynosi 1, a gdy środek najazdu nie jest wczytany, wynosi 0. |
+| `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |

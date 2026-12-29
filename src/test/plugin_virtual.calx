@@ -22,7 +22,7 @@ import nbt.tag.{Tag as WireTag}
 import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
 import registry.builtin.{builtin_entries, builtin_names}
 import resources.identifier.{Identifier}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -32,6 +32,7 @@ import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundMoveEntityPos, ClientboundMoveEntityRot, ClientboundRemoveEntities, ClientboundRotateHead, ClientboundHurtAnimation, ClientboundSwingAnimation, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.play.{BossOperation, ClientboundBossEvent, ClientboundMapItemData}
 import protocol.play.{ClientboundInitializeBorder, ClientboundLogin, ClientboundSetCamera, ClientboundSetEquipment, ServerboundInteract}
 import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetScore, ClientboundTabList}
 import protocol.play.{ADD_PLAYER, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, UPDATE_LISTED}
@@ -72,8 +73,12 @@ const MIRAGE: str = #"
 import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
 import calcite.{PARTICLE_FLAG_FORCE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+import calcite.items.{edit_item}
+import calcite.maps.{Canvas, Palette, filled_map, map_id, packed, unpack}
 import calcite.attrs.{command, on, on_dialog, plugin}
-import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, log, to_bytes}
+import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, from_bytes, log, to_bytes}
+import calcite.scoreboards.{CollisionRule, NameTagVisibility, ScoreFormat, ScoreSlot, ScoreView, Sidebar, SidebarEntry, SidebarRows, TeamView}
 import std.nbt.{Tag}
 
 @plugin(id: "mirage")
@@ -96,6 +101,7 @@ pub struct Mirage {
     look: Look
     act: Act
     destroy: Destroy
+    paint: Paint
     clash: Clash
     view: View
     fx: Fx
@@ -198,8 +204,184 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "{at} {answer.fields["nick"]} {answer.fields["bio"]} {answer.flags["pvp"]} {answer.fields["colour"]} {answer.numbers["count"]}")
 }
 
+fn score_limits() ! AbiError {
+    let bad = AbiError { code: -1 }
+    let name = String("01234567890123456789012345678901234567é")
+    assert(name.len() == 40)
+    var names: List<String> = [name.copy()]
+    var scores = LinkedMap<String, i32>()
+    scores.insert(name.copy(), -1)
+    for i in 1..64 {
+        names.push("row{i}")
+        scores.insert("row{i}", i)
+    }
+    var team = TeamView.named("Legal")
+    team.color = some(15)
+    team.members = some(names.copy())
+    _ = try team.spec()
+    names.push("extra")
+    team.members = some(names)
+    if let ok(_) = team.spec() { fail bad }
+    team.members = some(["Steve", "Steve"])
+    if let ok(_) = team.spec() { fail bad }
+    team.members = some(["{name}x"])
+    if let ok(_) = team.spec() { fail bad }
+    team.members = none
+    team.color = some(16)
+    if let ok(_) = team.spec() { fail bad }
+    team.color = some(-2)
+    if let ok(_) = team.spec() { fail bad }
+    team.color = some(-1)
+    team.prefix = some(Tag.Int(1))
+    if let ok(_) = team.spec() { fail bad }
+    var score_view = ScoreView { slot: ScoreSlot.PlayerList, scores: some(scores.copy()) }
+    _ = try score_view.spec()
+    scores.insert("extra", 1)
+    score_view.scores = some(scores)
+    if let ok(_) = score_view.spec() { fail bad }
+    var empty_name = LinkedMap<String, i32>()
+    empty_name.insert("", 1)
+    score_view.scores = some(empty_name)
+    if let ok(_) = score_view.spec() { fail bad }
+    var lines = List<String>()
+    for i in 0..15 { lines.push("line{i}") }
+    _ = try Sidebar.plain("Legal", lines.copy()).spec()
+    lines.push("extra")
+    if let ok(_) = Sidebar.plain("Full", lines).spec() { fail bad }
+    var rows = List<SidebarEntry>()
+    for i in 0..16 { rows.push(SidebarEntry { label: Tag.String("row{i}"), score: i }) }
+    let full = Sidebar { rows: some(SidebarRows.Entries(rows)) }
+    if let ok(_) = full.spec() { fail bad }
+}
+
+fn board_spec(kind: String, label: String) -> List<u8> ! AbiError {
+    if kind == "team" or kind == "team_rules" {
+        var team = TeamView.named(label)
+        team.members = some(["Steve"])
+        if kind == "team_rules" {
+            try score_limits()
+            team.color = some(5)
+            team.prefix = some(Tag.String("["))
+            team.suffix = some(Tag.String("]"))
+            team.name_tag_visibility = some(NameTagVisibility.HideForOtherTeams)
+            team.collision_rule = some(CollisionRule.PushOwnTeam)
+            team.friendly_fire = some(true)
+            team.see_friendly_invisibles = some(true)
+        }
+        return try team.spec()
+    }
+    if kind == "below_name" or kind == "list" {
+        var scores = LinkedMap<String, i32>()
+        scores.insert("Steve", 7)
+        let slot = if kind == "list" { ScoreSlot.PlayerList } else { ScoreSlot.BelowName }
+        let board = ScoreView { slot: slot, title: some(Tag.String(label.copy())), scores: some(scores) }
+        return try board.spec()
+    }
+    if kind == "explicit" {
+        var style = LinkedMap<String, Tag>()
+        style.insert("bold", Tag.Byte(1))
+        let entries: List<SidebarEntry> = [
+            SidebarEntry { label: Tag.String(label.copy()), score: -2, format: some(ScoreFormat.Blank) },
+            SidebarEntry { label: Tag.String(label.copy()), score: -1, format: some(ScoreFormat.Styled(style)) },
+            SidebarEntry { label: Tag.String(label.copy()), score: 0, format: some(ScoreFormat.Fixed(Tag.String("Fixed"))) },
+            SidebarEntry { label: Tag.String(label.copy()), score: 1 },
+        ]
+        let board = Sidebar { title: some(Tag.String(label.copy())), rows: some(SidebarRows.Entries(entries)) }
+        return try board.spec()
+    }
+    if kind == "bare" {
+        // The host's default mode is a sidebar. The SDK always writes the mode.
+        var bare = LinkedMap<String, Tag>()
+        bare.insert("title", Tag.String(label.copy()))
+        bare.insert("lines", Tag.List([Tag.String(label.copy())]))
+        return spec_of(bare)
+    }
+    return try Sidebar.plain(label, [label.copy()]).spec()
+}
+
+fn boss_fields(bar: BossBar) -> LinkedMap<String, Tag> ! AbiError {
+    let Tag.Compound(m) = try from_bytes(try bar.spec()) else fail AbiError { code: -1 }
+    return m
+}
+
+fn boss_limits(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: -1 }
+    for p in [-0.01f32, 1.01f32, f32.NAN, f32.INFINITY, -f32.INFINITY] {
+        let bar = BossBar { progress: some(p) }
+        let err(e) = bar.spec() else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    for t in [Tag.Int(0), Tag.List(List<Tag>()), Tag.Compound(LinkedMap<String, Tag>())] {
+        let bar = BossBar { title: some(t.copy()) }
+        let err(e) = bar.spec() else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let colors = [BarColor.Pink, BarColor.Blue, BarColor.Red, BarColor.Green, BarColor.Yellow, BarColor.Purple, BarColor.White]
+    for i in 0..colors.len() {
+        let m = try boss_fields(BossBar { color: some(colors[i]) })
+        assert(m.len() == 1 and m["color"] == Tag.Int(i32.wrap(i)))
+    }
+    let styles = [BarOverlay.Progress, BarOverlay.Notched6, BarOverlay.Notched10, BarOverlay.Notched12, BarOverlay.Notched20]
+    for i in 0..styles.len() {
+        let m = try boss_fields(BossBar { overlay: some(styles[i]) })
+        assert(m.len() == 1 and m["overlay"] == Tag.Int(i32.wrap(i)))
+    }
+    for mask in 0..8 {
+        let flags = BarFlags { darken_screen: (mask & 1) != 0, play_music: (mask & 2) != 0, create_fog: (mask & 4) != 0 }
+        let m = try boss_fields(BossBar { flags: some(flags) })
+        assert(m.len() == 1 and m["flags"] == Tag.Int(mask))
+    }
+    let full = BossBar { progress: some(1.0f32) }
+    // Valid as an update, but a new bar needs a title.
+    assert(code(ctx, VIRTUAL_KIND_BOSS_BAR, try full.spec()) == STATUS_BAD_ARGUMENT)
+}
+
+fn update_boss(ctx: RegionCtx, kind: String, label: String) ! AbiError {
+    var patch = BossBar {}
+    if kind == "boss_full" {
+        try boss_limits(ctx)
+        var title = LinkedMap<String, Tag>()
+        title.insert("text", Tag.String("Charge"))
+        title.insert("bold", Tag.Byte(1i8))
+        patch.title = some(Tag.Compound(title))
+        patch.progress = some(0.5f32)
+        patch.color = some(BarColor.White)
+        patch.overlay = some(BarOverlay.Notched20)
+        patch.flags = some(BarFlags { darken_screen: true, play_music: true, create_fog: true })
+    } else if kind == "boss_empty" {
+        patch.progress = some(0.0f32)
+    } else {
+        patch.flags = some(BarFlags {})
+    }
+    try ctx.virtual_update(object(label), try patch.spec())
+}
+
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
+    if kind == "boss_full" or kind == "boss_empty" or kind == "boss_calm" {
+        try update_boss(ctx, kind, label)
+        return String("done")
+    }
+    if kind == "update_rules" {
+        let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never), friendly_fire: some(false) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
+    if kind == "clear_members" {
+        let patch = TeamView { members: some(List<String>()) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
+    if kind == "clear_scores" {
+        let patch = ScoreView { slot: ScoreSlot.BelowName, scores: some(LinkedMap<String, i32>()) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
+    if kind == "compact" {
+        let patch = Sidebar { rows: some(SidebarRows.Lines(["One"])) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
     var m = LinkedMap<String, Tag>()
     if kind == "tab" {
         m.insert(String("label"), Tag.String(label.copy()))
@@ -210,49 +392,23 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
     } else if kind == "hidden_players" {
         m.insert(String("mode"), Tag.String(kind.copy()))
         m.insert(String("players"), Tag.List([Tag.String(label.copy())]))
-    } else {
-        m.insert(String("title"), Tag.String(label.copy()))
-        if kind == "team" or kind == "team_rules" {
-            m.insert(String("mode"), Tag.String(String("team")))
-            m.insert(String("members"), Tag.List([Tag.String(String("Steve"))]))
-            if kind == "team_rules" {
-                m.insert(String("name_tag_visibility"), Tag.String(String("hideForOtherTeams")))
-                m.insert(String("collision_rule"), Tag.String(String("pushOwnTeam")))
-                m.insert(String("friendly_fire"), Tag.Byte(1))
-                m.insert(String("see_friendly_invisibles"), Tag.Byte(1))
-            }
-        } else if kind == "sidebar" {
-            m.insert(String("lines"), Tag.List([Tag.String(label.copy())]))
-        } else if kind == "explicit" {
-            var entries = List<Tag>()
-            for (i, mode) in ["blank", "styled", "fixed", "default"].enumerate() {
-                var entry = LinkedMap<String, Tag>()
-                entry.insert(String("label"), Tag.String(label.copy()))
-                entry.insert(String("score"), Tag.Int(i32.wrap(i) - 2))
-                if mode != "default" {
-                    var format = LinkedMap<String, Tag>()
-                    format.insert(String("mode"), Tag.String(String(mode)))
-                    if mode == "styled" {
-                        var style = LinkedMap<String, Tag>()
-                        style.insert(String("bold"), Tag.Byte(1))
-                        format.insert(String("style"), Tag.Compound(style))
-                    }
-                    if mode == "fixed" { format.insert(String("text"), Tag.String(String("Fixed"))) }
-                    entry.insert(String("number_format"), Tag.Compound(format))
-                }
-                entries.push(Tag.Compound(entry))
-            }
-            m.insert(String("entries"), Tag.List(entries))
-        } else if kind == "below_name" or kind == "list" {
-            m.insert(String("mode"), Tag.String(kind.copy()))
-            var scores = LinkedMap<String, Tag>()
-            scores.insert(String("Steve"), Tag.Int(7))
-            m.insert(String("scores"), Tag.Compound(scores))
-        }
     }
-    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" or kind == "header_footer" or kind == "hidden_players" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
-    let o = try ctx.virtual_create(k, spec_of(m))
-    try ctx.virtual_show(o, p)
+    let k = if kind == "boss" or kind == "hidden_boss" {
+        VIRTUAL_KIND_BOSS_BAR
+    } else if kind == "tab" or kind == "header_footer" or kind == "hidden_players" {
+        VIRTUAL_KIND_TAB_LIST
+    } else {
+        VIRTUAL_KIND_SCOREBOARD
+    }
+    let spec = if k == VIRTUAL_KIND_BOSS_BAR {
+        try BossBar.named(label).spec()
+    } else if k == VIRTUAL_KIND_SCOREBOARD {
+        try board_spec(kind, label)
+    } else {
+        spec_of(m)
+    }
+    let o = try ctx.virtual_create(k, spec)
+    if kind != "hidden_boss" { try ctx.virtual_show(o, p) }
     return "made {o.raw}"
 }
 
@@ -547,6 +703,113 @@ pub fn destroy(ctx: RegionCtx, h: String) -> Text {
     }
 }
 
+fn map_colors() ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    for byte in 0..248 {
+        let (base, shade) = try unpack(u8.wrap(byte))
+        assert((try packed(base, shade)) == u8.wrap(byte))
+    }
+    let err(a) = packed(62, 0) else fail bad
+    let err(b) = packed(1, 4) else fail bad
+    let err(c) = unpack(248) else fail bad
+    let err(d) = Palette.from_rgb([]) else fail bad
+    assert(a.code == bad.code and b.code == bad.code and c.code == bad.code and d.code == bad.code)
+    var colors = List<u32>()
+    for _ in 0..244 { colors.push(0u32) }
+    colors[243] = 0xffffff
+    let palette = try Palette.from_rgb(colors)
+    colors[243] = 0x1000000
+    let err(e) = Palette.from_rgb(colors) else fail bad
+    let err(f) = palette.rgb(255) else fail bad
+    let err(g) = palette.nearest(0x1000000) else fail bad
+    assert(e.code == bad.code and f.code == bad.code and g.code == bad.code)
+    assert((try palette.rgb(0)) == none and (try palette.rgb(3)) == none)
+    assert((try palette.rgb(247)) == some(0xffffffu32))
+    assert((try palette.nearest(0xffffff, 127)) == 0)
+    assert((try palette.nearest(0xfdfdfd, 128)) == 247)
+    assert((try palette.nearest(0x010101)) == 4)
+}
+
+fn draw_map(ctx: RegionCtx, p: Player) ! AbiError {
+    try map_colors()
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var item = try filled_map(300)
+    let reread = try edit_item(ctx, try item.build(ctx))
+    let id = try map_id(ctx, reread) else fail bad
+    assert(id == 300)
+    try item.unset("minecraft:map_id")
+    assert((try map_id(ctx, item)) == none)
+    assert((try map_id(ctx, try filled_map(0))) == some(0))
+    assert((try map_id(ctx, try filled_map(-1))) == some(-1))
+    let connection = try ctx.player_connection(p)
+    var base = List<u8>()
+    base.reserve(16384)
+    for _ in 0..16384 { base.push(5u8) }
+    let err(short) = Canvas.new([1u8]) else fail bad
+    var canvas = try Canvas.new(base)
+    base[16383] = 248
+    let err(invalid) = Canvas.new(base) else fail bad
+    assert(short.code == bad.code and invalid.code == bad.code)
+    assert(canvas.changes() == none and canvas.pixel(128, 0) == none)
+    assert(canvas.base_pixel(127, 127) == some(5u8) and canvas.layer_pixel(127, 127) == none)
+    assert(not (try canvas.put(0, 0, some(5u8))))
+    assert(canvas.layer_pixel(0, 0) == some(5u8) and canvas.changes() == none)
+    assert(try canvas.put(0, 0, some(0u8)))
+    assert(canvas.pixel(0, 0) == some(0u8))
+    assert(try canvas.put(0, 0, none))
+    assert(canvas.pixel(0, 0) == some(5u8))
+    let same = canvas.changes() else fail bad
+    canvas.acknowledge(same)
+    assert(canvas.changes() == none)
+    assert(not (try canvas.fill(-2147483647, 0, 2147483647, 1, some(4u8))))
+    assert(not (try canvas.fill(2147483647, 127, 1, 1, some(4u8))))
+    let err(many) = canvas.draw(0, 0, 2147483647, 2147483647, []) else fail bad
+    let err(incomplete) = canvas.draw(0, 0, 2, 2, [0u8]) else fail bad
+    let err(far) = canvas.draw(127, 127, 2, 1, [4u8, 248]) else fail bad
+    let err(negative) = canvas.fill(0, 0, -1, 3, none) else fail bad
+    let err(reserved) = canvas.put(0, 0, some(255u8)) else fail bad
+    assert(many.code == bad.code and incomplete.code == bad.code and far.code == bad.code and negative.code == bad.code and reserved.code == bad.code)
+    assert(canvas.changes() == none and canvas.pixel(127, 127) == some(5u8))
+    assert(try canvas.fill(126, 127, 2147483647, 2, some(3u8)))
+    let edge = canvas.changes() else fail bad
+    assert(edge.x == 126 and edge.y == 127 and edge.width == 2 and edge.height == 1 and edge.colors == [3u8, 3])
+    let err(scale) = edge.send(ctx, connection, id, 5, true) else fail bad
+    var wrong = edge.copy()
+    wrong.x = 127
+    let err(outside) = wrong.send(ctx, connection, id, 4, true) else fail bad
+    assert(scale.code == bad.code and outside.code == bad.code and canvas.changes() != none)
+    try edge.send(ctx, connection, id, 4, true)
+    let full = canvas.snapshot()
+    try full.send(ctx, connection, id, 4, true)
+    canvas.acknowledge(full)
+    assert(canvas.changes() == none)
+    assert(try canvas.draw(-1, -1, 3, 3, [0u8, 0, 0, 0, 9, 10, 0, 11, 5]))
+    assert(try canvas.put(2, 1, some(247u8)))
+    let patch = canvas.changes() else fail bad
+    try patch.send(ctx, connection, id, 4, true)
+    assert(canvas.changes() != none)
+    // One change inside the sent patch and one outside, both made after it.
+    assert(try canvas.put(1, 0, some(12u8)))
+    assert(try canvas.put(5, 3, some(13u8)))
+    canvas.acknowledge(patch)
+    let later = canvas.changes() else fail bad
+    assert(later.x == 0 and later.y == 0 and later.width == 6 and later.height == 4)
+    assert(later.colors[1] == 12 and later.colors[23] == 13)
+    canvas.acknowledge(patch)
+    assert(canvas.changes() == some(later.copy()))
+    canvas.acknowledge(later)
+    assert(not (try canvas.put(2, 1, some(247u8))) and canvas.changes() == none)
+}
+
+@command("vpaint")
+pub fn paint(ctx: RegionCtx, src: Source) -> Text {
+    let p = src.player() else return Text.plain("no player")
+    return match draw_map(ctx, p) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
 // Sends the player who ran it the play packet `packet`, its body spelled in `hex`.
 @command("vclash")
 pub fn clash(ctx: RegionCtx, src: Source, packet: i32, hex: String) -> Text {
@@ -679,13 +942,23 @@ pub fn crash(ctx: RegionCtx) {
 "#
 
 const WITNESS: str = #"
-import calcite.{RegionCtx}
+import calcite.{AbiError, RegionCtx, STATUS_MISSING_CAPABILITY}
+import calcite.maps.{Patch}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 
 @plugin(id: "witness")
 pub struct Witness {
     clicked: Clicked
+    denied: Denied
+}
+
+@on("player_join")
+pub fn denied(ctx: RegionCtx, e: Event) ! AbiError {
+    let connection = try ctx.player_connection(e.player("player")!)
+    let patch = Patch { x: 0, y: 0, width: 1, height: 1, colors: [4u8] }
+    let err(reason) = patch.send(ctx, connection, 300, 0, false) else panic("map update without raw_packets")
+    assert(reason.code == STATUS_MISSING_CAPABILITY)
 }
 
 @on("virtual_interact")
@@ -1182,6 +1455,36 @@ fn wasmtime() -> bool {
     }
 }
 
+fn map_view(rig: mut Rig, steve: usize, alex: usize) {
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, String("mirage:vpaint"))
+    rig.tick_n(2)
+    let map_packet = ClientboundMapItemData.id(State.Play)
+    check(not ids_since(rig, alex, b).contains(map_packet), "another viewer received the map")
+    let messages = rig.clients[steve].play_bytes.copy()!
+    var updates = 0
+    for i in a..messages.len() {
+        let (id, body) = messages[i].copy()
+        if id != map_packet { continue }
+        var r = Reader.new(body)
+        let msg = ClientboundMapItemData.read(mut r)!
+        check(r.left() == 0 and msg.map == 300 and msg.scale == 4 and msg.locked, "map header or trailing bytes")
+        check(msg.decorations.shown == none, "drawing changed the map's decorations")
+        let patch = msg.patch
+        if updates == 0 {
+            check(patch.x == 126 and patch.y == 127 and patch.width == 2 and patch.height == 1 and patch.colors == [3u8, 3], "the corner of the map")
+        } else if updates == 1 {
+            check(patch.x == 0 and patch.y == 0, "full map origin")
+            check(patch.width == 128 and patch.height == 128 and patch.colors.len() == 16384, "missing full map")
+            check(patch.colors[0] == 5 and patch.colors[16381] == 5 and patch.colors[16382] == 3 and patch.colors[16383] == 3, "clipped bottom row")
+        } else {
+            check(patch.x == 0 and patch.y == 0 and patch.width == 3 and patch.height == 2 and patch.colors == [9u8, 10, 5, 11, 5, 247], "the changed map rectangle")
+        }
+        updates += 1
+    }
+    check(updates == 3, "expected the corner, a full map and one patch, got {updates}")
+}
+
 fn virtual_view(rig: mut Rig, steve: usize, alex: usize) {
     rig.console(String("worldborder set 120"))
     rig.tick_n(3)
@@ -1570,6 +1873,7 @@ fn exercise(dir: String, runtime: String) {
     rig.console(String("gamerule spawn_mobs false"))
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
+    map_view(mut rig, steve, alex)
     virtual_view(mut rig, steve, alex)
     particles(mut rig, steve, alex)
     _ = shows(mut rig, steve, alex)
@@ -1641,6 +1945,9 @@ fn hud_slots(rig: mut Rig, steve: usize, alex: usize) {
     let reset = ClientboundResetScore.id(State.Play)
     let score = ClientboundSetScore.id(State.Play)
     check(ids.filter(|id| id == reset or id == score) == [reset, score, score, score], "world score reset erased virtual scores")
+    let clear_at = mark(rig, steve)
+    done(mut rig, steve, "mirage:vhud clear_scores {high}")
+    check(ids_since(rig, steve, clear_at).filter(|id| id == reset or id == score) == [reset], "clearing the high objective should reset only its score")
     s = mark(rig, steve)
     a = mark(rig, alex)
     rig.console(String("scoreboard objectives setdisplay below_name later"))
@@ -1697,10 +2004,17 @@ fn extended_hud(rig: mut Rig, steve: usize, alex: usize) {
     check(player_listed(rig, alex, a, who).is_empty(), "the tab hide reached Alex")
     check(not ids_since(rig, steve, s).contains(ClientboundPlayerInfoRemove.id(State.Play)), "tab hide removed Alex's profile")
 
+    rig.console("team add basehud")
+    rig.console("team join basehud Steve")
+    rig.settle()
     let before = mark(rig, steve)
-    let lower = made(mut rig, steve, "mirage:vhud sidebar Lower")
+    let other = mark(rig, alex)
+    let lower = made(mut rig, steve, "mirage:vhud bare Lower")
     let upper = made(mut rig, steve, "mirage:vhud explicit Upper")
-    _ = made(mut rig, steve, "mirage:vhud team_rules Rules")
+    let overlay = made(mut rig, steve, "mirage:vhud team_rules Rules")
+    done(mut rig, steve, "mirage:vhud update_rules {overlay}")
+    done(mut rig, steve, "mirage:vhud clear_members {overlay}")
+    var restored = List<(i8, bool)>()
     var values = List<(i32, i32)>()
     var flags = List<(i32, i32, i8)>()
     let packets = rig.clients[steve].play_bytes.copy()!
@@ -1712,15 +2026,77 @@ fn extended_hud(rig: mut Rig, steve: usize, alex: usize) {
             values.push((score.value, if let f = score.format { f.kind } else { -1 }))
         } else if id == ClientboundSetPlayerTeam.id(State.Play) {
             let team = ClientboundSetPlayerTeam.read(mut r)!
-            if let p = team.body.params { flags.push((p.name_tags, p.collision, p.options)) }
+            if let p = team.body.params {
+                flags.push((p.name_tags, p.collision, p.options))
+                check(p.color == some(5), "a partial update lost the team color")
+            }
+            if team.body.players.contains("Steve") and (team.body.method == 4 or team.name == "basehud") {
+                restored.push((team.body.method, team.name == "basehud"))
+            }
         }
     }
     check(values == [(15, -1), (-2, 0), (-1, 1), (0, 2), (1, -1)], "sidebar values and formats: {values}")
-    check(flags == [(2, 3, 3i8)], "team flags: {flags}")
+    check(flags == [(2, 3, 3i8), (1, 3, 2i8), (1, 3, 2i8)], "partial team updates: {flags}")
+    check(restored == [(4i8, false), (3i8, true)], "clearing the overlay should restore the world team: {restored}")
+    check(not ids_since(rig, alex, other).contains(ClientboundSetPlayerTeam.id(State.Play)), "another viewer saw the virtual team")
+    let compact_at = mark(rig, steve)
+    done(mut rig, steve, "mirage:vhud compact {upper}")
+    let updates = ids_since(rig, steve, compact_at)
+    check(updates.filter(|id| id == ClientboundResetScore.id(State.Play)).len() == 3, "switching to one line should clear three old scores")
     done(mut rig, steve, "mirage:vhide {upper}")
     let displayed = objectives_since(rig, steve, before)
     check(displayed.len() == 3 and displayed[0] == displayed[2] and displayed[0] != displayed[1], "sidebar precedence: {displayed}")
     done(mut rig, steve, "mirage:vdestroy {lower}")
+}
+
+fn boss_bars(rig: mut Rig, steve: usize, alex: usize) {
+    let (s, a) = (mark(rig, steve), mark(rig, alex))
+    let h = made(mut rig, steve, "mirage:vhud hidden_boss Ready")
+    let id = ClientboundBossEvent.id(State.Play)
+    check(not ids_since(rig, steve, s).contains(id), "creating a boss bar showed it")
+    done(mut rig, steve, "mirage:vshow {h}")
+    done(mut rig, steve, "mirage:vshow {h}")
+    done(mut rig, steve, "mirage:vhud boss_full {h}")
+    done(mut rig, steve, "mirage:vhud boss_empty {h}")
+    done(mut rig, steve, "mirage:vhide {h}")
+    done(mut rig, steve, "mirage:vhide {h}")
+    done(mut rig, steve, "mirage:vhud boss_calm {h}")
+    done(mut rig, steve, "mirage:vshow {h}")
+    done(mut rig, steve, "mirage:vdestroy {h}")
+    let stale = said(mut rig, steve, "mirage:vhud boss_empty {h}")
+    check(stale.contains("error {STATUS_STALE_HANDLE}"), "an update after virtual_destroy: {stale}")
+    check(not ids_since(rig, alex, a).contains(id), "the boss bar reached another player")
+
+    var bar: Uuid? = none
+    var ops = List<BossOperation>()
+    let packets = rig.clients[steve].play_bytes.copy()!
+    for i in s..packets.len() {
+        if packets[i].0 != id { continue }
+        var r = Reader.new(packets[i].1.copy())
+        let p = ClientboundBossEvent.read(mut r)!
+        check(r.left() == 0, "trailing boss bar data")
+        if let first = bar { check(p.bar == first, "boss bar changed identity") }
+        bar = some(p.bar)
+        ops.push(p.operation)
+    }
+    // Add, two updates, hide, show again with the flags cleared, destroy.
+    check(ops.len() == 12, "boss bar operations: {ops.len()}")
+    let BossOperation.Add(initial) = ops[0] else panic("missing initial boss bar")
+    check(initial.name.to_json().contains("Ready") and initial.progress == 1.0f32 and initial.color == 0 and initial.overlay == 0 and initial.flags == 0, "boss bar defaults")
+    for at in [1usize, 5usize] {
+        let BossOperation.Name(name) = ops[at] else panic("missing name")
+        let BossOperation.Progress(progress) = ops[at + 1] else panic("missing progress")
+        let BossOperation.Style(color, overlay) = ops[at + 2] else panic("missing style")
+        let BossOperation.Properties(flags) = ops[at + 3] else panic("missing flags")
+        check(name.to_json().contains("Charge") and name.style.bold == some(true), "boss bar lost its title style")
+        check(progress == (if at == 1 { 0.5f32 } else { 0.0f32 }), "wrong boss bar progress")
+        check(color == 6 and overlay == 4 and flags == 7, "a sparse update lost the boss bar style or flags")
+    }
+    let BossOperation.Remove = ops[9] else panic("hiding a boss bar left it shown")
+    let BossOperation.Add(again) = ops[10] else panic("showing a hidden bar did not restore it")
+    check(again.name.to_json().contains("Charge") and again.name.style.bold == some(true) and again.progress == 0.0f32, "lost the hidden bar's title or progress")
+    check(again.color == 6 and again.overlay == 4 and again.flags == 0, "clearing the flags changed the boss bar style")
+    let BossOperation.Remove = ops[11] else panic("destroying a boss bar left it shown")
 }
 
 fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
@@ -1748,6 +2124,7 @@ fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
     let alex = joined(mut rig, "Alex")
     hud_slots(mut rig, steve, alex)
     extended_hud(mut rig, steve, alex)
+    boss_bars(mut rig, steve, alex)
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(tape, rig.server.take_log())!
@@ -2021,9 +2398,11 @@ pub fn main() {
         } else {
             check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\", \"events\"", runtime == "wasm"), "building mirage needs calx")
             check(build_plugin(dir.copy(), "witness", String(WITNESS), "\"events\"", runtime == "wasm"), "building witness needs calx")
-            // `vclash` sends a raw packet, which a plugin pinned to this protocol may.
-            let manifest = join(plugins.copy(), "{ID}.toml")
-            write_text(manifest.copy(), "{read_text(manifest)! ?? String()}protocol = [{PROTOCOL_VERSION}]\n")!
+            // Both use this protocol. Only the sender requests raw packets.
+            for plugin in [ID, "witness"] {
+                let manifest = join(plugins.copy(), "{plugin}.toml")
+                write_text(manifest.copy(), "{read_text(manifest)! ?? String()}protocol = [{PROTOCOL_VERSION}]\n")!
+            }
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
@@ -2482,7 +2861,10 @@ fn fake_players(rig: mut Rig, steve: usize, alex: usize) {
     let t0 = mark(rig, steve)
     done(mut rig, steve, "mirage:vretype {h} pig")
     let pig = fake_only(spawns(rig, steve, t0))
-    check(pig.len() == 1 and told(rig, steve, t0, [id])[0] == "remove {id}" and ids_since(rig, steve, t0).contains(ClientboundPlayerInfoRemove.id(State.Play)) and not ids_since(rig, steve, t0).contains(ClientboundPlayerInfoUpdate.id(State.Play)), "the fake player made a pig left its profile")
+    // Its profile alone, by an ID no entity has, as the pig has the fake player's. The list with every
+    // player's ping can come meanwhile (CAL-3809).
+    let profile = player_told(rig, steve, t0, -1, who)
+    check(pig.len() == 1 and told(rig, steve, t0, [id])[0] == "remove {id}" and profile == ["forget"], "the fake player made a pig left its profile: {profile}")
     done(mut rig, steve, "mirage:vdestroy {h}")
     let last = made(mut rig, steve, "mirage:vnpc Unsigned 3 -60 3")
     let d0 = mark(rig, steve)

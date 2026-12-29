@@ -95,6 +95,50 @@ Die Methoden rufen die SDK-Funktionen `load`, `save` und `forget` auf. Diese akz
 
 Wenn du Felder änderst, erhöhe `version`, etwa mit `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Vor dem Lesen eines älteren Datensatzes übergibt ihn der Host an die mit `@migrate` markierte Funktion `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Mit `@was("old")` kannst du ein umbenanntes Feld weiterhin unter seinem alten Namen einlesen. Ist die gespeicherte Version neuer als die vom Plugin unterstützte, lässt sich der Datensatz nicht lesen. `of` protokolliert den Grund und schlägt mit `bad_layout` fehl.
 
+## Persistente Daten nach Schlüssel {#persistent-data-by-key}
+
+Wenn die Schlüssel erst zur Laufzeit feststehen, nutze `calcite.persistent_data`. `PersistentData.new()` erzeugt einen leeren Container. `load(ctx, per)` und `save(ctx, per)` verwenden pro Plugin und Besitzer einen eigenen gespeicherten Datensatz, getrennt von `@save`. Übergib ein `Per` aus `calcite.kit`. Dafür brauchst du `persistence`. Ein Datensatz darf höchstens 1 MiB groß sein. In der globalen Instanz funktionieren `load_player` und `save_player` per UUID auch für Spieler, die offline sind.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Verwende Pfade wie `craft/rank` mit ASCII-Kleinbuchstaben, Ziffern, `_`, `-`, `.` oder `/`. Bei Gegenständen ersetzt `write_item` die gültigen Pfade im Namensraum deines Plugins in `custom_data`. Andere Schlüssel bleiben erhalten. Schlüssel, die dein Plugin nach `from_item` am Gegenstand gesetzt hat, auch mit `put_data`, werden entfernt. Erstelle zuerst den [bearbeiteten Gegenstand](inventories.md), bevor du ihn in einen Slot schreibst. Clients können diese Daten sehen. Bewahre maßgebliche Werte auf dem Server auf.
+
+`set` und `get<T>` verwenden `Nbt`, auch für Listen und verschachtelte Container. Nutze `set_string` und `get_string` für Zeichenketten, `set_tag` und `tag` für Arrays und andere rohe Tags. `keys()` liefert eine Momentaufnahme. `has` prüft, ob der Pfad existiert, und `has_type` prüft den gespeicherten `DataKind`. Fehlt der Pfad, erhältst du `none` oder den an `get_or` übergebenen Ersatzwert. Ein falscher Typ, selbst eine andere Ganzzahlbreite, ergibt `bad_layout`. In einem `@nbt`-Datensatz wird eine kleinere Ganzzahl wie überall sonst erweitert.
+
+`copy_to(mut target, false)` behält vorhandene Werte bei. Mit `true` werden übereinstimmende Schlüssel überschrieben. `bytes()` kodiert ein einzelnes unbenanntes NBT-Compound mit relativen Pfaden. `read_bytes(bytes)` ersetzt den Inhalt. `read_bytes(bytes, false)` führt die Daten zusammen und übernimmt bei Konflikten die eingelesenen Werte. Die Grenzen liegen bei 64 verschachtelten Containern und jeweils 2 MiB für die Kodierung und den angerechneten Speicher. Bei einem fehlgeschlagenen Import bleibt der Inhalt unverändert.
+
+### Daten einer eigenen Blockentität {#data-on-a-custom-block-entity}
+
+Verwende `BlockIdentity` für einen Typ, den dein Plugin registriert hat. Rufe beim Platzieren `initialize` mit einer neuen positiven Seriennummer auf. In einem späteren Regionsaufruf prüft `load_data(ctx, serial)` Typ, Welt, Position und Seriennummer. Gibt es noch keinen Eintrag, erhältst du ein leeres `PersistentData`.
+
+`save_data` benötigt `world_write` und ersetzt den gesamten Eintrag, sobald der Aufruf erfolgreich war. Bis dahin liefert `load_data` den alten. Lade ihn also einmal, ändere ihn und speichere ihn. Bei mehreren Speicherungen in einem Aufruf gilt die letzte. Mit `remove` oder `clear` entfernst du Schlüssel. Die gesamte Blockentität darf höchstens 1 MiB groß sein, sonst scheitert das Speichern mit `budget_exceeded`. Ein Block, der an die Stelle dieses Blocks tritt, beginnt mit einem leeren Eintrag. Ein unlesbarer Eintrag scheitert mit `bad_layout`. Speichere ein leeres `PersistentData`, um ihn zurückzusetzen.
+
+Die Synchronisierung ist standardmäßig aktiv. Registriere den Typ mit `sync:0b`, damit der Eintrag bei regulären Aktualisierungen an Clients nicht mitgesendet wird. Befehle und Sicherungen können die Daten kopieren. Bewahre Geheimnisse gesondert auf und prüfe den Besitz unabhängig davon.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Aufrufe für den Datenzugriff {#data-calls}
 
 Diese Aufrufe stehen dir in Regionen und in der globalen Instanz zur Verfügung. Du brauchst dafür `persistence`.
@@ -119,6 +163,30 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 | --- | --- | --- |
 | `config_read()` | Gibt den Text von `config.toml` für den aktuellen Tick zurück. In Regionen und in der globalen Instanz verfügbar. | |
 | `config_write_default(toml)` | Legt die Konfigurationsdatei mit dem Inhalt von `toml` an oder ergänzt darin fehlende Schlüssel. Der Host schreibt die Datei, sobald das Plugin erfolgreich geladen wurde. `@config` ruft diese Funktion auf. Nur in der globalen Instanz während der Ladephase verfügbar. | `bad_argument`, wenn `toml` kein gültiges TOML ist. `io_error`, wenn sich die vorhandene Datei nicht lesen lässt. Schreibfehler protokolliert der Host. `wrong_phase` nach der Ladephase. |
+
+## Konfigurationsabschnitte {#config-sections}
+
+Mit `calcite.configuration` liest du verschachtelte Einstellungen oder Schlüssel, die erst zur Laufzeit bekannt sind. Für Pfade gelten die TOML-Regeln für Anführungszeichen. `quote` macht jeden Namen zu einem einzelnen Teil des Pfads, auch wenn er einen Punkt oder ein Anführungszeichen enthält. Nur bei einer fehlenden Einstellung gilt der Ersatzwert 3. Ein ungültiger Pfad, ein falscher Typ oder ein Wert außerhalb des Bereichs führt zu einem Fehler.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
+
+`get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
 
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
