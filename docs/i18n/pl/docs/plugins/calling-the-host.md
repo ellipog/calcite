@@ -96,7 +96,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 }
 ```
 
-`contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia.
+`contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia. `player_location` to pozycja stóp gracza, więc przed celowaniem podnieś `y` do wysokości oczu, o 1,62 bloku dla stojącego gracza.
 
 ## Dostęp do całego świata {#the-whole-world}
 

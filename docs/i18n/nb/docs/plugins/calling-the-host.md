@@ -96,7 +96,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 }
 ```
 
-`contains` tar med flatene ved de laveste koordinatene og utelater dem ved de høyeste. `ray_trace` gir den første flaten innen rekkevidde, eller utgangsflaten hvis strålen starter inne i boksen. Den gir `none` hvis strålen bommer eller retningen er en nullvektor. Bare den angitte boksen testes. Blokker i veien stopper ikke strålen.
+`contains` tar med flatene ved de laveste koordinatene og utelater dem ved de høyeste. `ray_trace` gir den første flaten innen rekkevidde, eller utgangsflaten hvis strålen starter inne i boksen. Den gir `none` hvis strålen bommer eller retningen er en nullvektor. Bare den angitte boksen testes. Blokker i veien stopper ikke strålen. `player_location` er ved føttene til spilleren, så løft `y` til øynene før du sikter, med 1,62 blokker for en spiller som står.
 
 ## Hele verdenen {#the-whole-world}
 

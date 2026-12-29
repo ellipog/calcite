@@ -96,7 +96,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 }
 ```
 
-`contains` schließt die Flächen an den kleineren Koordinaten ein und die an den größeren aus. `ray_trace` liefert die erste Fläche in Reichweite, bei einem Start im Inneren die Austrittsfläche. Bei einem Fehlschuss oder einem Nullvektor als Richtung ist das Ergebnis `none`. Geprüft wird nur der angegebene Quader. Blöcke im Weg halten den Strahl nicht auf.
+`contains` schließt die Flächen an den kleineren Koordinaten ein und die an den größeren aus. `ray_trace` liefert die erste Fläche in Reichweite, bei einem Start im Inneren die Austrittsfläche. Bei einem Fehlschuss oder einem Nullvektor als Richtung ist das Ergebnis `none`. Geprüft wird nur der angegebene Quader. Blöcke im Weg halten den Strahl nicht auf. `player_location` liegt an den Füßen des Spielers. Erhöhe `y` vor dem Zielen also auf Augenhöhe, bei einem stehenden Spieler um 1,62 Blöcke.
 
 ## Zugriff auf die gesamte Welt {#the-whole-world}
 

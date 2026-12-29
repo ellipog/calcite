@@ -96,7 +96,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 }
 ```
 
-`contains` inclui as faces de coordenadas mínimas e exclui as de coordenadas máximas. `ray_trace` retorna a primeira face ao alcance ou a face de saída quando o raio parte de dentro da caixa. Se o raio não atingir nenhuma face ou a direção for um vetor nulo, retorna `none`. Só a caixa indicada é testada. Os blocos no caminho não interrompem o raio.
+`contains` inclui as faces de coordenadas mínimas e exclui as de coordenadas máximas. `ray_trace` retorna a primeira face ao alcance ou a face de saída quando o raio parte de dentro da caixa. Se o raio não atingir nenhuma face ou a direção for um vetor nulo, retorna `none`. Só a caixa indicada é testada. Os blocos no caminho não interrompem o raio. `player_location` fica nos pés do jogador, então suba `y` até os olhos antes de mirar: 1,62 blocos para um jogador em pé.
 
 ## O mundo inteiro {#the-whole-world}
 
