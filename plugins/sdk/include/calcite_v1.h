@@ -2744,8 +2744,8 @@ CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
  * uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
  * such as a `block_break` that can't be. What a handler does is committed when it returns, whether
- * or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot
- * be revoked, and trying returns `denied`. (ID 75)
+ * or not the event ends up cancelled. A veto in `player_break_check`, `block_break_check` or
+ * `player_sign_command` cannot be revoked, and trying returns `denied`. (ID 75)
  */
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
