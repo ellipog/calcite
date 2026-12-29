@@ -1106,6 +1106,17 @@ Hvordan det står til med raidet til en angriper.
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
 
+### ItemInfo
+
+Et objekts metadata som standardkomponentene ikke bærer: hva det plasserer, hva det etterlater og om det passer i beholderobjekter. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | `registry_entry`-håndtaket til blokken det plasserer, eller 0 for ingen. |
+| `crafting_remainder` | `u64` | 8 | `registry_entry`-håndtaket til objektet det etterlater i håndverk, brygging eller som drivstoff, eller 0 for ingen. |
+| `can_fit_inside_container` | `u32` | 16 | 1 om det kan legges i en beholderobjekt som en shulker-boks, ellers 0. |
+| `reserved` | `u32` | 20 | Null. |
+
 ### Uuid
 
 En UUID delt i to slik Javas `UUID` lagrer den. 16 byte, justert til 8 byte.

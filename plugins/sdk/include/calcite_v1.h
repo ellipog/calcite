@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 96u
 #define CALCITE_V1_ABI_VERSION 0x10060u
-#define CALCITE_V1_FN_COUNT 483u
+#define CALCITE_V1_FN_COUNT 485u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -878,6 +878,21 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SPREAD 1u
 #define CALCITE_V1_PROVIDER_FEATURE 15u
 #define CALCITE_V1_PROVIDER_FEATURE_OP_PLACE 0u
+
+/* An item's metadata that its default components don't carry: what it places, what it leaves
+ * behind and whether it fits inside container items.
+ */
+typedef struct CalciteV1ItemInfo {
+    uint64_t block;
+    uint64_t crafting_remainder;
+    uint32_t can_fit_inside_container;
+    uint32_t reserved;
+} CalciteV1ItemInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemInfo) == 24, "CalciteV1ItemInfo is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, block) == 0, "CalciteV1ItemInfo.block is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, crafting_remainder) == 8, "CalciteV1ItemInfo.crafting_remainder is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, can_fit_inside_container) == 16, "CalciteV1ItemInfo.can_fit_inside_container is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, reserved) == 20, "CalciteV1ItemInfo.reserved is at 20");
 
 /* A UUID as its two halves, as Java's `UUID` holds it. */
 typedef struct CalciteV1Uuid {
@@ -2526,6 +2541,8 @@ typedef struct CalciteHostV1 {
     int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4915,6 +4932,23 @@ CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(ui
  * while it stays loaded, so check and search in the same call. (ID 482)
  */
 CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+/* Reads an item's block placement, crafting remainder and container eligibility, for vanilla's
+ * items and plugins' alike. `block` is the block it places, or none; `crafting_remainder` is the
+ * item it leaves behind in crafting, brewing or as fuel, or none; and `can_fit_inside_container`
+ * is whether putting it inside a container item such as a shulker box is allowed,
+ * `Item.canFitInsideContainerItems`. A plugin item's container eligibility is its
+ * `can_fit_inside_container` definition key where it sets one, else false where its block is a
+ * shulker box and true otherwise. Gives `bad_argument` for air, `not_found` for an unknown or
+ * retired item, and `unsupported` while the item codecs or world facts aren't ready. (ID 483)
+ */
+CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+/* Reads a fluid's metadata, for vanilla water or lava (its flowing states share its entry) or a
+ * plugin's fluid. Vanilla water reports tick_rate 5, spread 7, slope_distance 4 and
+ * source_conversion true; lava reports 30, 3, 2 and false. A plugin fluid reports its definition's
+ * values and resolved defaults. Gives `not_found` for an empty or unknown fluid ID
+ * (`minecraft:empty` is 0), and `unsupported` while the server isn't ready. (ID 484)
+ */
+CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

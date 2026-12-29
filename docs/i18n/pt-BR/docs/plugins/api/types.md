@@ -1106,6 +1106,17 @@ A situação da invasão de um invasor.
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
 
+### ItemInfo
+
+Metadados de um item que seus componentes padrão não carregam: o que coloca, o que deixa e se cabe em itens contêineres. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | O handle `registry_entry` do bloco que coloca, ou 0 se não houver. |
+| `crafting_remainder` | `u64` | 8 | O handle `registry_entry` do item que deixa em fabricação, fermentação ou como combustível, ou 0 se não houver. |
+| `can_fit_inside_container` | `u32` | 16 | 1 se for permitido colocá-lo dentro de um item contêiner como uma caixa de shulker; caso contrário, 0. |
+| `reserved` | `u32` | 20 | Zero. |
+
 ### Uuid
 
 Um UUID em duas metades, como o `UUID` do Java o armazena. 16 bytes, com alinhamento de 8.

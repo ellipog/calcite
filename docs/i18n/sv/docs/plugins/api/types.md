@@ -1106,6 +1106,17 @@ Hur det står till med en angripares räd.
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
 
+### ItemInfo
+
+Ett föremåls metadata som dess standardkomponenter inte bär: vad det placerar, vad det lämnar kvar och om det ryms i behållarföremål. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | `registry_entry`-handtaget för blocket det placerar, eller 0 för inget. |
+| `crafting_remainder` | `u64` | 8 | `registry_entry`-handtaget för föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller 0 för inget. |
+| `can_fit_inside_container` | `u32` | 16 | 1 om det får läggas i ett behållarföremål som en shulker-låda, annars 0. |
+| `reserved` | `u32` | 20 | Noll. |
+
 ### Uuid
 
 Ett UUID som sina två halvor, som Javas `UUID` håller det. 16 byte, justerat till 8.

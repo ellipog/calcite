@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
 
 Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.
+
+## live_item_info
+
+Czyta blok stawiany przez przedmiot, pozostałość po wytwarzaniu i możliwość umieszczenia go w przedmiocie-kontenerze, zarówno dla przedmiotów waniliowych, jak i wtyczkowych. `block` to stawiany blok albo brak; `crafting_remainder` to przedmiot pozostawiany przy wytwarzaniu, warzeniu lub jako paliwo albo brak; a `can_fit_inside_container` mówi, czy można go włożyć do przedmiotu-kontenera, takiego jak skrzynka shulkera, `Item.canFitInsideContainerItems`. Dla przedmiotu wtyczki obowiązuje jego klucz definicji `can_fit_inside_container`, jeśli go ustawiono, inaczej false, gdy jego blok jest skrzynką shulkera, i true w pozostałych przypadkach. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki kodeki przedmiotów lub dane świata nie są gotowe.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+
+Wynik: [`layout:ItemInfo`](types.md#iteminfo). Co stawia, co pozostawia i w czym się mieści.
+
+## live_fluid_info
+
+Odczytuje metadane płynu: dla waniliowej wody lub lawy (stany płynące dzielą ten sam wpis) albo płynu wtyczki. Waniliowa woda zwraca tick_rate 5, spread 7, slope_distance 4 i source_conversion true; lawa 30, 3, 2 i false. Płyn wtyczki zwraca wartości ze swojej definicji i rozwiązane wartości domyślne. Pusty lub nieznany identyfikator płynu (`minecraft:empty` to 0) daje `not_found`, a `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `fluid` | `u32` | Identyfikator wykonawczy płynu. |
+
+Wynik: `bytes`. Bez nazwy złożenie binarne NBT: `translation_key` (String); opcjonalne `block` i `bucket`, uchwyty `registry_entry` jego bloku i przedmiotu wiadra jako Long, pominięte, gdy ich nie ma; `tick_rate`, `spread` i `slope_distance` (Int); `source_conversion` (Byte, 0 lub 1); `physics` (String: `none`, `water` lub `lava`); oraz `fall_distance` (Float, część upadku pozostała po każdym ruchu).

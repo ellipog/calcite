@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
 
 Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.
+
+## live_item_info
+
+Liest die Blockablage, den Handwerksrest und die Behältereignung eines Gegenstands, sowohl für Vanilla- als auch für Plugin-Gegenstände. `block` ist der platzierte Block oder keiner; `crafting_remainder` ist der Gegenstand, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder keiner; und `can_fit_inside_container` gibt an, ob er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, `Item.canFitInsideContainerItems`. Für einen Plugin-Gegenstand gilt sein Definitionsschlüssel `can_fit_inside_container`, wo er einen setzt, sonst false, wenn sein Block eine Shulker-Kiste ist, und sonst true. Ergibt `bad_argument` für Luft, `not_found` für einen unbekannten oder zurückgezogenen Gegenstand und `unsupported`, solange die Gegenstandscodecs oder Weltfakten nicht bereit sind.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
+
+Ergebnis: [`layout:ItemInfo`](types.md#iteminfo). Was er platziert, übrig lässt und wohinein er passt.
+
+## live_fluid_info
+
+Liest die Metadaten einer Flüssigkeit, für Vanilla-Wasser oder -Lava (die fließenden Zustände teilen sich ihren Eintrag) oder die Flüssigkeit eines Plugins. Vanilla-Wasser meldet tick_rate 5, spread 7, slope_distance 4 und source_conversion true; Lava meldet 30, 3, 2 und false. Eine Plugin-Flüssigkeit meldet die Werte ihrer Definition und aufgelöste Standardwerte. Eine leere oder unbekannte Flüssigkeits-ID (`minecraft:empty` ist 0) ergibt `not_found`, und `unsupported`, solange der Server nicht bereit ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `fluid` | `u32` | Die Laufzeit-ID der Flüssigkeit. |
+
+Ergebnis: `bytes`. Ein unbenanntes binäres NBT-Compound: `translation_key` (String); optional `block` und `bucket`, die `registry_entry`-Handles ihres Blocks und Gegenstands als Long, fehlen, wenn sie keine haben; `tick_rate`, `spread` und `slope_distance` (Int); `source_conversion` (Byte, 0 oder 1); `physics` (String: `none`, `water` oder `lava`); und `fall_distance` (Float, der Anteil eines Falls, der nach jeder Bewegung bleibt).

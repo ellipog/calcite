@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
 
 結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。
+
+## live_item_info
+
+バニラのアイテムもプラグインのアイテムも含め、ブロックの設置先、クラフトの残り物、コンテナへの収容可否を読みます。`block` は設置するブロック、またはなし。`crafting_remainder` はクラフト・醸造・燃料として使ったときの残り物、またはなし。`can_fit_inside_container` はシュルカーボックスのようなコンテナアイテムに入れられるかどうかで、`Item.canFitInsideContainerItems` に対応します。プラグインのアイテムでは、定義のキー `can_fit_inside_container` があればその値、なければ設置するブロックがシュルカー ボックスなら false、それ以外は true です。空気には `bad_argument`、不明または廃止されたアイテムには `not_found`、アイテムのコーデックやワールドの事実が未準備なら `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `u32` | アイテムの実行時 ID。 |
+
+結果: [`layout:ItemInfo`](types.md#iteminfo). 設置するブロック、残り物、コンテナへの収容可否。
+
+## live_fluid_info
+
+液体のメタデータを読み取ります。バニラの水と溶岩（流れる状態は同じエントリを共有します）とプラグインの液体に対応します。バニラの水は tick_rate 5、spread 7、slope_distance 4、source_conversion true を返し、溶岩は 30、3、2、false を返します。プラグインの液体は定義の値と解決済みの既定値を返します。空または不明な液体 ID（`minecraft:empty` は 0）は `not_found` を返し、サーバーの準備ができるまでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `fluid` | `u32` | 液体の実行時 ID。 |
+
+結果: `bytes`. 名前のないバイナリ NBT コンパウンド: `translation_key`（String）。省略可能な `block` と `bucket` はブロックとバケツアイテムの `registry_entry` ハンドル（Long）で、ない場合は省略されます。`tick_rate`、`spread`、`slope_distance`（Int）、`source_conversion`（Byte、0 または 1）、`physics`（String: `none`、`water`、`lava`）、`fall_distance`（Float、移動ごとに残る落下の割合）。

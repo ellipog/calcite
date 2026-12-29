@@ -1106,6 +1106,17 @@ What has become of a raider's raid.
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
 
+### ItemInfo
+
+An item's metadata that its default components don't carry: what it places, what it leaves behind and whether it fits inside container items. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | The `registry_entry` handle of the block it places, or 0 for none. |
+| `crafting_remainder` | `u64` | 8 | The `registry_entry` handle of the item it leaves behind in crafting, brewing or as fuel, or 0 for none. |
+| `can_fit_inside_container` | `u32` | 16 | 1 where putting it inside a container item such as a shulker box is allowed, else 0. |
+| `reserved` | `u32` | 20 | Zero. |
+
 ### Uuid
 
 A UUID as its two halves, as Java's `UUID` holds it. 16 bytes, aligned to 8.

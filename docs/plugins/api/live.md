@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
 
 Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per original cell after crafting. Then how many returns didn't fit, as a little-endian `u32`, and for each its slot as a little-endian `u32` and its stack, in slot order. The ID and each stack start with their byte length as a little-endian `u32`. Later versions may add to the end, so ignore what follows.
+
+## live_item_info
+
+Reads an item's block placement, crafting remainder and container eligibility, for vanilla's items and plugins' alike. `block` is the block it places, or none; `crafting_remainder` is the item it leaves behind in crafting, brewing or as fuel, or none; and `can_fit_inside_container` is whether putting it inside a container item such as a shulker box is allowed, `Item.canFitInsideContainerItems`. A plugin item's container eligibility is its `can_fit_inside_container` definition key where it sets one, else false where its block is a shulker box and true otherwise. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and `unsupported` while the item codecs or world facts aren't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `u32` | The item's runtime ID. |
+
+Result: [`layout:ItemInfo`](types.md#iteminfo). What it places, leaves behind and fits inside.
+
+## live_fluid_info
+
+Reads a fluid's metadata, for vanilla water or lava (its flowing states share its entry) or a plugin's fluid. Vanilla water reports tick_rate 5, spread 7, slope_distance 4 and source_conversion true; lava reports 30, 3, 2 and false. A plugin fluid reports its definition's values and resolved defaults. Gives `not_found` for an empty or unknown fluid ID (`minecraft:empty` is 0), and `unsupported` while the server isn't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `fluid` | `u32` | The fluid's runtime ID. |
+
+Result: `bytes`. A nameless binary NBT compound: `translation_key` (String); optional `block` and `bucket`, the `registry_entry` handles of its block and bucket item as Long, absent where it has none; `tick_rate`, `spread` and `slope_distance` (Int); `source_conversion` (Byte, 0 or 1); `physics` (String: `none`, `water` or `lava`); and `fall_distance` (Float, the share of a fall left after each move).

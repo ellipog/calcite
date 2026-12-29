@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
 
 Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_item_info
+
+Läser ett föremåls blockplacering, hantverksrest och behållarduglighet, både för vanilla- och plugin-föremål. `block` är blocket det placerar, eller inget; `crafting_remainder` är föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller inget; och `can_fit_inside_container` säger om det får läggas i ett behållarföremål som en shulker-låda, `Item.canFitInsideContainerItems`. För ett plugin-föremål gäller dess definitionsnyckel `can_fit_inside_container` när den är satt, annars false när dess block är en shulker-låda och true annars. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan föremålskoderna eller världsfakta inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | `u32` | Föremålets körtids-ID. |
+
+Resultat: [`layout:ItemInfo`](types.md#iteminfo). Vad det placerar, lämnar kvar och ryms i.
+
+## live_fluid_info
+
+Läser metadata för en vätska, för vaniljens vatten eller lava (flödande tillstånd delar samma post) eller en plugins vätska. Vaniljens vatten rapporterar tick_rate 5, spread 7, slope_distance 4 och source_conversion true; lava rapporterar 30, 3, 2 och false. En plugin-vätska rapporterar värdena från sin definition och lösta standardvärden. Ett tomt eller okänt vätske-ID (`minecraft:empty` är 0) ger `not_found`, och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `fluid` | `u32` | Vätskans runtime-ID. |
+
+Resultat: `bytes`. En namnlös binär NBT-compound: `translation_key` (String); valfria `block` och `bucket`, `registry_entry`-handtagen för dess block och hinkobjekt som Long, utelämnade när den saknar dem; `tick_rate`, `spread` och `slope_distance` (Int); `source_conversion` (Byte, 0 eller 1); `physics` (String: `none`, `water` eller `lava`); och `fall_distance` (Float, andelen av ett fall som återstår efter varje rörelse).

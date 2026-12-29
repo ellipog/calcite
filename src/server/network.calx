@@ -157,8 +157,8 @@ import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
 import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
 import plugin.filters.{KindSet}
-import plugin.registries.{Def as PluginDef, Entry as CustomEntry, MobDef, PluginRegistries, entry_handle, entry_of, registry_name}
-import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.registries.{Def as PluginDef, Entry as CustomEntry, MobDef, PluginRegistries, entry_handle, entry_of, fluid_fall_distance, fluid_physics, fluid_translation_key, registry_name}
+import plugin.abi_v1.{ItemInfo, LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_ATTACK_STRENGTH}
 import plugin.combat.{AttackStrength, attack_strength_answer, attack_strength_input, cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_SWEEP}
@@ -505,7 +505,7 @@ import world.containers.{Opening, Part, items_at, items_of, keep_items, opening,
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot, preview_loot}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
-import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, look as look_crafting, made_by, remaining_by, result as crafted, wanted as wanted_craft}
+import world.crafting.{Input as CraftInput, RecipeCache, crafting_remainder_item, find as find_crafting, look as look_crafting, made_by, remaining_by, result as crafted, wanted as wanted_craft}
 import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as line_of_sight}
@@ -193307,6 +193307,20 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_item_info(mut self, ctx: CtxToken, item: u32, out: mut ItemInfo) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_item_info(item, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_fluid_info(mut self, ctx: CtxToken, fluid: u32, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_fluid_info(fluid, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_item_spawn(mut self, ctx: CtxToken, world: AbiHandle, at: AbiVec3, motion: AbiVec3, stack: List<u8>, delay: i32, out: mut AbiHandle) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_item_spawn(world, at, motion, stack, delay, mut out)
@@ -195517,6 +195531,15 @@ impl Network {
         return dr.host.bindings.custom.value.entry(registry, id)
     }
 
+    // Whether the custom item `id` is retired: `custom_entry` doesn't return retired items.
+    fn custom_retired(self, registry: u32, id: u32) -> bool {
+        let dr = self.driver.value else {
+            let custom = self.live_custom else return false
+            return custom.value.retired(registry, id)
+        }
+        return dr.host.bindings.custom.value.retired(registry, id)
+    }
+
     // The same by its name.
     fn custom_named(self, registry: u32, name: String) -> CustomEntry? {
         let dr = self.driver.value else {
@@ -195524,6 +195547,14 @@ impl Network {
             return custom.value.named(registry, name)
         }
         return dr.host.bindings.custom.value.named(registry, name)
+    }
+
+    // Whether `id` in `registry` is a retired plugin entry, which keeps its codec slot but isn't
+    // a registered entry any more.
+    fn live_retired(self, registry: u32, id: u32) -> bool {
+        if let custom = self.live_custom { return custom.value.retired(registry, id) }
+        if let dr = self.driver.value { return dr.host.bindings.custom.value.retired(registry, id) }
+        return false
     }
 
     fn on_live_particles(mut self, world: AbiHandle, particle: List<u8>, at: AbiVec3, spread: AbiVec3, speed: f32, count: i32, far: bool, only: AbiHandle) -> i32 {
@@ -195704,6 +195735,140 @@ impl Network {
         let items = self.items.copy() else return STATUS_UNSUPPORTED
         let name = items.builtin_name("item", i32.wrap(item)) else return STATUS_NOT_FOUND
         return match Tag.Compound(items.default_components(name)).write_any(mut out) {
+            ok => STATUS_OK,
+            err(_) => STATUS_INTERNAL,
+        }
+    }
+
+    // An item's block placement, crafting remainder and container eligibility, vanilla's or a
+    // plugin's: `ItemInfo` fields carry the block's and remainder's `registry_entry` handles, 0
+    // for none, and whether `Item.canFitInsideContainerItems` allows it in a container item.
+    fn on_live_item_info(mut self, item: u32, out: mut ItemInfo) -> i32 {
+        if not self.place_ready() { return STATUS_UNSUPPORTED }
+        let items = self.items.copy() else return STATUS_UNSUPPORTED
+        let name = items.builtin_name("item", i32.wrap(item)) else return STATUS_NOT_FOUND
+        if item == 0 or name == "minecraft:air" { return STATUS_BAD_ARGUMENT }
+        if self.custom_retired(REGISTRY_ITEM, item) { return STATUS_NOT_FOUND }
+        var chosen_fit: bool? = none
+        if let entry = self.custom_entry(REGISTRY_ITEM, item) {
+            if let PluginDef.Item(def) = entry.def {
+                chosen_fit = def.can_fit_inside_container
+            }
+        }
+        let facts = match self.block_facts(0) {
+            some(f) => f,
+            none => return STATUS_UNSUPPORTED,
+        }
+        let placing = self.placing.copy() else return STATUS_UNSUPPORTED
+        var info = ItemInfo()
+        var placed: u32? = none
+        if let block = placing.block_of(i32.wrap(item)) {
+            if not self.custom_retired(REGISTRY_BLOCK, block) {
+                placed = some(block)
+                info.block = entry_handle(REGISTRY_BLOCK, block).raw
+            }
+        }
+        if let left = crafting_remainder_item(name.copy(), items.copy()) {
+            if let left_id = items.builtin_id("item", left.copy()) {
+                if left_id > 0 and not self.custom_retired(REGISTRY_ITEM, u32.wrap(left_id)) {
+                    info.crafting_remainder = entry_handle(REGISTRY_ITEM, u32.wrap(left_id)).raw
+                }
+            }
+        }
+        let can_fit = if let chosen = chosen_fit {
+            chosen
+        } else if let block = placed {
+            facts.class_name(block) != "ShulkerBoxBlock"
+        } else {
+            true
+        }
+        info.can_fit_inside_container = if can_fit { 1u32 } else { 0u32 }
+        out = info
+        return STATUS_OK
+    }
+
+    // The `registry_entry` handle of the entry `name` in `registry`, vanilla's or a plugin's, or
+    // 0 where neither has it.
+    fn live_fluid_link(self, registry: u32, name: String) -> u64 {
+        if let e = self.custom_named(registry, name.copy()) {
+            return entry_handle(registry, e.id).raw
+        }
+        if let items = self.items {
+            var found: i32? = none
+            if registry == REGISTRY_BLOCK {
+                found = items.builtin_id("block", name.copy())
+            } else if registry == REGISTRY_ITEM {
+                found = items.builtin_id("item", name)
+            }
+            if let id = found {
+                let runtime = u32.wrap(id)
+                if self.live_retired(registry, runtime) { return 0 }
+                return entry_handle(registry, runtime).raw
+            }
+        }
+        return 0
+    }
+
+    fn on_live_fluid_info(mut self, fluid: u32, out: mut List<u8>) -> i32 {
+        if not self.items_ready() { return STATUS_UNSUPPORTED }
+        let items = self.items.copy() else return STATUS_UNSUPPORTED
+        var key = String()
+        var block: u64 = 0
+        var bucket: u64 = 0
+        var tick_rate: i32 = 5
+        var spread: i32 = 4
+        var slope: i32 = 4
+        var converts = true
+        var physics = String("none")
+        var fall = 1.0f32
+        if let name = items.builtin_name("fluid", i32.wrap(fluid)) {
+            if name == "minecraft:water" or name == "minecraft:flowing_water" {
+                key = String("block.minecraft.water")
+                block = self.live_fluid_link(REGISTRY_BLOCK, String("minecraft:water"))
+                bucket = self.live_fluid_link(REGISTRY_ITEM, String("minecraft:water_bucket"))
+                tick_rate = 5
+                spread = 7
+                slope = 4
+                converts = true
+                physics = String("water")
+                fall = 0.0f32
+            } else if name == "minecraft:lava" or name == "minecraft:flowing_lava" {
+                key = String("block.minecraft.lava")
+                block = self.live_fluid_link(REGISTRY_BLOCK, String("minecraft:lava"))
+                bucket = self.live_fluid_link(REGISTRY_ITEM, String("minecraft:lava_bucket"))
+                tick_rate = 30
+                spread = 3
+                slope = 2
+                converts = false
+                physics = String("lava")
+                fall = 0.5f32
+            } else {
+                return STATUS_NOT_FOUND
+            }
+        } else {
+            let entry = self.custom_entry(REGISTRY_FLUID, fluid) else return STATUS_NOT_FOUND
+            let PluginDef.Fluid(def) = entry.def else return STATUS_NOT_FOUND
+            key = fluid_translation_key(entry.name.copy(), def.translation_key.copy())
+            if let b = def.block { block = self.live_fluid_link(REGISTRY_BLOCK, b) }
+            if let b = def.bucket { bucket = self.live_fluid_link(REGISTRY_ITEM, b) }
+            tick_rate = def.tick_rate
+            spread = def.spread
+            slope = def.slope_distance
+            converts = def.source_conversion
+            physics = fluid_physics(def.copy())
+            fall = fluid_fall_distance(def.copy())
+        }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("translation_key"), Tag.Str(key.copy()))
+        if block != 0 { fields.insert(String("block"), Tag.Long(i64.wrap(block))) }
+        if bucket != 0 { fields.insert(String("bucket"), Tag.Long(i64.wrap(bucket))) }
+        fields.insert(String("tick_rate"), Tag.Int(tick_rate))
+        fields.insert(String("spread"), Tag.Int(spread))
+        fields.insert(String("slope_distance"), Tag.Int(slope))
+        fields.insert(String("source_conversion"), Tag.Byte(if converts { 1i8 } else { 0i8 }))
+        fields.insert(String("physics"), Tag.Str(physics.copy()))
+        fields.insert(String("fall_distance"), Tag.Float(fall))
+        return match Tag.Compound(fields).write_any(mut out) {
             ok => STATUS_OK,
             err(_) => STATUS_INTERNAL,
         }

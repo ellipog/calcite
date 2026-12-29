@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
 
 Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.
+
+## live_item_info
+
+Lê a colocação de bloco, o resto de fabricação e a elegibilidade para contêineres de um item, tanto de vanilla quanto de plugins. `block` é o bloco que ele coloca, ou nenhum; `crafting_remainder` é o item que ele deixa em fabricação, fermentação ou como combustível, ou nenhum; e `can_fit_inside_container` indica se é permitido colocá-lo dentro de um item contêiner como uma caixa de shulker, `Item.canFitInsideContainerItems`. Num item de plugin vale a chave de definição `can_fit_inside_container` quando definida; senão, é falso quando seu bloco é uma caixa de shulker e verdadeiro caso contrário. Retorna `bad_argument` para ar, `not_found` para um item desconhecido ou desativado e `unsupported` enquanto os codecs de itens ou os dados do mundo não estiverem prontos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `item` | `u32` | O ID em execução do item. |
+
+Resultado: [`layout:ItemInfo`](types.md#iteminfo). O que coloca, o que deixa e em que cabe.
+
+## live_fluid_info
+
+Lê os metadados de um fluido, para água ou lava vanilla (os estados fluindo compartilham sua entrada) ou o fluido de um plugin. A água vanilla informa tick_rate 5, spread 7, slope_distance 4 e source_conversion true; a lava informa 30, 3, 2 e false. Um fluido de plugin informa os valores de sua definição e os padrões resolvidos. Um ID de fluido vazio ou desconhecido (`minecraft:empty` é 0) dá `not_found`, e `unsupported` enquanto o servidor não estiver pronto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `fluid` | `u32` | O ID de execução do fluido. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome: `translation_key` (String); `block` e `bucket` opcionais, os identificadores `registry_entry` do bloco e do item de balde como Long, ausentes quando não há; `tick_rate`, `spread` e `slope_distance` (Int); `source_conversion` (Byte, 0 ou 1); `physics` (String: `none`, `water` ou `lava`); e `fall_distance` (Float, a parte de uma queda que resta após cada movimento).

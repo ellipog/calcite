@@ -2671,3 +2671,39 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
 
 结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_item_info
+
+读取物品放置的方块、合成残留物以及能否放入容器物品，原版物品和插件物品都适用。`block` 是它放置的方块，没有则为空；`crafting_remainder` 是它在合成、酿造或作为燃料使用时留下的物品，没有则为空；`can_fit_inside_container` 表示能否放入潜影盒之类的容器物品，对应 `Item.canFitInsideContainerItems`。插件物品若设置了定义键 `can_fit_inside_container` 则以它为准，否则其方块为潜影盒时为 false，其他情况为 true。空气返回 `bad_argument`，未知或已退役物品返回 `not_found`，物品编解码器或世界事实尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `u32` | 物品的运行时 ID。 |
+
+结果： [`layout:ItemInfo`](types.md#iteminfo). 它放置什么、留下什么以及能放入什么。
+
+## live_fluid_info
+
+读取流体的元数据，适用于原版水或熔岩（流动状态共用其条目）以及插件的流体。原版水返回 tick_rate 5、spread 7、slope_distance 4 和 source_conversion true；熔岩返回 30、3、2 和 false。插件的流体返回其定义中的值以及解析后的默认值。空或未知的流体 ID（`minecraft:empty` 为 0）返回 `not_found`，服务器尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.96 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `fluid` | `u32` | 流体的运行时 ID。 |
+
+结果： `bytes`. 无名称的二进制 NBT 复合标签：`translation_key`（String）；可选的 `block` 和 `bucket`，分别为方块和桶物品的 `registry_entry` 句柄（Long），没有时省略；`tick_rate`、`spread` 和 `slope_distance`（Int）；`source_conversion`（Byte，0 或 1）；`physics`（String：`none`、`water` 或 `lava`）；以及 `fall_distance`（Float，每次移动后剩余的坠落比例）。

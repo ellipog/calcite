@@ -1106,6 +1106,17 @@ Wie es um den Überfall eines Angreifers steht.
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
 
+### ItemInfo
+
+Die Metadaten eines Gegenstands, die seine Standardkomponenten nicht tragen: was er platziert, was er übrig lässt und ob er in Behältergegenstände passt. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Das `registry_entry`-Handle des Blocks, den er platziert, oder 0 für keinen. |
+| `crafting_remainder` | `u64` | 8 | Das `registry_entry`-Handle des Gegenstands, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder 0 für keinen. |
+| `can_fit_inside_container` | `u32` | 16 | 1, wenn er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, sonst 0. |
+| `reserved` | `u32` | 20 | Null. |
+
 ### Uuid
 
 Eine UUID in zwei Hälften, wie sie die Java-Klasse `UUID` speichert. 16 Byte, ausgerichtet auf 8.
