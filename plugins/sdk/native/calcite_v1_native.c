@@ -3896,4 +3896,28 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
     return t->live_craft_preview(t->host, ctx, world, width, height, grid_ptr, grid_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 482u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ally_rules) + sizeof(t->player_ally_rules) || t->player_ally_rules == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ally_rules(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 483u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_ally_rule) + sizeof(t->player_set_ally_rule) || t->player_set_ally_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_ally_rule(t->host, ctx, player, key_ptr, key_len, team_ptr, team_len);
+}
+
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 484u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_remove_ally_rule) + sizeof(t->player_remove_ally_rule) || t->player_remove_ally_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_remove_ally_rule(t->host, ctx, player, key_ptr, key_len);
+}
+
 #endif

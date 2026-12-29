@@ -136,7 +136,7 @@ import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobCl
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, MineRequest, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event, workstation_frame}
+import plugin.host.{AUTH_CLAIM, AllyRule, AuthDecision, Bindings, EventEntity, HostBox, MineRequest, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event, workstation_frame}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, REGISTRY_RECIPE_SERIALIZER}
 import plugin.abi_v1.{LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_BREAK_BLOCK, LIVE_ACT_KIND_HIT_BLOCK, LIVE_ACT_KIND_PLACE_ONLY, LIVE_ACT_KIND_USE_ENTITY, LIVE_ACT_KIND_USE_ITEM, LIVE_ACT_KIND_USE_ITEM_ON, LiveAct}
 import plugin.abi_v1.{LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_BLOCK_MINED, LIVE_CALL_CONTAINER_MAY, LIVE_CALL_CONTAINER_READ, LIVE_CALL_CONTAINER_SET, LIVE_CALL_ENTITY_HIT, LIVE_CALL_PAYLOAD}
@@ -1138,6 +1138,7 @@ struct Connection {
     // The name the client gave, and the profile it's let in with.
     name: String?
     profile: GameProfile?
+    ally_rules: Shared<List<AllyRule>>? = none
     skins: Box<SkinLayers>? = none
     item_lore: Box<ViewerLore>? = none
     // The time and the weather only they see, and the plugin and its epoch that set each: a mode,
@@ -41686,7 +41687,7 @@ impl Network {
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, ally_rules: c.ally_rules.copy(), removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -47330,8 +47331,9 @@ impl Network {
             }
         }
         for slot in self.by_joining() {
-            if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.skins == none and self.connections[slot]!.value!.item_lore == none and self.connections[slot]!.value!.own_time == none and self.connections[slot]!.value!.own_weather == none { continue }
+            if self.connections[slot]!.value!.player.rank == none and self.connections[slot]!.value!.ally_rules == none and self.connections[slot]!.value!.skins == none and self.connections[slot]!.value!.item_lore == none and self.connections[slot]!.value!.own_time == none and self.connections[slot]!.value!.own_weather == none { continue }
             var con = self.take_conn(slot)!
+            self.expire_ally_rules(mut con)
             self.expire_own_sky(mut con)
             self.refresh_item_lore(mut con)
             self.expire_skin_layers(mut con)
@@ -49694,6 +49696,13 @@ impl Network {
                 }
                 self.remake_waypoint_of(name)
             },
+            PlayerChange.Ally(raw, rule) => {
+                if usize(rule.owner) != owner or self.plugin_epoch(owner) != some(rule.epoch) { return }
+                let slot = self.plugin_slot(raw) else return
+                if let cell = mut self.connections[slot] {
+                    if let c = mut cell.value { rule.apply(mut c.ally_rules) }
+                }
+            },
             PlayerChange.Prefix(raw, prefix) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
@@ -50164,6 +50173,7 @@ impl Network {
     // Whatever this takes back, `player_change_expires` has to look for too, or it stays.
     fn expire_player_change(mut self, c: mut Connection) {
         if c.item_lore != none { self.refresh_item_lore(mut c) }
+        self.expire_ally_rules(mut c)
         self.expire_own_sky(mut c)
         let expired = if let origin = c.mining_origin {
             self.driver.value == none or self.driver.value!.host.permission_tick.wrapping_sub(origin.tick) > 200
@@ -50186,7 +50196,7 @@ impl Network {
 
     // Whether `expire_player_change` would do anything to `c`.
     fn player_change_expires(self, c: Connection) -> bool {
-        if c.item_lore != none { return true }
+        if c.item_lore != none or self.ally_rules_expire(c) { return true }
         if let (owner, epoch, _, _) = c.own_time { if self.plugin_epoch(owner) != some(epoch) { return true } }
         if let (owner, epoch, _) = c.own_weather { if self.plugin_epoch(owner) != some(epoch) { return true } }
         if let origin = c.mining_origin {
@@ -50202,6 +50212,17 @@ impl Network {
         if (held.value.base != none or held.value.layers.is_empty()) and not self.plugin_enabled(owner) { return true }
         if let (from, _) = held.value.suffix { if not self.plugin_enabled(from) { return true } }
         return held.value.layers.any(|layer| self.plugin_epoch(layer.0) != some(layer.1))
+    }
+
+    fn ally_rules_expire(self, c: Connection) -> bool {
+        let held = c.ally_rules else return false
+        return held.value.any(|r| self.plugin_epoch(usize(r.owner)) != some(r.epoch))
+    }
+
+    fn expire_ally_rules(self, c: mut Connection) {
+        if not self.ally_rules_expire(c) { return }
+        let kept = c.ally_rules!.value.filter(|r| self.plugin_epoch(usize(r.owner)) == some(r.epoch))
+        c.ally_rules = if kept.is_empty() { none } else { some(Shared(kept)) }
     }
 
     // A time or weather of theirs goes with the plugin, or the version of it, that set it.
@@ -55845,7 +55866,18 @@ impl Network {
     }
 
     fn player_side_with(self, c: Connection, player_illager: bool) -> Allegiance {
+        // Resolve names once on the server, before lending this view to the workers.
+        // A missing team matches nothing. A new team with its name gets its own serial.
+        var extra = (0, 0, 0, 0)
+        if let rules = c.ally_rules {
+            for rule in rules.value {
+                if self.world.scoreboard.teams.contains(rule.team) {
+                    extra = (self.world.scoreboard.teams[rule.team].serial, extra.0, extra.1, extra.2)
+                }
+            }
+        }
         return Allegiance {
+            allied_teams: extra,
             uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none },
             team: self.team_serial_of(c), player: true,
             illager_friend: player_illager,
@@ -190902,6 +190934,51 @@ fn install_local_owner(server: mut Network) {
     server.settings.online_mode = true
     server.settings.local_identity_provider = String("bridge")
     server.install_plugins(host)
+}
+
+@test
+fn player_ally_rules_follow_team_names_and_plugin_lifetimes() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    install_local_owner(mut server)
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    let player = plugin_player(c)
+    server.put_conn(slot, c)
+    server.world.scoreboard.add_team("guests")
+    _ = server.world.scoreboard.join_team("Steve", "guests")
+    let epoch = server.plugin_epoch(0)!
+    var rule = AllyRule { owner: 0, epoch: epoch, key: "bridge:guard", team: "keepers" }
+    server.player_change(0, PlayerChange.Ally(player, rule.copy()))
+    let before = server.player_side(server.connections[slot]!.value!)
+    assert(not before.allied(Allegiance { team: some(0) }))
+    server.world.scoreboard.add_team("keepers")
+    let first = server.world.scoreboard.teams[String("keepers")].serial
+    let side = server.player_side(server.connections[slot]!.value!)
+    let guard = Allegiance { team: some(first) }
+    assert(side.allied(guard) and guard.allied(side) and not before.allied(guard))
+    assert(side.team == server.world.scoreboard.team_serial("Steve"))
+    assert(side.allied(Allegiance { team: side.team }))
+    assert(not side.allied(Allegiance { team: some(first), player: true }))
+    assert(not side.allied(Allegiance()))
+    server.world.scoreboard.remove_team("keepers")
+    assert(not server.player_side(server.connections[slot]!.value!).allied(guard))
+    server.world.scoreboard.add_team("keepers")
+    let next = server.player_side(server.connections[slot]!.value!)
+    let fresh = Allegiance { team: some(server.world.scoreboard.teams[String("keepers")].serial) }
+    assert(next.allied(fresh) and not next.allied(guard) and not side.allied(fresh))
+    if let d = mut server.driver.value { d.host.plugins[0].reload_epoch += 1 }
+    server.expire_player_changes([slot])
+    server.player_change(0, PlayerChange.Ally(player, rule.copy()))
+    assert(server.connections[slot]!.value!.ally_rules == none, "the old plugin cannot reapply its rule")
+    rule.epoch = server.plugin_epoch(0)!
+    server.player_change(0, PlayerChange.Ally(player, rule.copy()))
+    assert(server.player_side(server.connections[slot]!.value!).allied(fresh))
+    if let d = mut server.driver.value { d.host.plugins[0].enabled = false }
+    server.expire_player_changes([slot])
+    assert(server.connections[slot]!.value!.ally_rules == none)
+    assert(server.world.scoreboard.team_name("Steve") == some(String("guests")))
 }
 
 @test

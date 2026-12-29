@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | 絶対座標で指定した目的地。 |
 
 結果: `i64`. 正のリクエスト番号。到着はまだ確定していません。
+
+## player_ally_rules
+
+このプラグインがプレイヤーに設定した一時的な同盟ルールを、この呼び出し中の変更も含めて読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. ルールのキーとチーム名を対応付けるネットワーク形式の NBT コンパウンドです。
+
+## player_set_ally_rule
+
+プレイヤーのルールを追加または置換します。指定したチームが存在する間、そのチームのモブと防具立てを味方と判定します。所属チームと PvP は変わりません。全プラグインで 5 個目のキーを追加すると `budget_exceeded` を返します。切断、プラグインの無効化や再読み込み、サーバーの再起動で失効します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `key` | `str` | このプラグインの名前空間に属する 128 バイト以内のキー。 |
+| `team` | `str` | チーム名。ASCII の英字、数字、ドット、アンダースコア、ハイフンからなる 1～16 文字。 |
+
+成功時は 0 を返します。
+
+## player_remove_ally_rule
+
+プレイヤーに対してこのプラグインが設定したルールを 1 件削除します。存在しないキーは無視します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `key` | `str` | このプラグインの名前空間に属する 128 バイト以内のキー。 |
+
+成功時は 0 を返します。

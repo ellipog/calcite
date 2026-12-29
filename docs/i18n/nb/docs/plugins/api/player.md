@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Det absolutte målet. |
 
 Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen ankomst.
+
+## player_ally_rules
+
+Leser de midlertidige alliansereglene dette programtillegget har satt for en spiller, inkludert endringer i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. En sammensatt NBT-tagg i nettverksformat som knytter hver regelnøkkel til et lagnavn.
+
+## player_set_ally_rule
+
+Legger til eller erstatter en regel for en spiller. Så lenge laget finnes, regnes lagets skapninger og rustningsstativer som allierte. Lagmedlemskap og PvP forblir uendret. En femte nøkkel til sammen for alle programtillegg gir `budget_exceeded`. Reglene utløper når spilleren kobler fra, programtillegget deaktiveres eller lastes på nytt, eller serveren starter på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `key` | `str` | En nøkkel i navnerommet til dette programtillegget, på opptil 128 byte. |
+| `team` | `str` | Lagnavn med 1–16 ASCII-tegn. Bruk bokstaver, tall, punktum, understrek eller bindestrek. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_remove_ally_rule
+
+Fjerner en av reglene dette programtillegget har satt for spilleren. En manglende nøkkel har ingen virkning.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `key` | `str` | En nøkkel i navnerommet til dette programtillegget, på opptil 128 byte. |
+
+Returnerer 0 når kallet lykkes.

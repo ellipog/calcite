@@ -233,6 +233,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+## Temporary allies
+
+From API 1.74, a plugin with `world_write` can give a player in its region a truce with a scoreboard team. For example, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lets a guest pass the guards. Mobs and armor stands on that team count as allies when the game checks for them, including target selection and sweep attacks. The player's team, PvP and direct damage rules stay the same. A missing team matches nothing until a team with that name exists.
+
+Use a key in your plugin's namespace, up to 128 bytes. Reusing it replaces the rule. The four keys per player are shared across plugins. A fifth returns `budget_exceeded`. `player_ally_rules(player)` returns your keys and team names as a network NBT compound, including pending edits in this call. `player_remove_ally_rule(player, key)` removes one. A failed call discards its edits. Rules expire when the player disconnects, the plugin stops or reloads, or the server restarts.
+
 ## Titles, food and books
 
 These need an API 1.1 manifest and work on a player in the calling region.

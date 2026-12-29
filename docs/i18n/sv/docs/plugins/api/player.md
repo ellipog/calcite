@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Det absoluta målet. |
 
 Resultat: `i64`. Ett positivt begäransnummer. Det bekräftar ännu ingen ankomst.
+
+## player_ally_rules
+
+Läser det här tilläggets tillfälliga alliansregler för en spelare, inklusive ändringar i anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: `bytes`. En NBT-tagg av typen compound i nätverksformat som kopplar varje regelnyckel till ett lagnamn.
+
+## player_set_ally_rule
+
+Lägger till eller ersätter en regel för en spelare. Så länge laget finns räknas dess varelser och rustningsställ som allierade. Lagtillhörighet och PvP ändras inte. En femte nyckel totalt för alla tillägg ger `budget_exceeded`. Reglerna upphör när spelaren kopplar från, tillägget inaktiveras eller läses in på nytt eller servern startas om.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i det här tilläggets namnrymd på högst 128 byte. |
+| `team` | `str` | Lagets namn, 1 till 16 ASCII-bokstäver, siffror, punkter, understreck eller bindestreck. |
+
+Returnerar 0 vid framgång.
+
+## player_remove_ally_rule
+
+Tar bort en av tilläggets regler för spelaren. En nyckel som saknas har ingen effekt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i det här tilläggets namnrymd på högst 128 byte. |
+
+Returnerar 0 vid framgång.

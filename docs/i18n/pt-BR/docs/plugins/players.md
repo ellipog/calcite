@@ -233,6 +233,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+## Aliados temporários {#temporary-allies}
+
+A partir da API 1.74, um plugin com `world_write` pode dar a um jogador da sua região uma trégua com um time do placar. Por exemplo, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` permite que o visitante passe pelos guardas. As criaturas e os suportes de armadura desse time contam como aliados nas verificações do jogo, inclusive ao escolher alvos e em ataques de varredura. O time do jogador, o PvP e as regras de dano direto continuam iguais. Se o time não existir, a regra só terá efeito quando houver um time com esse nome.
+
+Use uma chave de até 128 bytes no espaço de nomes do plugin. Reutilizar a chave substitui a regra. Os plugins compartilham quatro chaves por jogador. A quinta retorna `budget_exceeded`. `player_ally_rules(player)` retorna suas chaves e nomes de time em um composto NBT no formato de rede, incluindo edições pendentes nesta chamada. `player_remove_ally_rule(player, key)` remove uma regra. Se a chamada falhar, as alterações serão descartadas. As regras expiram quando o jogador se desconecta, o plugin é desativado ou recarregado ou o servidor reinicia.
+
 ## Títulos, alimento e livros {#titles-food-and-books}
 
 Estas exigem um manifesto da API 1.1 e funcionam com um jogador na região que faz a chamada.

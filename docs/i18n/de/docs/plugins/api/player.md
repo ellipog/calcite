@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Das absolute Ziel. |
 
 Ergebnis: `i64`. Eine positive Anfragenummer. Die Ankunft steht noch aus.
+
+## player_ally_rules
+
+Liest die vorübergehenden Bündnisregeln dieses Plugins für einen Spieler einschließlich der Änderungen im aktuellen Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein NBT-Compound im Netzwerkformat, das jedem Regelschlüssel einen Teamnamen zuordnet.
+
+## player_set_ally_rule
+
+Fügt eine Regel für einen Spieler hinzu oder ersetzt sie. Solange das genannte Team existiert, zählen dessen Kreaturen und Rüstungsständer als Verbündete. Teammitgliedschaft und PvP bleiben unverändert. Ein fünfter Schlüssel über alle Plugins hinweg ergibt `budget_exceeded`. Die Regeln verfallen beim Verlassen des Servers, beim Deaktivieren oder Neuladen des Plugins und beim Serverneustart.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
+| `team` | `str` | Teamname mit 1 bis 16 ASCII-Buchstaben, Ziffern, Punkten, Unterstrichen oder Bindestrichen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_remove_ally_rule
+
+Entfernt eine Regel dieses Plugins für den Spieler. Ein fehlender Schlüssel hat keine Wirkung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
+
+Gibt bei Erfolg 0 zurück.

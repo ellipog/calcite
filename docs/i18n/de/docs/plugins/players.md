@@ -233,6 +233,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sofern der Serverbetreiber sie nicht verweigert. Bei `require-trusted-plugins=true` ist ein ausdrücklicher `grant`-Eintrag in `plugins/capabilities.toml` erforderlich, auch für Plugins aus `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
 
+## Vorübergehende Verbündete {#temporary-allies}
+
+Ab API 1.74 kann ein Plugin mit `world_write` für einen Spieler in seiner Region einen Waffenstillstand mit einem Team der Anzeigetafel einrichten. Mit `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lassen etwa die Wachen einen Gast passieren. Kreaturen und Rüstungsständer des Teams gelten bei Bündnisprüfungen als Verbündete, etwa bei der Zielwahl und bei Schwungangriffen. Das Team des Spielers, PvP und die Regeln für direkten Schaden bleiben unverändert. Fehlt das Team, greift die Regel erst, wenn ein Team mit diesem Namen existiert.
+
+Verwende einen Schlüssel im Namensraum deines Plugins mit höchstens 128 Byte. Derselbe Schlüssel ersetzt die Regel. Alle Plugins teilen sich vier Schlüssel pro Spieler. Ein fünfter ergibt `budget_exceeded`. `player_ally_rules(player)` liefert deine Schlüssel und Teamnamen als NBT-Compound im Netzwerkformat einschließlich ausstehender Änderungen dieses Aufrufs. `player_remove_ally_rule(player, key)` entfernt eine Regel. Scheitert der Aufruf, werden seine Änderungen verworfen. Die Regeln verfallen, wenn der Spieler die Verbindung trennt, das Plugin gestoppt oder neu geladen wird oder der Server neu startet.
+
 ## Titel, Nahrung und Bücher {#titles-food-and-books}
 
 Für diese Aufrufe brauchst du ein Manifest für API 1.1. Der Spieler muss sich in der aufrufenden Region befinden.

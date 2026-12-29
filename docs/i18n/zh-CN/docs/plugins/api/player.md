@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | 绝对目标位置。 |
 
 结果： `i64`. 正数请求编号。此时尚未确认到达。
+
+## player_ally_rules
+
+读取本插件为该玩家设置的临时盟友规则，包括本次调用内的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. 网络格式的 NBT 复合标签，将每条规则的键映射到一个队伍名称。
+
+## player_set_ally_rule
+
+为玩家添加或替换一条规则。指定的队伍存在时，盟友判定会包含该队伍的生物和盔甲架。队伍归属和 PvP 不变。所有插件合计添加第五个键时会返回 `budget_exceeded`。玩家断开连接、插件禁用或重载、服务器重启时规则失效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
+| `team` | `str` | 队伍名称，由 1 至 16 个 ASCII 字母、数字、点、下划线或连字符组成。 |
+
+成功时返回 0。
+
+## player_remove_ally_rule
+
+移除本插件为该玩家设置的一条规则。键不存在时无效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
+
+成功时返回 0。

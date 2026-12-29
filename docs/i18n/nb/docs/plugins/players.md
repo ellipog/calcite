@@ -233,6 +233,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+## Midlertidige allierte {#temporary-allies}
+
+Fra API 1.74 kan et programtillegg med `world_write` gi en spiller i sin region våpenhvile med et lag på resultattavlen. For eksempel lar `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` en gjest passere vaktene. Lagets skapninger og rustningsstativer regnes som allierte når spillet sjekker dette, blant annet ved valg av mål og sveipeangrep. Spillerens lag, PvP og reglene for direkte skade forblir uendret. Hvis laget mangler, gjelder regelen først når et lag med det navnet finnes.
+
+Bruk en nøkkel på opptil 128 byte i programtilleggets navnerom. Samme nøkkel erstatter regelen. Programtilleggene deler fire nøkler per spiller. En femte gir `budget_exceeded`. `player_ally_rules(player)` gir deg nøklene og lagnavnene dine som en sammensatt NBT-tagg i nettverksformat, inkludert ventende endringer i kallet. `player_remove_ally_rule(player, key)` fjerner én regel. Hvis kallet mislykkes, forkastes endringene. Reglene utløper når spilleren kobler fra, programtillegget stoppes eller lastes på nytt, eller serveren starter på nytt.
+
 ## Titler, mat og bøker {#titles-food-and-books}
 
 Disse krever et manifest for API 1.1 og virker på spillere i regionen kallet kommer fra.

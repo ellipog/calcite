@@ -233,6 +233,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, chyba że operator jej go odmówi. Przy ustawieniu `require-trusted-plugins=true` wymagany jest wpis `grant` w pliku `plugins/capabilities.toml`, nawet jeśli wtyczka jest na liście `trusted-plugins`. Więcej informacji znajdziesz w sekcji [Uprawnienia](capabilities-and-budgets.md#capabilities).
 
+## Tymczasowi sojusznicy {#temporary-allies}
+
+Od API 1.74 wtyczka z uprawnieniem `world_write` może zapewnić graczowi w swoim regionie rozejm z drużyną z tablicy wyników. Na przykład po wywołaniu `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` strażnicy przepuszczą gościa. Moby i stojaki na zbroję z tej drużyny są uznawane za sojuszników, gdy gra to sprawdza, między innymi przy wyborze celu i atakach zamaszystych. Drużyna gracza, PvP i zasady bezpośrednich obrażeń pozostają bez zmian. Jeśli brakuje drużyny, reguła zadziała dopiero po utworzeniu drużyny o tej nazwie.
+
+Użyj klucza z przestrzeni nazw swojej wtyczki o długości do 128 bajtów. Ten sam klucz zastępuje regułę. Wtyczki współdzielą cztery klucze na gracza. Piąty zwraca `budget_exceeded`. `player_ally_rules(player)` zwraca klucze i nazwy drużyn wtyczki jako tag złożony NBT w formacie sieciowym, z uwzględnieniem oczekujących zmian z tego wywołania. `player_remove_ally_rule(player, key)` usuwa jedną regułę. Nieudane wywołanie odrzuca własne zmiany. Reguły wygasają po rozłączeniu gracza, zatrzymaniu lub przeładowaniu wtyczki albo ponownym uruchomieniu serwera.
+
 ## Tytuły, jedzenie i książki {#titles-food-and-books}
 
 Te funkcje wymagają manifestu z wersją API 1.1 i działają na graczach w regionie, z którego pochodzi wywołanie.

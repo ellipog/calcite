@@ -233,6 +233,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+## Tillfälliga allierade {#temporary-allies}
+
+Från API 1.74 kan ett tillägg med `world_write` ge en spelare i sin region vapenvila med ett lag på resultattavlan. Till exempel låter `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` en besökare passera vakterna. Lagets varelser och rustningsställ räknas som allierade när spelet kontrollerar det, bland annat vid val av mål och svepattacker. Spelarens lag, PvP och reglerna för direkt skada är oförändrade. Saknas laget får regeln effekt först när det finns ett lag med det namnet.
+
+Använd en nyckel på högst 128 byte i tilläggets namnrymd. Samma nyckel ersätter regeln. Tilläggen delar på fyra nycklar per spelare. En femte ger `budget_exceeded`. `player_ally_rules(player)` returnerar dina nycklar och lagnamn i en sammansatt NBT-tagg i nätverksformat, inklusive väntande ändringar i anropet. `player_remove_ally_rule(player, key)` tar bort en regel. Ett misslyckat anrop förlorar sina ändringar. Reglerna upphör när spelaren kopplar från, tillägget stoppas eller läses in på nytt eller servern startas om.
+
 ## Titlar, mat och böcker {#titles-food-and-books}
 
 Dessa kräver ett manifest för API 1.1 och fungerar på en spelare i den anropande regionen.

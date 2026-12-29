@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | The absolute destination. |
 
 Result: `i64`. A positive request number. It says nothing about arrival yet.
+
+## player_ally_rules
+
+Reads this plugin's temporary ally rules for a player, including edits in this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. A network NBT compound mapping each rule key to a team name.
+
+## player_set_ally_rule
+
+Adds or replaces a rule for a player. Alliance checks include mobs and armor stands on the named team while it exists. Membership and PvP stay the same. A fifth key across all plugins gives `budget_exceeded`. Rules expire on disconnect, plugin disable or reload, or server restart.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
+| `team` | `str` | Team name, 1 to 16 ASCII letters, digits, dots, underscores or hyphens. |
+
+Returns 0 on success.
+
+## player_remove_ally_rule
+
+Removes this plugin's rule for a player. A missing key has no effect.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
+
+Returns 0 on success.

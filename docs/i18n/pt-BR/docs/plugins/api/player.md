@@ -1480,3 +1480,60 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | O destino absoluto. |
 
 Resultado: `i64`. Um número positivo de solicitação. Ainda não confirma a chegada.
+
+## player_ally_rules
+
+Lê as regras temporárias de aliança deste plugin para o jogador, incluindo as alterações nesta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.93 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: `bytes`. Um composto NBT no formato de rede que associa cada chave de regra a um nome de time.
+
+## player_set_ally_rule
+
+Adiciona ou substitui uma regra para um jogador. Enquanto o time indicado existir, os testes de aliança incluem as criaturas e os suportes de armadura dele. O time do jogador e o PvP permanecem iguais. Uma quinta chave entre todos os plugins retorna `budget_exceeded`. As regras expiram ao desconectar, desativar ou recarregar o plugin ou reiniciar o servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.93 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
+| `team` | `str` | O nome da equipe: de 1 a 16 letras ASCII, dígitos, pontos, sublinhados ou hífens. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_remove_ally_rule
+
+Remove uma regra deste plugin para o jogador. Uma chave ausente não tem efeito.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.93 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
+
+Retorna 0 se a operação for bem-sucedida.
