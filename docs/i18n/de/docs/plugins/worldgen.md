@@ -52,6 +52,31 @@ Die Bestimmung der Spawnposition und die Struktursuche kannst du derzeit nur ers
 
 Wenn du `structure_starts` ersetzt, gibst du über `invocation_output` eine NBT-Liste mit den Startdaten der Strukturen im Speicherformat der Welt zurück. Ist ein Eintrag ungültig, verwirft der Server das gesamte Ergebnis und gibt eine Warnung aus. Er greift nur auf ausdrückliche Anforderung auf Vanilla zurück. Bei der Wiedergabe verwendet er die aufgezeichnete Ausgabe, ohne den Provider aufzurufen. Beim erneuten Laden der Welt bleiben die gespeicherten Startdaten unverändert.
 
+Um vor dem Platzieren einzelne Starts zu entfernen, umschließe nur diesen Schritt mit `stages: 1`. Dieses Beispiel fragt die Starts der nächsten Ebene über `Prune.call_next` ab und behält alle Strukturen außer Minenschächten. Ein Start beschreibt die Planung für diesen Chunk. Er bestätigt nicht, dass bereits Blöcke platziert wurden.
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = try StructureFilter.read(stage, data)
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` erwartet eigenständige NBT-Daten mit IDs samt Namensraum, den Koordinaten des aktuellen Chunks und einer nicht leeren Liste von Teilen. Jedes Teil braucht im Array `BB` sechs ganzzahlige Koordinaten in der richtigen Reihenfolge. Der Filter weist fehlerhafte und doppelte Einträge sowie mehr als 64 ineinander verschachtelte Container zurück. Sowohl für die kodierte Größe als auch für die NBT-Größenberechnung des Servers gilt eine Obergrenze von 2 MiB. Der Server prüft weiterhin Verweise auf Registereinträge und Vorlagen.
+
+Mit `len` und `get` liest du die Struktur-ID, die Chunk-Koordinaten, die Anzahl der Verweise und die Teile mit ihren IDs und Grenzen inklusive beider Endpunkte aus. `retain` erhält die Reihenfolge und jedes Byte der beibehaltenen Starts, auch unbekannte Felder. Behältst du alles, bekommst du die ursprünglichen Bytes zurück. Entfernst du alles, bekommst du eine kodierte leere Liste. Bei einem leeren Bytepuffer würde das Ergebnis der nächsten Ebene gelten.
+
 Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen den Aufrufen keinen Zustand speichern. Alles, was du für einen Chunk brauchst, liefern die Phase, der Seed und die Abschnitte des Chunks selbst. Fehlgeschlagene Aufrufe und Laufzeitfehler zählen zum Fehlerlimit des Plugins. Der betroffene Chunk wird weder gesendet noch gespeichert, und der Server fordert ihn erneut an. Das gilt auch, wenn ein Wrapper einen fehlgeschlagenen Aufruf unter sich ignoriert.
 
 Sobald der Server das Plugin deaktiviert, generiert er in den Dimensionen, in denen es generiert, keine neuen Chunks mehr, bis er mit einem funktionierenden Plugin neu startet. Weder der nächste registrierte Provider noch Vanilla springt ein, weil deren Chunks nicht zum Rest der Welt passen würden. Bereits gespeicherte Chunks werden weiterhin geladen.

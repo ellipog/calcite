@@ -96,7 +96,7 @@ import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
-import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
+import plugin.abi_v1.{EVENT_STRUCTURE_PLACED, EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
@@ -499,7 +499,7 @@ import world.block_updates.{after_removal, chain_next, command_block_automatic, 
 import world.states.{Prop, StateCodec}
 import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_neighbours}
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
-import worldgen.pieces.{Start}
+import worldgen.pieces.{Start, pieces_box}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag, turned_yaw}
 import worldgen.block_entities.{light_limit, loaded_reporting, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{Opening, Part, items_at, items_of, keep_items, opening, put_items, start_open, stop_open}
@@ -3219,6 +3219,17 @@ impl LentWorlds for LentLevels {
         let count = level.value.plugin_biome_count()
         unsafe { _ = level.into_ptr() }
         return count
+    }
+
+    fn structure_starts(self, dim: usize, cx: i32, cz: i32) -> List<u8> ! i32 {
+        let lent = self.level(dim) else fail STATUS_NOT_FOUND
+        let level = unsafe { level_at(lent.at) }
+        let starts = match level.value.plugin_structure_starts(ChunkPos { x: cx, z: cz }) {
+            ok(bytes) => bytes,
+            err(status) => { unsafe { _ = level.into_ptr() }; fail status },
+        }
+        unsafe { _ = level.into_ptr() }
+        return starts
     }
 
     fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
@@ -153784,6 +153795,9 @@ impl Network {
         if not self.held_area_now(d, b.min_x, b.min_z, b.max_x, b.max_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        // A warning or a missing answer can leave only part of a structure. Keep the command's
+        // existing result in that case but don't announce a complete placement.
+        var observe = self.dry == none and self.plugins_listen(EVENT_STRUCTURE_PLACED) and back.placed and back.problems.is_empty() and back.thrown == none
         var start = first.copy()
         for cz in (b.min_z >> 4)..(b.max_z >> 4) + 1 {
             for cx in (b.min_x >> 4)..(b.max_x >> 4) + 1 {
@@ -153793,7 +153807,12 @@ impl Network {
                     if let s = after.start {
                         start = s.copy()
                     }
+                    if observe and (not after.placed or after.start == none or after.unread != none or not after.problems.is_empty()) {
+                        observe = false
+                    }
                     threw = after.thrown.copy()
+                } else {
+                    observe = false
                 }
                 for e in lines {
                     self.logs.push(e.copy())
@@ -153811,6 +153830,17 @@ impl Network {
         self.heard_now(d)
         let args: List<Argument> = [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(x)), Argument.Number(Tag.Int(y)), Argument.Number(Tag.Int(z))]
         self.success(source, Component.translatable_args("commands.place.structure.success", args), true)
+        if observe and not start.pieces.is_empty() {
+            let bounds = pieces_box(start.pieces)
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("structure"), Tag.Str(start.id.copy()))
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+            fields.insert(String("min"), Tag.IntArray([bounds.min_x, bounds.min_y, bounds.min_z]))
+            fields.insert(String("max"), Tag.IntArray([bounds.max_x, bounds.max_y, bounds.max_z]))
+            fields.insert(String("piece_count"), Tag.Int(i32.wrap(start.pieces.len())))
+            _ = self.located_region_event(d, EVENT_STRUCTURE_PLACED, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        }
         return 1
     }
 

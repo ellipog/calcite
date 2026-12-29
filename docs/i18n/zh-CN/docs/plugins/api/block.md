@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
 
 结果： `bytes`. 每个框 48 字节：依次为最小角的 X、Y、Z 和最大角的 X、Y、Z，均为小端序 `f64`，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。框可能超出方块，例如栅栏的碰撞箱。
+
+## chunk_structure_starts
+
+按保存顺序复制完全加载的区块自身索引中的结构起点。跳过没有部件包围盒的起点，不沿引用查找，也不加载区块。区块不再完全加载时返回 `not_found`，超过 65536 字节时返回 `budget_exceeded`，不返回部分结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | 通过 `chunk_at` 或当前 `chunk_load` 事件取得的本区域区块。 |
+
+结果： `bytes`. 以小端序存储区块的 X 和 Z 坐标（`i32`），后接记录直到数据末尾。每条记录依次包含 UTF-8 编码的 ID 字节长度（`u32`）、保存的引用计数（`i32`）、部件数（`u32`）、ID，以及按保存顺序排列的每个部件的 `BlockBox`，包含边界。

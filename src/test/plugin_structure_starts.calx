@@ -1,0 +1,190 @@
+/// A loaded chunk handle and one notification for a whole command, on both plugin runtimes.
+module test.plugin_structure_starts
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on,
+}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockBox, Chunk, DATA_OWNER_GLOBAL, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_DENIED, STATUS_STALE_HANDLE, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, from_bytes, to_bytes}
+import calcite.structure_starts.{ChunkStarts, StructurePlacement}
+import std.bytes.{put_i32_le, put_u32_le}
+import std.nbt.{Tag}
+
+@plugin(id: "landmarks", api: "1.100")
+pub struct Landmarks {
+    loaded: Loaded
+    placed: Placed
+}
+
+fn rejected(data: List<u8>, code: i32 = STATUS_BAD_LAYOUT) {
+    let err(e) = ChunkStarts.read(data) else panic("read a malformed snapshot")
+    assert(e.code == code)
+}
+
+fn check_boxes() ! AbiError {
+    var bytes = List<u8>()
+    put_i32_le(mut bytes, -1)
+    put_i32_le(mut bytes, 2)
+    let id = String("test:hall")
+    put_u32_le(mut bytes, u32.wrap(id.len()))
+    put_i32_le(mut bytes, 7)
+    put_u32_le(mut bytes, 2)
+    bytes.extend(id.to_bytes())
+    let west = BlockBox { min_x: -20, min_y: 4, min_z: 40, max_x: -16, max_y: 9, max_z: 44 }
+    let east = BlockBox { min_x: -4, min_y: -2, min_z: 38, max_x: 2, max_y: 7, max_z: 42 }
+    west.put(mut bytes)
+    east.put(mut bytes)
+    let snapshot = try ChunkStarts.read(bytes)
+    assert(snapshot.x == -1 and snapshot.z == 2 and snapshot.starts.len() == 1)
+    let start = snapshot.starts[0].copy()
+    assert(start.structure == id and start.references == 7 and start.pieces.len() == 2)
+    assert(start.pieces[0].min_x == -20 and start.pieces[1].max_x == 2)
+    let b = start.bounds
+    assert(b.min_x == -20 and b.min_y == -2 and b.min_z == 38)
+    assert(b.max_x == 2 and b.max_y == 9 and b.max_z == 44)
+    rejected(bytes[0..7])
+    rejected(bytes[0..bytes.len() - 1])
+    bytes[20] = 255
+    rejected(bytes, STATUS_BAD_UTF8)
+    bytes[20] = 116
+    bytes[16] = 0
+    rejected(bytes)
+    bytes[16] = 255
+    rejected(bytes)
+    bytes[16] = 2
+    bytes[8] = 255
+    rejected(bytes)
+}
+
+@on("chunk_load")
+pub fn loaded(ctx: RegionCtx, e: Event) ! AbiError {
+    let chunk = Chunk { raw: e.get<u64>("chunk")! }
+    let bytes = try ctx.chunk_structure_starts(chunk)
+    let view = try ChunkStarts.read(bytes)
+    if view.x != 64 or view.z != 0 { return }
+    let world = World { raw: e.get<u64>("world")! }
+    if (try ctx.world_name(world)) != "minecraft:overworld" { return }
+    assert(view.starts.is_empty())
+    let persistent = try ctx.chunk_at(world, view.x, view.z)
+    assert(persistent.raw != chunk.raw and (try ctx.chunk_structure_starts(persistent)) == bytes)
+    var data = LinkedMap<String, Tag>()
+    data.insert("handle", Tag.Long(i64.wrap(chunk.raw)))
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "load", to_bytes(Tag.Compound(data)))
+    try check_boxes()
+    try ctx.log(LOG_LEVEL_INFO, "read loaded chunk")
+}
+
+@on("structure_placed")
+pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
+    let result = try StructurePlacement.read(e)
+    assert(result.structure == "minecraft:desert_pyramid" and result.piece_count == 1)
+    assert(result.pos.x == 8 and result.pos.y == -60 and result.pos.z == 8)
+    let b = result.bounds
+    assert(b.max_x - b.min_x == 20 and b.max_z - b.min_z == 20)
+    assert(b.max_y - b.min_y == 14 and b.min_y < 0)
+    assert((try ctx.world_name(result.world)) == "minecraft:overworld")
+    let old = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "load")
+    let Tag.Compound(data) = (try from_bytes(old)) else panic("missing load")
+    let Tag.Long(raw) = data["handle"] else panic("missing chunk")
+    let err(stale) = ctx.chunk_structure_starts(Chunk { raw: u64.wrap(raw) }) else panic("reused event handle")
+    assert(stale.code == STATUS_STALE_HANDLE)
+    let here = try ctx.chunk_at(result.world, 0, 0)
+    let local = try ChunkStarts.read(try ctx.chunk_structure_starts(here))
+    assert(local.x == 0 and local.z == 0 and local.starts.is_empty())
+    let err(denied) = Event.cancel(ctx, true) else panic("cancelled a completed command")
+    assert(denied.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "pyramid placed")
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("no plugin host")
+    var lines = List<String>()
+    for n in driver.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return lines
+}
+
+fn scene(rig: mut Rig) {
+    let far = answer(mut rig, "place structure minecraft:desert_pyramid 8 -60 8")
+    assert(far.contains("not loaded"), far)
+    assert(heard(mut rig).is_empty())
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add -48 -48 63 63")
+    _ = rig.join("Watcher")
+    rig.tick_n(10)
+    rig.console("tp Watcher -12 -60 -12")
+    rig.console("forceload add 1024 0")
+    var loads = heard(mut rig)
+    for _ in 0..200 {
+        if not loads.is_empty() { break }
+        rig.tick()
+        loads.extend(heard(mut rig))
+    }
+    assert(loads == [String("read loaded chunk")], "{loads}")
+    let missing = answer(mut rig, "place structure test:missing 8 -60 8")
+    assert(not missing.contains("Generated structure"), missing)
+    let unloaded = answer(mut rig, "place structure minecraft:desert_pyramid 20008 -60 8")
+    assert(unloaded.contains("not loaded"), unloaded)
+    let template = answer(mut rig, "place template minecraft:igloo/top 34 -60 34")
+    assert(template.contains("Loaded template"), template)
+    assert(heard(mut rig).is_empty())
+    let answer_text = answer(mut rig, "place structure minecraft:desert_pyramid 8 -60 8")
+    assert(answer_text.contains("Generated structure \"minecraft:desert_pyramid\" at 8, -60, 8"), answer_text)
+    rig.tick()
+    let said = heard(mut rig)
+    assert(said == [String("pyramid placed")], "{said}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_STRUCTURE_STARTS_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["landmarks"], join(dir.copy(), "world"), exists("{dir}/plugins/landmarks.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_STRUCTURE_STARTS_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["landmarks"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/landmarks.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_STRUCTURE_STARTS_FIXTURES")
+    let publish = "CALCITE_BUILD_STRUCTURE_STARTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["landmarks"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "landmarks", String(CODE), "\"events\", \"persistence\"", runtime == "wasm", "1.100"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_structure_starts", "CALCITE_STRUCTURE_STARTS_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_structure_starts", "CALCITE_STRUCTURE_STARTS_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} structure starts and 1 and 4 worker replay")
+    }
+    println("ok")
+}

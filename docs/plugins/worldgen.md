@@ -52,6 +52,31 @@ Spawn position and structure lookup are replace-only for now. A wrap mask that i
 
 For `structure_starts`, a replacement returns an NBT list of saved-format structure starts via `invocation_output`. An invalid start rejects the entire result with a warning. Vanilla is used only if explicitly requested. Replay uses the recorded output without calling the provider, and starts reload unchanged from the saved world.
 
+To remove selected starts before placement, wrap just this stage with `stages: 1`. This example asks the next layer for its starts with `Prune.call_next` and keeps every structure except mineshafts. A start describes a plan for this chunk. It does not confirm that any blocks were placed.
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = try StructureFilter.read(stage, data)
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` expects standalone NBT with namespaced IDs, the current chunk coordinates and a nonempty list of pieces with six ordered integer coordinates in each `BB` array. It rejects malformed or duplicate entries, nesting beyond 64 containers and data over 2 MiB in either encoded size or the server’s NBT accounting. The server still checks registry and template references.
+
+Use `len` and `get` to read a start’s structure ID, chunk coordinates, reference count and pieces with their IDs and inclusive bounds. `retain` preserves order and every byte of each kept start, including unknown fields. Keeping everything returns the original bytes. Removing everything returns an encoded empty list. An empty byte buffer would reuse the next layer’s result.
+
 Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit. Its chunk isn't sent or saved, and the server asks for it again. That holds for a wrapper that ignores a failed call below it too.
 
 Once the plugin is disabled, no new chunks are generated in the dimensions it generates in until the server restarts with a plugin that works. Neither the next claim nor vanilla takes over, as their chunks wouldn't fit the rest of the world. Chunks that are already saved still load.

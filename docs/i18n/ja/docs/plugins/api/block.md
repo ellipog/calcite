@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
 
 結果: `bytes`. ボックスごとに 48 バイト。最小の角の X、Y、Z、続いて最大の角の X、Y、Z を、ブロックの最小の角からのブロック単位で、リトルエンディアンの `f64` で表します。形が空なら何も返しません。フェンスの当たり判定のように、ボックスがブロックの外に出ることもあります。
+
+## chunk_structure_starts
+
+完全に読み込まれたチャンク自身のインデックスにある構造物の開始データを保存順にコピーします。ピースの境界ボックスがない開始データは省きます。参照先をたどらず、チャンクを読み込みません。チャンクが完全な状態でなくなると `not_found` を、65536 バイトを超えると `budget_exceeded` を返し、部分的な結果は返しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | `chunk_at` または現在の `chunk_load` イベントで取得した、このリージョンのチャンク。 |
+
+結果: `bytes`. リトルエンディアンでチャンクの X と Z を `i32` で格納し、末尾までレコードが続きます。各レコードは UTF-8 の ID のバイト長を `u32`、保存された参照数を `i32`、ピース数を `u32` で格納し、ID と各ピースの境界を含む `BlockBox` が保存順に続きます。

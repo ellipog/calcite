@@ -1695,3 +1695,20 @@ En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången ö
 | `amplifier` | `i32` | nej | Effektens nivå minus ett. |
 | `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
 | `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## structure_placed
+
+Ett `/place structure`-kommando slutförde placeringen i alla chunkar utan fel. Händelsen utlöses en gång i regionen för den angivna positionen. Naturlig generering och andra placeringskommandon ingår inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kommandot kördes. |
+| `structure` | `str` | nej | Strukturens id med namnrymd. |
+| `pos` | `block_pos` | nej | Den angivna blockpositionen. |
+| `min` | `block_pos` | nej | Delarnas lägsta koordinater efter placeringen, inklusive gränserna. |
+| `max` | `block_pos` | nej | Delarnas högsta koordinater efter placeringen, inklusive gränserna. |
+| `piece_count` | `i32` | nej | Antalet delar i den slutliga strukturstarten. |

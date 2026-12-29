@@ -52,6 +52,31 @@ Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceit
 
 Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
 
+Para remover alguns inícios antes de posicionar as estruturas, envolva apenas esta etapa com `stages: 1`. O exemplo solicita os inícios à próxima camada com `Prune.call_next` e mantém todas as estruturas exceto as minas abandonadas. Um início descreve o plano para este chunk. Ele não confirma que algum bloco já foi posicionado.
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = try StructureFilter.read(stage, data)
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` espera NBT independente com IDs que incluam o namespace, as coordenadas do chunk atual e uma lista de peças com pelo menos um elemento. Cada peça precisa de seis coordenadas inteiras na ordem correta no array `BB`. O filtro rejeita entradas malformadas ou duplicadas, mais de 64 níveis de contêineres aninhados e dados que excedam 2 MiB no formato codificado ou no cálculo de tamanho do NBT pelo servidor. O servidor continua verificando as referências a registros e modelos.
+
+Com `len` e `get`, você pode ler o ID da estrutura, as coordenadas do chunk, o número de referências e as peças com seus IDs e limites inclusivos. `retain` preserva a ordem e todos os bytes de cada início mantido, inclusive os campos desconhecidos. Se você mantiver tudo, receberá os bytes originais. Se remover tudo, receberá uma lista vazia codificada. Um buffer de bytes vazio reutilizaria o resultado da próxima camada.
+
 As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin. O chunk dela não é enviado nem salvo, e o servidor o pede de novo. Isso também vale quando um wrapper ignora uma chamada que falhou abaixo dele.
 
 Depois que o plugin é desativado, nenhum chunk novo é gerado nas dimensões em que ele gera até o servidor reiniciar com um plugin que funcione. Nem a próxima reivindicação nem o vanilla assume, porque os chunks deles não combinariam com o resto do mundo. Os chunks já salvos continuam carregando.

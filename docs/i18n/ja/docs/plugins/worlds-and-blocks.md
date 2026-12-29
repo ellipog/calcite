@@ -987,6 +987,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、セクションがワールドの上や下にある場合、または存在しないブロックステートやバイオームの番号がある場合は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
+| `chunk_structure_starts(chunk)` | このチャンクを起点とするインデックス内の構造物。 | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` は 65536 バイトを超えた場合。 |
+
+`ChunkStarts` を `calcite.structure_starts` からインポートします。`chunk_at` または現在の `"chunk_load"` イベントで取得したハンドルを `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))` に渡します。スナップショットにはチャンクの座標と保存順の `starts` が入ります。各開始データには構造物 ID の `structure`、参照数の `references`、境界を含む `bounds`、各ピースの `BlockBox` が並ぶ `pieces` があります。ボックスのない開始データは省き、チャンクの読み込みや参照先の検索は行いません。ピースが別のチャンクに及ぶこともあります。インデックスだけでは実際に配置されたブロックは分かりません。
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 

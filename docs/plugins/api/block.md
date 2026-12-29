@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
 
 Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
+## chunk_structure_starts
+
+Copies the indexed starts owned by a full chunk, in saved order. Skips starts without piece boxes and never follows references or loads chunks. Returns `not_found` if the chunk is no longer full and `budget_exceeded` above 65536 bytes, with no partial result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | A chunk in this region, from `chunk_at` or the current `chunk_load` event. |
+
+Result: `bytes`. Little-endian chunk X and Z as `i32`, then records to the end. Each has the UTF-8 ID length in bytes as `u32`, the saved reference count as `i32`, the piece count as `u32`, the ID and one inclusive `BlockBox` per piece in saved order.

@@ -1695,3 +1695,20 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `amplifier` | `i32` | no | The effect level minus one. |
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
+
+## structure_placed
+
+A `/place structure` command finished placing all chunks without errors. Fires once in the region of the requested position. Natural generation and other placement commands are excluded.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the command. |
+| `structure` | `str` | no | The structure's namespaced ID. |
+| `pos` | `block_pos` | no | The requested block position. |
+| `min` | `block_pos` | no | The lowest coordinates of the final piece bounds, inclusive. |
+| `max` | `block_pos` | no | The highest coordinates of the final piece bounds, inclusive. |
+| `piece_count` | `i32` | no | The number of pieces in the final start. |

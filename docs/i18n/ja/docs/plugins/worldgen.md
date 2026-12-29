@@ -52,6 +52,31 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `structure_starts` の置き換えは、保存形式の構造物の開始データを NBT リストにして `invocation_output` で返します。無効な開始データが一つでもあれば、結果全体を破棄して警告を出します。明示的に要求された場合に限りバニラに委ねます。リプレイはプロバイダーを呼び出さず記録済みの出力を使い、保存したワールドから開始データを変更せずに読み込みます。
 
+配置前に一部の開始データを取り除くには、`stages: 1` でこの段階だけをラップします。この例では `Prune.call_next` で次の層から開始データを取得し、廃坑以外の構造物を残します。開始データはこのチャンクでの生成計画を表すもので、ブロックの配置が済んだことを示すものではありません。
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = try StructureFilter.read(stage, data)
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` は、名前空間付きの ID、現在のチャンクの座標、空でないピースのリストを含む単独の NBT を受け取ります。各ピースの `BB` 配列には 6 個の整数座標を正しい順序で指定します。形式が不正な項目や重複した項目、コンテナの入れ子が 64 段を超えるデータは拒否されます。エンコード後のサイズとサーバーが算出する NBT のサイズのどちらにも 2 MiB の上限があります。レジストリやテンプレートへの参照は引き続きサーバーが確認します。
+
+`len` と `get` で、構造物の ID、チャンクの座標、参照数、各ピースの ID と両端を含む境界を読み取れます。`retain` は残す開始データの順序とバイト列を未知のフィールドも含めて維持します。すべて残すと元のバイト列が返り、すべて取り除くとエンコード済みの空リストが返ります。空のバイトバッファを返すと次の層の結果が再利用されます。
+
 呼び出しは複数のワーカースレッドで同時に実行されるため、プロバイダーは呼び出し間で状態を保持してはいけません。チャンクに必要なものはすべて、ステージ、シード、チャンク自身のセクションから得られます。失敗またはフォールトした呼び出しは、プラグインのフォールト上限に数えられます。そのチャンクは送信も保存もされず、サーバーがもう一度要求します。下位の呼び出しの失敗をラッパーが無視した場合も同じです。
 
 プラグインが無効になると、正常に動くプラグインでサーバーを再起動するまで、そのプラグインが生成を担当するディメンションでは新しいチャンクが生成されません。次の取得やバニラが代わりに生成すると、ワールドの残りの部分と合わなくなるためです。保存済みのチャンクは引き続き読み込まれます。

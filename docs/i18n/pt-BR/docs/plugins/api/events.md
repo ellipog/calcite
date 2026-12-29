@@ -1695,3 +1695,20 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `amplifier` | `i32` | não | O nível do efeito menos um. |
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
+
+## structure_placed
+
+Um comando `/place structure` concluiu a colocação em todos os chunks sem erros. O evento ocorre uma vez na região da posição solicitada. A geração natural e outros comandos de colocação ficam de fora.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do comando. |
+| `structure` | `str` | não | O ID da estrutura com o namespace. |
+| `pos` | `block_pos` | não | A posição de bloco solicitada. |
+| `min` | `block_pos` | não | As menores coordenadas das peças após a colocação, inclusive. |
+| `max` | `block_pos` | não | As maiores coordenadas das peças após a colocação, inclusive. |
+| `piece_count` | `i32` | não | A quantidade de peças no início de estrutura final. |

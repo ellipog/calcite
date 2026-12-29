@@ -1695,3 +1695,20 @@ Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas 
 | `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
 | `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
 | `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
+
+## structure_placed
+
+Polecenie `/place structure` zakończyło umieszczanie struktury we wszystkich chunkach bez błędów. Zdarzenie występuje raz w regionie podanej pozycji. Nie obejmuje naturalnego generowania ani innych poleceń umieszczania.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 107 | 1.100 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano polecenie. |
+| `structure` | `str` | nie | Identyfikator struktury z przestrzenią nazw. |
+| `pos` | `block_pos` | nie | Podana pozycja bloku. |
+| `min` | `block_pos` | nie | Najmniejsze współrzędne części po umieszczeniu, włącznie. |
+| `max` | `block_pos` | nie | Największe współrzędne części po umieszczeniu, włącznie. |
+| `piece_count` | `i32` | nie | Liczba części w końcowym początku struktury. |

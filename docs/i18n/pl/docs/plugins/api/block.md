@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
 
 Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.
+
+## chunk_structure_starts
+
+Kopiuje w kolejności zapisu początki struktur z indeksu należące do w pełni załadowanego chunka. Pomija początki bez obwiedni części, nie podąża za odwołaniami ani nie ładuje chunków. Zwraca `not_found`, gdy chunk nie jest już w pełni załadowany, lub `budget_exceeded` po przekroczeniu 65536 bajtów, bez częściowego wyniku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Chunk w tym regionie uzyskany z `chunk_at` lub bieżącego zdarzenia `chunk_load`. |
+
+Wynik: `bytes`. Współrzędne X i Z chunka jako `i32`, a następnie rekordy do końca, wszystko w formacie little-endian. Każdy rekord zawiera długość identyfikatora UTF-8 w bajtach jako `u32`, zapisaną liczbę odwołań jako `i32`, liczbę części jako `u32`, identyfikator i po jednej `BlockBox` z granicami włącznie dla każdej części w kolejności zapisu.

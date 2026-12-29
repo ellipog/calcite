@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qual forma. |
 
 Resultado: `bytes`. 48 bytes por caixa: X, Y e Z do canto menor e depois do maior, como `f64` little-endian, em blocos a partir do canto menor do bloco. Nada para uma forma vazia. Uma caixa pode passar do bloco, como a colisão de uma cerca.
+
+## chunk_structure_starts
+
+Copia na ordem salva os inícios de estruturas indexados que pertencem a um chunk totalmente carregado. Ignora inícios sem caixas delimitadoras das peças, não segue referências nem carrega chunks. Retorna `not_found` se o chunk já não estiver totalmente carregado e `budget_exceeded` acima de 65536 bytes, sem resultado parcial.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Um chunk desta região obtido com `chunk_at` ou pelo evento `chunk_load` atual. |
+
+Resultado: `bytes`. X e Z do chunk como `i32`, depois registros até o fim, tudo em little-endian. Cada registro contém o tamanho em bytes do ID em UTF-8 como `u32`, o número salvo de referências como `i32`, a quantidade de peças como `u32`, o ID e uma `BlockBox` com limites incluídos por peça na ordem salva.

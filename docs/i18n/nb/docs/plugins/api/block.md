@@ -390,3 +390,21 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
 
 Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## chunk_structure_starts
+
+Kopierer de indekserte strukturstartene som hører til en fullt innlastet chunk, i lagret rekkefølge. Hopper over starter uten avgrensningsbokser for delene, følger ingen referanser og laster ingen chunker. Gir `not_found` hvis chunken ikke lenger er fullt innlastet og `budget_exceeded` over 65536 byte, uten delresultater.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i denne regionen fra `chunk_at` eller den gjeldende `chunk_load`-hendelsen. |
+
+Resultat: `bytes`. X og Z for chunken som `i32`, så poster til slutten, alt i little-endian. Hver post inneholder lengden på UTF-8-ID-en i byte som `u32`, det lagrede antallet referanser som `i32`, antall deler som `u32`, ID-en og én `BlockBox` med grensene inkludert per del i lagret rekkefølge.

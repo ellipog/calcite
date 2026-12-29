@@ -987,6 +987,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | 区块坐标超出 -134217728 到 134217727、区块段位于世界上方或下方，或方块状态或生物群系编号不存在时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。`out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
+| `chunk_structure_starts(chunk)` | 索引中以此区块为起点的结构。 | `out_of_region`、`not_found`、`stale_handle`、`budget_exceeded` 表示超过 65536 字节。 |
+
+`ChunkStarts` 从 `calcite.structure_starts` 导入。将 `chunk_at` 或当前 `"chunk_load"` 事件提供的句柄传给 `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`。快照包含区块坐标和按保存顺序排列的 `starts`。每个起点都有结构 ID `structure`、引用计数 `references`、包含边界的 `bounds`，以及每个部件的 `BlockBox` 组成的 `pieces`。此调用跳过没有包围盒的起点，不加载区块，也不沿引用查找。部件可能延伸到其他区块。仅凭索引无法确定实际放置的方块。
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 

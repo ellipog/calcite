@@ -52,6 +52,31 @@ Wyznaczanie punktu odrodzenia i wyszukiwanie struktur można na razie tylko zast
 
 Jeśli zastępujesz etap `structure_starts`, zwróć przez `invocation_output` listę NBT z danymi początkowymi struktur w formacie zapisu świata. Jeśli choć jeden wpis jest nieprawidłowy, serwer odrzuca cały wynik i wyświetla ostrzeżenie. Używa domyślnego generatora tylko na wyraźne żądanie. Podczas odtwarzania serwer korzysta z nagranego wyniku bez wywoływania dostawcy. Przy ponownym wczytaniu świata odczytuje zapisane dane początkowe bez zmian.
 
+Aby usunąć wybrane wpisy początkowe przed rozmieszczeniem struktur, użyj `stages: 1` i obejmij funkcją tylko ten etap. W przykładzie `Prune.call_next` pobiera wpisy z następnej warstwy, po czym filtr zachowuje wszystkie struktury oprócz opuszczonych kopalń. Wpis opisuje plan dla tego chunka. Nie potwierdza, że umieszczono już jakiekolwiek bloki.
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = try StructureFilter.read(stage, data)
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` oczekuje samodzielnych danych NBT z identyfikatorami zawierającymi przestrzeń nazw, współrzędnymi bieżącego chunka i niepustą listą części. Tablica `BB` każdej części musi zawierać sześć całkowitych współrzędnych we właściwej kolejności. Filtr odrzuca błędne lub powtarzające się wpisy, zagnieżdżenia przekraczające 64 poziomy kontenerów oraz dane większe niż 2 MiB po zakodowaniu lub według obliczeń serwera dla NBT. Serwer nadal sprawdza odwołania do rejestrów i szablonów.
+
+Za pomocą `len` i `get` odczytasz identyfikator struktury, współrzędne chunka, liczbę odwołań i części wraz z ich identyfikatorami i granicami obejmującymi oba końce. `retain` zachowuje kolejność i wszystkie bajty pozostawionych wpisów, w tym nieznane pola. Gdy zachowasz wszystko, otrzymasz oryginalne bajty. Gdy usuniesz wszystko, otrzymasz zakodowaną pustą listę. Pusty bufor bajtów spowodowałby ponowne użycie wyniku następnej warstwy.
+
 Kilka wątków roboczych wywołuje dostawcę jednocześnie, więc nie może on przechowywać stanu między wywołaniami. Do wygenerowania chunka wystarczą dane etapu, ziarno i sekcje samego chunka. Jeśli wywołanie się nie powiedzie lub wystąpi błąd wykonania, serwer wlicza to wywołanie do limitu awarii wtyczki. Takiego chunka nie wysyła ani nie zapisuje, tylko prosi o niego ponownie. Dotyczy to też sytuacji, w której dostawca opakowujący ignoruje nieudane wywołanie pod sobą.
 
 Gdy serwer wyłączy wtyczkę, w wymiarach, które generuje, nie powstają nowe chunki, dopóki serwer nie uruchomi się ponownie z działającą wtyczką. Nie zastępuje jej ani następny zarejestrowany dostawca, ani domyślny generator gry, bo ich chunki nie pasowałyby do reszty świata. Zapisane już chunki nadal się wczytują.
