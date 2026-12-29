@@ -122,6 +122,8 @@ fn commands(rig: mut Rig, h: mut Hand) {
     let none_of = run(mut rig, mut h, "execute as @e[type=marker,tag=m] run setblock 1 -60 1 stone")
     check(counts(none_of), "0 3 null", "a command that fails three times")
     assert(text(none_of).contains("Could not set the block"), "{none_of}")
+    let missing = run(mut rig, mut h, "execute if function t:none run say hi")
+    assert(counts(missing) == "0 1 null" and text(missing).contains("Unknown function"), "{missing}")
     let said = run(mut rig, mut h, "say hello")
     check(counts(said), "1 0 1", "say")
     let long = run(mut rig, mut h, "data merge storage t:a \{v:\"{"\u{E9}".repeat(15000)}\"\}")
@@ -219,41 +221,61 @@ fn told(rig: mut Rig, h: mut Hand) {
 }
 
 const PLUGIN: str = #"
-import calcite.{CALL_KIND_COMMAND, GlobalCtx}
-import calcite.kit.{command_spec, to_bytes}
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
 import std.nbt.{Tag}
 
-@export_c("calcite_v1_on_load")
-fn on_load(token: u64) -> i32 {
-    _ = GlobalCtx { token: token }.command_register(command_spec(["sudo"], [], -1, "", "global"))!
-    return 0
+@plugin(id: "sudo")
+pub struct Runs {
+    sudo: Sudo
+    rewrite: Rewrite
 }
 
-@export_c("calcite_v1_on_call")
-fn on_call(token: u64, kind: u32, _target: u64, _input_len: u32) -> i32 {
-    if kind != CALL_KIND_COMMAND { return 0 }
-    let ctx = GlobalCtx { token: token }
-    ctx.command_run_console("agents add mate full")!
-    ctx.command_run_console("scoreboard players add #sudo m 1")!
-    ctx.command_reply(to_bytes(Tag.String("I failed")), true)!
-    return 0
+@command("sudo")
+pub fn sudo(ctx: GlobalCtx) ! Text {
+    for line in ["agents add mate full", "scoreboard players add #sudo m 1"] {
+        if let err(e) = ctx.command_run_console(String(line)) { fail Text.plain("console: {e.code}") }
+    }
+    fail Text.plain("I failed")
+}
+
+@on("command_preprocess")
+pub fn rewrite(token: u64, event: Event) ! AbiError {
+    let Tag.String(line) = event.fields.find(String("command")) else return
+    for (from, to) in [("list", "agents add mate full"), ("seed", "scoreboard players add #seed m 1")] {
+        if line == from { try GlobalCtx { token: token }.event_set_field("command", to_bytes(Tag.String(String(to)))) }
+    }
 }
 "#
 
-// A plugin that runs commands in the console doesn't run `/agents` there for an agent.
+// A plugin that runs commands in the console, or changes those others type, doesn't get `/agents` run
+// for an agent.
 fn plugin_runs(rig: mut Rig, h: mut Hand, dir: String) {
-    if not build_plugin(dir.copy(), "sudo", PLUGIN, #""commands", "console""#) { return }
+    if not build_plugin(dir.copy(), "sudo", PLUGIN, #""commands", "console", "events""#) { return }
     var given = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["sudo"] }
     given.budgets.tick_ms = 5000
-    let host = PluginHost.start(given, [])
-    assert(host.load_order == [String("sudo")], "the plugin didn't load")
+    var host = PluginHost.start(given, [])
+    if host.load_order != [String("sudo")] { panic("the plugin didn't load: {host.take_notices()}") }
     rig.server.install_plugins(host)
     let got = run(mut rig, mut h, "sudo")
     check("{counts(got)} {text(got)}", "0 1 null I failed", "a plugin's command that says it failed")
     rig.tick_n(5)
     let ran = answer(mut rig, "scoreboard players get #sudo m")
     assert(ran.contains("#sudo has 1 [m]"), "the plugin's commands: {ran}")
+    let bo = rig.join("Bo")
+    for line in ["list", "seed"] {
+        _ = answer(mut rig, line)
+        rig.console(String(line))
+        rig.tick_n(2)
+        rig.send(bo, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+        rig.tick_n(2)
+    }
+    let changed = answer(mut rig, "scoreboard players get #seed m")
+    assert(changed.contains("#seed has 3 [m]"), "the commands a plugin changed: {changed}")
     agents(mut rig, ["builder"], "after a plugin tried")
+    let typed = answer(mut rig, "agents add friend look")
+    agents(mut rig, ["builder", "friend"], "typed while a plugin listens: {typed}")
     println("ok plugin_runs")
 }
 
@@ -333,8 +355,19 @@ fn people_only(v: Vanilla) {
     // A server with plugins never sleeps, so this comes last.
     rig.server.set_pause_when_empty(0)
     plugin_runs(mut rig, mut h, dir)
+    // What waits behind a stop isn't run, and hears so in the same turn, as there's no other.
+    put(mut h, "run_command", #"{"command":"stop"}"#)
+    for _ in 0..3 { put(mut h, "run_command", #"{"command":"say late"}"#) }
+    rig.server.run_rpc_jobs(mut h.jobs)
+    var late = 0
+    while let m = h.told.next() {
+        if let ToManagement.Answered(_, AgentAnswer.Failed(why)) = m {
+            assert(why.contains("The server is stopping"), why)
+            late += 1
+        }
+    }
+    check("{late}", "3", "the calls behind a stop")
     stopped(mut rig)
-    refused(mut rig, mut h, "run_command", #"{"command":"say late"}"#, "The server is stopping")
     match remove_dir_all(dir) { ok => {}, err(_) => {} }
     println("ok people_only")
 }

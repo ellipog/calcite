@@ -12944,7 +12944,7 @@ pub struct Network {
     // Whether the agents' thread has heard that the server runs, and their calls still to run.
     agents_told: bool = false
     agent_jobs: Deque<Job> = Deque<Job>()
-    // Whether the console's commands that run now are a plugin's, `console_inputs`.
+    // Whether the command that runs now is a plugin's, `console_inputs`, or one it changed, `run_seen`.
     plugin_types: bool = false
     // The agents' calls that ran commands and aren't answered yet, and the names agents ran some under.
     agent_runs: List<AgentRun> = List<AgentRun>()
@@ -18283,14 +18283,23 @@ impl Network {
 
     fn run_console_input(mut self, input: own String) {
         let line = if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
-            self.preprocess_command(input, none)
-        } else { some(input) }
+            self.preprocess_command(input.copy(), none)
+        } else { some(input.copy()) }
         let command = line else {
             self.drain_between()
             return
         }
         let source = self.console_source()
-        self.run_command(source, command, [])
+        self.run_seen(source, command, [], input)
+    }
+
+    // `run_command` of `command`, which plugins made of `typed`: where it isn't the same, a plugin
+    // wrote it, so no one typed `/agents` (CAL-3707).
+    fn run_seen(mut self, source: Source, command: String, signed: List<(String, ChatMessage)>, typed: String) {
+        let before = self.plugin_types
+        if command != typed { self.plugin_types = true }
+        self.run_command(source, command, signed)
+        self.plugin_types = before
     }
 
     /// A command that came over RCON, as `DedicatedServer.runCommand` runs it (CAL-508): at once,
@@ -18313,10 +18322,10 @@ impl Network {
         // queued already, `server.execute` (CAL-613).
         self.task_begun()
         let command = if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
-            self.preprocess_command(input, none)
-        } else { some(input) }
+            self.preprocess_command(input.copy(), none)
+        } else { some(input.copy()) }
         if let text = command {
-            self.run_command(source, text, [])
+            self.run_seen(source, text, [], input)
         } else {
             self.drain_between()
         }
@@ -114969,7 +114978,7 @@ impl Network {
     // `trackAndStartRunner` and `GameTestRunner.start` (CAL-365): the summary told `source`; the
     // first batch run.
     fn start_test_runner(mut self, source: Source) {
-        self.test_source = some(self.told_later(source))
+        self.test_source = some(told_later(source))
         self.tests.stopped = false
         self.run_test_batch(0)
     }
@@ -132933,7 +132942,7 @@ impl Network {
                                     var refreshed = current
                                     refreshed.client = source.client
                                     let arguments = if edited == text { signed } else { [] }
-                                    self.run_command(refreshed, edited, arguments)
+                                    self.run_seen(refreshed, edited, arguments, text)
                                 }
                             }
                         }
@@ -137745,7 +137754,7 @@ impl Network {
             if recording {
                 fail Failure.alone(Component.translatable("commands.perf.alreadyRunning", []))
             }
-            self.perf = some(PerfRun { source: self.told_later(source) })
+            self.perf = some(PerfRun { source: told_later(source) })
             self.success(source, Component.translatable("commands.perf.started", []), false)
             return 0
         }
@@ -138658,7 +138667,7 @@ impl Network {
             self.diag_profile_owned = true
             due += DIAG_SECONDS * 1000000000
         }
-        self.diag = some(DiagAsk { source: self.told_later(source), owner: self.source_owner(source), full: full, due: due })
+        self.diag = some(DiagAsk { source: told_later(source), owner: self.source_owner(source), full: full, due: due })
         let secs: u64? = if self.diag_profile_owned { some(DIAG_SECONDS) } else { none }
         self.success(source, Component.literal(cmd_diag_started(loc, secs)).colored(String("green")), false, replay_check: false)
         return 1
@@ -138886,7 +138895,7 @@ impl Network {
                 _ = self.profiler.sample_cpu()
                 _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, opts)
                 self.plugins_at_profile_start()
-                self.profile_source = some((self.told_later(source), self.source_owner(source)))
+                self.profile_source = some((told_later(source), self.source_owner(source)))
                 self.disown_profile()
                 let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
@@ -138984,7 +138993,7 @@ impl Network {
                     thresh_ms = parsed
                 }
                 self.profiler.monitor_threshold_ns = some(thresh_ms * 1000000)
-                self.monitor_source = some((self.told_later(source), self.source_owner(source)))
+                self.monitor_source = some((told_later(source), self.source_owner(source)))
                 self.success(source, Component.literal(cmd_profile_monitor_enabled(loc, thresh_ms)).colored(String("green")), false)
                 return 1
             },
@@ -139012,7 +139021,7 @@ impl Network {
         if will_upload {
             let fallback = saved ?? String("debug/profiling/")
             let owner = self.source_owner(source)
-            self.profile_uploads.push((self.told_later(source), owner, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
+            self.profile_uploads.push((told_later(source), owner, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
         }
     }
 
@@ -139607,7 +139616,9 @@ impl Network {
         let called = self.library_called(id.copy(), tag)
         if called.is_empty() {
             if not tag {
-                self.trace_error(Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())])))
+                let unknown = Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())]))
+                self.trace_error(unknown)
+                self.fork_failed(original, unknown)
             }
             return
         }
@@ -139616,7 +139627,9 @@ impl Network {
             if self.functions[f].is_macro() {
                 let shown = Component.literal(self.functions[f].id.to_string())
                 let reason = Component.translatable("commands.function.error.missing_arguments", [shown.copy()])
-                self.trace_error(Failure.alone(Component.translatable("commands.execute.function.instantiationFailure", [shown, reason])))
+                let failed = Failure.alone(Component.translatable("commands.execute.function.instantiationFailure", [shown, reason]))
+                self.trace_error(failed)
+                self.fork_failed(original, failed)
                 break
             }
             made.push(f)
@@ -139679,8 +139692,9 @@ impl Network {
                 }
             },
         }
-        try self.callback(s.callback, failure == none, result)
+        // Before the callback, which can throw.
         if failure == none { self.agent_counts(s, true, some(result)) }
+        try self.callback(s.callback, failure == none, result)
         let forked = modifiers & FORKED != 0
         let at_depth = self.queue_depth
         if let f = failure {
@@ -182185,6 +182199,14 @@ fn red(message: own Component) -> Component {
     return c
 }
 
+// `source` for what comes of its command only after it's answered: an agent has had its answer by
+// then, so the console hears it, whose log the agent can search (CAL-3707).
+fn told_later(source: Source) -> Source {
+    var later = source
+    if let Output.Agent(_, _) = source.output { later.output = Output.Console }
+    return later
+}
+
 // leaves a source whose output `alwaysAccepts` (CAL-363).
 fn hears_all(o: Output) -> bool {
     return match o {
@@ -182873,7 +182895,8 @@ impl Network {
                 continue
             }
             self.rpc_job(job)
-            if unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
+            // The loop doesn't come back here once it has stopped, so the rest hear of it now.
+            if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
         self.answer_agents()
     }
@@ -182903,6 +182926,10 @@ impl Network {
                 var end = room
                 let bytes = text.to_bytes()
                 while end > 0 and bytes[end] & 0xC0 == 0x80 { end -= 1 }
+                // At a space where one's near, as half a password wouldn't be found and hidden.
+                var space = end
+                while space > 0 and end - space < 256 and bytes[space] > 32 { space -= 1 }
+                if bytes[space] <= 32 { end = space }
                 text = text[..end].copy()
             }
             self.agent_runs[i].bytes += text.len() + 1
@@ -182953,13 +182980,6 @@ impl Network {
             if result == none { self.agent_runs[i].ran -= 1 }
             if result != none or self.agent_runs[i].ran == 0 { self.agent_runs[i].result = result }
         }
-    }
-
-    // Who's told what comes of a command only after it's answered: an agent has had its answer by then,
-    // so the console, whose log it can search.
-    fn told_later(self, source: Source) -> Source {
-        if let Output.Agent(_, _) = source.output { return self.console_source() }
-        return source
     }
 
     // One of the tools of the level `full`, `server.agent_control`: its answer, or none where
