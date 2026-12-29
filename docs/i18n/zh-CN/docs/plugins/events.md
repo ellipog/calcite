@@ -356,7 +356,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against` |
 | `"item_drop"` | 是 | `player`、`item`* |
-| `"item_pickup"` | 是 | `player`、`entity`、`item` |
+| `"item_pickup"` | 是 | `player`、`entity`、`item`、`remaining`、`show_pickup`* |
 | `"block_break_check"` | 是 | `player`、`record` |
 | `"block_break_committed"` | 否 | `player`、`record` |
 | `"item_pickup_committed"` | 否 | `player`、`record` |
@@ -480,6 +480,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 统计成功合成次数时请使用 `"player_crafted"`。整个点击操作提交后（包括丢弃物品的检查），按顺序逐批通知。如果第二批被取消，第一批也不会通知。所有字段均为只读。`batch` 从 1 开始，`batches` 为本次点击的总批数。`result` 包含 `"craft_item"` 的修改，表示处理地图和修改丢弃物品前的产物，不保证物品已进入背包。
 
 玩家至少能拾取一件物品时会触发 `"item_pickup"`。`item` 包含整堆物品。取消后物品仍在地上，下次还可以拾取。物品栏的修改会在转移前生效，因此即使允许拾取，实际拾取数量也可能减少或为零。如果处理器已请求移除物品实体，也应取消本次拾取。
+
+从 API 1.108 开始，`remaining` 根据首个处理器运行前的状态，估算会留在地上的物品数量。修改物品栏可能会改变结果。实际放入物品栏的数量见 `"item_pickup_committed"`。将 `show_pickup` 设为 `false`，可对追踪该物品的所有玩家隐藏拾取动画，包括拾取者本人。每次尝试拾取时，初始值都是 `true`。通常只有整堆物品都被拾取时才会发送动画。即使隐藏动画，已拾取的物品实体仍会被移除。隐藏动画也会去掉拾取音效，因为客户端会同时播放两者。
 
 API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_break_committed"` 和 `"item_pickup_committed"`。它们需要 `events` 和 `action_audit`。记录可能包含容器内容和私人物品栏数据，因此管理员如果不放心让某个插件看到这些内容，应拒绝授予它 `action_audit`。
 
@@ -703,6 +705,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"projectile_fired"` | 否 | `player`、`hand`、`item`、`ammo`?、`projectile`、`shot`、`index` |
 | `"projectile_enter_liquid"` | 否 | `projectile`、`world`、`pos`、`fluid`、`shooter`? |
 | `"fishing_hook_state"` | 否 | `hook`、`world`、`before`、`after`、`player`? |
+| `"fishing_hook_progress"` | 否 | `hook`、`world`、`phase`、`ticks`、`player`? |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
 | `"projectile_launch"` | 是 | `player`、`projectile`、`shooter`、`item`?、`pos`、`velocity`*、`fishing_max_distance`*? |
 | `"projectile_prepare"` | 是 | `player`、`hand`、`item`、`ammo`?、`phase`、`power`? |
@@ -756,6 +759,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 `"projectile_enter_liquid"` 在 `"projectile_hit"` 所涵盖的弹射物进入水或熔岩时触发。将 `projectile` 与 `"projectile_fired"` 中的句柄匹配，即可确定所用的物品。它在同一段移动末尾的命中之前触发，但浮漂和羊驼唾沫会先命中。漂浮的浮漂不会再次触发，只是跟随其附着对象的弹射物也不会触发。已经消失的弹射物不会触发，例如在同一刻爆炸的烟花火箭。处理函数对世界所做的更改在命中之后生效。如果该刻内插件已没有剩余时间，则会跳过此调用。
 
 `"fishing_hook_state"` 在鱼钩状态改变前于鱼钩所在的区域触发。可将 `hook` 与 `"projectile_fired"` 中的 `projectile` 对应起来。请将 `before` 和 `after` 读取为 `FishingHookState`。飞行中（`flying`）的鱼钩钩住实体时会变成 `hooked`，到达水面时会变成 `bobbing`。脱离实体后，鱼钩恢复飞行状态。只有钓鱼的玩家仍在同一世界时才提供 `player`。抛竿、收竿和持续漂浮都不会触发通知。所有字段均为只读，且无法取消状态变化。如果该刻内插件已没有剩余时间，则会跳过此调用，之后也不会再次通知这次变化。
+
+`"fishing_hook_progress"` 报告 `hook` 在水中浮动时发生的变化。将 `phase` 读作 `FishingHookProgress`。`lured` 表示鱼开始靠近，`bite` 表示鱼已咬钩，可以收竿，`missed` 表示鱼已脱钩。`ticks` 是新计时器的值，`lured` 时为 20 至 80，`bite` 时为 20 至 40，`missed` 时为零。降雨和上方的遮挡会影响鱼靠近的速度。鱼钩离开水时计时暂停。每次变化都会向鱼钩所在区域发送一条只读通知，只有钓鱼的玩家仍在该世界时才包含 `player`。收竿或移除鱼钩不会触发 `missed`。以后的版本可能会增加新的阶段，请忽略不认识的值。
 
 取消 `"projectile_prepare"` 可在消耗弹药或耐久度之前阻止整轮齐射。服务器跳过已订阅的检查时也会拒绝本次使用。弩取用弹药前的 `phase` 为 `load`，发射前为 `launch`。其他投射物只使用 `launch`。取消 `launch` 会保留弩的装填状态。只有弓会提供 `power`，表示 0.1 到 1 之间的拉弓力度。末影之眼在搜索要塞前询问，即使最后没有找到要塞也会触发。收竿和使用激流不会触发此事件。
 
@@ -886,4 +891,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

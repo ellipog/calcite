@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## 选择动物变种 {#choosing-animal-variants}
+
+插件加载后，如果条目已生效，`ctx.synced_entry_name("cat_variant", "black")` 会返回 `minecraft:black`。查询使用当前调用绑定的同步注册表。仅在磁盘上存在文件并不会使条目生效。名称不存在或注册表不在此范围内时返回 `not_found`。
+
+在区域内或使用 `whole_world` 时，可通过 `calcite.variants` 为已有的猫、鸡、牛、青蛙、猪、狼或僵尸鹦鹉螺选择[已注册的变种](live-instance.md#animal-variants)。`AnimalVariants.read` 会读取实体的完整 NBT。`VariantEdit` 根据物种检查传入的 `skin` 和 `sound`，再用 `world_write` 将一次合并操作加入队列。青蛙和僵尸鹦鹉螺只能更改外观。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+省略的字段保留原值。调用成功表示修改已加入队列。请在后续回调中再次读取动物以确认结果。同一次调用中刚生成的动物还不能读取或修改，会返回 `stale_handle`。请改为在 `entity_spawn` 的 NBT 中指定 `variant`。
+
 ## 游戏事件 {#game-events}
 
 在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
@@ -474,6 +493,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
 
+从 API 1.107 起，有序或无序合成配方的一个槽位可以单独使用 `"#minecraft:planks"` 这样的标签。列表和组件检查仍然使用物品 ID。服务器构建配方表时，会根据所选数据包解析标签。如果标签缺失或为空，服务器会跳过整条配方，并写入日志。标签也可以包含插件的物品。重新加载数据包可能改变可选物品，也可能让已跳过的配方重新生效。
+
 为模组客户端同步配方的插件可以在配方表就绪后调用 `recipe_stream`，并传入客户端声明支持的序列化器 ID。该调用使用原版网络编解码器编码当前启用的配方，包括兼容的插件声明。发送时机和通道由插件决定。 使用原版配方持有者格式时，调用 `recipe_holders_stream`。
 
 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:example 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
@@ -527,7 +548,7 @@ impl Part for Recipes {
 
 每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
 
-使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为直接列出物品的非空 `RegistrySet`。注册时配方读取器无法访问物品标签，因此空气和标签都会返回 `bad_argument`。
+使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为非空的物品 `RegistrySet`，或由 `RegistrySet.tag` 得到的物品标签。空气会返回 `bad_argument`。在 API 1.107 之前的服务器上，标签也会如此。
 
 使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
 

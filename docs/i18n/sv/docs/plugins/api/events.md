@@ -274,6 +274,8 @@ En spelare ska just plocka upp en föremålsentitet.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
 | `item` | `item` | nej | Dess stack. |
+| `remaining` | `i32` | nej | Hur många föremål som skulle bli kvar på marken med det inventarium som spelaren hade innan hanterarna kördes. Från 1.108. |
+| `show_pickup` | `bool` | ja | Om spelare som följer föremålet ska få animationen när hela stapeln plockas upp. Börjar som true. Klienter spelar ljudet när föremålet plockas upp tillsammans med animationen. Från 1.108. |
 
 ## item_consumed
 
@@ -1695,3 +1697,19 @@ En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången ö
 | `amplifier` | `i32` | nej | Effektens nivå minus ett. |
 | `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
 | `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## fishing_hook_progress
+
+En fisk har börjat närma sig, nappat eller släppt taget. Meddelandet kan inte avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kroken finns. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nej | Det som just hände vid kroken. |
+| `ticks` | `i32` | nej | Den nya räknaren för närmandet eller nappet, noll om fisken släppte taget. Regn och tak påverkar hur fort fisken närmar sig. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |

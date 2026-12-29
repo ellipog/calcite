@@ -217,8 +217,23 @@ pub struct Advancements {
     pub y: List<f32> = List<f32>()
     // Prebuilt listener table for a fresh player with no progress, shared Copy-on-Write.
     default_listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>? = none
+    // Pre-decoded listener entries for non-bulk triggers, in exact `default_listeners` iteration order,
+    // carrying each criterion's index in `all[at].criteria` for O(1) `muted_mask` checks.
+    default_decoded: Shared<JavaHashMap<String, Shared<List<(Listener, Shared<Tag>, usize)>>>>? = none
+    // Per-trigger `(adv_idx, crit_idx)` in exact registry insertion order for fast cap-shrunk rebuilds.
+    trigger_order: Shared<Map<String, List<(usize, usize)>>>? = none
+    // One shared empty compound tag for empty trigger conditions.
+    empty_tag: Shared<Tag>? = none
     // A leaf without a display can only be shown by completing it.
     undisplayed_leaf: List<bool> = List<bool>()
+    // Precomputed identifiers, hashes, tree roots, requirement name lists, and non-leaf children
+    // to eliminate repeated parsing, tree walks, and full-tree visibility scans.
+    ids: List<Identifier> = List<Identifier>()
+    id_hashes: List<i32> = List<i32>()
+    root_of: List<usize> = List<usize>()
+    req_names: List<List<String>> = List<List<String>>()
+    child_pos: List<usize> = List<usize>()
+    non_leaf_children: List<List<usize>> = List<List<usize>>()
     // The names of each whose requirements give more than `SCANNED_UP_TO`, by its place, so a
     // criterion of one not started is looked up, not gathered and gone over (CAL-2574).
     name_sets: Map<usize, Set<String>> = Map<usize, Set<String>>()
@@ -267,20 +282,38 @@ impl Advancements {
     /// The advancements `all`, in the order the registry has them, put in their tree.
     pub fn made(all: own List<Advancement>, logs: mut List<Entry>) -> Advancements {
         var out = Advancements()
-        for i in 0..all.len() {
+        let n = all.len()
+        out.placed.reserve(n)
+        out.parents.reserve(n)
+        out.children.reserve(n)
+        out.x.reserve(n)
+        out.y.reserve(n)
+        out.ids.reserve(n)
+        out.id_hashes.reserve(n)
+        out.req_names.reserve(n)
+        out.child_pos.reserve(n)
+        for i in 0..n {
             out.by_id.insert(all[i].id.copy(), i)
+            let parsed_id = identifier(all[i].id)
+            out.id_hashes.push(parsed_id.java_hash())
+            out.ids.push(parsed_id)
+            out.req_names.push(all[i].names())
             out.placed.push(false)
             out.parents.push(none)
             out.children.push(List<usize>())
             out.x.push(0.0f32)
             out.y.push(0.0f32)
+            out.child_pos.push(0usize)
         }
         out.all = all
         out.add_all(mut logs)
         out.reposition()
-        out.undisplayed_leaf.reserve(out.all.len())
-        for i in 0..out.all.len() {
+        out.undisplayed_leaf.reserve(n)
+        out.root_of.reserve(n)
+        out.non_leaf_children.reserve(n)
+        for i in 0..n {
             out.undisplayed_leaf.push(out.children[i].is_empty() and not is_shown(out.all[i]))
+            out.root_of.push(out.root(i))
             if let names = out.all[i].name_set() {
                 out.name_sets.insert(i, names)
             }
@@ -288,7 +321,23 @@ impl Advancements {
                 out.function_rewards = true
             }
         }
-        out.default_listeners = some(build_default_listeners(out))
+        for i in 0..n {
+            var non_leaves = List<usize>()
+            for pos in 0..out.children[i].len() {
+                let c = out.children[i][pos]
+                out.child_pos[c] = pos
+                if not out.undisplayed_leaf[c] {
+                    non_leaves.push(c)
+                }
+            }
+            out.non_leaf_children.push(non_leaves)
+        }
+        let empty_tag = Shared(Tag.Compound(JavaHashMap<String, Tag>()))
+        let (dl, dd, to) = build_default_listeners(out, empty_tag)
+        out.default_listeners = some(dl)
+        out.default_decoded = some(dd)
+        out.trigger_order = some(to)
+        out.empty_tag = some(empty_tag)
         return out
     }
 
@@ -712,12 +761,57 @@ impl Progress {
         }
     }
 
+    fn update_with_names(mut self, names: List<String>) {
+        if not self.criteria.is_empty() {
+            let big = names.len() > SCANNED_UP_TO
+            var named = Set<String>()
+            if big {
+                named.reserve(names.len())
+                for n in names {
+                    named.insert(n.copy())
+                }
+            }
+            var gone = List<String>()
+            for (k, _) in self.criteria {
+                let kept = if big { named.contains(k) } else { names.contains(k) }
+                if not kept {
+                    gone.push(k.copy())
+                }
+            }
+            for k in gone {
+                _ = self.criteria.remove(k)
+            }
+        }
+        for n in names {
+            if not self.criteria.contains(n) {
+                self.criteria.insert(n.copy(), none)
+            }
+        }
+    }
+
+    fn update_with_name_set(mut self, names: List<String>, named: Set<String>) {
+        if not self.criteria.is_empty() {
+            var gone = List<String>()
+            for (k, _) in self.criteria {
+                if not named.contains(k) {
+                    gone.push(k.copy())
+                }
+            }
+            for k in gone {
+                _ = self.criteria.remove(k)
+            }
+        }
+        for n in names {
+            if not self.criteria.contains(n) {
+                self.criteria.insert(n.copy(), none)
+            }
+        }
+    }
+
     /// Whether the criterion `name` is obtained.
     pub fn has(self, name: String) -> bool {
-        if not self.criteria.contains(name) {
-            return false
-        }
-        return self.criteria[name] != none
+        let v = self.criteria.find(name) else return false
+        return v != none
     }
 
     /// `isDone`: each of `a`'s requirements met by one of its criteria; never for none.
@@ -766,7 +860,8 @@ impl Progress {
 
     /// `grantProgress`: the criterion `name` obtained at `now`, if it's there and wasn't.
     pub fn grant(mut self, name: String, now: i64) -> bool {
-        if not self.criteria.contains(name) or self.criteria[name] != none {
+        let cur = self.criteria.find(name) else return false
+        if cur != none {
             return false
         }
         self.criteria.insert(name.copy(), some(now))
@@ -775,7 +870,8 @@ impl Progress {
 
     /// `revokeProgress`: the criterion `name` no longer obtained, if it was.
     pub fn revoke(mut self, name: String) -> bool {
-        if not self.criteria.contains(name) or self.criteria[name] == none {
+        let cur = self.criteria.find(name) else return false
+        if cur == none {
             return false
         }
         self.criteria.insert(name.copy(), none)
@@ -894,6 +990,35 @@ impl SentAdvancements {
         let problem = w.problem()
         return SentAdvancements { bytes: w.into_bytes(), problem: problem }
     }
+
+    fn of_player(a: Advancements, reset: bool, added: List<usize>, removed: List<String>, progress_at: List<usize>, player: PlayerAdvancements, show: bool, streams: Streams, r: Registries) -> SentAdvancements {
+        var w = Writer.with_capacity(64usize + added.len() * 64usize + removed.len() * 32usize + progress_at.len() * 48usize)
+        w.bool(reset)
+        w.count(added.len())
+        for i in added {
+            write_positioned(a, i, streams, r, mut w)
+        }
+        w.count(removed.len())
+        for id in removed {
+            w.string(id, 32767)
+        }
+        w.count(progress_at.len())
+        for i in progress_at {
+            w.string(a.all[i].id, 32767)
+            if let b = player.progress[i] {
+                b.value.write(mut w)
+            } else if player.all_started {
+                var ep = Progress()
+                ep.update_with_names(a.req_names[i])
+                ep.write(mut w)
+            } else {
+                w.count(0)
+            }
+        }
+        w.bool(show)
+        let problem = w.problem()
+        return SentAdvancements { bytes: w.into_bytes(), problem: problem }
+    }
 }
 
 impl Wire for SentAdvancements {
@@ -1004,8 +1129,8 @@ fn write_template(template: Tag, streams: Streams, r: Registries, w: mut Writer)
 fn field(value: Tag, key: str) -> Tag {
     match value {
         Tag.Compound(m) => {
-            if m.contains(String(key)) {
-                return m[String(key)].copy()
+            if let v = m.find(key) {
+                return v.copy()
             }
         },
         _ => {},
@@ -1060,6 +1185,23 @@ impl JavaHash for Listener {
     }
 }
 
+// Compact index key carrying the exact Java hash of `Advancements.ids[at]`, so `JavaHashSet`
+// produces identical buckets and iteration order without parsing or copying `Identifier`s.
+struct AdvKey {
+    at: usize
+    hash: i32
+}
+
+impl JavaHash for AdvKey {
+    fn java_hash(self) -> i32 {
+        return self.hash
+    }
+}
+
+fn adv_key(a: Advancements, at: usize) -> AdvKey {
+    return AdvKey { at: at, hash: a.id_hashes[at] }
+}
+
 /// What an award did, `award`: whether the criterion was granted, and whether that finished the
 /// advancement, whose rewards and announcement the server gives.
 pub struct Awarded {
@@ -1084,25 +1226,50 @@ fn java_hashmap_cap(len: usize) -> usize {
     return cap
 }
 
-fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>> {
+fn build_default_listeners(a: Advancements, empty_tag: Shared<Tag>) -> (Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>, Shared<JavaHashMap<String, Shared<List<(Listener, Shared<Tag>, usize)>>>>, Shared<Map<String, List<(usize, usize)>>>) {
     var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>>()
+    var order_by_trigger = Map<String, List<(usize, usize)>>()
     for i in 0..a.all.len() {
         // A fresh progress has exactly the names in the requirements, all unobtained.
-        let adv_id = identifier(a.all[i].id)
-        for c in a.all[i].criteria {
-            if a.has_criterion(i, c.name) {
-                let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
-                var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
-                map.insert(key, criterion_conditions_nbt(c))
-                by_trigger.insert(c.trigger.copy(), map)
+        for ci in 0..a.all[i].criteria.len() {
+            if a.has_criterion(i, a.all[i].criteria[ci].name) {
+                let key = Listener { at: i, id: a.ids[i].copy(), criterion: a.all[i].criteria[ci].name.copy() }
+                var map = by_trigger.remove(a.all[i].criteria[ci].trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
+                let had = map.contains(key)
+                map.insert(key, criterion_conditions_nbt(a.all[i].criteria[ci]))
+                by_trigger.insert(a.all[i].criteria[ci].trigger.copy(), map)
+                if not had {
+                    if order_by_trigger.contains(a.all[i].criteria[ci].trigger) {
+                        order_by_trigger[a.all[i].criteria[ci].trigger].push((i, ci))
+                    } else {
+                        order_by_trigger.insert(a.all[i].criteria[ci].trigger.copy(), [(i, ci)])
+                    }
+                }
             }
         }
     }
     var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
+    var decoded_outer = JavaHashMap<String, Shared<List<(Listener, Shared<Tag>, usize)>>>()
     for (trigger, map) in by_trigger {
+        if trigger != "minecraft:inventory_changed" and trigger != "minecraft:recipe_unlocked" and map.len() <= 512usize {
+            var list = List<(Listener, Shared<Tag>, usize)>()
+            list.reserve(map.len())
+            for (k, v) in map {
+                var crit_idx: usize = 0usize
+                for ci in 0..a.all[k.at].criteria.len() {
+                    if a.all[k.at].criteria[ci].name == k.criterion {
+                        crit_idx = ci
+                        break
+                    }
+                }
+                let tag = if v.value.is_empty() { empty_tag.copy() } else { Shared(decode_conditions_nbt(v.value)) }
+                list.push((k.copy(), tag, crit_idx))
+            }
+            decoded_outer.insert(trigger.copy(), Shared(list))
+        }
         shared_outer.insert(trigger.copy(), Shared(map.copy()))
     }
-    return Shared(shared_outer)
+    return (Shared(shared_outer), Shared(decoded_outer), Shared(order_by_trigger))
 }
 
 /// A player's advancements, `PlayerAdvancements`: their progress in each, the advancements
@@ -1123,8 +1290,13 @@ pub struct PlayerAdvancements {
     // it without starting progress or rechecking every sibling's requirements.
     done: List<bool> = List<bool>()
     visible: List<bool> = List<bool>()
-    changed: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
-    roots: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
+    // Count of completed `undisplayed_leaf` direct children per parent node, and pending leaf
+    // indices whose `done` changed since the last flush (for O(1) incremental visibility).
+    leaf_done_count: List<u32> = List<u32>()
+    dirty_leaves: List<usize> = List<usize>()
+    leaf_vis_reset: bool = false
+    changed: JavaHashSet<AdvKey> = JavaHashSet<AdvKey>()
+    roots: JavaHashSet<AdvKey> = JavaHashSet<AdvKey>()
     first: bool = true
     listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>? = none
     // The criteria listened for by the triggers whose listeners have changed since `using_default`
@@ -1137,10 +1309,11 @@ pub struct PlayerAdvancements {
     /// `defaults` everyone's, and `muted` what the player's lacks.
     rebuilt: Set<String> = Set<String>()
     defaults: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>? = none
+    default_decoded: Shared<JavaHashMap<String, Shared<List<(Listener, Shared<Tag>, usize)>>>>? = none
+    empty_tag: Shared<Tag>? = none
     muted: JavaHashSet<Listener> = JavaHashSet<Listener>()
-    muted_at: OpenHashSet<usize> = OpenHashSet<usize>()
-    muted_all: OpenHashSet<usize> = OpenHashSet<usize>()
     muted_state: List<u8> = List<u8>()
+    muted_mask: List<u64> = List<u64>()
     muted_counts: OpenHashMap<usize, usize> = OpenHashMap<usize, usize>()
     muted_gen: u64 = 1u64
     // How many times a criterion's been listened for again, as only that adds a listener.
@@ -1152,7 +1325,7 @@ impl PlayerAdvancements {
     fn empty(a: Advancements) -> PlayerAdvancements {
         // No criterion has been obtained, so even an empty requirements list isn't done.
         let n = a.all.len()
-        var out = PlayerAdvancements { done: [false; n], visible: [false; n] }
+        var out = PlayerAdvancements { done: [false; n], visible: [false; n], leaf_done_count: [0u32; n], empty_tag: a.empty_tag.copy() }
         out.progress.reserve(n)
         for _ in 0..n {
             out.progress.push(none)
@@ -1169,6 +1342,9 @@ impl PlayerAdvancements {
         if let dl = a.default_listeners {
             out.listeners = some(dl.copy())
             out.defaults = some(dl.copy())
+            if let dd = a.default_decoded {
+                out.default_decoded = some(dd.copy())
+            }
             out.using_default = true
             return out
         }
@@ -1194,32 +1370,35 @@ impl PlayerAdvancements {
         var out = PlayerAdvancements.empty(a)
         if let value = json {
             match read_data(value) {
-                ok(read) => {
+                ok(read_raw) => {
+                    var read = read_raw
                     var order = List<(i32, i64, usize)>()
+                    order.reserve(read.len())
                     for k in 0..read.len() {
-                        let (_, p) = read[k]
-                        order.push(match p.first_obtained() {
+                        let first = if let p = read[k].1 { p.first_obtained() } else { none }
+                        order.push(match first {
                             some(t) => (0, t, k),
                             none => (1, 0i64, k),
                         })
                     }
                     order.sort()
-                    var data = List<(String, Progress)>()
                     for (_, _, k) in order {
-                        data.push(read[k].copy())
-                    }
-                    for (id, p) in data {
+                        let id = read[k].0.copy()
                         let at = a.find(id) else {
                             lines.push(Entry.warn("Ignored advancement '{id}' in progress file {path} - it doesn't exist anymore?"))
                             continue
                         }
-                        var started = p.copy()
-                        started.update(a.all[at])
+                        var started = read[k].1.take() ?? Progress()
+                        if let named = a.name_sets.find(at) {
+                            started.update_with_name_set(a.req_names[at], named)
+                        } else {
+                            started.update_with_names(a.req_names[at])
+                        }
                         let done = started.is_done(a.all[at])
                         out.progress[at] = some(Box(started))
                         out.started.push(at)
                         out.loaded_order.push(at)
-                        out.changed.insert(identifier(a.all[at].id))
+                        out.changed.insert(adv_key(a, at))
                         out.mark_visibility(a, at, done)
                     }
                 },
@@ -1228,60 +1407,68 @@ impl PlayerAdvancements {
         }
         out.all_started = true
         if let dl = a.default_listeners {
+            if let dd = a.default_decoded {
+                out.default_decoded = some(dd.copy())
+            }
             if out.loaded_order.is_empty() {
                 out.listeners = some(dl.copy())
                 out.defaults = some(dl.copy())
                 out.using_default = true
                 return out
             }
-            var removed_by_trigger = Map<String, List<Listener>>()
-            var all_removed = JavaHashSet<Listener>()
-            for i in out.loaded_order {
-                let b = out.progress[i] else continue
+            var removed_counts = Map<String, usize>()
+            for i in out.loaded_order.copy() {
+                let b = out.progress[i].take() else continue
                 let done = out.done[i]
-                let adv_id = identifier(a.all[i].id)
-                for c in a.all[i].criteria {
-                    if not (done or not b.value.criteria.contains(c.name) or b.value.has(c.name)) {
+                let crit_len = a.all[i].criteria.len()
+                for ci in 0..crit_len {
+                    if not done {
+                        if let cur = b.value.criteria.find(a.all[i].criteria[ci].name) {
+                            if cur == none {
+                                continue
+                            }
+                        }
+                    }
+                    let shared_trig = dl.value.find(a.all[i].criteria[ci].trigger) else continue
+                    let key = Listener { at: i, id: a.ids[i].copy(), criterion: a.all[i].criteria[ci].name.copy() }
+                    if not shared_trig.value.contains(key) or out.is_muted_idx(key, ci) {
                         continue
                     }
-                    if not dl.value.contains(c.trigger) {
-                        continue
+                    let next = (out.muted_counts.get(i) ?? 0usize) + 1usize
+                    out.muted_counts.insert(i, next)
+                    while out.muted_state.len() <= i {
+                        out.muted_state.push(0u8)
                     }
-                    let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
-                    if not dl.value[c.trigger].value.contains(key) or all_removed.contains(key) {
-                        continue
+                    while out.muted_mask.len() <= i {
+                        out.muted_mask.push(0u64)
                     }
-                    all_removed.insert(key.copy())
-                    if removed_by_trigger.contains(c.trigger) {
-                        removed_by_trigger[c.trigger].push(key)
+                    if ci < 64usize {
+                        out.muted_mask[i] = out.muted_mask[i] | (1u64 << ci)
+                    }
+                    if next >= crit_len {
+                        out.muted_state[i] = 2u8
+                    } else if out.muted_state[i] == 0u8 {
+                        out.muted_state[i] = 1u8
+                    }
+                    out.muted.insert(key)
+                    if removed_counts.contains(a.all[i].criteria[ci].trigger) {
+                        removed_counts[a.all[i].criteria[ci].trigger] = removed_counts[a.all[i].criteria[ci].trigger] + 1usize
                     } else {
-                        removed_by_trigger.insert(c.trigger.copy(), [key])
+                        removed_counts.insert(a.all[i].criteria[ci].trigger.copy(), 1usize)
                     }
                 }
+                out.progress[i] = some(b)
             }
             var rebuild_triggers = Set<String>()
-            for (trig, keys) in removed_by_trigger {
-                let orig_len = dl.value[trig].value.len()
-                let new_len = orig_len - keys.len()
-                if new_len == 0 or java_hashmap_cap(orig_len) != java_hashmap_cap(new_len) {
+            var empty_triggers = Set<String>()
+            for (trig, rem_n) in removed_counts {
+                let orig_len = if let st = dl.value.find(trig) { st.value.len() } else { 0usize }
+                let new_len = orig_len - rem_n
+                if new_len == 0usize {
                     rebuild_triggers.insert(trig.copy())
-                }
-                for k in keys {
-                    if not out.muted.contains(k) {
-                        let next = (out.muted_counts.get(k.at) ?? 0usize) + 1usize
-                        out.muted_counts.insert(k.at, next)
-                        while out.muted_state.len() <= k.at {
-                            out.muted_state.push(0u8)
-                        }
-                        if next >= a.all[k.at].criteria.len() {
-                            out.muted_all.insert(k.at)
-                            out.muted_state[k.at] = 2u8
-                        } else if out.muted_state[k.at] == 0u8 {
-                            out.muted_state[k.at] = 1u8
-                        }
-                        out.muted_at.insert(k.at)
-                        out.muted.insert(k.copy())
-                    }
+                    empty_triggers.insert(trig.copy())
+                } else if java_hashmap_cap(orig_len) != java_hashmap_cap(new_len) {
+                    rebuild_triggers.insert(trig.copy())
                 }
             }
             if rebuild_triggers.is_empty() {
@@ -1291,37 +1478,75 @@ impl PlayerAdvancements {
                 return out
             }
             var outer = dl.value.copy()
-            var rebuilt = Map<String, JavaHashMap<Listener, Shared<List<u8>>>>()
-            for trig in rebuild_triggers {
-                rebuilt.insert(trig.copy(), JavaHashMap<Listener, Shared<List<u8>>>())
-            }
-            for i in 0..a.all.len() {
-                let done = out.done[i]
-                if done {
-                    continue
-                }
-                let adv_id = identifier(a.all[i].id)
-                for c in a.all[i].criteria {
-                    if not rebuild_triggers.contains(c.trigger) {
+            if let to = a.trigger_order {
+                for trig in rebuild_triggers {
+                    if empty_triggers.contains(trig) {
+                        _ = outer.remove(trig)
                         continue
                     }
-                    let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
-                    if all_removed.contains(key) {
+                    let entries = to.value.find(trig) else {
+                        _ = outer.remove(trig)
                         continue
                     }
-                    if not dl.value[c.trigger].value.contains(key) {
-                        continue
+                    var map = JavaHashMap<Listener, Shared<List<u8>>>()
+                    for (i, ci) in entries {
+                        if out.done[i] {
+                            continue
+                        }
+                        if i < out.muted_state.len() {
+                            let st = out.muted_state[i]
+                            if st == 2u8 {
+                                continue
+                            }
+                            if st == 1u8 and ci < 64usize and i < out.muted_mask.len() and (out.muted_mask[i] & (1u64 << ci)) != 0u64 {
+                                continue
+                            }
+                        }
+                        let key = Listener { at: i, id: a.ids[i].copy(), criterion: a.all[i].criteria[ci].name.copy() }
+                        if i < out.muted_state.len() and out.muted_state[i] == 1u8 and ci >= 64usize and out.muted.contains(key) {
+                            continue
+                        }
+                        map.insert(key, criterion_conditions_nbt(a.all[i].criteria[ci]))
                     }
-                    let nbt = dl.value[c.trigger].value[key].copy()
-                    rebuilt[c.trigger].insert(key, nbt)
-                }
-            }
-            for trig in rebuild_triggers {
-                if let map = rebuilt.remove(trig) {
                     if map.is_empty() {
                         _ = outer.remove(trig)
                     } else {
                         outer.insert(trig.copy(), Shared(map))
+                    }
+                }
+            } else {
+                var rebuilt = Map<String, JavaHashMap<Listener, Shared<List<u8>>>>()
+                for trig in rebuild_triggers {
+                    if empty_triggers.contains(trig) {
+                        _ = outer.remove(trig)
+                    } else {
+                        rebuilt.insert(trig.copy(), JavaHashMap<Listener, Shared<List<u8>>>())
+                    }
+                }
+                if not rebuilt.is_empty() {
+                    for i in 0..a.all.len() {
+                        if out.done[i] {
+                            continue
+                        }
+                        for ci in 0..a.all[i].criteria.len() {
+                            if not rebuilt.contains(a.all[i].criteria[ci].trigger) {
+                                continue
+                            }
+                            let key = Listener { at: i, id: a.ids[i].copy(), criterion: a.all[i].criteria[ci].name.copy() }
+                            if out.is_muted_idx(key, ci) {
+                                continue
+                            }
+                            let shared_trig = dl.value.find(a.all[i].criteria[ci].trigger) else continue
+                            let nbt = shared_trig.value.find(key) else continue
+                            rebuilt[a.all[i].criteria[ci].trigger].insert(key, nbt.copy())
+                        }
+                    }
+                    for (trig, map) in rebuilt {
+                        if map.is_empty() {
+                            _ = outer.remove(trig)
+                        } else {
+                            outer.insert(trig.copy(), Shared(map.copy()))
+                        }
                     }
                 }
             }
@@ -1337,15 +1562,14 @@ impl PlayerAdvancements {
             if done {
                 continue
             }
-            let adv_id = identifier(a.all[i].id)
             for c in a.all[i].criteria {
                 let still_open = if let b = out.progress[i] {
-                    b.value.criteria.contains(c.name) and not b.value.has(c.name)
+                    if let cur = b.value.criteria.find(c.name) { cur == none } else { false }
                 } else {
                     true
                 }
                 if still_open {
-                    let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
+                    let key = Listener { at: i, id: a.ids[i].copy(), criterion: c.name.copy() }
                     var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
                     map.insert(key, criterion_conditions_nbt(c))
                     by_trigger.insert(c.trigger.copy(), map)
@@ -1401,7 +1625,7 @@ impl PlayerAdvancements {
             return
         }
         var p = Progress()
-        p.update(a.all[i])
+        p.update_with_names(a.req_names[i])
         self.progress[i] = some(Box(p))
         self.started.push(i)
     }
@@ -1412,8 +1636,7 @@ impl PlayerAdvancements {
             return false
         }
         self.start(a, i)
-        let b = self.progress[i] else return false
-        return b.value.is_done(a.all[i])
+        return i < self.done.len() and self.done[i]
     }
     /// The criteria of the advancement `i` not yet obtained, `getRemainingCriteria`, or obtained,
     /// `getCompletedCriteria`, where `obtained`, in its progress' order, its progress started
@@ -1441,17 +1664,18 @@ impl PlayerAdvancements {
     /// Whether the advancement `i` is done, `getOrStartProgress`'s `isDone`, without starting it,
     /// as one not started has nothing done (CAL-165).
     pub fn done_now(self, a: Advancements, i: usize) -> bool {
-        let b = self.progress[i] else return false
-        return b.value.is_done(a.all[i])
+        _ = a.all.len()
+        return i < self.done.len() and self.done[i]
     }
 
     /// Share one immutable view with regional callbacks until a completion changes.
     /// Loading a new advancement registry replaces the player's progress as well.
     pub fn completed_now(mut self, a: Advancements) -> Shared<Set<usize>> {
+        _ = a.all.len()
         if let current = self.completed_snapshot { return current.copy() }
         var done = Set<usize>()
         for i in self.started {
-            if self.done_now(a, i) { done.insert(i) }
+            if self.done[i] { done.insert(i) }
         }
         let current = Shared(done)
         self.completed_snapshot = some(current.copy())
@@ -1462,8 +1686,8 @@ impl PlayerAdvancements {
     /// without starting it, or `none` where it has no such criterion (CAL-165).
     pub fn criterion_done(self, a: Advancements, i: usize, name: String) -> bool? {
         if let b = self.progress[i] {
-            if b.value.criteria.contains(name) {
-                return some(b.value.has(name))
+            if let cur = b.value.criteria.find(name) {
+                return some(cur != none)
             }
             return none
         }
@@ -1477,8 +1701,10 @@ impl PlayerAdvancements {
     // it isn't done.
     fn register(mut self, a: Advancements, i: usize, p: Progress) {
         for c in a.all[i].criteria {
-            if p.criteria.contains(c.name) and not p.has(c.name) {
-                self.listen(a, i, c)
+            if let cur = p.criteria.find(c.name) {
+                if cur == none {
+                    self.listen(a, i, c)
+                }
             }
         }
     }
@@ -1486,9 +1712,11 @@ impl PlayerAdvancements {
     // `unregisterListeners`: each criterion of the advancement `i` obtained, or all of them once
     // it's done, no longer listened for.
     fn unregister(mut self, a: Advancements, i: usize, p: Progress, done: bool) {
-        for c in a.all[i].criteria {
-            if p.criteria.contains(c.name) and (p.has(c.name) or done) {
-                self.unlisten(a, i, c)
+        for ci in 0..a.all[i].criteria.len() {
+            if let cur = p.criteria.find(a.all[i].criteria[ci].name) {
+                if cur != none or done {
+                    self.unlisten(a, i, a.all[i].criteria[ci], ci)
+                }
             }
         }
     }
@@ -1503,26 +1731,24 @@ impl PlayerAdvancements {
         }
         let cur = self.listeners.copy() else {
             self.muted = JavaHashSet<Listener>()
-            self.muted_at.clear()
-            self.muted_all.clear()
             self.muted_state.clear()
+            self.muted_mask.clear()
             self.muted_counts.clear()
             return
         }
         var outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
         for (trigger, shared_map) in cur.value {
-            var any_muted = false
+            var to_remove = List<Listener>()
             for (k, _) in shared_map.value {
-                if self.muted.contains(k) {
-                    any_muted = true
-                    break
+                if self.is_muted(k) {
+                    to_remove.push(k.copy())
                 }
             }
-            if not any_muted {
+            if to_remove.is_empty() {
                 outer.insert(trigger.copy(), shared_map.copy())
-            } else {
+            } else if to_remove.len() < shared_map.value.len() {
                 var map = shared_map.value.copy()
-                for k in self.muted {
+                for k in to_remove {
                     _ = map.remove(k)
                 }
                 if not map.is_empty() {
@@ -1532,9 +1758,8 @@ impl PlayerAdvancements {
         }
         self.listeners = some(Shared(outer))
         self.muted = JavaHashSet<Listener>()
-        self.muted_at.clear()
-        self.muted_all.clear()
         self.muted_state.clear()
+        self.muted_mask.clear()
         self.muted_counts.clear()
     }
 
@@ -1543,7 +1768,7 @@ impl PlayerAdvancements {
         if self.using_default {
             self.materialize_listeners()
         }
-        let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
+        let key = Listener { at: i, id: a.ids[i].copy(), criterion: c.name.copy() }
         var map = self.open_trigger(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
         map.insert(key, criterion_conditions_nbt(c))
         self.opened.insert(c.trigger.copy(), map)
@@ -1566,37 +1791,41 @@ impl PlayerAdvancements {
         return some(found.value.copy())
     }
 
-    fn unlisten(mut self, a: Advancements, i: usize, c: Criterion) {
+    fn unlisten(mut self, a: Advancements, i: usize, c: Criterion, ci: usize) {
         if self.using_default {
-            let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
+            let key = Listener { at: i, id: a.ids[i].copy(), criterion: c.name.copy() }
             var found = false
             if let cur = self.listeners {
-                if cur.value.contains(c.trigger) and cur.value[c.trigger].value.contains(key) {
-                    found = true
+                if let shared_map = cur.value.find(c.trigger) {
+                    if shared_map.value.contains(key) {
+                        found = true
+                    }
                 }
             }
-            if found {
-                if not self.muted.contains(key) {
-                    let next = (self.muted_counts.get(key.at) ?? 0usize) + 1usize
-                    self.muted_counts.insert(key.at, next)
-                    while self.muted_state.len() <= key.at {
-                        self.muted_state.push(0u8)
-                    }
-                    if next >= a.all[key.at].criteria.len() {
-                        self.muted_all.insert(key.at)
-                        self.muted_state[key.at] = 2u8
-                    } else if self.muted_state[key.at] == 0u8 {
-                        self.muted_state[key.at] = 1u8
-                    }
-                    self.muted_at.insert(key.at)
-                    self.muted.insert(key)
-                    self.muted_gen += 1u64
+            if found and not self.is_muted_idx(key, ci) {
+                let next = (self.muted_counts.get(key.at) ?? 0usize) + 1usize
+                self.muted_counts.insert(key.at, next)
+                while self.muted_state.len() <= key.at {
+                    self.muted_state.push(0u8)
                 }
+                while self.muted_mask.len() <= key.at {
+                    self.muted_mask.push(0u64)
+                }
+                if ci < 64usize {
+                    self.muted_mask[key.at] = self.muted_mask[key.at] | (1u64 << ci)
+                }
+                if next >= a.all[key.at].criteria.len() {
+                    self.muted_state[key.at] = 2u8
+                } else if self.muted_state[key.at] == 0u8 {
+                    self.muted_state[key.at] = 1u8
+                }
+                self.muted.insert(key)
+                self.muted_gen += 1u64
             }
             return
         }
         var map = self.open_trigger(c.trigger) else return
-        _ = map.remove(Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() })
+        _ = map.remove(Listener { at: i, id: a.ids[i].copy(), criterion: c.name.copy() })
         if not map.is_empty() {
             self.opened.insert(c.trigger.copy(), map)
         }
@@ -1607,21 +1836,38 @@ impl PlayerAdvancements {
     pub fn listening(self, trigger: String) -> List<(Listener, Tag)> {
         var out = List<(Listener, Tag)>()
         if let mine = self.opened.find(trigger) {
+            out.reserve(mine.len())
             for (k, v) in mine {
-                out.push((k.copy(), decode_conditions_nbt(v.value)))
+                let tag = if v.value.is_empty() { Tag.Compound(JavaHashMap<String, Tag>()) } else { decode_conditions_nbt(v.value) }
+                out.push((k.copy(), tag))
             }
             return out
+        }
+        if self.using_default and not self.rebuilt.contains(trigger) {
+            if let dd = self.default_decoded {
+                if let entries = dd.value.find(trigger) {
+                    let has_muted = not self.muted.is_empty()
+                    out.reserve(entries.value.len())
+                    for (k, tag, ci) in entries.value {
+                        if has_muted and self.is_muted_idx(k, ci) {
+                            continue
+                        }
+                        out.push((k.copy(), tag.value.copy()))
+                    }
+                    return out
+                }
+            }
         }
         let cur = self.listeners else return out
-        if not cur.value.contains(trigger) {
-            return out
-        }
+        let shared_map = cur.value.find(trigger) else return out
         let has_muted = not self.muted.is_empty()
-        for (k, v) in cur.value[trigger].value {
-            if has_muted and self.muted.contains(k) {
+        out.reserve(shared_map.value.len())
+        for (k, v) in shared_map.value {
+            if has_muted and self.is_muted(k) {
                 continue
             }
-            out.push((k.copy(), decode_conditions_nbt(v.value)))
+            let tag = if v.value.is_empty() { Tag.Compound(JavaHashMap<String, Tag>()) } else { decode_conditions_nbt(v.value) }
+            out.push((k.copy(), tag))
         }
         return out
     }
@@ -1643,6 +1889,26 @@ impl PlayerAdvancements {
             return 0u8
         }
         return self.muted_state[at]
+    }
+
+    fn is_muted_idx(self, key: Listener, crit_idx: usize) -> bool {
+        if self.muted.is_empty() {
+            return false
+        }
+        if key.at < self.muted_state.len() {
+            let st = self.muted_state[key.at]
+            if st == 0u8 {
+                return false
+            }
+            if st == 2u8 {
+                return true
+            }
+            if crit_idx < 64usize and key.at < self.muted_mask.len() {
+                return (self.muted_mask[key.at] & (1u64 << crit_idx)) != 0u64
+            }
+            return self.muted.contains(key)
+        }
+        return false
     }
 
     pub fn is_muted(self, key: Listener) -> bool {
@@ -1699,26 +1965,14 @@ impl PlayerAdvancements {
             return keys
         }
         if let mine = self.opened.find(trigger) {
-            var out = List<Listener>()
-            for (k, _) in mine {
-                if keys.contains(k) {
-                    out.push(k.copy())
-                }
-            }
-            return out
+            return order_in_map(mine, keys)
         }
         if not self.rebuilt.contains(trigger) {
             return keys
         }
         let cur = self.listeners else return keys
         let mine = cur.value.find(trigger) else return keys
-        var out = List<Listener>()
-        for (k, _) in mine.value {
-            if keys.contains(k) {
-                out.push(k.copy())
-            }
-        }
-        return out
+        return order_in_map(mine.value, keys)
     }
 
     /// Changed whenever a listener's added: while it's the same, they've only been taken away.
@@ -1733,7 +1987,7 @@ impl PlayerAdvancements {
         }
         let cur = self.listeners else return false
         let mine = cur.value.find(trigger) else return false
-        return mine.value.contains(key) and not self.muted.contains(key)
+        return not self.is_muted(key) and mine.value.contains(key)
     }
 
     /// Whether the player started with any criterion of `trigger`, obtained since or not.
@@ -1749,19 +2003,18 @@ impl PlayerAdvancements {
     pub fn listening_encoded(self, trigger: String) -> List<(Listener, Shared<List<u8>>)> {
         var out = List<(Listener, Shared<List<u8>>)>()
         if let mine = self.opened.find(trigger) {
+            out.reserve(mine.len())
             for (k, v) in mine {
                 out.push((k.copy(), v.copy()))
             }
             return out
         }
         let cur = self.listeners else return out
-        if not cur.value.contains(trigger) {
-            return out
-        }
+        let shared_map = cur.value.find(trigger) else return out
         let has_muted = not self.muted.is_empty()
-        out.reserve(cur.value[trigger].value.len())
-        for (k, v) in cur.value[trigger].value {
-            if has_muted and self.muted.contains(k) {
+        out.reserve(shared_map.value.len())
+        for (k, v) in shared_map.value {
+            if has_muted and self.is_muted(k) {
                 continue
             }
             out.push((k.copy(), v.copy()))
@@ -1772,22 +2025,37 @@ impl PlayerAdvancements {
     /// Decode to shared tags, sharing one empty compound for empty conditions.
     pub fn listening_shared(self, trigger: String) -> List<(Listener, Shared<Tag>)> {
         var out = List<(Listener, Shared<Tag>)>()
-        let empty = Shared(Tag.Compound(JavaHashMap<String, Tag>()))
         if let mine = self.opened.find(trigger) {
+            let empty = self.empty_tag.copy() ?? Shared(Tag.Compound(JavaHashMap<String, Tag>()))
+            out.reserve(mine.len())
             for (k, v) in mine {
                 let tag = if v.value.is_empty() { empty.copy() } else { Shared(decode_conditions_nbt(v.value)) }
                 out.push((k.copy(), tag))
             }
             return out
         }
-        let cur = self.listeners else return out
-        if not cur.value.contains(trigger) {
-            return out
+        if self.using_default and not self.rebuilt.contains(trigger) {
+            if let dd = self.default_decoded {
+                if let entries = dd.value.find(trigger) {
+                    let has_muted = not self.muted.is_empty()
+                    out.reserve(entries.value.len())
+                    for (k, tag, ci) in entries.value {
+                        if has_muted and self.is_muted_idx(k, ci) {
+                            continue
+                        }
+                        out.push((k.copy(), tag.copy()))
+                    }
+                    return out
+                }
+            }
         }
+        let cur = self.listeners else return out
+        let shared_map = cur.value.find(trigger) else return out
+        let empty = self.empty_tag.copy() ?? Shared(Tag.Compound(JavaHashMap<String, Tag>()))
         let has_muted = not self.muted.is_empty()
-        out.reserve(cur.value[trigger].value.len())
-        for (k, v) in cur.value[trigger].value {
-            if has_muted and self.muted.contains(k) {
+        out.reserve(shared_map.value.len())
+        for (k, v) in shared_map.value {
+            if has_muted and self.is_muted(k) {
                 continue
             }
             let tag = if v.value.is_empty() { empty.copy() } else { Shared(decode_conditions_nbt(v.value)) }
@@ -1804,23 +2072,37 @@ impl PlayerAdvancements {
         var out = List<(Listener, Tag)>()
         if let mine = self.opened.find(trigger) {
             for (k, v) in mine {
-                let tag = decode_conditions_nbt(v.value)
+                let tag = if v.value.is_empty() { Tag.Compound(JavaHashMap<String, Tag>()) } else { decode_conditions_nbt(v.value) }
                 if keep(tag, arg) {
                     out.push((k.copy(), tag))
                 }
             }
             return out
         }
-        let cur = self.listeners else return out
-        if not cur.value.contains(trigger) {
-            return out
+        if self.using_default and not self.rebuilt.contains(trigger) {
+            if let dd = self.default_decoded {
+                if let entries = dd.value.find(trigger) {
+                    let has_muted = not self.muted.is_empty()
+                    for (k, tag, ci) in entries.value {
+                        if has_muted and self.is_muted_idx(k, ci) {
+                            continue
+                        }
+                        if keep(tag.value, arg) {
+                            out.push((k.copy(), tag.value.copy()))
+                        }
+                    }
+                    return out
+                }
+            }
         }
+        let cur = self.listeners else return out
+        let shared_map = cur.value.find(trigger) else return out
         let has_muted = not self.muted.is_empty()
-        for (k, v) in cur.value[trigger].value {
-            if has_muted and self.muted.contains(k) {
+        for (k, v) in shared_map.value {
+            if has_muted and self.is_muted(k) {
                 continue
             }
-            let tag = decode_conditions_nbt(v.value)
+            let tag = if v.value.is_empty() { Tag.Compound(JavaHashMap<String, Tag>()) } else { decode_conditions_nbt(v.value) }
             if keep(tag, arg) {
                 out.push((k.copy(), tag))
             }
@@ -1838,8 +2120,17 @@ impl PlayerAdvancements {
         var b = self.progress[i].take()!
         if b.value.grant(criterion, now) {
             let done = b.value.is_done(a.all[i])
-            self.unregister(a, i, b.value, done)
-            self.changed.insert(identifier(a.all[i].id))
+            if done {
+                self.unregister(a, i, b.value, true)
+            } else {
+                for ci in 0..a.all[i].criteria.len() {
+                    if a.all[i].criteria[ci].name == criterion {
+                        self.unlisten(a, i, a.all[i].criteria[ci], ci)
+                        break
+                    }
+                }
+            }
+            self.changed.insert(adv_key(a, i))
             out.granted = true
             out.finished = not self.done[i] and done
             if out.finished {
@@ -1860,9 +2151,18 @@ impl PlayerAdvancements {
         if revoked {
             let done = b.value.is_done(a.all[i])
             if not done {
-                self.register(a, i, b.value)
+                if self.done[i] {
+                    self.register(a, i, b.value)
+                } else {
+                    for c in a.all[i].criteria {
+                        if c.name == criterion {
+                            self.listen(a, i, c)
+                            break
+                        }
+                    }
+                }
             }
-            self.changed.insert(identifier(a.all[i].id))
+            self.changed.insert(adv_key(a, i))
             if self.done[i] and not done {
                 self.completed_snapshot = none
                 self.mark_visibility(a, i, done)
@@ -1874,21 +2174,36 @@ impl PlayerAdvancements {
 
     // `markForVisibilityUpdate`: the root of the advancement `i`'s tree, where it's in one.
     fn mark_visibility(mut self, a: Advancements, i: usize, done: bool) {
+        let was_done = self.done[i]
         self.done[i] = done
+        if was_done != done and i < a.undisplayed_leaf.len() and a.undisplayed_leaf[i] {
+            if let p = a.parents[i] {
+                if done {
+                    self.leaf_done_count[p] += 1u32
+                } else if self.leaf_done_count[p] > 0u32 {
+                    self.leaf_done_count[p] -= 1u32
+                }
+                if not self.leaf_vis_reset {
+                    self.dirty_leaves.push(i)
+                }
+            }
+        }
         if not a.placed[i] {
             return
         }
-        self.roots.insert(identifier(a.all[a.root(i)].id))
+        self.roots.insert(adv_key(a, a.root_of[i]))
     }
 
     /// The player's client has started over and knows none of them: the next `flush` sends all
     /// that are shown again.
     pub fn send_again(mut self, a: Advancements) {
         self.first = true
+        self.leaf_vis_reset = true
+        self.dirty_leaves.clear()
         for i in 0..self.visible.len() {
             if not self.visible[i] { continue }
             self.visible[i] = false
-            self.roots.insert(identifier(a.all[a.root(i)].id))
+            self.roots.insert(adv_key(a, a.root_of[i]))
         }
     }
 
@@ -1903,74 +2218,281 @@ impl PlayerAdvancements {
     pub fn flush(mut self, a: Advancements, show: bool, streams: Streams, r: Registries) -> SentAdvancements? {
         var sent: SentAdvancements? = none
         if self.first or not self.roots.is_empty() or not self.changed.is_empty() {
-            var added = JavaHashSet<Identifier>()
-            var removed = JavaHashSet<Identifier>()
+            var added = JavaHashSet<AdvKey>()
+            var removed = JavaHashSet<AdvKey>()
             var roots = List<usize>()
-            for id in self.roots {
-                if let at = a.find(id.to_string()) {
-                    roots.push(at)
-                }
+            roots.reserve(self.roots.len())
+            for k in self.roots {
+                roots.push(k.at)
             }
-            self.roots = JavaHashSet<Identifier>()
-            for root in roots {
-                self.update_visibility(a, root, mut added, mut removed)
-            }
-            var progress = JavaHashMap<Identifier, usize>()
-            for id in self.changed {
-                if let at = a.find(id.to_string()) {
-                    if self.visible[at] {
-                        progress.insert(id.copy(), at)
+            self.roots = JavaHashSet<AdvKey>()
+            if not roots.is_empty() {
+                if self.leaf_vis_reset {
+                    for root in roots {
+                        self.update_visibility_full(a, root, mut added, mut removed)
+                    }
+                    self.leaf_vis_reset = false
+                    self.dirty_leaves.clear()
+                } else if self.dirty_leaves.is_empty() {
+                    for root in roots {
+                        _ = self.update_visibility_no_dirty(a, root, Rule.Same, Rule.Same, mut added, mut removed)
+                    }
+                } else if self.dirty_leaves.len() == 1usize {
+                    let leaf = self.dirty_leaves[0]
+                    self.dirty_leaves.clear()
+                    if let single_parent = a.parents[leaf] {
+                        for root in roots {
+                            _ = self.update_visibility_one_dirty(a, root, Rule.Same, Rule.Same, single_parent, leaf, mut added, mut removed)
+                        }
+                    } else {
+                        for root in roots {
+                            _ = self.update_visibility_no_dirty(a, root, Rule.Same, Rule.Same, mut added, mut removed)
+                        }
+                    }
+                } else {
+                    var by_parent = Map<usize, List<usize>>()
+                    for leaf in self.dirty_leaves {
+                        if let p = a.parents[leaf] {
+                            if by_parent.contains(p) {
+                                by_parent[p].push(leaf)
+                            } else {
+                                by_parent.insert(p, [leaf])
+                            }
+                        }
+                    }
+                    self.dirty_leaves.clear()
+                    for root in roots {
+                        _ = self.update_visibility_fast(a, root, Rule.Same, Rule.Same, by_parent, mut added, mut removed)
                     }
                 }
             }
-            self.changed = JavaHashSet<Identifier>()
-            if not progress.is_empty() or not added.is_empty() or not removed.is_empty() {
+            var progress_at = List<usize>()
+            if self.changed.len() <= 12usize {
+                progress_at.reserve(self.changed.len())
+                for k in self.changed {
+                    if self.visible[k.at] {
+                        progress_at.push(k.at)
+                    }
+                }
+            } else {
+                var progress = JavaHashMap<AdvKey, usize>()
+                for k in self.changed {
+                    if self.visible[k.at] {
+                        progress.insert(k, k.at)
+                    }
+                }
+                progress_at.reserve(progress.len())
+                for (_, at) in progress {
+                    progress_at.push(at)
+                }
+            }
+            self.changed = JavaHashSet<AdvKey>()
+            if not progress_at.is_empty() or not added.is_empty() or not removed.is_empty() {
                 var added_at = List<usize>()
-                for id in added {
-                    if let at = a.find(id.to_string()) {
-                        added_at.push(at)
-                    }
+                added_at.reserve(added.len())
+                for k in added {
+                    added_at.push(k.at)
                 }
                 var removed_ids = List<String>()
-                for id in removed {
-                    removed_ids.push(id.to_string())
+                removed_ids.reserve(removed.len())
+                for k in removed {
+                    removed_ids.push(a.all[k.at].id.copy())
                 }
-                var progress_of = List<(usize, Progress)>()
-                for (_, at) in progress {
-                    let prog = if let b = self.progress[at] {
-                        b.value.copy()
-                    } else if self.all_started {
-                        var ep = Progress()
-                        ep.update(a.all[at])
-                        ep
-                    } else {
-                        Progress()
-                    }
-                    progress_of.push((at, prog))
-                }
-                sent = some(SentAdvancements.of(a, self.first, added_at, removed_ids, progress_of, show, streams, r))
+                sent = some(SentAdvancements.of_player(a, self.first, added_at, removed_ids, progress_at, self, show, streams, r))
             }
         }
         self.first = false
         return sent
     }
 
-    // `updateTreeVisibility` of the tree `root` is the root of: each shown that wasn't added, its
-    // progress then among what's changed; each no longer shown that was, removed.
-    fn update_visibility(mut self, a: Advancements, root: usize, added: mut JavaHashSet<Identifier>, removed: mut JavaHashSet<Identifier>) {
+    // Full-tree `updateTreeVisibility` fallback (used after `send_again`).
+    fn update_visibility_full(mut self, a: Advancements, root: usize, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) {
         for (i, shown) in a.visibility_changes(root, self.done, self.visible) {
-            self.visible[i] = shown
-            let id = identifier(a.all[i].id)
-            if shown {
-                added.insert(id.copy())
-                if self.all_started or self.progress[i] != none {
-                    self.changed.insert(id)
+            self.record_visibility_change(a, i, shown, mut added, mut removed)
+        }
+    }
+
+    fn record_visibility_change(mut self, a: Advancements, i: usize, shown: bool, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) {
+        self.visible[i] = shown
+        let key = adv_key(a, i)
+        if shown {
+            added.insert(key)
+            if self.all_started or self.progress[i] != none {
+                self.changed.insert(key)
+            }
+        } else {
+            removed.insert(key)
+        }
+    }
+
+    fn update_visibility_no_dirty(mut self, a: Advancements, i: usize, parent: Rule, grandparent: Rule, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) -> bool {
+        let here = rule(a.all[i], self.done[i])
+        var any_done = self.done[i] or self.leaf_done_count[i] > 0u32
+        for c in a.non_leaf_children[i] {
+            if self.update_visibility_no_dirty(a, c, here, parent, mut added, mut removed) {
+                any_done = true
+            }
+        }
+        let nearest = if here != Rule.Same { here } else if parent != Rule.Same { parent } else { grandparent }
+        let shown = any_done or nearest == Rule.Show
+        if self.visible[i] != shown {
+            self.record_visibility_change(a, i, shown, mut added, mut removed)
+        }
+        return any_done
+    }
+
+    fn update_visibility_one_dirty(mut self, a: Advancements, i: usize, parent: Rule, grandparent: Rule, single_parent: usize, single_leaf: usize, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) -> bool {
+        let here = rule(a.all[i], self.done[i])
+        var any_done = self.done[i] or self.leaf_done_count[i] > 0u32
+        if i == single_parent {
+            let leaf_pos = a.child_pos[single_leaf]
+            var leaf_handled = false
+            for c in a.non_leaf_children[i] {
+                if not leaf_handled and leaf_pos < a.child_pos[c] {
+                    leaf_handled = true
+                    let d = self.done[single_leaf]
+                    if self.visible[single_leaf] != d {
+                        self.record_visibility_change(a, single_leaf, d, mut added, mut removed)
+                    }
                 }
-            } else {
-                removed.insert(id)
+                if self.update_visibility_no_dirty(a, c, here, parent, mut added, mut removed) {
+                    any_done = true
+                }
+            }
+            if not leaf_handled {
+                let d = self.done[single_leaf]
+                if self.visible[single_leaf] != d {
+                    self.record_visibility_change(a, single_leaf, d, mut added, mut removed)
+                }
+            }
+        } else {
+            for c in a.non_leaf_children[i] {
+                if self.update_visibility_one_dirty(a, c, here, parent, single_parent, single_leaf, mut added, mut removed) {
+                    any_done = true
+                }
+            }
+        }
+        let nearest = if here != Rule.Same { here } else if parent != Rule.Same { parent } else { grandparent }
+        let shown = any_done or nearest == Rule.Show
+        if self.visible[i] != shown {
+            self.record_visibility_change(a, i, shown, mut added, mut removed)
+        }
+        return any_done
+    }
+
+    // Incremental `updateTreeVisibility`: skips unchanged `undisplayed_leaf` children in O(1)
+    // via `leaf_done_count` while visiting dirty leaves and non-leaf children in exact
+    // `a.children[i]` DFS order.
+    fn update_visibility_fast(mut self, a: Advancements, i: usize, parent: Rule, grandparent: Rule, by_parent: Map<usize, List<usize>>, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) -> bool {
+        let here = rule(a.all[i], self.done[i])
+        var any_done = self.done[i] or self.leaf_done_count[i] > 0u32
+        let nl_len = a.non_leaf_children[i].len()
+        if let dirty_raw = by_parent.find(i) {
+            var dirty = List<(usize, usize)>()
+            dirty.reserve(dirty_raw.len())
+            for leaf in dirty_raw {
+                dirty.push((a.child_pos[leaf], leaf))
+            }
+            if dirty.len() > 1usize {
+                dirty.sort()
+            }
+            var d_idx: usize = 0usize
+            var nl_idx: usize = 0usize
+            var has_last = false
+            var last_leaf: usize = 0usize
+            while d_idx < dirty.len() or nl_idx < nl_len {
+                let take_leaf = if d_idx >= dirty.len() {
+                    false
+                } else if nl_idx >= nl_len {
+                    true
+                } else {
+                    dirty[d_idx].0 < a.child_pos[a.non_leaf_children[i][nl_idx]]
+                }
+                if take_leaf {
+                    let leaf = dirty[d_idx].1
+                    d_idx += 1usize
+                    if has_last and leaf == last_leaf {
+                        continue
+                    }
+                    has_last = true
+                    last_leaf = leaf
+                    let d = self.done[leaf]
+                    if self.visible[leaf] != d {
+                        self.record_visibility_change(a, leaf, d, mut added, mut removed)
+                    }
+                } else {
+                    let c = a.non_leaf_children[i][nl_idx]
+                    nl_idx += 1usize
+                    if self.update_visibility_fast(a, c, here, parent, by_parent, mut added, mut removed) {
+                        any_done = true
+                    }
+                }
+            }
+        } else {
+            for c in a.non_leaf_children[i] {
+                if self.update_visibility_fast(a, c, here, parent, by_parent, mut added, mut removed) {
+                    any_done = true
+                }
+            }
+        }
+        let nearest = if here != Rule.Same { here } else if parent != Rule.Same { parent } else { grandparent }
+        let shown = any_done or nearest == Rule.Show
+        if self.visible[i] != shown {
+            self.record_visibility_change(a, i, shown, mut added, mut removed)
+        }
+        return any_done
+    }
+}
+
+// Reorders `keys` to match `mine`'s iteration order with fast `at`-index pre-filtering and
+// early exit once all unique keys have been found.
+fn order_in_map(mine: JavaHashMap<Listener, Shared<List<u8>>>, keys: List<Listener>) -> List<Listener> {
+    var out = List<Listener>()
+    let n = keys.len()
+    out.reserve(n)
+    if n <= 16usize {
+        var unique_keys = List<Listener>()
+        unique_keys.reserve(n)
+        for k in keys {
+            var dup = false
+            for u in unique_keys {
+                if u.at == k.at and u.criterion == k.criterion and u.id == k.id {
+                    dup = true
+                    break
+                }
+            }
+            if not dup {
+                unique_keys.push(k.copy())
+            }
+        }
+        let target = unique_keys.len()
+        for (k, _) in mine {
+            for u in unique_keys {
+                if k.at == u.at and k.criterion == u.criterion and k.id == u.id {
+                    out.push(k.copy())
+                    break
+                }
+            }
+            if out.len() == target {
+                break
+            }
+        }
+        return out
+    }
+    var want = JavaHashSet<Listener>()
+    for k in keys {
+        want.insert(k.copy())
+    }
+    let target = want.len()
+    for (k, _) in mine {
+        if want.contains(k) {
+            out.push(k.copy())
+            if out.len() == target {
+                break
             }
         }
     }
+    return out
 }
 
 // A progress file's data, as `PlayerAdvancements.Data.CODEC` reads it once
@@ -1978,9 +2500,10 @@ impl PlayerAdvancements {
 // whole, and its progress, in the order the file gives them. Why it can't be, where any can't,
 // and an ID given twice, as `story/root` and `minecraft:story/root`, `unboundedMap`'s
 // `Duplicate entry for key` (CAL-1171).
-fn read_data(value: Json) -> List<(String, Progress)> ! String {
+fn read_data(value: Json) -> List<(String, Progress?)> ! String {
     let Json.Object(members) = value else fail String("Not a JSON object")
-    var out = List<(String, Progress)>()
+    var out = List<(String, Progress?)>()
+    out.reserve(members.len())
     var seen = StringOpenHashSet.new()
     for m in members {
         if m.key == "DataVersion" {
@@ -1995,7 +2518,7 @@ fn read_data(value: Json) -> List<(String, Progress)> ! String {
         if not seen.add(whole.copy()) {
             fail "Duplicate entry for key: '{whole}'"
         }
-        out.push((whole, p))
+        out.push((whole, some(p)))
     }
     return out
 }
@@ -2011,6 +2534,8 @@ pub enum TimeOffsets {
 // When a criterion was obtained, `unix_ms`, as `OBTAINED_TIME_FORMAT` writes it, `yyyy-MM-dd
 // HH:mm:ss Z`, at the offset `offsets` gives that moment: `2026-11-09 09:40:07 +0100`. The year
 // as its year of era, with a `+` past four digits, as `EXCEEDS_PAD` writes it (CAL-755).
+const DEC_DIGITS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
 fn obtained_text(unix_ms: i64, offsets: TimeOffsets) -> String {
     let at = Timestamp { unix_ms: unix_ms }
     let offset = match offsets {
@@ -2018,20 +2543,37 @@ fn obtained_text(unix_ms: i64, offsets: TimeOffsets) -> String {
         TimeOffsets.Fixed(o) => o,
     }
     let d = at.date_time(offset)
-    let sign = if offset < 0 { "-" } else { "+" }
     let minutes = offset.abs() / 60
     let year = if d.year < 1 { 1 - d.year } else { d.year }
-    let plus = if year > 9999 { "+" } else { "" }
-    return "{plus}{pad(year, 4)}-{pad(d.month, 2)}-{pad(d.day, 2)} {pad(d.hour, 2)}:{pad(d.minute, 2)}:{pad(d.second, 2)} {sign}{pad(minutes / 60, 2)}{pad(minutes % 60, 2)}"
+    var out = String()
+    out.reserve(32usize)
+    if year > 9999 {
+        out.push_str("+{year}")
+    } else {
+        out.push_str(DEC_DIGITS[usize.wrap((year / 1000) % 10)])
+        out.push_str(DEC_DIGITS[usize.wrap((year / 100) % 10)])
+        out.push_str(DEC_DIGITS[usize.wrap((year / 10) % 10)])
+        out.push_str(DEC_DIGITS[usize.wrap(year % 10)])
+    }
+    out.push_str("-")
+    push_two(mut out, d.month)
+    out.push_str("-")
+    push_two(mut out, d.day)
+    out.push_str(" ")
+    push_two(mut out, d.hour)
+    out.push_str(":")
+    push_two(mut out, d.minute)
+    out.push_str(":")
+    push_two(mut out, d.second)
+    out.push_str(if offset < 0 { " -" } else { " +" })
+    push_two(mut out, minutes / 60)
+    push_two(mut out, minutes % 60)
+    return out
 }
 
-// `n` in `width` digits at least.
-fn pad(n: i32, width: usize) -> String {
-    var s = "{n}"
-    while s.len() < width {
-        s = "0{s}"
-    }
-    return s
+fn push_two(buf: mut String, n: i32) {
+    buf.push_str(DEC_DIGITS[usize.wrap((n / 10) % 10)])
+    buf.push_str(DEC_DIGITS[usize.wrap(n % 10)])
 }
 
 // When a criterion was obtained, in milliseconds since the epoch, as `OBTAINED_TIME_FORMAT`, a
@@ -2043,19 +2585,34 @@ fn pad(n: i32, width: usize) -> String {
 // to 23 and two of minutes to 59, as `OffsetIdPrinterParser.parse` reads `+HHMM`, and within 18
 // hours, as `ZoneOffset.ofTotalSeconds` takes it. One too far off for milliseconds to hold,
 // which vanilla reads but then can't send, isn't read. Why it can't be, where it can't.
+fn is_ascii_digit(c: u8) -> bool {
+    return c >= 48u8 and c <= 57u8
+}
+
 fn obtained_at(written: String) -> i64 ! String {
     let b = written.to_bytes()
-    let bad = "Text '{written}' could not be parsed"
-    let signed = b.len() > 0 and b[0] == 43u8
+    let len = b.len()
+    let signed = len > 0 and b[0] == 43u8
     let start: usize = if signed { 1 } else { 0 }
     var year_digits: usize = 0
-    while start + year_digits < b.len() and b[start + year_digits] >= 48u8 and b[start + year_digits] <= 57u8 {
+    while start + year_digits < len and is_ascii_digit(b[start + year_digits]) {
         year_digits += 1
     }
     // Four digits without a sign and more only with `+`, as strict `EXCEEDS_PAD` wants; a `-`
     // gives no year of era from 1.
     if year_digits < 4 or year_digits > 19 or signed != (year_digits > 4) {
-        fail bad
+        fail "Text '{written}' could not be parsed"
+    }
+    let at = start + year_digits
+    // Exact 21-byte suffix: "-dd-dd dd:dd:dd sdddd"
+    if len != at + 21usize {
+        fail "Text '{written}' could not be parsed"
+    }
+    if b[at] != 45u8 or b[at + 3] != 45u8 or b[at + 6] != 32u8 or b[at + 9] != 58u8 or b[at + 12] != 58u8 or b[at + 15] != 32u8 or (b[at + 16] != 43u8 and b[at + 16] != 45u8) {
+        fail "Text '{written}' could not be parsed"
+    }
+    if not is_ascii_digit(b[at + 1]) or not is_ascii_digit(b[at + 2]) or not is_ascii_digit(b[at + 4]) or not is_ascii_digit(b[at + 5]) or not is_ascii_digit(b[at + 7]) or not is_ascii_digit(b[at + 8]) or not is_ascii_digit(b[at + 10]) or not is_ascii_digit(b[at + 11]) or not is_ascii_digit(b[at + 13]) or not is_ascii_digit(b[at + 14]) or not is_ascii_digit(b[at + 17]) or not is_ascii_digit(b[at + 18]) or not is_ascii_digit(b[at + 19]) or not is_ascii_digit(b[at + 20]) {
+        fail "Text '{written}' could not be parsed"
     }
     var year: i64 = 0
     for i in start..start + year_digits {
@@ -2063,43 +2620,23 @@ fn obtained_at(written: String) -> i64 ! String {
             year = year * 10 + i64(b[i] - 48u8)
         }
     }
-    let at = start + year_digits
-    let s = "-dd-dd dd:dd:dd sdddd".to_bytes()
-    if b.len() != at + s.len() {
-        fail bad
-    }
-    for i in 0..s.len() {
-        let c = b[at + i]
-        let digit = c >= 48u8 and c <= 57u8
-        if s[i] == 100u8 {
-            if not digit {
-                fail bad
-            }
-        } else if s[i] == 115u8 {
-            if c != 43u8 and c != 45u8 {
-                fail bad
-            }
-        } else if c != s[i] {
-            fail bad
-        }
-    }
-    let month = number(b, at + 1, 2)
-    var day = number(b, at + 4, 2)
-    let hour = number(b, at + 7, 2)
-    let minute = number(b, at + 10, 2)
-    let second = number(b, at + 13, 2)
-    let off_hours = number(b, at + 17, 2)
-    let off_minutes = number(b, at + 19, 2)
+    let month = i32(b[at + 1] - 48u8) * 10 + i32(b[at + 2] - 48u8)
+    var day = i32(b[at + 4] - 48u8) * 10 + i32(b[at + 5] - 48u8)
+    let hour = i32(b[at + 7] - 48u8) * 10 + i32(b[at + 8] - 48u8)
+    let minute = i32(b[at + 10] - 48u8) * 10 + i32(b[at + 11] - 48u8)
+    let second = i32(b[at + 13] - 48u8) * 10 + i32(b[at + 14] - 48u8)
+    let off_hours = i32(b[at + 17] - 48u8) * 10 + i32(b[at + 18] - 48u8)
+    let off_minutes = i32(b[at + 19] - 48u8) * 10 + i32(b[at + 20] - 48u8)
     let end_of_day = hour == 24 and minute == 0 and second == 0
     if year < 1 or year > 999999999 or month < 1 or month > 12 or day < 1 or day > 31 or minute > 59 or off_hours > 23 or off_minutes > 59 {
-        fail bad
+        fail "Text '{written}' could not be parsed"
     }
     if not end_of_day and (hour > 23 or second > 59) {
-        fail bad
+        fail "Text '{written}' could not be parsed"
     }
     var offset = i64(off_hours) * 3600 + i64(off_minutes) * 60
     if offset > 64800 {
-        fail bad
+        fail "Text '{written}' could not be parsed"
     }
     if b[at + 16] == 45u8 {
         offset = -offset
@@ -2116,7 +2653,7 @@ fn obtained_at(written: String) -> i64 ! String {
     }
     let seconds = ((days * 24 + hours) * 60 + i64(minute)) * 60 + i64(second) - offset
     if seconds > 9223372036854775 or seconds < -9223372036854775 {
-        fail bad
+        fail "Text '{written}' could not be parsed"
     }
     return seconds * 1000
 }
@@ -2131,15 +2668,6 @@ fn month_length(year: i64, month: i32) -> i32 {
         return if leap { 29 } else { 28 }
     }
     return 31
-}
-
-// The number `width` digits long at `at` in `b`.
-fn number(b: List<u8>, at: usize, width: usize) -> i32 {
-    var n: i32 = 0
-    for i in at..at + width {
-        n = n * 10 + i32(b[i] - 48u8)
-    }
-    return n
 }
 
 // The days since 1 January 1970 of the Gregorian date `year`-`month`-`day`.

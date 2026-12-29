@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## 動物のバリエーションを選ぶ {#choosing-animal-variants}
+
+プラグインの読み込み後、エントリが有効なら `ctx.synced_entry_name("cat_variant", "black")` は `minecraft:black` を返します。検索には呼び出しに紐付いた同期対象のレジストリを使います。ディスクにファイルがあるだけではエントリは有効になりません。名前が見つからない場合や、対象外のレジストリを指定した場合は `not_found` になります。
+
+リージョン内または `whole_world` で `calcite.variants` を使うと、既存のネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに[登録済みのバリエーション](live-instance.md#animal-variants)を選択できます。`AnimalVariants.read` はエンティティの NBT 全体を読み取ります。`VariantEdit` は指定された `skin` と `sound` がその種に使えるかを確認してから、`world_write` で 1 件の変更をキューに入れます。カエルとゾンビオウムガイに指定できるのは見た目だけです。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+省略したフィールドは元の値を保ちます。呼び出しが成功した時点では、変更はキューに入った段階です。後のコールバックで動物を再び読み取り、結果を確認してください。同じ呼び出しの中でスポーンさせた動物は、まだ読み取りも変更もできず、`stale_handle` になります。その場合は `entity_spawn` の NBT で `variant` を指定してください。
+
 ## ゲームイベント {#game-events}
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
@@ -474,6 +493,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
 
+API 1.107 以降、定形・不定形レシピの各マスには `"#minecraft:planks"` などのタグを単独で指定できます。リストとコンポーネントの判定には引き続きアイテム ID を使います。サーバーはレシピ表を作るときに、選択したパックを使ってタグを解決します。タグが存在しない場合や空の場合は、レシピ全体を除外してログに記録します。タグにはプラグインのアイテムも含められます。パックの再読み込みで候補が変わったり、除外されたレシピが復活したりします。
+
 Mod 入りクライアントとレシピを同期するプラグインは、レシピ一覧の準備ができたら `recipe_stream` を呼び出します。クライアントが通知したシリアライザー ID を渡すと、有効なレシピと互換性のあるプラグイン宣言がバニラの通信コーデックでエンコードされます。送信のタイミングとチャンネルはプラグインが決めます。 バニラのレシピホルダー形式には `recipe_holders_stream` を使います。
 
 クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
@@ -527,7 +548,7 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
-定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合には空でないアイテムの `RegistrySet` か、`RegistrySet.tag` で作ったアイテムタグを渡します。空気を指定すると `bad_argument` になります。API 1.107 より前のサーバーではタグも同様です。
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 

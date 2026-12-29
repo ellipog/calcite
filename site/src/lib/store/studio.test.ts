@@ -25,6 +25,7 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { read, ROOT } from '@/lib/repo';
 import { change, csv, daily, dailyActivity, dailyRate, dates, ownUploads, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
+import { acceptCredit, creditError, credits, inviteCredit, removeCredit } from './credits';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
 	directoryToml,
@@ -199,6 +200,47 @@ test('a bundle goes up as its bytes, with the form token', async () => {
 	const headers = sent[0].init.headers as Record<string, string>;
 	assert.equal(headers['Content-Type'], 'application/octet-stream');
 	assert.equal(headers['X-Form-Token'], 'tok');
+});
+
+test('credits keep the publisher list separate from the inbox and reply to a specific invitation', async () => {
+	const publisher = { provider: 'github', account_id: '1', login: 'owner' };
+	const creator = { provider: 'github', account_id: '2', login: null };
+	const invitation = { id: 'teacup', credit: 17, publisher, creator, accepted: false };
+	const list = { credits: [invitation] };
+	const sent = fake([list, list, { changed: true }]);
+	assert.deepEqual(await credits('teacup'), [invitation]);
+	assert.deepEqual(await credits(), [invitation]);
+	await inviteCredit('tok', 'teacup', 'ann');
+	await acceptCredit('tok', 17);
+	await removeCredit('tok', 17);
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', '/api/v1/ids/teacup/credits'],
+			['GET', '/api/v1/credits'],
+			['POST', '/api/v1/ids/teacup/credits'],
+			['POST', '/api/v1/credits/17/accept'],
+			['DELETE', '/api/v1/credits/17'],
+		],
+	);
+	assert.equal(sent[2].init.body, JSON.stringify({ login: 'ann' }));
+	for (const s of sent.slice(2)) assert.equal(new Headers(s.init.headers).get('X-Form-Token'), 'tok');
+
+	for (const row of [null, { ...invitation, accepted: 'false' }, { ...invitation, credit: 0 }, { ...invitation, id: 'other' }, { ...invitation, creator: publisher }]) {
+		fake([{ credits: [row] }]);
+		await assert.rejects(credits('teacup'), TypeError);
+	}
+});
+
+test('Studio explains invitation errors and leaves session and network failures to the shell', () => {
+	assert.equal(creditError(new ApiError(400, 'bad_request', '')), 'unknown');
+	assert.equal(creditError(new ApiError(404, 'unknown_login', '')), 'unknown');
+	assert.equal(creditError(new ApiError(404, 'not_found', '')), 'conflict');
+	assert.equal(creditError(new ApiError(409, 'credit_conflict', '')), 'conflict');
+	assert.equal(creditError(new ApiError(409, 'credit_limit', '')), 'limit');
+	assert.equal(creditError(new ApiError(409, 'self_invite', '')), 'self');
+	assert.equal(creditError(new ApiError(401, 'signed_out', '')), null);
+	assert.equal(creditError(new TypeError()), null);
 });
 
 test('creator keys go through the session routes, writes with the form token', async () => {

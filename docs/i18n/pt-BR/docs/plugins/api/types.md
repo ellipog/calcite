@@ -1117,6 +1117,16 @@ Por que um jogador saiu.
 | `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
 | `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
+### FishingHookProgress
+
+Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
+| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
+| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

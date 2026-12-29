@@ -1117,6 +1117,16 @@ Warum ein Spieler den Server verlassen hat.
 | `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
 | `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
 
+### FishingHookProgress
+
+Eine Änderung, während der Angelhaken im Wasser schwimmt. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `lured` | 0 | Ein Fisch nähert sich dem Haken. |
+| `bite` | 1 | Ein Fisch beißt an. Der Angler kann ihn einholen. |
+| `missed` | 2 | Der Fisch hat vor dem Einholen losgelassen. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

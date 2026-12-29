@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Velg dyrevarianter {#choosing-animal-variants}
+
+Når programtillegget er lastet, gir `ctx.synced_entry_name("cat_variant", "black")` svaret `minecraft:black` hvis oppføringen er aktiv. Oppslaget bruker det synkroniserte registeret som er bundet til kallet. En fil på disken er ikke nok til å aktivere en oppføring. Et ukjent navn eller et register utenfor denne gruppen gir `not_found`.
+
+Bruk `calcite.variants` i en region eller med `whole_world` for å velge [registrerte varianter](live-instance.md#animal-variants) for en eksisterende katt, høne, ku, frosk, gris, ulv eller zombienautilus. `AnimalVariants.read` leser alle NBT-dataene til enheten. `VariantEdit` sjekker verdiene du gir for `skin` og `sound` mot arten før den legger én endring i kø med `world_write`. Frosker og zombienautiluser kan bare få endret utseendet.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Les dyret på nytt i et senere tilbakekall for å bekrefte resultatet. Et dyr du har spawnet tidligere i samme kall, kan ikke leses eller endres ennå og gir `stale_handle`. Oppgi heller `variant` i NBT-en til `entity_spawn`.
+
 ## Spillhendelser {#game-events}
 
 Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
@@ -474,6 +493,8 @@ På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte o
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
 
+Fra og med API 1.107 kan et felt i en oppskrift med eller uten mønster ta en tagg som `"#minecraft:planks"`. Bruk den alene. Lister og komponentsjekker krever fortsatt gjenstands-ID-er. Når serveren bygger oppskriftstabellen, slår den opp taggene i de valgte pakkene. Hvis en tagg mangler eller er tom, hopper den over hele oppskriften og skriver det i loggen. En tagg kan også inneholde gjenstander fra pluginer. En ny innlasting av pakkene kan endre valgene eller hente tilbake en utelatt oppskrift.
+
 En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending. Bruk `recipe_holders_stream` for vanillas oppskriftsholdere.
 
 Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
@@ -527,7 +548,7 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
-Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som inneholder minst én eksplisitt angitt gjenstand. Luft og tagger gir `bad_argument`. Oppskriftsleseren har ikke tilgang til gjenstandstagger under registreringen.
+Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som ikke er tomt, eller en gjenstandstagg fra `RegistrySet.tag`. Luft gir `bad_argument`. Det gjør også en tagg på en server før API 1.107.
 
 Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
 

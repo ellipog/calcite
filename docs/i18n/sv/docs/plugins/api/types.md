@@ -1117,6 +1117,16 @@ Varför en spelare lämnade servern.
 | `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
 | `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
 
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

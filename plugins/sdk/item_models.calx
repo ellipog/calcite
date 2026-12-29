@@ -4,6 +4,7 @@
 module item_models
 
 import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+import pack_entries.{resource_key}
 import std.json.{Json}
 import std.zlib.{crc32_range}
 
@@ -279,6 +280,55 @@ fn dimensions(bytes: List<u8>) -> (i32, i32) ! AbiError {
     fail invalid()
 }
 
+/// A logical asset ID and the resource key of its image. The ordinary
+/// mapping for smith:entity/ash is smith:textures/entity/ash.png.
+pub struct TextureAsset {
+    id: String
+    image: String
+}
+
+impl TextureAsset {
+    /// An explicit key must name a PNG under textures/. It describes the
+    /// client's lookup and cannot redirect it. Keys can have names starting
+    /// or ending in a dot, but a plugin pack cannot write those names.
+    pub fn new(id: String, texture_path: String? = none) -> TextureAsset ! AbiError {
+        let key = try resource_key(id)
+        if let given = texture_path {
+            let image = try resource_key(given)
+            let at = image.find(":") else fail invalid()
+            let path = image[at + 1..].copy()
+            if not path.starts_with("textures/") or not path.ends_with(".png") or path.ends_with("/.png") { fail invalid() }
+            return TextureAsset { id: key, image: image }
+        }
+        let at = key.find(":") else fail invalid()
+        let image = "{key[..at]}:textures/{key[at + 1..]}.png"
+        return TextureAsset { id: key, image: image }
+    }
+
+    /// Infer the ordinary ID from a plugin-relative PNG path.
+    pub fn from_file(file: String) -> TextureAsset ! AbiError {
+        if not file.starts_with("assets/") or not file.ends_with(".png") { fail invalid() }
+        let rest = file[7..].copy()
+        let slash = rest.find("/") else fail invalid()
+        let ns = rest[..slash].copy()
+        let path = rest[slash + 1..].copy()
+        if not path_ok(ns) or not path.starts_with("textures/") or path.len() <= 13 { fail invalid() }
+        let name = path[9..path.len() - 4].copy()
+        if not path_ok(name) { fail invalid() }
+        return try TextureAsset.new("{ns}:{name}")
+    }
+
+    pub fn identifier(self) -> String { return self.id.copy() }
+
+    pub fn texture_path(self) -> String { return self.image.copy() }
+
+    /// Relative to the pack root, including the assets directory.
+    pub fn file(self) -> String {
+        let at = self.image.find(":")!
+        return "assets/{self.image[..at]}/{self.image[at + 1..]}"
+    }
+}
+
 /// Worn textures resolve under textures/entity/equipment/<part>/, so
 /// smith:steel in humanoid uses smith's humanoid/steel.png.
 pub struct EquipmentLayer {
@@ -290,6 +340,28 @@ pub struct EquipmentLayer {
 pub struct EquipmentLayers {
     pub part: String
     pub layers: List<EquipmentLayer>
+}
+
+impl EquipmentLayers {
+    fn check(self) ! AbiError {
+        let supported: List<String> = ["humanoid", "humanoid_leggings", "humanoid_baby", "wings", "wolf_body", "horse_body", "llama_body", "happy_ghast_body", "nautilus_body", "camel_husk_saddle", "camel_saddle", "donkey_saddle", "horse_saddle", "mule_saddle", "nautilus_saddle", "pig_saddle", "skeleton_horse_saddle", "strider_saddle", "zombie_horse_saddle"]
+        if self.layers.is_empty() or not supported.contains(self.part) { fail invalid() }
+    }
+
+    /// One entry per declared layer, in drawing order. The same ID on
+    /// different body parts can require different PNG files.
+    pub fn textures(self) -> List<TextureAsset> ! AbiError {
+        try self.check()
+        var result = List<TextureAsset>()
+        for layer in self.layers {
+            let id = layer.texture.copy()
+            _ = try resource(id)
+            let at = id.find(":") else fail invalid()
+            let path = "{id[..at]}:textures/entity/equipment/{self.part}/{id[at + 1..]}.png"
+            result.push(try TextureAsset.new(id, some(path)))
+        }
+        return result
+    }
 }
 
 /// Paths passed to item, model and texture are relative to their respective
@@ -350,9 +422,8 @@ impl ModelPack {
         if parts.is_empty() { fail invalid() }
         var groups = LinkedMap<String, Json>()
         for part in parts {
-            if part.layers.is_empty() or groups.contains(part.part) { fail invalid() }
-            let supported: List<String> = ["humanoid", "humanoid_leggings", "humanoid_baby", "wings", "wolf_body", "horse_body", "llama_body", "happy_ghast_body", "nautilus_body", "camel_husk_saddle", "camel_saddle", "donkey_saddle", "horse_saddle", "mule_saddle", "nautilus_saddle", "pig_saddle", "skeleton_horse_saddle", "strider_saddle", "zombie_horse_saddle"]
-            if not supported.contains(part.part) { fail invalid() }
+            try part.check()
+            if groups.contains(part.part) { fail invalid() }
             var rows = List<Json>()
             for layer in part.layers {
                 var row = LinkedMap<String, Json>()
@@ -371,6 +442,37 @@ impl ModelPack {
         root.insert("layers", Json.Object(groups))
         let file = try self.asset("equipment", path, "json")
         try self.json_file(file, Json.Object(root))
+    }
+
+    /// List absent files once in first-use order. Other namespaces
+    /// normally come from the game or another pack. This can report names
+    /// with a leading or trailing dot even though the pack cannot write them.
+    pub fn missing_textures(self, assets: List<TextureAsset>, include_external: bool = false) -> List<String> ! AbiError {
+        if not path_ok(self.namespace) or self.namespace.contains("/") { fail invalid() }
+        let prefix = "assets/{self.namespace}/"
+        var seen = Map<String, bool>()
+        var missing = List<String>()
+        for asset in assets {
+            let file = asset.file()
+            if not include_external and not file.starts_with(prefix) { continue }
+            if not self.entries.contains(file) and not seen.contains(file) {
+                seen.insert(file.copy(), true)
+                missing.push(file)
+            }
+        }
+        return missing
+    }
+
+    /// Add the PNG at its physical path. The namespace, path, file
+    /// budget and optional animation must all pass before a write.
+    /// Animation metadata is for atlas sprites such as blocks and items.
+    /// Pass none for animal skins and worn equipment layers.
+    pub fn add_texture(mut self, asset: TextureAsset, png: List<u8>, animation: Animation?) ! AbiError {
+        let physical = try TextureAsset.from_file(asset.file())
+        let id = physical.identifier()
+        let at = id.find(":") else fail invalid()
+        if id[..at] != self.namespace { fail invalid() }
+        try self.texture(id[at + 1..].copy(), png, animation)
     }
 
     pub fn texture(mut self, path: String, png: List<u8>, animation: Animation?) ! AbiError {

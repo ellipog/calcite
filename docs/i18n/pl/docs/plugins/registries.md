@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Wybór wariantów zwierząt {#choosing-animal-variants}
+
+Po załadowaniu wtyczki `ctx.synced_entry_name("cat_variant", "black")` zwraca `minecraft:black`, jeśli wpis jest aktywny. Wyszukiwanie korzysta z synchronizowanego rejestru powiązanego z wywołaniem. Sam plik na dysku nie aktywuje wpisu. Nieznana nazwa lub rejestr spoza tej grupy daje `not_found`.
+
+Użyj `calcite.variants` w regionie lub z `whole_world`, aby wybrać [zarejestrowane warianty](live-instance.md#animal-variants) dla istniejącego kota, kury, krowy, żaby, świni, wilka lub łodzika zombie. `AnimalVariants.read` odczytuje całe NBT bytu. `VariantEdit` sprawdza podane wartości `skin` i `sound` dla danego gatunku przed dodaniem jednej zmiany do kolejki z użyciem `world_write`. Żabom i łodzikom zombie można zmienić tylko wygląd.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Pominięte pola zachowują wartości. Udane wywołanie oznacza, że zmiana trafiła do kolejki. Aby potwierdzić wynik, odczytaj zwierzę ponownie w późniejszym wywołaniu zwrotnym. Zwierzęcia przywołanego wcześniej w tym samym wywołaniu nie można jeszcze odczytać ani zmienić, co daje `stale_handle`. Podaj wtedy `variant` w NBT dla `entity_spawn`.
+
 ## Zdarzenia gry {#game-events}
 
 W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")`, aby uzyskać uchwyt zdarzenia kroku. Przekaż go do `ctx.game_event_info`, aby odczytać zasięg (`range`) 16 bloków i częstotliwość (`frequency`) 1. Odczyt nie wymaga dodatkowych uprawnień. Wtyczka z instancją live może wysłać zdarzenie przez `live_game_event`.
@@ -474,6 +493,8 @@ W `ItemEdit` metody `ArmorTrim.set` i `ArmorTrim.read` obsługują wpisy wskazan
 
 Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.
 
+Od API 1.107 pole receptury z ustalonym układem lub bez niego może zawierać pojedynczy tag, np. `"#minecraft:planks"`. Listy i warunki komponentów nadal wymagają identyfikatorów przedmiotów. Podczas tworzenia tabeli receptur serwer odczytuje tagi z wybranych paczek. Jeśli brakuje tagu lub jest on pusty, serwer pomija całą recepturę i zapisuje to w dzienniku. Tag może też zawierać przedmioty wtyczek. Ponowne wczytanie paczek może zmienić wybór lub przywrócić pominiętą recepturę.
+
 Wtyczka, która synchronizuje receptury z klientami z modami, może wywołać `recipe_stream`, gdy tabela receptur jest gotowa. Przekaż ID serializatorów, które ogłosił klient. Funkcja koduje aktywne receptury, w tym zgodne deklaracje wtyczek, sieciowymi kodekami vanilli. To wtyczka decyduje, kiedy i jakim kanałem wysłać bajty. Do danych z wpisami receptur vanilli użyj `recipe_holders_stream`.
 
 Własną recepturę z przykładem `calcite:example` zarejestruj przez `recipe_register` po zarejestrowaniu serializatora wytwarzania. Z receptur z paczek danych, które używają własnego serializatora, zostaje tylko typ, dlatego ich przykłady podaj przez to API.
@@ -527,7 +548,7 @@ impl Part for Recipes {
 
 Każdy typ zaczyna się od `minecraft:`. W recepturach wytwarzania ustawienie `"player_only": true` ogranicza użycie receptury do graczy. Wytwarzacze ją pomijają. Jeśli dostępność receptury ma zależeć od tego, kto wytwarza przedmiot, sprawdź to podczas obsługi [`"craft_item"`](events.md#blocks-items-and-inventories). Poza siatką wytwarzania składnikami są przedmioty z podstawowej gry. Wynikiem może być własny przedmiot wtyczki, jeśli został już zarejestrowany i ma pole `base`.
 
-Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub jednego wpisu `ingredients` służą `GridIngredient` i `IngredientPart` z `calcite.ingredients`. Wywołaj `.json()` na `GridIngredient.Item("flint")` lub `GridIngredient.Choices(set)` z niepustym zbiorem `RegistrySet` jawnie wskazanych przedmiotów. Powietrze i tagi powodują błąd `bad_argument`. Podczas rejestracji czytnik receptur nie ma dostępu do tagów przedmiotów.
+Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub jednego wpisu `ingredients` służą `GridIngredient` i `IngredientPart` z `calcite.ingredients`. Wywołaj `.json()` na `GridIngredient.Item("flint")` lub `GridIngredient.Choices(set)` z niepustym zbiorem przedmiotów `RegistrySet` lub tagiem przedmiotów z `RegistrySet.tag`. Powietrze powoduje błąd `bad_argument`. Podobnie tag na serwerze sprzed API 1.107.
 
 Z użyciem `Json` z `std.json` wyrażenie `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` wymaga książki o nazwie Notes. Można też sprawdzać `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` i `PotionDurationScale`. Każdy warunek podaj najwyżej raz. Wartość każdego wskazanego komponentu musi się zgadzać, także gdy wynika z ustawień domyślnych. Dodatkowe komponenty są dozwolone. `recipe_register` sprawdza całą recepturę.
 

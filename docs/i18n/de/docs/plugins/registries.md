@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Tiervarianten auswählen {#choosing-animal-variants}
+
+Nach dem Laden des Plugins liefert `ctx.synced_entry_name("cat_variant", "black")` für einen aktiven Eintrag `minecraft:black`. Die Abfrage nutzt die an den Aufruf gebundene synchronisierte Registry. Eine Datei auf der Festplatte allein aktiviert keinen Eintrag. Bei einem fehlenden Namen oder einer Registry außerhalb dieser Gruppe erhältst du `not_found`.
+
+Mit `calcite.variants` wählst du in einer Region oder mit `whole_world` [registrierte Varianten](live-instance.md#animal-variants) für eine vorhandene Katze, ein Huhn, eine Kuh, einen Frosch, ein Schwein, einen Wolf oder einen Zombie-Nautilus. `AnimalVariants.read` liest das gesamte NBT der Entität. `VariantEdit` prüft die angegebenen Werte für `skin` und `sound` anhand der Tierart und reiht dann eine einzelne Änderung mit `world_write` ein. Frösche und Zombie-Nautilus nehmen nur eine Textur an.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Ausgelassene Felder behalten ihren Wert. Ein erfolgreicher Aufruf stellt die Änderung in die Warteschlange. Lies das Tier in einem späteren Callback erneut, um das Ergebnis zu prüfen. Ein Tier, das du im selben Aufruf gespawnt hast, lässt sich noch nicht lesen oder ändern und führt zu `stale_handle`. Gib die `variant` dann im NBT von `entity_spawn` an.
+
 ## Spielereignisse {#game-events}
 
 In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
@@ -474,6 +493,8 @@ Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl be
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.
 
+Ab API 1.107 kann ein Feld in geformten und ungeformten Rezepten ein Tag wie `"#minecraft:planks"` enthalten. Verwende es allein. Listen und Komponentenprüfungen erwarten weiterhin Gegenstands-IDs. Beim Aufbau der Rezepttabelle löst der Server Tags anhand der ausgewählten Pakete auf. Fehlt ein Tag oder ist es leer, überspringt der Server das ganze Rezept und vermerkt das im Protokoll. Ein Tag kann auch Gegenstände von Plugins enthalten. Nach erneutem Laden der Pakete kann sich die Auswahl ändern oder das Rezept wieder verfügbar sein.
+
 Ein Plugin, das Rezepte mit Clients mit Mods abgleicht, kann `recipe_stream` aufrufen, sobald die Rezepttabelle bereit ist. Übergib die IDs der Serializer, die der Client gemeldet hat. Die Funktion kodiert die aktiven Rezepte samt passender Plugin-Deklarationen mit den Netzwerk-Codecs von Vanilla. Wann und auf welchem Kanal die Bytes gesendet werden, entscheidet das Plugin. Verwende `recipe_holders_stream` für Nutzdaten mit den Rezepteinträgen von Vanilla.
 
 Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register`, nachdem du den Crafting-Serializer registriert hast. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten. Gib ihre Beispiele deshalb über diese API an.
@@ -527,7 +548,7 @@ impl Part for Recipes {
 
 Jeder Typ beginnt mit `minecraft:`. Bei Handwerksrezepten beschränkt `"player_only": true` die Herstellung auf Spieler. Werker überspringen diese Rezepte. Soll das Ergebnis vom jeweiligen Spieler abhängen, prüfe dies in [`"craft_item"`](events.md#blocks-items-and-inventories). Außerhalb des Handwerksfelds sind nur Vanilla-Gegenstände als Zutaten zulässig. Ein eigener Gegenstand kann das Ergebnis sein, wenn er bereits registriert ist und eine `base` besitzt.
 
-Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für einen Wert in `key` bei geformten Rezepten oder einen Eintrag in `ingredients`. Rufe `.json()` auf `GridIngredient.Item("flint")` oder `GridIngredient.Choices(set)` auf. Als Menge dient ein nicht leeres `RegistrySet` mit einzeln angegebenen Gegenständen. Luft und Tags führen zu `bad_argument`. Beim Einlesen der Registrierung sind keine Gegenstands-Tags verfügbar.
+Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für einen Wert in `key` bei geformten Rezepten oder einen Eintrag in `ingredients`. Rufe `.json()` auf `GridIngredient.Item("flint")` oder `GridIngredient.Choices(set)` auf. Als Menge dient ein nicht leeres `RegistrySet` mit Gegenständen oder ein Gegenstands-Tag aus `RegistrySet.tag`. Luft führt zu `bad_argument`. Auf einem Server vor API 1.107 gilt das auch für ein Tag.
 
 Mit `Json` aus `std.json` verlangt `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` ein Buch mit dem Namen Notes. Weitere Prüfungen sind `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` und `PotionDurationScale`. Gib jede höchstens einmal an. Der wirksame Wert jeder genannten Komponente muss übereinstimmen, einschließlich der Standardwerte. Zusätzliche Komponenten sind erlaubt. `recipe_register` prüft das vollständige Rezept.
 
