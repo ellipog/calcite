@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
+Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som inneholder minst én eksplisitt angitt gjenstand. Luft og tagger gir `bad_argument`. Oppskriftsleseren har ikke tilgang til gjenstandstagger under registreringen.
+
+Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
+
 En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen oppgi de samme oppskriftene når den lastes inn på nytt.
 
 Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load`. Behold navnet for å endre en oppskrift, bruk et nytt navn for å legge til en oppskrift, eller utelat den for å fjerne den. Ved vellykket innlasting beholdes rekkefølgen på pluginene, og oppskriftsbøkene og forhåndsvisningene i åpne håndverksvinduer oppdateres. Hvis serveren avviser innlastingen, gjelder de gamle oppskriftene fortsatt.

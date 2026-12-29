@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
 
+Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of explicit items. Air and tags give `bad_argument`. The registration reader has no item tags.
+
+With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
+
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.

@@ -474,6 +474,10 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+
+`std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
