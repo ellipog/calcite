@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | 液体の実行時 ID。 |
 
 結果: `bytes`. 名前のないバイナリ NBT のコンパウンド。`translation_key`（String）はクライアントが名前の翻訳に使うキー、`block` と `bucket`（Long）はブロックとバケツのアイテムの `registry_entry` ハンドルで、なければ省かれます。`tick_rate`（Int）は 1 段ごとのティック数、`spread`（Int）は平地で流れるブロック数、`slope_distance`（Int）は下り口を探す距離、`source_conversion`（Byte、0 か 1）は 2 つの水源が 3 つ目を作るかどうか、`physics`（String）は `none`、`water`、`lava` のいずれか、`fall_distance`（Float）は中で動くたびに残る落下距離の割合です。後のバージョンでキーや `physics` の種類が増えることがあります。
+
+## live_sign_editor
+
+読み込み済みの看板の編集権を持つプレイヤーです。送信されたテキストには引き続きサーバーのチェックが適用されます。編集者がいない場合と看板が読み込まれていない場合は `not_found` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+
+結果: [`layout:Uuid`](types.md#uuid). 編集者の UUID。
+
+## live_sign_editor_set
+
+建築できる近くのプレイヤーのために看板を予約するか、予約を解除します。予約には両面が編集可能で、ハニカムで固定されていないことが必要です。保護や他の編集者との競合は `conflict`、拒否は `denied` です。0 を渡すと、だれの予約でも解除されます。先に `live_sign_editor` で自分のプレイヤーの予約か確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+| `player` | [`handle:player`](README.md#handles) | このワールドでオンラインのプレイヤー。解除するには 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
