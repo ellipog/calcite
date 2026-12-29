@@ -1,0 +1,293 @@
+/// Fabric Transfer-style helpers over live resource storage. A live instance names the block and
+/// side with `Storage.item`, `Storage.fluid` or `Storage.energy`, then reads views or inserts,
+/// extracts and simulates amounts. Variants carry their runtime ID and optional components as a
+/// nameless binary NBT compound; amounts are item counts, fluid droplets (81000 a bucket) or energy.
+module transfer
+
+import calcite.{AbiError, LiveCtx, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, World}
+import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+/// The side that names none, as the live storage calls take it.
+pub const SIDE_NONE: u32 = 6
+
+fn bad_argument() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn bad_layout() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+/// An item kind with the components that tell stacks apart.
+pub struct ItemVariant {
+    pub id: u32
+    pub components: List<u8> = []
+}
+
+impl ItemVariant {
+    /// The item's runtime ID, without components.
+    pub fn of(id: u32) -> ItemVariant { return ItemVariant { id: id } }
+
+    /// The same item with `components`, a nameless binary NBT compound.
+    pub fn with_components(self, components: List<u8>) -> ItemVariant {
+        return ItemVariant { id: self.id, components: components.copy() }
+    }
+
+    pub fn is_empty(self) -> bool { return self.id == 0 }
+
+    fn encode(self) -> List<u8> { return encode_variant(self.id, self.components.copy()) }
+}
+
+/// A fluid kind with the components that tell fluids apart.
+pub struct FluidVariant {
+    pub id: u32
+    pub components: List<u8> = []
+}
+
+impl FluidVariant {
+    /// The fluid's runtime ID, without components.
+    pub fn of(id: u32) -> FluidVariant { return FluidVariant { id: id } }
+
+    /// The same fluid with `components`, a nameless binary NBT compound.
+    pub fn with_components(self, components: List<u8>) -> FluidVariant {
+        return FluidVariant { id: self.id, components: components.copy() }
+    }
+
+    pub fn is_empty(self) -> bool { return self.id == 0 }
+
+    fn encode(self) -> List<u8> { return encode_variant(self.id, self.components.copy()) }
+}
+
+/// One view of a storage: what it holds and how much it can hold. An empty variant has amount 0.
+pub struct StorageView<T> {
+    pub variant: T
+    pub amount: i64
+    pub capacity: i64
+}
+
+/// One view of an energy storage. Energy has no variant.
+pub struct EnergyView {
+    pub amount: i64
+    pub capacity: i64
+}
+
+/// A block's resource storage at a position, reached from one side.
+pub struct Storage {
+    pub world: World
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub side: u32
+    pub kind: u32
+}
+
+struct RawView {
+    pub id: u32
+    pub components: List<u8>
+    pub amount: i64
+    pub capacity: i64
+}
+
+impl Storage {
+    /// A storage of `kind` at a position, reached from `side`.
+    pub fn of(world: World, x: i32, y: i32, z: i32, side: u32, kind: u32) -> Storage {
+        return Storage { world: world, x: x, y: y, z: z, side: side, kind: kind }
+    }
+
+    /// An item storage at a position, reached from `side`.
+    pub fn item(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> Storage {
+        return Storage { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_ITEM }
+    }
+
+    /// A fluid storage at a position, reached from `side`.
+    pub fn fluid(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> Storage {
+        return Storage { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_FLUID }
+    }
+
+    /// An energy storage at a position, reached from `side`.
+    pub fn energy(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> Storage {
+        return Storage { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_ENERGY }
+    }
+
+    /// Puts a resource in or takes it out, or only reports how much would move.
+    pub fn move(self, ctx: LiveCtx, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> i64 ! AbiError {
+        if amount < 0 { fail bad_argument() }
+        return try ctx.live_storage_move(self.world, self.x, self.y, self.z, self.side, self.kind, variant, amount, take, simulate)
+    }
+
+    /// Reads the item views the side reaches.
+    pub fn items(self, ctx: LiveCtx) -> List<StorageView<ItemVariant>> ! AbiError {
+        if self.kind != STORAGE_KIND_ITEM { fail bad_argument() }
+        var out = List<StorageView<ItemVariant>>()
+        for view in try read_views(ctx, self) {
+            out.push(StorageView { variant: ItemVariant { id: view.id, components: view.components.copy() }, amount: view.amount, capacity: view.capacity })
+        }
+        return out
+    }
+
+    /// Reads the fluid views the side reaches.
+    pub fn fluids(self, ctx: LiveCtx) -> List<StorageView<FluidVariant>> ! AbiError {
+        if self.kind != STORAGE_KIND_FLUID { fail bad_argument() }
+        var out = List<StorageView<FluidVariant>>()
+        for view in try read_views(ctx, self) {
+            out.push(StorageView { variant: FluidVariant { id: view.id, components: view.components.copy() }, amount: view.amount, capacity: view.capacity })
+        }
+        return out
+    }
+
+    /// Reads the energy views the side reaches.
+    pub fn energy_views(self, ctx: LiveCtx) -> List<EnergyView> ! AbiError {
+        if self.kind != STORAGE_KIND_ENERGY { fail bad_argument() }
+        var out = List<EnergyView>()
+        for view in try read_views(ctx, self) { out.push(EnergyView { amount: view.amount, capacity: view.capacity }) }
+        return out
+    }
+
+    /// Puts items in, or only reports how many would go in.
+    pub fn insert_item(self, ctx: LiveCtx, item: ItemVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        if self.kind != STORAGE_KIND_ITEM { fail bad_argument() }
+        return try self.move(ctx, item.encode(), amount, false, simulate)
+    }
+
+    /// Takes items out, or only reports how many would come out.
+    pub fn extract_item(self, ctx: LiveCtx, item: ItemVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        if self.kind != STORAGE_KIND_ITEM { fail bad_argument() }
+        return try self.move(ctx, item.encode(), amount, true, simulate)
+    }
+
+    /// Puts fluid in, or only reports how much would go in.
+    pub fn insert_fluid(self, ctx: LiveCtx, fluid: FluidVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        if self.kind != STORAGE_KIND_FLUID { fail bad_argument() }
+        return try self.move(ctx, fluid.encode(), amount, false, simulate)
+    }
+
+    /// Takes fluid out, or only reports how much would come out.
+    pub fn extract_fluid(self, ctx: LiveCtx, fluid: FluidVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
+        if self.kind != STORAGE_KIND_FLUID { fail bad_argument() }
+        return try self.move(ctx, fluid.encode(), amount, true, simulate)
+    }
+
+    /// Puts energy in, or only reports how much would go in.
+    pub fn insert_energy(self, ctx: LiveCtx, amount: i64, simulate: bool) -> i64 ! AbiError {
+        if self.kind != STORAGE_KIND_ENERGY { fail bad_argument() }
+        return try self.move(ctx, [], amount, false, simulate)
+    }
+
+    /// Takes energy out, or only reports how much would come out.
+    pub fn extract_energy(self, ctx: LiveCtx, amount: i64, simulate: bool) -> i64 ! AbiError {
+        if self.kind != STORAGE_KIND_ENERGY { fail bad_argument() }
+        return try self.move(ctx, [], amount, true, simulate)
+    }
+}
+
+fn encode_variant(id: u32, components: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    if id != 0 {
+        put_u32_le(mut out, id)
+        if not components.is_empty() { out.extend(components) }
+    }
+    return out
+}
+
+fn read_views(ctx: LiveCtx, storage: Storage) -> List<RawView> ! AbiError {
+    let bytes = try ctx.live_storage_read(storage.world, storage.x, storage.y, storage.z, storage.side, storage.kind)
+    return try parse_views(bytes, storage.kind)
+}
+
+fn parse_views(bytes: List<u8>, kind: u32) -> List<RawView> ! AbiError {
+    var out = List<RawView>()
+    var at = 0usize
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { fail bad_layout() }
+        let size = usize(u32_le(bytes, at))
+        at += 4
+        if size < 20 or bytes.len() - at < size { fail bad_layout() }
+        let view = bytes[at..at + size]
+        at += size
+        let variant_len = usize(u32_le(view, 0))
+        if variant_len != size - 20 { fail bad_layout() }
+        let variant = view[4..4 + variant_len]
+        let amount = i64_le(view, 4 + variant_len)
+        let capacity = i64_le(view, 12 + variant_len)
+        if amount < 0 or capacity < 0 or amount > capacity { fail bad_layout() }
+        var id = 0u32
+        var components = List<u8>()
+        if variant_len > 0 {
+            if variant_len < 4 { fail bad_layout() }
+            id = u32_le(variant, 0)
+            if kind == STORAGE_KIND_ENERGY or id == 0 { fail bad_layout() }
+            if variant_len > 4 { components = variant[4..].copy() }
+        } else if kind != STORAGE_KIND_ENERGY and amount != 0 {
+            fail bad_layout()
+        }
+        out.push(RawView { id: id, components: components, amount: amount, capacity: capacity })
+    }
+    return out
+}
+
+@test
+fn variants_and_views_parse() {
+    var components = List<u8>()
+    encode_any(parse_snbt(String("\{grade:1\}"))!, mut components)
+    let water = encode_variant(7, [])
+    assert(water.len() == 4 and u32_le(water, 0) == 7)
+    let with_comp = encode_variant(7, components.copy())
+    assert(with_comp.len() == 4 + components.len() and u32_le(with_comp, 0) == 7)
+
+    var view = List<u8>()
+    put_u32_le(mut view, 4)
+    put_u32_le(mut view, 7)
+    put_i64_le(mut view, 100)
+    put_i64_le(mut view, 1000)
+    var body = List<u8>()
+    put_u32_le(mut body, u32.wrap(view.len()))
+    body.extend(view)
+    let views = parse_views(body.copy(), STORAGE_KIND_FLUID)!
+    assert(views.len() == 1 and views[0].id == 7 and views[0].amount == 100 and views[0].capacity == 1000)
+
+    assert(match parse_views(body.copy(), STORAGE_KIND_ENERGY) { ok(_) => false, err(_) => true })
+    assert(ItemVariant.of(3).is_empty() == false)
+    assert(FluidVariant.of(0).is_empty() == true)
+
+    var comp_view = List<u8>()
+    put_u32_le(mut comp_view, u32.wrap(4 + components.len()))
+    put_u32_le(mut comp_view, 7)
+    comp_view.extend(components.copy())
+    put_i64_le(mut comp_view, 3)
+    put_i64_le(mut comp_view, 9)
+    var comp_body = List<u8>()
+    put_u32_le(mut comp_body, u32.wrap(comp_view.len()))
+    comp_body.extend(comp_view)
+    let parsed = parse_views(comp_body, STORAGE_KIND_FLUID)!
+    assert(parsed.len() == 1 and parsed[0].components == components and parsed[0].amount == 3)
+
+    var empty = List<u8>()
+    put_u32_le(mut empty, 0)
+    put_i64_le(mut empty, 0)
+    put_i64_le(mut empty, 64)
+    var empty_body = List<u8>()
+    put_u32_le(mut empty_body, u32.wrap(empty.len()))
+    empty_body.extend(empty)
+    let empty_item = parse_views(empty_body.copy(), STORAGE_KIND_ITEM)!
+    assert(empty_item.len() == 1 and empty_item[0].id == 0 and empty_item[0].amount == 0 and empty_item[0].capacity == 64)
+    let empty_energy = parse_views(empty_body.copy(), STORAGE_KIND_ENERGY)!
+    assert(empty_energy.len() == 1 and empty_energy[0].amount == 0 and empty_energy[0].capacity == 64)
+    assert(match parse_views([0, 0], STORAGE_KIND_FLUID) { ok(_) => false, err(_) => true })
+
+    var big = List<u8>()
+    put_u32_le(mut big, 4)
+    put_u32_le(mut big, 7)
+    put_i64_le(mut big, i64.MAX)
+    put_i64_le(mut big, i64.MAX)
+    var big_body = List<u8>()
+    put_u32_le(mut big_body, u32.wrap(big.len()))
+    big_body.extend(big)
+    let edge = parse_views(big_body, STORAGE_KIND_FLUID)!
+    assert(edge.len() == 1 and edge[0].amount == i64.MAX and edge[0].capacity == i64.MAX)
+
+    var bad_view = List<u8>()
+    put_u32_le(mut bad_view, 4)
+    put_u32_le(mut bad_view, 7)
+    put_i64_le(mut bad_view, 100)
+    put_i64_le(mut bad_view, 50)
+    var bad_body = List<u8>()
+    put_u32_le(mut bad_body, u32.wrap(bad_view.len()))
+    bad_body.extend(bad_view)
+    assert(match parse_views(bad_body, STORAGE_KIND_FLUID) { ok(_) => false, err(_) => true })
+}
