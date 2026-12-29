@@ -11854,6 +11854,8 @@ pub struct Network {
     cond_reqs_cache: Map<String, Shared<CachedCondition>> = Map<String, Shared<CachedCondition>>()
     // What the loot rolled and tested asks of the world, by its ID or SNBT, `kept_asks`.
     asks_kept: Map<String, Shared<WorldAsks>> = Map<String, Shared<WorldAsks>>()
+    // Decoded named loot tables, their `random_sequence`, and their `WorldAsks`, kept till reload.
+    loot_tables_kept: Map<String, (Shared<Tag>, String?, Shared<WorldAsks>)?> = Map<String, (Shared<Tag>, String?, Shared<WorldAsks>)?>()
     simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
     // All default `inventory_changed` criteria decoded once per epoch, their per-item filtered
     // plans (`inventory_plans`), and the location trigger plans (`location_plans`). Emptied with
@@ -53992,6 +53994,7 @@ impl Network {
     fn clear_conditions(mut self) {
         self.cond_reqs_cache.clear()
         self.asks_kept.clear()
+        self.loot_tables_kept.clear()
         self.simple_trigger_plans.clear()
         self.inventory_decoded = none
         self.inventory_plans.clear()
@@ -54108,6 +54111,38 @@ impl Network {
         let conditions = decode_conditions_nbt(source)
         let location = field_of(conditions, "location")
         return LocationCriterion { key: key.copy(), conditions: conditions, location: location.copy(), reads: Network.world_asks(loot, location) }
+    }
+
+    // Named loot table `name`, its `random_sequence`, and its `WorldAsks`, decoded once and kept
+    // till packs reload.
+    fn kept_loot_table(mut self, loot: Loot, name: String) -> (Shared<Tag>, String?, Shared<WorldAsks>)? {
+        self.fit_conditions(loot)
+        if let found = self.loot_tables_kept.find(name) {
+            return found.copy()
+        }
+        let made: (Shared<Tag>, String?, Shared<WorldAsks>)? = if let t = loot.table(name.copy()) {
+            if t == Tag.End {
+                none
+            } else {
+                var seq: String? = none
+                if let Tag.Compound(m) = t {
+                    if m.contains("random_sequence") {
+                        if let Tag.Str(s) = m["random_sequence"] {
+                            seq = some(s.copy())
+                        }
+                    }
+                }
+                let reads = Shared(Network.world_asks(loot, t))
+                some((Shared(t), seq, reads))
+            }
+        } else {
+            none
+        }
+        if self.loot_tables_kept.len() >= MOST_ASKS_KEPT {
+            self.loot_tables_kept.clear()
+        }
+        self.loot_tables_kept.insert(name.copy(), made.copy())
+        return made
     }
 
     // `world_asks` of `t`, which `key` tells from others, `loot_key`: read once, then kept till the
@@ -148095,23 +148130,33 @@ impl Network {
         let Env { facts: f, .. } = env.value
         var missing = List<String>()
         var sequence: String? = none
-        var given = table.copy()
+        var given_shared = Shared(Tag.End)
+        var cached_reads: Shared<WorldAsks>? = none
         if let n = name {
-            given = shared.value.table(n.copy()) ?? Tag.End
-            sequence = random_sequence(shared.value, n.copy())
-        } else if let Tag.Compound(m) = table {
-            if m.contains("random_sequence") {
-                if let Tag.Str(s) = m["random_sequence"] {
-                    sequence = some(s.copy())
+            let (cached_tag, cached_seq, reads) = self.kept_loot_table(shared.value, n.copy()) else return out
+            given_shared = cached_tag
+            sequence = cached_seq
+            cached_reads = some(reads)
+        } else {
+            if table == Tag.End {
+                return out
+            }
+            if let Tag.Compound(m) = table {
+                if m.contains("random_sequence") {
+                    if let Tag.Str(s) = m["random_sequence"] {
+                        sequence = some(s.copy())
+                    }
                 }
             }
-        }
-        if given == Tag.End {
-            return out
+            given_shared = Shared(table.copy())
         }
         // The scores, storages, attributes and clocks it reads (CAL-494).
         var params = given_params.copy()
-        self.give_context(d, shared.value, given, mut params)
+        if let reads = cached_reads {
+            self.give_reads(d, reads.value, mut params)
+        } else {
+            self.give_context(d, shared.value, given_shared.value, mut params)
+        }
         let lent_maps = self.maps_acquire(d)
         var thrown: String? = none
         match sequence {
@@ -148119,7 +148164,7 @@ impl Network {
                 self.sequences_to(d)
                 if let lent = self.levels[d].lend_sequence(s.copy()) {
                     var random = lent
-                    match roll_exploring_or_throw(shared.value, f, mut self.levels[d], mut random, params, given, name, mut missing) {
+                    match roll_exploring_or_throw(shared.value, f, mut self.levels[d], mut random, params, given_shared.value, name, mut missing) {
                         ok(got) => out = got,
                         err(e) => thrown = some(e),
                     }
@@ -148130,7 +148175,7 @@ impl Network {
             },
             none => {
                 var random = self.levels[d].lend_level_random()
-                match roll_exploring_or_throw(shared.value, f, mut self.levels[d], mut random, params, given, name, mut missing) {
+                match roll_exploring_or_throw(shared.value, f, mut self.levels[d], mut random, params, given_shared.value, name, mut missing) {
                     ok(got) => out = got,
                     err(e) => thrown = some(e),
                 }
