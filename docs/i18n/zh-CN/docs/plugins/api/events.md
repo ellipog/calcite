@@ -1805,6 +1805,22 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
 
+## fishing_hook_progress
+
+鱼开始靠近、咬钩或脱钩。此通知无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | 否 | 鱼钩处刚刚发生的变化。 |
+| `ticks` | `i32` | 否 | 鱼靠近或咬钩时的计时器初值。鱼脱钩时为零。降雨和上方的遮挡会影响鱼靠近的速度。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
 ## entity_change_block
 
 玩家以外的实体即将改变方块：末影人拿起或放下方块，下落的方块落定，绵羊吃草，僵尸破门，生物踩坏耕地，劫掠兽或凋灵破坏挡路的方块，或者船撞坏睡莲。取消会让方块保持原样。被拒绝的下落方块会消失，且不掉落任何东西。
