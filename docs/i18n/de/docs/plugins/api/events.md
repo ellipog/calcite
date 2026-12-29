@@ -1626,13 +1626,29 @@ Ein Angelhaken wechselt gleich seinen Zustand. Der Wechsel lässt sich nicht abb
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nein | Der nächste Zustand. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Angel, falls er noch in dieser Welt ist. Optional. |
 
+## entity_land
+
+Ein Spieler oder Lebewesen ist auf einen Block gefallen. Abbrechen unterbindet die Fallreaktion des Blocks und den Schaden.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das gelandete Wesen. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block unter dem Wesen. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `distance` | `f64` | ja | Die Fallstrecke in Blöcken, endlich und mindestens null. |
+
 ## player_change_server
 
 Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzwerks wechseln. Bei einem Abbruch bleibt er hier. Das Ereignis wird nicht ausgelöst, wenn das Netzwerk einen Spieler auf den Einstiegsserver zurückschickt, etwa nach einem Kick.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | ja | `core` |
+| 104 | 1.89 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

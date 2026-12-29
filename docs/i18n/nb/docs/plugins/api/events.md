@@ -1626,13 +1626,29 @@ En fiskekrok er i ferd med å skifte tilstand. Endringen kan ikke avbrytes. Det 
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nei | Neste tilstand. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fisker, hvis spilleren fortsatt er i denne verdenen. Valgfritt. |
 
+## entity_land
+
+En spiller eller levende entitet har falt på en blokk. Avbryt for å hindre blokkens reaksjon på fallet og skaden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som landet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken under entiteten. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+| `distance` | `f64` | ja | Fallavstanden i blokker, endelig og minst null. |
+
 ## player_change_server
 
 En spiller skal sendes til en annen server i nettverket med `player_change_server`. Avbryter du, blir spilleren her. Hendelsen utløses ikke når nettverket sender en spiller tilbake til inngangsserveren, for eksempel etter en utkastelse.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | ja | `core` |
+| 104 | 1.89 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

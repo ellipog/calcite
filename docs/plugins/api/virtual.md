@@ -109,7 +109,7 @@ Sets the dialog this plugin shows from the pause screen, for players who join fr
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.88 | global, server, live | `virtual` | `virtual` | version-resilient |
+| 481 | 1.89 | global, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Shows a player a dialog the way vanilla has them, in place of any they have open
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 482 | 1.88 | region, server, live | `virtual` | `virtual` | version-resilient |
+| 482 | 1.89 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

@@ -1626,13 +1626,29 @@ En fiskekrok är på väg att byta tillstånd. Ändringen kan inte avbrytas. Ing
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Nästa tillstånd. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |
 
+## entity_land
+
+En spelare eller levande entitet har fallit på ett block. Avbryt för att hindra blockets reaktion på fallet och skadan.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som landade. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket under entiteten. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning. |
+| `distance` | `f64` | ja | Fallhöjden i block, ändlig och minst noll. |
+
 ## player_change_server
 
 En spelare ska just skickas till en annan server i nätverket med `player_change_server`. Att avbryta behåller spelaren här. Händelsen utlöses inte när nätverket skickar tillbaka en spelare till ingångsservern, till exempel efter en utkastning.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | ja | `core` |
+| 104 | 1.89 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

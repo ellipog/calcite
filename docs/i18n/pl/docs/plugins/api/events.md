@@ -1626,13 +1626,29 @@ Haczyk za chwilę zmieni stan. Zmiany nie można anulować. Zarzucenie wędki an
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Następny stan. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |
 
+## entity_land
+
+Gracz lub żywa istota spadła na blok. Anuluj, aby pominąć reakcję bloku na upadek i obrażenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Istota, która wylądowała. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok pod istotą. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+| `distance` | `f64` | tak | Wysokość upadku w blokach, skończona i nieujemna. |
+
 ## player_change_server
 
 Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | tak | `core` |
+| 104 | 1.89 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

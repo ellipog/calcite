@@ -109,7 +109,7 @@ Fija el diálogo que este plugin muestra desde la pantalla de pausa a los jugado
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.88 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 481 | 1.89 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Muestra a un jugador un diálogo tal como los tiene vanilla, en lugar del que te
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 482 | 1.88 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 482 | 1.89 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

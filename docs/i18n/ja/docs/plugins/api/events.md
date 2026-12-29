@@ -1626,13 +1626,29 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | いいえ | 次の状態。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |
 
+## entity_land
+
+プレイヤーまたは生きたエンティティがブロックの上に落下しました。キャンセルすると、落下に対するブロックの反応とダメージを省きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 着地したエンティティ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 足元のブロック。 |
+| `state` | `u32` | いいえ | ブロック状態の実行時 ID。 |
+| `distance` | `f64` | はい | ブロック単位の落下距離。0 以上の有限値です。 |
+
 ## player_change_server
 
 `player_change_server` によってプレイヤーがネットワーク内の別のサーバーへ送られる直前です。キャンセルするとここに残ります。キックの後など、ネットワークがプレイヤーを入口のサーバーに戻すときには発生しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | はい | `core` |
+| 104 | 1.89 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |

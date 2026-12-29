@@ -1626,13 +1626,29 @@ Un anzuelo está a punto de cambiar de estado. El cambio no se puede cancelar. L
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado siguiente. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |
 
+## entity_land
+
+Un jugador o una entidad viva ha caído sobre un bloque. Cancelar evita la reacción del bloque a la caída y el daño.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que aterrizó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque bajo la entidad. |
+| `state` | `u32` | no | El identificador de ejecución del estado del bloque. |
+| `distance` | `f64` | sí | La distancia de caída en bloques, finita y no negativa. |
+
 ## player_change_server
 
 Un jugador va a ser enviado a otro servidor de la red mediante `player_change_server`. Cancelar hace que se quede aquí. No se dispara cuando la red devuelve a un jugador a su servidor de entrada, por ejemplo tras una expulsión.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | sí | `core` |
+| 104 | 1.89 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

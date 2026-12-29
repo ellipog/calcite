@@ -1626,13 +1626,29 @@ A fishing hook is about to change state. The notice cannot be cancelled. Casting
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The next state. |
 | `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
 
+## entity_land
+
+A player or living entity has fallen onto a block. Cancel to skip the block's fall reaction and damage.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity that landed. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block under the entity. |
+| `state` | `u32` | no | The block state's runtime ID. |
+| `distance` | `f64` | yes | How far it fell in blocks, finite and at least zero. |
+
 ## player_change_server
 
 A player is about to be sent to another server of the network by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network sends back to its entry, such as after a kick.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 103 | 1.88 | region | yes | `core` |
+| 104 | 1.89 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

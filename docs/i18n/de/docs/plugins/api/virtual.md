@@ -109,7 +109,7 @@ Legt den Dialog fest, den dieses Plugin im Pausenmenü für Spieler zeigt, die a
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.88 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+| 481 | 1.89 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Zeigt einem Spieler einen Dialog, wie Vanilla ihn kennt, anstelle eines bereits 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 482 | 1.88 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
+| 482 | 1.89 | region, server, live | `virtual` | `virtual` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

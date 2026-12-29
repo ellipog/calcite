@@ -1468,7 +1468,7 @@ Sender en spiller til en annen server i nettverket på forbindelsen spilleren al
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, server, live | `player_admin` | `core` | versjonsuavhengig |
+| 480 | 1.89 | region, server, live | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
