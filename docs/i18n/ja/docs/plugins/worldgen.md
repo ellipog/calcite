@@ -132,7 +132,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_section_read(section_y)` | `ChunkSection`：インデックス `(y * 16 + z) * 16 + x` の 4096 個のブロックステート ID、64 個のバイオーム ID、空気以外のブロック数。`section_y` はセクションのインデックスで、ブロックの Y 座標を 16 で割った値です。 | ワールド外のセクションは `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
 | `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
-| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。 |
+| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。座標がワールド内にない場合、空でない NBT が 1 つのコンパウンドでない場合、または NBT に `Passengers` がある場合は `bad_argument`。座標がチャンク外なら `out_of_region`。ハンドルがエンティティタイプでない場合は `bad_handle`。NBT が壊れている場合は `bad_layout`。 |
 | `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。NBT が壊れている場合は `bad_layout`。NBT が 1 つのコンパウンドでない場合、または `id` がない、識別子でない、既知のブロックエンティティを指さない場合は `bad_argument`。座標がチャンク外なら `out_of_region`。`initial_mobs` では `wrong_phase`。 |
 | `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。 |
 
