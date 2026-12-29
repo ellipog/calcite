@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `particle` | `bytes` | 粒子，一个无名二进制 NBT 复合标签：其 `type` 和选项，与 `/particle` 读取的相同。 |
+| `particle` | `bytes` | 粒子，一个无名二进制 NBT 复合标签：其 `type` 和选项，与 `/particle` 读取的相同。从 API 1.97 起，振动粒子的 `destination` 也可以是实体。较旧的服务器会以 `bad_argument` 拒绝。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
 | `speed` | `f32` | 粒子速度。 |
