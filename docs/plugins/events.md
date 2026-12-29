@@ -278,6 +278,8 @@ Each `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` and 
 
 Since 1.99 the read-only `cause` is a `QuitCause`. Read it with `let cause: u32? = e.get("cause")`. A peer close or an unknown cause gives `disconnected`. A kick or ban gives `kicked`, a missed deadline `timed_out`, a packet failure `fault` and another server decision `server`. Only a gate releasing the player gives `transferred`. Requesting a transfer, cancelling a kick or starting reconfiguration does not itself fire a quit. Editing or omitting `message` leaves `cause` intact.
 
+A player who did nothing for too long gives `idle`, and one whose account logged in again gives `replaced`. A plugin's `connection_disconnect` counts as a kick. After `/transfer` or `player_transfer` the client closes the connection itself, which gives `disconnected`. On an older server `e.get` gives `none`. Later versions may add causes, so treat one you don't know as `server`.
+
 `"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
 
 In `net` scope, `player_kick` queues the request. The server fires the event after the callback returns and the connection is back in its slot. A kick handler can cancel the kick and call `player_transfer` to send the player elsewhere. Both handlers deny `player_kick`. Only the transfer handler denies `player_transfer`.

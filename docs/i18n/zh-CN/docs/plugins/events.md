@@ -278,6 +278,8 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 自 1.99 起，只读字段 `cause` 的值类型为 `QuitCause`。可用 `let cause: u32? = e.get("cause")` 读取。对端关闭连接或原因未知时为 `disconnected`，踢出或封禁时为 `kicked`，超时为 `timed_out`，数据包处理失败为 `fault`，服务器因其他原因结束会话时为 `server`。只有网关放行玩家时才会得到 `transferred`。仅请求转服、取消踢出或开始重新配置都不会触发退出事件。修改或省略 `message` 不会改变 `cause`。
 
+玩家长时间无操作时为 `idle`，同一账号再次登录时为 `replaced`。插件调用 `connection_disconnect` 视为踢出。执行 `/transfer` 或 `player_transfer` 后，由客户端自行关闭连接，因此为 `disconnected`。在较旧的服务器上，`e.get` 返回 `none`。以后的版本可能会增加新的原因，遇到未知的值请按 `server` 处理。
+
 `"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
 
 在 `net` 作用域中，`player_kick` 会将请求加入队列。回调结束且连接回到原槽位后，服务器才会触发事件。踢出事件的处理函数可以取消踢出并调用 `player_transfer` 将玩家转移到其他服务器。两种处理函数都拒绝 `player_kick`，只有转移事件的处理函数拒绝 `player_transfer`。

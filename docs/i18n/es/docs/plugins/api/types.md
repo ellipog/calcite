@@ -1111,9 +1111,11 @@ Por qué se fue un jugador.
 | `disconnected` | 0 | El otro extremo cerró la conexión o se desconoce la causa exacta. |
 | `kicked` | 1 | Una expulsión, un bloqueo o la exclusión de la lista de admitidos puso fin a la sesión. |
 | `timed_out` | 2 | Se agotó el tiempo de espera de lectura o de respuesta a un keep-alive. |
-| `fault` | 3 | Falló la lectura, el procesamiento o la escritura de un paquete. |
-| `server` | 4 | El servidor terminó la sesión por otro motivo, como la inactividad. |
+| `fault` | 3 | Falló la lectura, el procesamiento o la codificación de un paquete. |
+| `server` | 4 | El servidor terminó la sesión por otro motivo, como el envío de demasiados mensajes. |
 | `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
+| `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
+| `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
 
 ## Disposiciones {#layouts}
 
