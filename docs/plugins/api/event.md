@@ -30,7 +30,7 @@ Result: [`handle:subscription`](README.md#handles). The subscription.
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check` or `block_break_check` cannot be revoked, and trying returns `denied`.
+Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled. A veto in `player_break_check`, `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
 
 ## event_subscribe_filtered
 
-Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` and `portal_use`, and returns `bad_argument` for other events. For `projectile_hit` the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

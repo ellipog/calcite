@@ -80,7 +80,7 @@ Cancelar `"player_move"` ou `"player_move_block"` rejeita o movimento do mesmo j
 
 ## Enxurradas {#floods}
 
-Um cliente pode disparar alguns eventos com a frequência que quiser: `"status_ping"`, `"pre_auth"`, `"player_login"` e `"configuration_start"` ao conectar, e `"player_move"`, `"player_move_block"`, `"tab_complete"` e `"block_break"` em jogo. Os handlers deles, os comandos de plugin de um jogador e suas sugestões, e os hooks de rede brutos aos quais os pacotes de um cliente chegam rodam no orçamento para clientes do plugin, separado do orçamento do tick, então um cliente que envia o mais rápido que pode nunca desabilita um plugin cujos handlers são rápidos.
+Um cliente pode disparar alguns eventos com a frequência que quiser: `"status_ping"`, `"pre_auth"`, `"player_login"` e `"configuration_start"` ao conectar, e `"player_move"`, `"player_move_block"`, `"player_client_tick_end"`, `"tab_complete"` e `"block_break"` em jogo. Os handlers deles, os comandos de plugin de um jogador e suas sugestões, e os hooks de rede brutos aos quais os pacotes de um cliente chegam rodam no orçamento para clientes do plugin, separado do orçamento do tick, então um cliente que envia o mais rápido que pode nunca desabilita um plugin cujos handlers são rápidos.
 
 - Cada chamada recebe o orçamento do tick inteiro só para ela, e só é uma falha se ela sozinha passar dele. Um handler lento em toda chamada ainda é desabilitado depois de `plugin-fault-limit` falhas.
 - Em um tick, as chamadas que não são de hooks de rede brutos dividem mais um orçamento do tick, e as de um cliente usam no máximo um quarto dele. Um cliente é um jogador assim que a conexão dele está na configuração e, antes disso, o endereço de onde vêm as conexões dele, como para os logins que esperam.
@@ -177,7 +177,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 Uma entidade precisa atender a cada argumento dado. `types` é um ou mais IDs de tipos de entidade, dos quais basta um. `type_tag` é uma tag de tipos de entidade, sem o `#`. `category` é uma categoria de mobs, como `monster` ou `creature`; `misc` é para o que não surge sozinho, como itens, barcos, aldeões e jogadores. IDs sem namespace são os do vanilla, e os tipos de entidade de um plugin também funcionam. Um tipo ou uma tag que o servidor não tem não corresponde a nada e vai para o log. As tags são lidas de novo depois de `/reload`. `Livestock.has(ctx, entity)` consulta uma entidade em qualquer chamada de região.
 
-`filter` funciona com `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_hit"` e `"portal_use"`. Em `"projectile_hit"`, ele olha o projétil, não o que ele atinge. Em um plugin, um handler com filtro tem o evento e a prioridade só para ele, então dê outra prioridade ao segundo. Um plugin pode criar até 64 filtros.
+`filter` funciona com `"entity_death"`, `"player_attack_entity"`, `"player_interact_entity"`, `"effect_apply"`, `"projectile_enter_liquid"`, `"projectile_hit"` e `"portal_use"`. Em `"projectile_hit"` e `"projectile_enter_liquid"`, ele olha o projétil, não o que ele atinge. Em um plugin, um handler com filtro tem o evento e a prioridade só para ele, então dê outra prioridade ao segundo. Um plugin pode criar até 64 filtros.
 
 ## Chamadas {#calls}
 
@@ -190,7 +190,7 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 | `event_cancel` | Cancela o evento atual ou desfaz o cancelamento. | `denied` em um handler `Observe`, para um evento que não pode ser cancelado ou ao tentar desfazer o veto de um `"player_break_check"` ou `"block_break_check"`, `wrong_phase` fora de um handler de evento. |
 | `event_cancelled` | Se o evento atual está cancelado até o momento. | `wrong_phase` fora de um handler de evento. |
 | `event_flags` | O que o handler pode fazer com o evento atual, como bits `EVENT_FLAG_`: se pode cancelá-lo ou alterar um campo, e se ele está cancelado até o momento. | `wrong_phase` fora de um handler de evento. |
-| `event_set_field` | Altera um dos campos mutáveis do evento atual, em NBT. Bytes vazios omitem um campo opcional. | `not_found` para um campo que o evento não tem, `denied` para um que não é mutável ou que já não pode ser alterado, ou em um handler `Observe`, `bad_argument` para um valor do tipo errado ou fora do intervalo, ou para um item que não é válido ou não pode ser salvo, como um desconhecido, `missing_capability` para o comando de um `"command_preprocess"` do console sem `console`. |
+| `event_set_field` | Altera um dos campos mutáveis do evento atual, em NBT. Bytes vazios omitem um campo opcional. | `not_found` para um campo que o evento não tem, `denied` para um que não é mutável ou que já não pode ser alterado, ou em um handler `Observe`, `bad_argument` para um valor do tipo errado ou fora do intervalo, ou para um item que não é válido ou não pode ser salvo, como um desconhecido, `missing_capability` para o comando de um `"command_preprocess"` do console ou de um `"player_sign_command"` sem `console`. |
 | `event_define` | Define um evento do próprio plugin, no carregamento, a partir de uma struct `@event`, e devolve seu ID. | `bad_argument` para um nome ou esquema inválido, `conflict` para um nome definido duas vezes num carregamento, `budget_exceeded` depois de 256 eventos. |
 | `event_lookup` | Procura um evento de outro plugin pelo ID do plugin e pelo nome do evento, no carregamento. `@on` a chama. | `not_found` quando o plugin não está carregado ou não tem esse evento. |
 | `event_fire` | Dispara um dos eventos do plugin, executando seus inscritos neste escopo, e devolve se ele terminou cancelado e seus campos. | `denied` para um evento de outro plugin e em `on_unload`, na chamada de um provedor de permissões ou numa chamada `mob_ai`, `not_found` para um desconhecido, `bad_argument` para uma carga sem exatamente os campos do evento, com um valor do tipo errado, com o nome de um campo repetido ou escrito de uma forma mais longa que o necessário ou com um byte zero não codificado numa string, ou para uma com mais de 1 MiB, haja inscritos ou não, `wrong_phase` no carregamento. |
@@ -206,7 +206,7 @@ Todo handler precisa de `events`. Estes precisam de mais uma, e a inscrição se
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
 | `"virtual_menu"` | `virtual` |
 
-Por padrão, o servidor concede o que o manifesto pede, a menos que o operador negue. Com `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `mine_as_player` e `mine_from_origin` precisam cada uma de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
+Por padrão, o servidor concede as capacidades pedidas para esses eventos, a menos que o operador as negue. Com `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` e `mine_from_origin` precisam cada uma de um `grant` em `plugins/capabilities.toml`, mesmo para um plugin em `trusted-plugins`. Veja [capacidades](capabilities-and-budgets.md#capabilities).
 
 ## Eventos {#events}
 
@@ -253,6 +253,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_death"` | não | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | sim | `player`?, `command`* |
+| `"player_sign_command"` | sim | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item`? |
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
 | `"player_attack_block"` | sim | `player`, `world`, `pos`, `face`, `state`, `item`? |
@@ -261,7 +262,8 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_experience_gain"` | sim | `player`, `amount`*, `reason` |
 | `"player_level_change"` | não | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | não | `player`, `advancement`, `criterion` |
-| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`* |
+| `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
+| `"player_client_tick_end"` | não | `player` |
 | `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sim | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | não | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -291,6 +293,8 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 Para esconder uma mensagem de alguns jogadores, defina `excluded_recipients` como uma lista de handles de jogador, por exemplo todos que ignoram o remetente. O remetente também pode estar nela. Um handler que define a lista substitui a anterior, então leia-a primeiro e acrescente a ela. Handles vencidos, repetidos ou que não são de um jogador não fazem nada.
 
 `"command_preprocess"` roda antes do comando de um jogador, na região dele. Também roda na instância global para comandos do console, em que `player` falta. O handler recebe `u64` e os dois casos. Crie o contexto para as chamadas a partir desse token: `RegionCtx { token: token }` quando `player` está presente e `GlobalCtx { token: token }` quando falta. Cancelar pula o comando. Alterar `command` para o console exige a capacidade `console`. Escreva-o sem a `/` que um jogador digita. Um `command` alterado para começar com `/` só roda se o comando de um plugin tiver esse nome, como `//set`. Se não tiver, ele é pulado.
+
+`"player_sign_command"` roda na região do jogador antes de cada ação `run_command` do lado da placa em que ele clicou. `front` é verdadeiro para a frente. A placa precisa permitir recursos de operador. O comando é executado a partir do centro da placa com o nível de permissão de mestre do jogo. Só um plugin com `console` pode alterar `command`. A barra inicial segue as mesmas regras de `"command_preprocess"`. Cancelar interrompe a linha atual e as ações restantes do clique. O mesmo acontece se um handler falhar, esgotar o orçamento ou deixar um comando que o servidor recusa. Um handler posterior não pode desfazer o cancelamento, e tentar retorna `denied`. Os efeitos das linhas anteriores e o corante ou a cera já aplicados permanecem. Gravar no inventário desse jogador durante a chamada retorna `conflict`.
 
 As interações com blocos, itens e entidades rodam no orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade pula a ação normal dela. Em um handler de `"player_interact_entity"`, `entity_snapshot` lê a entidade que foi clicada.
 
@@ -322,7 +326,12 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O cliente pode enviar `"player_use_item"` para qualquer mão, inclusive após uma interação com um bloco ou uma entidade que não teve efeito. Isso não garante que o jogador mirou no ar. Confira `hand`, `item` e `sneaking`. Para uma ação própria, defina `handled` como true, o que mantém a pilha. Defina `cooldown_ticks` (0 a 72000), com ou sem `handled`, para iniciar uma recarga no grupo normal da pilha. Ela começa com o uso e substitui a recarga do próprio item. Cancelar tem prioridade e não inicia a recarga. Não há evento com a mão vazia, em modo espectador ou com uma pilha já em recarga. As [habilidades de itens](inventories.md#item-abilities) do SDK fazem essas verificações.
+O cliente pode enviar `"player_use_item"` para qualquer mão, inclusive após uma interação com um bloco ou uma entidade que não teve efeito. Isso não garante que o jogador mirou no ar. Confira `hand`, `item` e `sneaking`. Para uma ação própria, defina `handled` como true. Defina `cooldown_ticks` (0 a 72000), com ou sem `handled`, para iniciar uma recarga no grupo normal da pilha. Ela começa com o uso e substitui a recarga do próprio item. Cancelar tem prioridade e não inicia a recarga. Não há evento com a mão vazia, em modo espectador ou com uma pilha já em recarga. As [habilidades de itens](inventories.md#item-abilities) do SDK fazem essas verificações.
+
+A partir da versão 1.57, um manipulador com `world_write` pode usar `after_use` para gastar uma carga ao assumir o uso do item. Mantenha o ID do item e `use_cooldown` e não aumente a quantidade. Um composto vazio esvazia a mão. Uma sequência de bytes vazia retira a proposta. `handled` deve ser true quando esse mesmo manipulador retornar. `Observe` vê a proposta antes que o servidor confira a mão. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. A carga também é gasta se o manipulador teleportar o jogador.
+Só com `handled`, o item continua na mão do jogador. Para gastá-lo e dar uma recompensa na mesma operação, veja [Transações de itens](inventories.md#spending-items-and-giving-rewards).
+
+`"player_client_tick_end"` é disparado na região do jogador quando o servidor processa um pacote `client_tick_end`, antes de zerar os indicadores de movimento do jogador. O cliente pode enviar vários desses pacotes em um tick do servidor ou nenhum. Se o orçamento do cliente acabar, o handler pode deixar de receber uma notificação. Para saber quando termina a fase do mundo no servidor, use `"tick_end"`.
 
 `"player_swing"` observa a solicitação de um cliente para balançar o braço antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. Não pode ser cancelado. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item. Os espaços vão de 0 a 8.
 
@@ -349,16 +358,89 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"item_pickup_committed"` | não | `player`, `record` |
 | `"world_restore_result"` | não | `request`, `world`, `record` |
 | `"item_consumed"` | sim | `player`, `item` |
-| `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action`, `carried`? |
+| `"inventory_click"` | sim | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | sim | `player`, `inventory`, `recipe`, `all` |
 | `"virtual_menu"` | não | `uuid`, `view`, `key`, `phase`, `size`, `player`?, `slot`?, `button`?, `action`?, `carried`?, `inventory`? |
-| `"container_open"` | sim | `player`, `pos`?, `inventory` |
+| `"container_open"` | sim | `player`, `pos`?, `inventory`, `reserved_by`?, `loot_action`*?, `loot_result`? |
 | `"container_close"` | não | `player`, `inventory` |
 | `"craft_item"` | sim | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | não | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"item_damage"` | sim | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
+| `"mob_item_damage"` | sim | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
+| `"item_mend"` | sim | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
+| `"anvil_prepare"` | sim | `player`, `pos`?, `first`, `second`?, `name`, `result`*?, `cost`*, `materials`*, `limit`*, `uncapped`?, `uncapped_cost`? |
+| `"grindstone_prepare"` | sim | `player`, `pos`?, `first`?, `second`?, `result`*?, `xp_min`*, `xp_max`* |
+| `"smithing_prepare"` | sim | `player`, `pos`?, `recipe`?, `template`?, `base`, `addition`?, `result`*?, `template_cost`*, `addition_cost`* |
+| `"jukebox_playlist_advance"` | sim | `world`, `pos`, `playlist`, `inventory`, `slot`, `next_disc`, `current_disc`? |
+| `"enchanting_prepare"` | sim | `player`, `pos`?, `item`, `enchantable`, `shelves`, `lapis`, `seed`, `offers`* |
+| `"enchanting_apply"` | sim | `player`, `pos`?, `button`, `item`*, `enchantments`*, `clue`?, `clue_level`?, `required_level`, `levels`*, `lapis`* |
 | `"player_item_wear"` | não | `player`, `changes` |
 
+`"jukebox_playlist_advance"` (1.73) Uma jukebox está prestes a trocar um disco com o recipiente acima dela. Cancelar mantém as duas pilhas no lugar. O cursor fica no espaço escolhido. Se o disco anterior ia tocar de novo, ele toca. Uma jukebox vazia pode tentar novamente no próximo tick. O inventário é uma cópia somente para leitura neste manipulador. Uma falha em um manipulador com permissão para cancelar a troca também a impede. Observadores não podem cancelar. O que um manipulador muda no recipiente ou na jukebox acontece depois da troca, então cancele primeiro se quiser mover os discos você mesmo e passe um `expect` para `Edit.set_slot`. Se não der para decidir, cancele em vez de falhar: um plugin que falha repetidamente é desativado, e as trocas continuam sem ele. Uma jukebox vazia pergunta até 20 vezes por segundo. Em um baú duplo, `inventory` e `slot` abrangem só a metade acima da jukebox. Discos com dados demais para um evento (mais de 1 MiB) ficam no lugar enquanto houver um manipulador que possa cancelar, e ele não é chamado.
+
 `"player_break_check"`, `"block_break"` e `"player_mined"` incluem `input_flags` quando o cliente já informou seus controles de movimento. São os últimos que ele informou, lidos no tick em que o bloco quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados.
+
+`"item_damage"` dispara logo antes de um item do jogador perder durabilidade. `"mob_item_damage"` faz o mesmo para uma criatura. `asked` indica o custo original e `amount` o que resta após os encantamentos. O evento não dispara no modo criativo, para um item inquebrável ou quando o custo cai a zero. Cancele ou defina `amount` como zero para poupar o item. A ação continua. Com Multidisparo, cada projétil tem seu próprio custo. Um tridente arremessado mantém pelo menos um ponto mesmo quando um plugin aumenta o custo.
+
+Ejetores e a cópia da arma que o projétil carrega não disparam esses eventos. Durante uma chamada ao vivo de um plugin, nenhum dos dois eventos de desgaste nem `item_mend` dispara. Mesmo com `whole_world`, o plugin não pode carregar um chunk ausente durante esses três eventos.
+
+`slot` segue a numeração de `inventory_get` (0–40) e vale -1 para o item no cursor e qualquer outro fora do inventário. `equipment` identifica o espaço de equipamento. Durante `item_damage` e `item_mend`, `inventory_set` por enquanto retorna `STATUS_CONFLICT` para o inventário do jogador. Use os campos do evento. Este exemplo protege o último ponto de uma pilha quando `heirloom:keep` tem o valor inteiro 1 em `minecraft:custom_data`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "heirloom", api: "1.60")
+pub struct Heirloom {
+    spare: Spare
+}
+
+@on("item_damage")
+pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
+    var wear = try ItemWear.read(e)
+    if not wear.breaks() { return }
+    let item = try wear.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "keep")) ?? Tag.End {
+        let last = wear.left - 1
+        try wear.set_amount(ctx, last)
+    }
+}
+```
+
+`"item_mend"` dispara a cada reparo pago com experiência. O campo `orb` é omitido na mineração. Ao cancelar, o jogador recebe os `points` restantes. Defina `target` como outro espaço do inventário para reparar outro item danificado. Se o espaço estiver vazio ou o item intacto, o jogador recebe todos os pontos. O servidor limita `amount` ao dano no item de destino. Para mudar o custo normal, defina `left` entre zero e `points`. A experiência que sobrar pode reparar outro item. A sequência termina quando uma alteração torna o reparo gratuito ou no 64º evento.
+
+`send_to` muda o destino, mas `Mend.amount()` continua indicando o reparo do item original até você definir uma quantidade. Por padrão, o servidor aplica todo o valor de `worth` ao novo item, até o limite do dano. Definir `amount` permite reparar mais do que a experiência cobre. O custo é arredondado para baixo, e um reparo que custa menos de um ponto sai de graça.
+
+Este plugin devolve metade do custo, arredondada para baixo, quando `tinker:discount` tem o valor inteiro 1 na pilha.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{Mend}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "tinker", api: "1.60")
+pub struct Tinker {
+    save: Save
+}
+
+@on("item_mend")
+pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let item = try mend.item(ctx)
+    if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
+        let left = mend.left()
+        let refund = (mend.experience - left) / 2
+        try mend.set_left(ctx, left + refund)
+    }
+}
+```
+
+Se houver um ouvinte para um desses três eventos, o evento completo, incluindo a pilha e os demais campos, deve caber em 1 MiB (1.048.576 bytes). O decodificador de NBT tem um limite de memória de 2 MiB. Se o servidor não puder codificar o evento ou lê-lo de volta, o ouvinte não recebe nada e a alteração é considerada cancelada. A ação continua, o item permanece como estava e o jogador recebe a experiência restante. Sem um ouvinte para esse evento, o jogo aplica o custo normal.
 
 `"player_item_wear"` diz a um plugin quais itens de um jogador perderam durabilidade em um tick. Dispara no próximo tick de jogo do jogador, depois dos encantamentos e dos reparos no mesmo tick, como Remendo, e omite um espaço sem perda líquida. `changes` é uma lista com um composto por espaço: `slot` (0 a 45 no menu do próprio jogador, ou 46 para o cursor), `item` (a pilha antes da primeira mudança do tick nela), `max` e `left` (durabilidade restante, 0 quando quebrou). Este plugin avisa quando uma ferramenta está quase no fim:
 
@@ -466,6 +548,81 @@ A partir do próximo tick, chame `poll_breaks(ctx, ticket, offset)` em uma regi�
 
 `"player_level_change"` é disparado quando o nível de um jogador muda por qualquer causa, na próxima barreira de plugins. Várias mudanças nesse intervalo chegam como uma só, de `old_level` a `new_level`, então níveis podem ser pulados. Morrer e perder os níveis o dispara ao renascer. Entrar no servidor não.
 
+`"anvil_prepare"` é disparado quando uma das pilhas de uma bigorna ou o nome digitado nela muda, desde que haja algo no primeiro espaço. Ao digitar um nome, é disparado uma vez por tecla. `result` é o que o jogo base produz, e falta quando não produz nada. `cost` são os níveis, `materials` quantos itens da segunda pilha são usados e `limit` o custo a partir do qual é caro demais. Um manipulador pode mudar os quatro, e pode definir um `result` onde o jogo base não tem nenhum. O que o último manipulador deixa é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa, seja como for que o jogador o pegue. Com um `cost` de 0, é de graça. A primeira pilha é sempre usada inteira. Onde o jogo base não produz nada, `materials` começa como a segunda pilha inteira. Se for cancelado, não há nada para pegar.
+
+Quando o jogo base limita o nível de um encantamento, `uncapped` e `uncapped_cost` indicam o item sem esse limite e quanto ele custaria. `uncapped_cost` pode passar de 32767. O método `lift_caps` de `AnvilWork` em `calcite.enchanting` escolhe esse item e limita `cost` a 32767. Este exemplo dobra o preço e fixa em 60 níveis o valor máximo que se pode pagar.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{AnvilWork}
+import calcite.kit.{Event}
+
+@plugin(id: "forge", name: "Forge", version: "0.1.0", api: "1.61")
+pub struct Forge {
+    anvil: Anvil
+}
+
+@on("anvil_prepare")
+pub fn anvil(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try AnvilWork.read(e)
+    try work.set_limit(ctx, 61)
+    if try work.lift_caps(ctx) {
+        let cost = (work.cost() * 2).min(32767)
+        try work.set_cost(ctx, cost)
+    }
+}
+```
+
+A partir de 40 níveis, o cliente escreve "Muito caro!" no lugar do custo, seja qual for o `limit`, exceto no criativo. Plugins não podem mudar esse texto. Um jogador com níveis suficientes ainda pode pegar o resultado, então um que custe 40 ou mais ganha uma linha cinza com o custo no fim da sua descrição, só enquanto está no menu. Se esse texto não servir, mantenha o custo abaixo de 40.
+
+`"grindstone_prepare"` é disparado quando uma das pilhas de um rebolo muda, desde que haja alguma. `xp_min` e `xp_max` são a menor e a maior experiência que ele solta, e a quantidade é sorteada entre as duas quando o resultado é pego. Defina as duas com o mesmo número para uma quantidade exata, ou com 0 para nenhuma. As duas pilhas são sempre usadas inteiras. `GrindstoneWork`, de `calcite.enchanting`, lê este evento. Os dois espaços de entrada continuam aceitando apenas os itens que o jogo base permite, ou seja, itens que podem sofrer desgaste ou que têm encantamentos.
+
+O cliente calcula o resultado do jogo base. Um clique enviado antes de receber um resultado alterado não retira nada. Se apenas parte da pilha couber ao clicar com Shift, o jogador larga o restante somente se um plugin tiver alterado o item resultante ou a quantidade. Mudar só o preço preserva o comportamento do jogo base. Se um manipulador falhar, suas alterações serão descartadas. Se não houver tempo para iniciá-lo, o menu aguarda um tick posterior para oferecer o resultado. Recarregar ou desativar plugins atualiza os menus abertos. Menus virtuais não disparam esses eventos.
+
+Atualmente, `"smithing_prepare"` só é disparado quando uma receita de ferraria corresponde às entradas e produz um item. Os campos `recipe` e `result` são opcionais. Com `SmithingWork` de `calcite.enchanting`, o manipulador pode substituir o resultado ou removê-lo com `clear_result(ctx)`. Ajuste `template_cost` e `addition_cost` de zero à quantidade no espaço correspondente. Cada retirada consome um item base e as quantidades combinadas. Com um ouvinte, o clique com Shift retira um resultado e o próximo exige outra decisão. O cliente não exibe um rótulo para custos personalizados.
+
+Na bigorna, no rebolo e na bancada de ferraria, uma mesma pilha grande pode aparecer várias vezes no evento de preparação. Esses três eventos têm espaço extra para as cópias. Se o evento ainda for grande demais, o servidor pula os manipuladores, registra um aviso e usa o resultado e os custos do jogo base. O servidor registra o aviso uma vez por tipo de evento.
+
+`"enchanting_prepare"` é disparado quando o item ou o lápis-lazúli de uma mesa de encantamentos muda, desde que haja um item. `offers` traz as três ofertas. Cada uma tem o nível que pede (`required_level`), tudo o que dá (`enchantments`) e o único encantamento mostrado ao jogador (`clue` e `clue_level`). O que o último manipulador deixa é o que a mesa mostra e o que cada botão dá. Um item que o jogo base não encanta tem `enchantable` em false e nenhuma oferta, mas um manipulador pode criar ofertas para ele. Se for cancelado, não resta nenhuma. O cliente envia o número do botão. Se as ofertas mudarem enquanto o clique estiver a caminho, o servidor usa a nova oferta daquele botão.
+
+A dica é sempre algo que a oferta dá. Se um manipulador muda `enchantments` e não mexe na dica, o servidor a troca. Um manipulador ainda pode mostrar outro encantamento de propósito, ou deixar `clue` como uma string vazia para não mostrar nenhum. Nesse caso, o cliente não mostra a descrição daquela oferta. O cliente também confere por conta própria se o jogador tem 1, 2 ou 3 níveis e a mesma quantidade de lápis-lazúli, então uma oferta não pode ser clicada com menos.
+
+`"enchanting_apply"` é disparado quando o jogador escolhe uma oferta que pode pagar. `required_level` indica o nível necessário para escolhê-la. `clue` e `clue_level` indicam o encantamento exibido, se houver. O manipulador pode alterar o item, os `enchantments`, os níveis efetivamente cobrados (`levels`) e o lápis-lazúli consumido (`lapis`). Antes da cobrança, o servidor verifica novamente o jogador, o menu aberto e as condições de pagamento. O cancelamento ou uma falha na verificação impede o encantamento. `TableOffers` e `TableEnchant` de `calcite.enchanting` leem os dois eventos. Este plugin adiciona Remendo à última oferta quando pelo menos 30 estantes alcançam a mesa e cobra 5 níveis por essa oferta.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchanting.{TableEnchant, TableOffers}
+import calcite.kit.{Event}
+
+@plugin(id: "arcane", name: "Arcane", version: "0.1.0", api: "1.61")
+pub struct Arcane {
+    offers: Offers
+    enchant: Enchant
+}
+
+@on("enchanting_prepare")
+pub fn offers(ctx: RegionCtx, e: Event) ! AbiError {
+    var table = try TableOffers.read(e)
+    if not table.enchantable or table.shelves < 30 { return }
+    var best = try table.offer(2)
+    best.enchant("minecraft:mending", 1)
+    try table.set_offer(ctx, 2, best)
+}
+
+@on("enchanting_apply")
+pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
+    var work = try TableEnchant.read(e)
+    if work.button != 2 { return }
+    for (id, _) in work.enchantments() {
+        if id == "minecraft:mending" { try work.set_levels(ctx, 5) }
+    }
+}
+```
+
+As ofertas são criadas a partir de uma semente que muda a cada vez que o jogador encanta. `player_enchantment_seed` a lê, e `player_set_enchantment_seed` a define e faz uma mesa aberta criar suas ofertas de novo. Se um manipulador de `"enchanting_apply"` a definir, essa semente fica no lugar de uma nova. Um manipulador que falha perde suas mudanças. Se a parte do tick do jogador não deixar tempo para um manipulador, a mesa não tem ofertas até que ele rode em um tick posterior, e clicar em uma não faz nada. Quando um plugin é recarregado, ou o servidor o desativa, a pergunta é feita de novo para cada mesa aberta.
+
 `"player_advancement_awarded"` é disparado quando um critério completa um progresso, antes das recompensas e dos anúncios, que podem demorar. `advancement` é o ID de registro e `criterion` indica o último critério. Revogar e completar o progresso de novo dispara o evento outra vez. Concessões duplicadas e progressos concluídos durante chamadas ao vivo de plugins, incluindo `live_player_grant`, não disparam o evento.
 
 Valem os limites de tempo habituais por cliente. Se o tempo se esgotar, um manipulador pode deixar de receber a notificação. Durante este evento, `inventory_set` retorna `STATUS_CONFLICT` para o inventário do jogador do evento. Agende as alterações no inventário para depois da ação.
@@ -482,7 +639,37 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"item_drop"` dispara antes de o jogador jogar fora uma pilha da mão, de uma trouxa, do cursor ou de um espaço do menu, inclusive no modo criativo. Em um clique, só dispara depois que `"inventory_click"` permite a ação. Cancelar mantém os itens na origem e reenvia o menu. Se o item seria criado no modo criativo, cancelar não adiciona nada ao inventário. Editar `item` muda o que cai no chão. A quantidade retirada da origem continua a mesma. Os itens que caem ao morrer e os devolvidos ao fechar um menu são tratados separadamente. O servidor rejeita o descarte pendente se um manipulador reescrever o slot de origem, mesmo com um item idêntico. Para um clique no menu, isso inclui todos os slots do jogador que seriam regravados.
 
-`"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. `pos` falta em um contêiner que não é um bloco, como um carrinho com baú. O identificador `inventory` só é válido durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Em contêineres de blocos, baús do Ender e veículos com inventário, manipuladores que não sejam observadores também podem usar `inventory_set` se o jogador não estiver no modo espectador. Os manipuladores posteriores veem as alterações pendentes, mas elas só são aplicadas se o menu abrir. Cancelar impede que o menu abra e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.
+Em um contêiner comum, `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. `pos` falta em um contêiner que não é um bloco, como um carrinho com baú. O identificador `inventory` só é válido durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Em contêineres de blocos, baús do Ender e veículos com inventário, manipuladores que não sejam observadores também podem usar `inventory_set` se o jogador não estiver no modo espectador. Os manipuladores posteriores veem as alterações pendentes, mas elas só são aplicadas se o menu abrir. Cancelar impede que o menu abra e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.
+
+**Reserva de saque (API 1.62).** Peça a capacidade `reserved_loot` na raiz do `plugin.toml` e liste de 1 a 32 regras. Cada regra associa um ID de entidade de bloco a um diretório de tabelas de saque terminado em `/`.
+
+```toml
+api_version = "1.62"
+capabilities = ["events", "virtual", "world_write", "persistence", "reserved_loot"]
+reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraft:chests/"]
+```
+
+A reserva vale para baús e barris que correspondam à regra e não tenham itens armazenados. Funis e carrinhos de mina com funil não podem inserir nem retirar itens. Se as duas metades de um baú duplo estiverem carregadas e só uma corresponder à regra, o baú continua compartilhado. Ao carregar os plugins, o Calcite avisa se dois deles reservam diretórios de tabelas de saque que se sobrepõem para o mesmo tipo de bloco ou se o proprietário não tem um handler de `"container_open"` que possa aprovar a abertura. Um handler com prioridade `Observe` só pode observar. Nos dois casos, os contêineres afetados permanecem fechados.
+
+**Proteja o bloco.** Se um jogador quebrar um baú ou barril reservado ou uma explosão o destruir, nenhum item do saque cairá e todos perderão acesso à tabela de saque daquele bloco. Cancele `"block_break"` quando possível. Para impedir a quebra antes que o bloco seja removido, use `"player_break_check"` com `protect_mining`. Em `"explosion"`, retire o bloco de `blocks` sem alterar `power`.
+
+Desde a API 1.62, para blocos reservados, `"container_open"` inclui `pos` e o ID do proprietário em `reserved_by`. Todos os handlers recebem um inventário vazio e somente leitura. Só o proprietário pode definir `loot_action`. Escolha `LOOT_ACTION_RESUME` (1) para restaurar uma visualização salva ou `LOOT_ACTION_ROLL` (2) para sortear o saque desse jogador. Para retirar a solicitação, use `LOOT_ACTION_NONE` (0).
+
+Só o proprietário recebe a segunda chamada. Os campos `loot_action` e `loot_result` usam a enumeração `LootAction`. Na segunda chamada, `loot_result` indica a ação aprovada. O inventário somente leitura vem vazio ao restaurar uma visualização ou traz o novo saque após o sorteio. O bloco mantém a tabela. Abra um menu virtual rastreado em uma tarefa do jogador. O proprietário nunca recebe `"container_open"` para o próprio menu reservado. Para confirmar que o menu foi aberto, aguarde `"virtual_menu"` com o valor `opened` no campo `phase`. Outros plugins ainda podem vetar a abertura do menu em `"container_open"`. Essa chamada omite `pos` e dispensa `loot_action`.
+
+Por padrão, a verificação vale para todos os menus virtuais rastreados do proprietário que só permitem retiradas (`take` diferente de zero e `put` igual a zero). Para limitá-la a determinadas chaves passadas a `inventory_track_virtual`, defina `reserved_loot_view = 7` ou `reserved_loot_view = [7, 9]` na raiz do `plugin.toml`. É possível indicar de 1 a 32 chaves inteiras não negativas.
+
+Para proteger depósitos e retiradas no mesmo menu, defina `reserved_loot_deposits = true` na raiz do `plugin.toml` e indique as chaves em `reserved_loot_view`. As mesmas verificações passam a valer também para os menus rastreados que usam uma dessas chaves e cujas máscaras `put` e `take` são ambas diferentes de zero. O valor padrão é `false`. A chave exige `api_version = "1.70"`. Um servidor mais antigo carrega o plugin mesmo assim, mas ignora a chave e permite os depósitos sem perguntar. Para evitar isso, faça o plugin falhar no carregamento se `ctx.abi_version()` for menor que `0x10046`, que é 1.70.
+
+Na chamada privada com `loot_prepare` para um menu bidirecional, `inventory` mostra em modo somente leitura como ficariam os espaços superiores após o clique. Recuse o clique se não puder salvá-los. A prévia não confirma a transferência.
+
+Desde a API 1.62, confira `reserved_by` e `reserved_view` em `"inventory_click"` nesses menus. Só o proprietário pode definir `loot_approve = true` e deve fazer isso nas duas chamadas. Quando as demais verificações passam, só ele recebe a segunda chamada, com `loot_prepare = true`. Registre a transferência pendente antes de aprová-la nessa chamada. Em qualquer uma das duas chamadas, você pode revogar a aprovação com `loot_approve = false` antes de retornar. Salve o conteúdo real dos slots ao receber a notificação `"virtual_menu"` correspondente antes de permitir outra transferência. Se essa notificação não chegar, por exemplo porque o jogador foi teleportado, a primeira chamada de `"inventory_click"` do próximo clique traz os slots atuais em `inventory`. A fase `closed` traz os finais.
+
+Tanto ao abrir um contêiner reservado quanto ao clicar, um veto, a falta de aprovação ou um erro em qualquer handler com poder de veto impede a ação.
+
+Em ticks de alta carga, o Calcite pode adiar a abertura de contêineres reservados, os cliques nos menus correspondentes e as tarefas de jogador que o plugin responsável agenda para uma única execução. A fila preserva a ordem das ações de cada conexão. O Calcite rejeita cliques com Shift baseados em um estado desatualizado do menu se a ação for depositar itens do inventário do jogador ou retirá-los de um slot do menu cujo conteúdo mudou.
+
+Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `container_open`, `inventory_click` e `virtual_menu` funcionarem com apenas o jogador que executou a ação na lista de jogadores. Em uma transmissão, só precisam ativar a opção os plugins habilitados que escutam aquele evento.
 
 `"container_close"` é disparado uma vez ao fechar ou substituir um menu aberto, inclusive um menu virtual. Ao desconectar, o evento ocorre antes de `"player_quit"`. A cópia somente para leitura em `inventory` contém apenas os espaços do contêiner no momento do fechamento e expira ao fim do manipulador. Esse manipulador não pode cancelar o fechamento nem abrir um menu virtual. O evento não ocorre quando a abertura é recusada ou quando o jogador fecha o próprio inventário.
 
@@ -490,6 +677,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
+| `"player_natural_spawning"` | sim | `player`, `world`, `radius`* |
 | `"entity_spawn"` | sim | `entity`, `reason` |
 | `"entity_remove"` | não | `entity`, `reason` |
 | `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
@@ -502,8 +690,11 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"piston_committed"` | não | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | não | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | não | `entity`, `world`, `pos`, `state`, `dropped` |
+| `"projectile_fired"` | não | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
+| `"projectile_enter_liquid"` | não | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | sim | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | sim | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
+| `"projectile_prepare"` | sim | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
 | `"portal_use"` | sim | `entity`, `from`, `to` |
@@ -513,6 +704,8 @@ Na próxima barreira de plugins, `"entity_target"` compara o alvo anterior à pr
 `"entity_damage"` é disparado quando um jogador ou uma criatura está prestes a sofrer dano. O alvo não é imune ao golpe, e o escudo, a armadura e o cooldown de dano dele ainda não fizeram nada. Se você cancelar, é como se o golpe nunca tivesse vindo: sem dano, empurrão, som ou cooldown. `amount` é o dano do golpe antes do escudo e da armadura. `knockback` é o empurrão que acompanha o dano, 0.4 ou 0, sem o empurrão extra de uma corrida, de um encantamento ou de uma explosão. Em ambos, informe um número finito, no mínimo 0. Um golpe que o cooldown ignora não o dispara, então ficar na lava não o dispara a cada tick. Em um golpe mais forte durante o cooldown, `amount` é só o que passa do golpe anterior. Os golpes seguintes são medidos pelo golpe como ele veio, não importa o que um manipulador fez dele. O dano que um plugin causa com `entity_damage` também o dispara, assim como o que uma [instância live](live-instance.md) causa, exceto para o próprio plugin dessa instância. `/kill` e o vazio também o disparam, então um manipulador que cancela todos os golpes também os impede. `attacker` é a entidade que causou o golpe, como o arqueiro no caso de uma flecha, e os manipuladores podem lê-la. Uma flecha que ninguém atirou é o próprio `attacker`. O campo falta quando nada causou o golpe ou quando quem o causou já não existe. Se um plugin reivindica `invulnerability`, um golpe em um jogador o dispara também durante o cooldown, porque a reivindicação decide depois. Suportes de armaduras, barcos, carrinhos de mina, entidades penduradas, cristais do End, itens e entidades personalizadas não o disparam. Uma entidade personalizada tem o próprio [callback `hurt`](registries.md). Para alterar a armadura, os escudos ou o cooldown, reivindique o [provedor `"combat"`](providers.md#combat).
 
 `"entity_death"` dispara quando um mob morre. `killer` é o jogador que o feriu nos últimos 100 ticks, e `weapon`, o que ele segurava quando o mob morreu. `source`, `attacker` e `direct` têm o mesmo sentido que em `"player_death"`. Alterar `drops` e `xp` muda o que cai. O servidor pode enviar a própria mensagem de morte, como a que o dono de um animal de estimação recebe, antes ou depois deste evento, então não conte com a ordem. A morte de um jogador dispara `"player_death"` no lugar deste.
+
+`"player_natural_spawning"` é executado em `RegionCtx` no máximo uma vez por tick para cada jogador que não seja espectador, antes da geração natural e somente quando algum tipo de criatura está abaixo do seu limite. Defina `radius` como um inteiro de 0 a 8 (padrão 8). Um grupo pode começar em um chunk válido se o centro estiver a menos de `16 * radius` blocos na horizontal de pelo menos um participante. Cancelar ou definir zero remove apenas a contribuição desse jogador naquele tick. Grupos podem cruzar o limite. Os limites de criaturas, as distâncias mínimas dos jogadores, o tempo habitado, os geradores especiais e os blocos geradores permanecem iguais. Leia `radius` em vez de supor 8, pois uma versão posterior pode partir de outro valor. Um handler que falha, ou que o servidor pula porque o plugin já gastou seu tempo, deixa o raio como os handlers anteriores o definiram. Um jogador que está se desconectando não é consultado e conta com o raio padrão.
 
 `"entity_spawn"` dispara antes que uma entidade chegue a um mundo, seja qual for a origem: um mob, um item solto, uma flecha, um barco, um bloco que cai ou um raio. `reason` é um [`SpawnReason`](api/types.md#spawnreason). A entidade ainda não está lá: só os handlers do evento podem lê-la, com `entity_snapshot`, e `entities_in_box` não a encontra. Eles podem mudá-la como qualquer outra, e isso é feito quando ela já está. Para um bloco que cai, TNT, um golem ou um wither, `entities_in_box` retorna `unsupported`. Uma montaria e quem a monta disparam um cada. Não dispara para jogadores, para o que volta com um chunk salvo ou com um jogador, nem para o que passa por um portal. Também não dispara durante uma chamada de uma [instância live](live-instance.md) nem para um chunk que a chamada de um plugin carrega.
 
@@ -543,9 +736,21 @@ Para salvar o progresso, configure `progression.Track` com uma chave estável e 
 
 `"projectile_hit"` é disparado quando uma flecha, um tridente, um item arremessado, uma bola de fogo, um projétil de vento, um projétil de shulker, um cuspe de lhama, uma boia de pesca ou um foguete de fogos de artifício atinge uma entidade ou um bloco, antes que o impacto tenha qualquer efeito. `entity` é o que foi atingido, que pode ser um jogador; no caso do dragão de Ender é o próprio dragão, seja qual for a parte atingida. Caso contrário, `pos` é o bloco. Cancelar um impacto em uma entidade deixa o projétil seguir voando, e ele não atinge mais essa entidade. Cancelar um impacto em um bloco deixa o bloco como está. Um item arremessado, uma bola de fogo, um projétil de shulker ou um cuspe some sem seu efeito; uma flecha, um tridente ou uma boia para ali mesmo assim, e um foguete segue voando. Uma flecha que atinge várias entidades dispara o evento para cada uma. Uma boia apoiada em um bloco, ou um foguete pressionado contra um, o dispara a cada tick. A borda do mundo não o dispara. O que um handler muda no mundo só muda depois do impacto.
 
+`"projectile_enter_liquid"` avisa que um dos projéteis de `"projectile_hit"` entrou na água ou na lava. Procure o mesmo `projectile` em `"projectile_fired"` para identificar o item usado. Ele vem antes de um impacto no fim do mesmo movimento, mas a boia de pesca e o cuspe de lhama atingem primeiro. Uma boia que flutua não o dispara de novo, nem um projétil que só segue aquilo a que está preso. Nada é avisado para um projétil que já não existe, como um foguete que explodiu no mesmo tick. O que um handler muda no mundo só muda depois do impacto. A chamada é pulada se os plugins não tiverem mais tempo nesse tick.
+
+Cancele `"projectile_prepare"` para impedir a salva inteira antes de gastar munição ou durabilidade. Se o servidor pular uma verificação que tem um ouvinte, o uso também será recusado. Na besta, `phase` vale `load` antes de retirar a munição e `launch` antes do disparo. Os demais projéteis usam `launch`. Se cancelar `launch`, a besta continua carregada. Só o arco informa a força do disparo em `power`, de 0,1 a 1. O olho do End faz a consulta antes de buscar uma fortaleza, mesmo que não encontre nenhuma. Recolher a linha e usar Correnteza não disparam esse evento.
+
+`"projectile_fired"` informa cada projétil aceito pelo mundo antes dos encantamentos de geração. Compare `projectile` em `"projectile_hit"`. Os dois eventos só se aplicam a usos por jogadores, incluindo tridentes arremessados, foguetes lançados à mão e olhos do End.
+
+Todos os projéteis de uma salva têm o mesmo número positivo `shot` na conexão atual do jogador. O `index` começa em 0, inclusive para um disparo único. Projéteis cancelados ou recusados deixam lacunas. O servidor pode pular a notificação se o orçamento do jogador acabar ou se o evento for grande demais. Não use essas notificações para contar munição.
+
+Os dois eventos informam a mão usada em `hand` e a pilha completa antes do uso em `item`, com os dados personalizados e toda a carga da besta. Em um arremesso, é o item que o jogador tinha na mão. Quando presente, `ammo` contém a pilha escolhida antes da retirada, o primeiro projétil carregado antes de disparar a besta ou a flecha ou o foguete que saiu da arma. Use `Filter.Weapon` para o item na mão e `Filter.Stack` para a munição separada. Em ambos os manipuladores, `inventory_set` no inventário do jogador retorna `STATUS_CONFLICT`. Isso também vale para os serviços e eventos personalizados que qualquer um dos dois manipuladores chamar.
+
 `"projectile_launch"` é disparado antes de um jogador lançar uma flecha, um foguete com uma besta, uma poção arremessável, uma pérola do End, uma bola de neve, uma bola de gelo, um ovo, um frasco de experiência, uma carga de vento ou um anzol. Você pode cancelar cada disparo separadamente. O cancelamento impede que o projétil apareça e evita os efeitos de encantamentos ativados nesse momento. O uso do item ainda conta, inclusive o consumo do item e o desgaste da arma.
 
-`shooter` é o handle do jogador como entidade. O handle `projectile` só tem um instantâneo quando a entidade entra no mundo. O anzol não tem `item`. Só é possível alterar `velocity`, em blocos por tick, com cada componente de -10 a 10. Tridentes arremessados, olhos de ender, disparos de criaturas, ejetores, foguetes usados à mão, invocações, transferências e carregamentos de entidades não disparam o evento.
+Ao lançar a vara, `fishing_max_distance` indica o mais longe que o anzol pode ficar de seu dono, em blocos. O valor inicial é 32. Um handler só pode alterá-lo ao lançar a vara, para um valor acima de 0 e até 512, e não pode apagá-lo. No limite exato, o anzol continua preso. A distância é verificada novamente no próximo tick ou ao recolher a linha. Os clientes só mostram um anzol a até cerca de 64 blocos do jogador, e a linha acaba quando o chunk do anzol é descarregado. Para uma linha mais longa, mantenha esse chunk carregado.
+
+`shooter` é o handle do jogador como entidade. O handle `projectile` só tem um instantâneo quando a entidade entra no mundo. O anzol não tem `item`. É possível alterar `velocity`, em blocos por tick, com cada componente de -10 a 10, e desde a API 1.78 também `fishing_max_distance`. Tridentes arremessados, olhos de ender, disparos de criaturas, ejetores, foguetes usados à mão, invocações, transferências e carregamentos de entidades não disparam o evento.
 
 Valem os limites de tempo habituais por cliente. Se o tempo se esgotar e um manipulador que poderia cancelar o disparo for ignorado, o servidor pode impedir o lançamento. O uso do item ainda conta. Durante este evento, `inventory_set` retorna `STATUS_CONFLICT` para o inventário do jogador do evento. Agende as alterações no inventário para depois da ação.
 
@@ -631,6 +836,7 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"tick_start"` | não | `tick` |
+| `"experience_orb_rules"` | não | `merge_distance`*, `combine_values`*, `pickup_limit`*, `pickup_delay`* |
 | `"tick_end"` | não | `tick` |
 | `"player_break_result"` | não | `request`, `origin`, `op`, `pos`, `reason`, `check_failed`? |
 | `"datapack_reload"` | não | |
@@ -644,6 +850,8 @@ Estes rodam na instância global. `"tick_end"` também roda em cada região: um 
 
 Depois da fase dos mundos e antes da barreira, `"tick_end"` roda uma vez por região ativa, na ordem das dimensões e depois por ID de região. Por último, roda uma vez na instância global. Tickets de simulação podem manter uma região ativa sem jogadores. Sem regiões, só ocorre a chamada global. Com a simulação congelada, o mesmo horário do jogo pode se repetir. O evento não dispara durante a preparação dos mundos nem quando o servidor vazio está em pausa. As chamadas compartilham o orçamento restante do tick. Um handler não pode alterar `tick`, cancelar esse evento ou dispará-lo de forma recursiva.
 
+`"experience_orb_rules"` é disparado uma vez por tick na instância global, antes de `"tick_start"`, e vale para todos os mundos. Os quatro campos editáveis começam cada tick com os valores do Vanilla. Um valor fora do intervalo dá `bad_argument` e não muda nada. `merge_distance` é a quantos blocos além de cada lado da sua caixa delimitadora um orbe procura outros para se juntar (de 0 a 8, padrão 0,5). Ele procura a cada 20 ticks, inclusive através de paredes. Com `combine_values`, orbes de qualquer valor se juntam em um só com o total, até 32.767 pontos de experiência. Remendo e `"player_experience_gain"` veem então esse total como um único orbe. Se o total for maior, continuam valendo as regras do Vanilla. `pickup_limit` é quantos dos orbes em que toca um jogador coleta de uma vez (de 1 a 1.024, padrão 1). Cada orbe de uma pilha conta e passa por Remendo separadamente. `pickup_delay` é a espera em ticks até a próxima coleta (de 0 a 20, padrão 2). Com 0, o jogador pode coletar de várias pilhas até o limite. Com uma espera maior, só coleta da primeira pilha.
+
 `"server_started"` dispara uma vez ao concluir a inicialização. `"server_stopping"` dispara antes de descarregar os plugins e antes do salvamento final, tanto na parada normal quanto no encerramento com transferência de jogadores. A pausa reversível da reinicialização a quente não dispara `"server_stopping"`. `"player_quit"` não dispara para os jogadores conectados quando o servidor para, com ou sem transferência, então salve também em `"server_stopping"` ou em `on_unload` o que você guarda deles. Os dois eventos usam a instância global, e cada manipulador tem os mesmos 5 segundos que `on_load`. `game_port` é a porta em que os clientes Java se conectam, e só está presente quando o servidor usa o provedor de identidade local dele e conhece a porta.
 
 `"chunk_load"` dispara quando um chunk com região proprietária fica completo pela primeira vez. `generated` é verdadeiro para terreno recém-gerado e falso para um chunk lido do disco. `"chunk_unload"` dispara antes de descartar um chunk que já esteve completo durante o jogo, não ao apenas perder esse estado nem no desligamento. Os dois handlers recebem `world` e `chunk`, podem consultar o chunk durante a chamada e usam o orçamento de tick da região proprietária. Chunks sem região (`GLOBAL`) não disparam nenhum dos dois eventos. Sem assinantes, o processamento não muda; a reprodução mantém a ordem das chamadas. Nos dois é possível buscar jogadores, mas a maioria das outras chamadas sobre um jogador falha com `out_of_region`, mesmo que ele esteja na região do chunk.
@@ -656,4 +864,4 @@ Um plugin recebe `"plugin_enabled"` quando outro termina de carregar depois dele
 
 Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depois `"plugin_enabled"`. Se o carregamento ou a substituição for recusado, não haverá aviso de ativação nem de recarga. Quando uma falha desativa um plugin, `budget` indica que o tempo ou o combustível acabou e `faults` indica um pânico ou um retorno de erro. O aviso chega fora da chamada que falhou, no próximo tick ou antes de recarregar ou encerrar. Falhas nos ouvintes aguardam o fim do aviso atual. O encerramento definitivo segue a ordem inversa e só envia `unload` a ouvintes ainda ativos. Uma transferência reversível não envia avisos de descarregamento.
 
-Disparados hoje: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_server"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"projectile_launch"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Disparados hoje: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"experience_orb_rules"`, `"explosion"`, `"falling_block_land"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"jukebox_playlist_advance"`, `"mob_item_damage"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_server"`, `"player_change_world"`, `"player_chat"`, `"player_client_tick_end"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_natural_spawning"`, `"player_quit"`, `"player_respawn"`, `"player_sign_command"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_enter_liquid"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

@@ -223,7 +223,7 @@ Aby nadać pierwszeństwo generowaniu nowego terenu, ustaw `leave-cpu-for-ticks=
 
 Ustawienie `chunk-workers` nadal określa liczbę wątków do generowania świata. Od tej wartości zależy też liczba wątków do odczytu i zapisu chunków, maksymalnie po 10. Starsze wydania dobierają rozmiar pul do liczby procesorów hosta i nie zapisują w dzienniku powyższego komunikatu. W takich wydaniach ustaw `chunk-workers` na wartość o jeden mniejszą od limitu CPU. Przy 4 procesorach użyj `CALCITE_PROPERTY_CHUNK_WORKERS=3`, a w panelu wpisz `chunk-workers=3` w pliku `calcite.properties`.
 
-Jeśli serwer ma do dyspozycji co najmniej 3 procesory, a gracze są daleko od siebie, na kilku wątkach obsługuje też pojawianie się mobów, losowe ticki, deszcz i śnieg. W dzienniku pojawia się wtedy wpis `Parallel regions: on`. Aby samodzielnie o tym zdecydować, ustaw `parallel-regions` na `true` lub `false` albo użyj zmiennej `CALCITE_PROPERTY_PARALLEL_REGIONS`.
+Jeśli serwer ma do dyspozycji co najmniej 3 procesory, a gracze są daleko od siebie, na kilku wątkach obsługuje też pojawianie się mobów, losowe ticki, deszcz i śnieg. W dzienniku pojawia się wtedy wpis `Równoległe przetwarzanie regionów: włączone`. Aby samodzielnie o tym zdecydować, ustaw `parallel-regions` na `true` lub `false` albo użyj zmiennej `CALCITE_PROPERTY_PARALLEL_REGIONS`.
 
 ### Własny obraz {#your-own-image}
 

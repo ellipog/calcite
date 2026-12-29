@@ -30,7 +30,7 @@ Resultado: [`handle:subscription`](README.md#handles). A assinatura.
 
 ## event_cancel
 
-Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check` ou `block_break_check` é definitivo, e tentar desfazê-lo retorna `denied`.
+Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check`, `block_break_check` ou `player_sign_command` é definitivo, e tentar desfazê-lo retorna `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Resultado: [`enum:EventFlag`](types.md#eventflag). Os bits de `EventFlag`.
 
 ## event_subscribe_filtered
 
-Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` e `portal_use`, e retorna `bad_argument` para outros eventos. Em `projectile_hit`, o filtro olha o projétil, não o que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
+Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` e `portal_use`, e retorna `bad_argument` para outros eventos. Nos dois eventos de projétil, o filtro se aplica ao projétil, não ao que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

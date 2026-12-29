@@ -1272,13 +1272,203 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 結果: `bytes`. NBT テキストコンポーネントの接尾辞。接尾辞がなければ空のテキストコンポーネント。
 
+## player_merchant_preview
+
+村人の将来の取引を確保し、同じ村人のメニューが開いていてクライアントがチャンネルを通知済みならプレビューを送ります。取引がなければ 0、あれば 1 の後にバニラ形式の取引データが続きます。確保した取引は保存され、レベルアップで解放されます。 `plugin.toml` に `protocol` がないと `unsupported` を返します。取引はプレビュー時の村人の位置で生成され、価格には評判や村の英雄の効果が反映されません。バニラの探検家の地図は取引レベルが解放されるまでリセットで再抽選できます。解放時に村人の現在地からバックグラウンドで目的地を探し、地図が完成すると取引が表示されます。目的地が見つからない場合は同じ取引セットから未使用の候補を試します。検索を遅らせるのはバニラと同じく探検家の地図の変更処理に破棄フィルターが続く場合だけです。別の形式のデータパックではティック中に検索することがあります。作成済みの地図を含む組はリセットしても変わりません。大きすぎるペイロードはエラーなしで省略されます。リセット後やレベルアップ後は再度要求してください。 取引画面が閉じているかチャンネルが未登録なら `not_found`、行商人なら `bad_argument`、チャンネルを使用できなければ `denied`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 取引メニューを開いているプレイヤー。 |
+| `channel` | `str` | プラグインが登録したプレイ用チャンネル。 |
+
+成功時は 0 を返します。
+
+## player_enchantment_seed
+
+エンチャントテーブルがプレイヤーへの候補を作るときに使うシードを読み取ります。エンチャントするたびに変わります。保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `i32`. シード。
+
+## player_set_enchantment_seed
+
+呼び出しに成功すると、エンチャントテーブルがプレイヤーへの候補を作るときに使うシードを設定します。開いているテーブルは、次のティックで候補を作り直します。アイテム、シード、本棚が同じなら候補は常に同じです。すでに同じシードなら何も変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `seed` | `i32` | シード。0 で保存されたプレイヤーには、次に参加したときランダムなシードが割り当てられます。 |
+
+成功時は 0 を返します。
+
+## player_post_effects
+
+今回の呼び出しでの変更も含め、プレイヤーのポストエフェクトを順番に列挙する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. 完全なエフェクト ID を文字列で格納した無名の NBT リスト。
+
+## player_set_post_effects
+
+呼び出し成功時に一覧を置き換える。各 ID は最初の出現だけを残す。空のリストはすべてのエフェクトを解除する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `effects` | `bytes` | 最大 1,024 個の文字列からなる無名の NBT リスト。入力と完全な ID のリストはいずれも 1 MiB 以内。 |
+
+結果: `bool`. リストが変わったかどうか。
+
+## player_change_post_effect
+
+未登録のポストエフェクトを末尾に追加するか、最初に一致したものを削除する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `effect` | `str` | エフェクト ID。名前空間を省略すると `minecraft` になる。 |
+| `add` | `bool` | 追加は true、削除は false。 |
+
+結果: `bool`. リストが変わったかどうか。
+
+## player_resend_post_effects
+
+呼び出し成功時に、変更がなくても現在のリストを再送する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+成功時は 0 を返します。
+
+## player_chunk_sent
+
+プレイヤーのワールドでチャンクが送信済みかを確認します。チャンクは読み込みません。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+
+結果: `bool`. サーバーが送信し、送信済みとして保持している間は真です。受信の確認にはなりません。
+
+## player_sent_chunks
+
+サーバーがプレイヤーに送信し、送信済みとして保持しているチャンクをコピーします。プレイヤーにアクセスできる呼び出しで使います。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. 値はすべてリトルエンディアンです。ヘッダーのサイズが `u32`（現在は 32）、描画距離が `i32`、ワールドハンドルが `u64`、続いて中心 X、中心 Z、幅が `i32`、その後に 0 が 4 バイトです。ヘッダーの後はチャンクごとに 1 ビットで、各バイトの最下位ビットから並び、8 バイト単位に揃えます。X ごとの行で、行の中は Z の順です。どちらも、中心から幅の半分（切り捨て）を引いた位置から始まります。立っているビットが送信済みのチャンクです。幅 0 は表示範囲がまだないことを示します。後のバージョンでヘッダーが長くなることがあるため、示されたバイト数だけ飛ばしてください。`SentChunks.read` で読み取れます。
+
+## player_spin_attack
+
+呼び出しに成功するとプレイヤーの回転攻撃を開始、または終了します。トライデントの加速、浮き上がり、効果音は別の処理です。観戦者または乗り物に乗っているプレイヤーの場合は `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョン内の生存中のプレイヤー。 |
+| `ticks` | `i32` | 持続時間のティック数です。1 から 1200 を指定します。0 は現在の回転を終了します。 |
+| `damage` | `f32` | クールダウンなどの補正前の基本ダメージ。0 以上の有限値です。 |
+| `item` | `bytes` | 独立した武器として使う NBT スタック。素手で回転する場合は空のバイト列です。 |
+
+成功時は 0 を返します。
+
 ## player_change_server
 
 プレイヤーを今の接続のまま、ネットワーク内の別のサーバーに送ります。移動はキューに入ります。呼び出したハンドラーまたはコールバックが戻ると `player_change_server` が発火し、キャンセルされると移動を破棄します。移動先に空きができるまで、プレイヤーはここで遊び続けます。空きがなければここに残り、理由がチャットで伝えられます。ネットワークにないサーバーには `not_found`、このサーバー自身には `bad_argument`、`player_transfer` または `player_change_server` のハンドラー内では `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 445 | 1.52 | region, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
+| 476 | 1.86 | region, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

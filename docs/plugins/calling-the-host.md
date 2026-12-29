@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
-| `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component or the permission isn't a valid node. |
+| `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
@@ -82,6 +82,21 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `block_state_name` | A block state written out with every property, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` past the last state. |
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
 | `text_plain` | A component's plain text, with translations in English as the server logs them. A key vanilla doesn't have gives the component's fallback, or the key itself. While plugins load at startup, vanilla's texts aren't read yet, so a translation always gives its fallback or key. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
+
+## Vectors and boxes
+
+Use `calcite.geometry` on `Vec3`, `Location` and `Aabb` values without calling the server. `rotate` takes radians. `direction` reads yaw and pitch in degrees. `location_distance` returns `none` for different worlds.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` includes the lower faces and excludes the upper ones. `ray_trace` returns the first face within reach, the exit face when starting inside, or `none` for a miss or a zero direction. It tests only the given box. Blocks in the way do not stop the ray. `player_location` is at the player's feet, so raise `y` to the eyes before you aim, by 1.62 blocks for a standing player.
 
 ## The whole world
 
@@ -120,7 +135,7 @@ A call sees its own changes at once: players and entities where it moved them, b
 | Call | Returns | Fails with |
 | --- | --- | --- |
 | `server_worlds` | A `WorldInfo` for each loaded world: its handle, lowest Y and height. Also in the region and global scopes. | `wrong_phase` during the load. |
-| `chunk_loaded` | Whether a chunk is loaded, in any world. Also in the region and global scopes. [`terrain_request`](worlds-and-blocks.md) asks for one that isn't, which comes a few ticks later. | `stale_handle` for a world that isn't loaded. |
+| `chunk_loaded` | Whether a chunk is loaded, in any world. Also in the region and global scopes. [`terrain_request`](worlds-and-blocks.md) asks for one that isn't, which comes a few ticks later. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `stale_handle` for a world that isn't loaded. |
 | `entity_world` | The world an entity is in. Also in the region scope. | `stale_handle` |
 | `entity_by_uuid` | A loaded entity, or an online player's, by its UUID. Only in the server scope. | `not_found` |
 | `player_has_played` | Whether a player has been on the server before. Only in the server scope. | |
@@ -128,7 +143,7 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `world_uuid` | A world's own UUID, the same after a restart. Bukkit's `uid.dat` in the world's folder gives it where there is one. Also in the region and global scopes. | `wrong_phase` during the load. `stale_handle` |
 | `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region and global scopes. | `wrong_phase` during the load. |
 | `player_sound`, `world_sound` | Play a sound named as `/playsound` names it, under a `SOUND_CATEGORY_*` slider. Also in the region scope. | `bad_argument` for a name that isn't an ID or an unknown slider. |
-| `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `stale_handle` |
+| `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `bad_argument` for a default above 6. `denied` inside a permissions provider's own check. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region and global scopes. | `wrong_phase` during the load. |
 | `network_servers` | The servers of the [network](../guide/network.md) this one is in, itself among them, as an NBT list. The SDK's `servers(ctx)` reads it. Empty for a server that isn't in one. Also in the region and global scopes. | `wrong_phase` during the load. |
 

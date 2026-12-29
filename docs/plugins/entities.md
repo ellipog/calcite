@@ -54,14 +54,16 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. |
+| `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. `stale_handle` for a world that isn't loaded. |
 | `entity_filter(spec)` | The filter for what `spec` asks for, an NBT compound with `types`, `type_tag` and `category`, each optional. The same `spec` always gives the same filter. [`@entity_filter`](events.md#entity-filters) calls it. | `bad_argument` for an unknown key or category or a value of the wrong type. `bad_layout` for bytes that aren't an NBT compound. `budget_exceeded` past 64 filters in one plugin. `not_found` after load for a filter the plugin never made. |
 | `entity_matches(entity, filter)` | Whether an entity, a player or not, passes a filter. | `bad_handle` or `stale_handle` for a filter that isn't the plugin's. `out_of_region`. |
-| `entity_spawn(world, kind, at, nbt)` | Queues a summon in this region, as `/summon` does, and returns its handle. `nbt` is an NBT compound of extra data, or empty. | `denied` for a type that can't be summoned, or one that peaceful difficulty doesn't allow. `bad_argument` for a position outside the world or `nbt` with `Passengers`. `out_of_region`. `wrong_phase` in a `mob_ai` call, and in a `"player_death"` handler when the death happens during the entities' tick. |
+| `entity_spawn(world, kind, at, nbt)` | Queues a summon in this region, as `/summon` does, and returns its handle. `nbt` is an NBT compound of extra data, or empty. | `denied` for a type that can't be summoned, or one that peaceful difficulty doesn't allow. `bad_argument` for a position outside the world, `nbt` with `Passengers`, or a tag that isn't a compound. `bad_layout` for bytes that aren't one NBT tag. `bad_handle` for `kind` that isn't an entity type. `stale_handle` for a world that isn't loaded. `out_of_region`. `wrong_phase` in a `mob_ai` call, and in a `"player_death"` handler when the death happens during the entities' tick. |
 | `entity_remove(entity)` | Removes a non-player without killing it or dropping items. | `denied` for a player. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleports a local entity. A player's teleport out of the region passes through the barrier. | `bad_argument` for a position outside the world or an angle that isn't finite. `bad_handle` or `stale_handle` for the world. `denied` in a `"player_teleport"` handler. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Sets the velocity, in blocks per tick. | `bad_argument` for an axis that isn't finite or is over 10 either way. `out_of_region`. |
+| `entity_swing(entity, hand, kind, duration, to_self)` | Queues a swing without resetting attack strength. The main hand is 0 and the off hand is 1. The kind is 0 for none, 1 for a whack or 2 for a stab. The duration is in ticks. Set `to_self` to include the player. The call succeeds without a swing during the first half of an earlier one, or if the item in the player's hand doesn't swing. A swing can't be ended early, so a long one hides the entity's other swings for half its length. | `bad_argument` for a nonliving entity, an unknown hand or kind, or a negative duration. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules, as `/damage` does. `source` is a damage type and `attacker` a mob in this region, or the null handle for none. No player is credited, though a mob a player hurt in the last 100 ticks still counts as their kill. | `bad_argument` for an amount that's negative or not finite, a `source` that isn't a damage type, or an attacker that's a player or a tame animal with an owner. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Queues a visible hit without damage or knockback. Choose one viewer per call or use `none` for all players tracking the entity. Players don't track themselves, so set `to_self` to show it to the hit player as well. `yaw` is where the hit comes from, clockwise from the front in degrees. It tilts the hit player's own camera, and everyone else sees the same animation at any angle. | `bad_argument` for a nonliving entity or a nonfinite angle. `stale_handle` for a viewer who left or is dead. `out_of_region` if the entity or viewer is outside the region. |
 | `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument` for an amount that's negative or not finite. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. `duration` is ticks, or -1 for no end. `flags`: 1 ambient, 2 show particles, 4 show the icon. | `bad_argument` for a duration of 0 or below -1, an amplifier outside 0 to 255 or another flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument` for something that isn't a mob effect. `out_of_region`. |
@@ -106,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
 
+## Displays and interactions
+
+`calcite.displays` edits saved entities for everyone tracking them. Use `RegionCtx` or `ServerCtx` with `whole_world`. Spawns and edits require `world_write` and take effect at step end. Use a virtual object for a view that only one player sees.
+
+`DisplayState.read` gives the transformation, lighting and content. A display’s width and height control culling. An interaction’s dimensions change its hit box. `Interaction.read` also gives the last attack and use, each with a player UUID and game tick when present.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+The last argument of `DisplayEdit.apply` starts interpolation with a fresh delay in ticks. The server sends this delay to viewers and leaves it out of the save. `teleport_duration` takes 0 to 59 ticks. `Brightness` sets block and sky light from 0 to 15 each. `clear_brightness` removes the override, so the world lights the display again. The editor rejects negative dimensions and durations, nonfinite transforms and zero-length rotation quaternions.
+
+Use `DisplayEdit.spawn` with `DisplayKind.Item(some(stack))` for an `ItemEdit`. Later edits can change `item_display` and keep the stack. Merging item components cannot reliably replace a whole stack. For a block display, supply a resolved `BlockData`.
+
 ## Mob orders
 
 A plugin can tell a mob what to do without replacing its AI. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` and `mob_attack` work on any mob in the region from events, tasks and commands, with the `providers` capability on hosts from 1.45 on. This plugin sends iron golems after a player who attacks another:
@@ -143,6 +170,26 @@ The mob follows an order once, the next time it thinks. Its own goals or Brain k
 
 An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
 
+## Armor stands
+
+`ArmorStand.read(ctx, stand)` gives the six rotations, including the nonzero defaults for arms and legs, and the flags `small`, `arms`, `base_plate`, `visible` and `marker`. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. Changes need `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Give finite angles in degrees. Each part you set gets all three angles. Omitted axes default to zero. Other parts and equipment stay as they were. Use `edit.spawn(ctx, world, at)` for a new stand. Read or edit it in a later call. Full turns are dropped, so 405 reads back as 45.
+
+`state.locked(slot, lock)` checks an explicit lock on a hand or armor slot. `Disabled` skips the slot when choosing where an item goes. `Add` prevents filling an empty slot and `RemoveOrReplace` protects an occupied one. Hidden arms and markers also affect player use. Commands can still change equipment. Dispensers check only `Disabled`, which doesn't keep an item in the main hand: use `RemoveOrReplace` for that. Pass `false` to `set_lock` to clear a lock. Group lock changes in one edit because they share one saved number. A second edit in the same callback starts from the old locks and undoes the first one's lock changes.
+
 ## Custom entity types
 
 An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own.
@@ -171,14 +218,15 @@ pub struct Brute {
 
 | Key in `mob` | What it is |
 | --- | --- |
-| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. |
+| `base` | The mob it's made on: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig`, or since API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` or `minecraft:iron_golem`. Since API 1.55 also `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` and `minecraft:guardian`. |
 | `attributes` | Base values by attribute (default the base's). A mob starts at its full health. `minecraft:scale` gives it another size, which vanilla clients draw. An attribute that neither the base nor a goal in `goals` gives it, or a value out of its range, is refused. |
 | `experience` | What a player's kill gives, up to 1,000,000 (default the base's). |
 | `name` | What it's called where a client has no translation for the type. |
 | `goals` | What it does: `'base'` (default), `'none'` or a [list of goals](#goals-of-its-own). |
 | `sounds` | What it sounds like: `ambient`, `hurt`, `death` and `step`, each a sound's ID or `'none'` (default the base's), and `ambient_interval`, how many ticks it's quiet at least after an ambient sound. An ID that isn't `minecraft:` is heard by players whose resource pack has it. Since API 1.51. |
+| `spawns` | Where it [spawns by itself](#spawning-by-itself) (default nowhere). Since API 1.53. |
 
-Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, and the base's own `template`, `width`, `height` and `eye_height`. Registering it with another key, in `mob` too, returns `bad_argument`.
+Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summonable`, the base's own `width`, `height` and `eye_height`, and [`template` and `data`](#what-its-shown-as). Registering it with another key, in `mob` too, returns `bad_argument`.
 
 - **What it's taken for:** its base. An iron golem attacks one made on a zombie, and a villager that one kills can turn into a zombie villager. It's in every entity type tag its base is in, and a data pack can add it to more.
 - **Selectors and predicates** go by its own type: `@e[type=zombie]` doesn't find one made on a zombie.
@@ -186,8 +234,8 @@ Beside `mob`, such a type takes `callbacks` (only `interact`), `category`, `summ
 - **When a player uses it,** it does what its base does, unless its [`interact` callback](registries.md#callbacks) handles the use. One click can call it for the main hand and then for the off hand, so check `hand`.
 - **Drops** come from the loot table `<namespace>:entities/<path>` where the plugin's or the world's data pack has it, else from its base's.
 - **It stays what it is.** Water, powder snow and lightning don't turn it into another mob, it calls no reinforcements and rides no other mob as it spawns. It breeds only with its own type.
-- **Mob caps** count it in its `category` (default the base's). It doesn't spawn by itself.
-- **Clients** are shown the base, unless they know the type through their remap.
+- **Mob caps** count it in its `category` (default the base's). It spawns by itself only where [`spawns`](#spawning-by-itself) says so.
+- **Clients** are shown its [`template`](#what-its-shown-as) (default the base), unless they know the type through their remap.
 
 Calls and claims that take its ID, and its `interact` callback, came in API 1.49.
 
@@ -229,6 +277,78 @@ Each takes a `priority` from 0 to 1,000, lowest first, and these keys:
 `target` is `minecraft:player` or one of vanilla's mobs, and never takes in the mob's own type. Speeds multiply its movement speed, by 3 at most. The goals run without a call to your plugin, and `goal_add`, `goal_remove` and `goal_move` work beside them, by the names here. `goals` came in API 1.50.
 
 The limits: `distance` is 1 to 64, `interval` 0 to 1,200 ticks and `chance` 0 to 1, and a type lists at most 32 goals. A type that goes past one isn't registered: `bad_argument`.
+
+A mob made on a vex, phantom, ghast, squid or glow squid moves only by its base's own goals, so its `goals` is `'base'` or `'none'`. One made on a dolphin or guardian can't list `FloatGoal`, `WaterAvoidingRandomStrollGoal` or `PanicGoal`, which are for mobs that walk.
+
+### What it's shown as
+
+A client that doesn't know the type is shown its `template`: the base, or another of vanilla's mobs that you name.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+To the server it's still its base, with the base's size, so pick one that's about as big. The client sees its name, health, effects, fire, equipment and death, and that it's a baby where both can be one. It doesn't see what only the base has, such as a wolf's collar or a guardian's beam. An ender dragon can't be the `template`, nor can anything that isn't a mob.
+
+`data` gives it values of its own, which only clients that know the type are sent. They're written as in the [example for a plain type](registries.md#callbacks), but their `index` goes on from the base's last:
+
+| Base | First `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+The mob keeps them by name under `calcite:data` in its NBT. `entity_nbt_merge` with `{"calcite:data":{"brutes:mood":2}}` changes one. A value that's missing or doesn't fit its codec counts as the default. Codecs that need the server's registries, such as `item` and `text`, are refused.
+
+`data` and a `template` other than the base came in API 1.55.
+
+### Spawning by itself
+
+`spawns` lists the biomes where the mob comes by itself, as vanilla's mobs do:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Key | What it is |
+| --- | --- |
+| `biomes` | A biome, a biome tag with `#` in front, or a list of them. One the world doesn't have is skipped. |
+| `weight` | How often it's picked among the mobs of its `category` there, from 1 to 10,000. Vanilla's pig has 10 in the plains. |
+| `min`, `max` | How many come in a pack, from 1 to 64 (default 1, and for `max` the same as `min`). Outside new chunks a pack stops at the most the base comes in, 4 for most. |
+
+- **Light, ground and room** are its base's: one made on a zombie needs the dark, one made on a cow needs grass and light. Its `scale` isn't counted.
+- **Its `category`** decides how often it's tried. A `monster` can come every tick, while a `creature` comes in new chunks and then every 400 ticks. Nothing in `misc`, an iron golem's, spawns by itself, so a type made on one needs another `category`. Where that's another than its base's, it also decides who stays: a `creature` is kept, and any other goes away when no player is near.
+- **Structures** with mobs of their own, such as a Nether fortress, get only those.
+
+A type lists at most 32 entries. One with a value that's out of range, or that isn't `summonable`, isn't registered: `bad_argument`. `spawns` came in API 1.53.
+
+### Spawn eggs and spawners
+
+Spawn eggs, spawners and trial spawners take the ID of your plugin's `summonable` types as they take a vanilla type's, from Calcite 1.2. One that isn't `summonable` doesn't come.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **A mob** comes where its base would: one made on a zombie needs the dark at a spawner, and its egg does nothing in peaceful. Any other type only needs room for its size.
+- **`MaxNearbyEntities`** counts entities of its own type, not of its base.
+- **The middle mouse button** gives a creative player the base's egg with the mob's own ID.
+- **Vanilla clients** are sent the base or the `template`, or `minecraft:marker` without one. An egg then has the type's ID in `custom_data` as `"calcite:entity"`, which is the server's, so don't set it.
+- **Without your plugin,** a spawner keeps the type and waits, while an egg loses it and is a plain one from then on.
 
 ### While the plugin isn't loaded
 

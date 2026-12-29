@@ -15,6 +15,10 @@ import resources.identifier.{Identifier}
 pub const MARKER: str = "calcite:item"
 /// The component the marker is in.
 pub const CUSTOM_DATA: str = "minecraft:custom_data"
+/// The `custom_data` key a stack is marked with whose `entity_data` names a plugin's entity type,
+/// that type's whole ID, where a client is told of a vanilla type instead (CAL-2193).
+const TYPE_MARKER: str = "calcite:entity"
+const ENTITY_DATA: str = "minecraft:entity_data"
 const USE_COOLDOWN: str = "minecraft:use_cooldown"
 const ITEM_NAME: str = "minecraft:item_name"
 const ITEM_MODEL: str = "minecraft:item_model"
@@ -24,6 +28,100 @@ const ITEM_MODEL: str = "minecraft:item_model"
 pub fn has_views(r: Registries) -> bool {
     let ext = r.item_extensions else return false
     return not ext.value.views.is_empty()
+}
+
+/// Whether a stack written for a client can differ from the server's: one of a custom item shown as
+/// its base, or one that names a plugin's entity type.
+pub fn shows_stacks(r: Registries) -> bool {
+    return r.spawned != none or has_views(r)
+}
+
+// `data`, an entity's, as one of the type `kind`, its `id` put last as `TypedEntityData` writes it.
+fn as_type(data: JavaHashMap<String, Tag>, kind: own String) -> JavaHashMap<String, Tag> {
+    var out = data.copy()
+    _ = out.remove(String("id"))
+    out.insert(String("id"), Tag.Str(kind))
+    return out
+}
+
+/// A stack's patch `patch`, each component by its whole ID, as a vanilla client is sent it where its
+/// `entity_data` names a plugin's entity type: the vanilla type it's shown as in its place, and
+/// the plugin's in `custom_data`, which is how a stack the client sends back is known again
+/// (CAL-2193). None where it names none.
+pub fn shown_type_patch(r: Registries, patch: List<(String, Tag)>) -> List<(String, Tag)>? {
+    if r.spawned == none { return none }
+    let at = patch.position(|p| p.0 == ENTITY_DATA) else return none
+    let Tag.Compound(given) = patch[at].1 else return none
+    let Tag.Str(named) = given.find("id") else return none
+    let shown = r.shown_type(named.copy()) else return none
+    var data = JavaHashMap<String, Tag>()
+    var out = List<(String, Tag)>()
+    for (k, value) in patch {
+        if k == CUSTOM_DATA {
+            if let Tag.Compound(m) = value { data = m.copy() }
+        } else if k == ENTITY_DATA {
+            out.push((k.copy(), Tag.Compound(as_type(given, shown.copy()))))
+        } else if k != "!{CUSTOM_DATA}" {
+            out.push((k.copy(), value.copy()))
+        }
+    }
+    data.insert(String(TYPE_MARKER), Tag.Str(named.copy()))
+    out.push((String(CUSTOM_DATA), Tag.Compound(data)))
+    return some(out)
+}
+
+/// The patch a client was sent as `patch`, by `shown_type_patch`. None where it wasn't.
+pub fn restored_type_patch(r: Registries, patch: List<(String, Tag)>) -> List<(String, Tag)>? {
+    if r.spawned == none { return none }
+    let marked = patch.position(|p| p.0 == CUSTOM_DATA) else return none
+    let Tag.Compound(custom) = patch[marked].1 else return none
+    let Tag.Str(named) = custom.find(TYPE_MARKER) else return none
+    let at = patch.position(|p| p.0 == ENTITY_DATA) else return none
+    let Tag.Compound(given) = patch[at].1 else return none
+    let Tag.Str(sent) = given.find("id") else return none
+    if r.shown_type(named.copy()) != some(sent.copy()) { return none }
+    var out = List<(String, Tag)>()
+    for (k, value) in patch {
+        if k == CUSTOM_DATA {
+            var data = custom.copy()
+            _ = data.remove(String(TYPE_MARKER))
+            if not data.is_empty() { out.push((k.copy(), Tag.Compound(data))) }
+        } else if k == ENTITY_DATA {
+            out.push((k.copy(), Tag.Compound(as_type(given, named.copy()))))
+        } else {
+            out.push((k.copy(), value.copy()))
+        }
+    }
+    return some(out)
+}
+
+/// What a spawner's sent to spawn, `entity`, as a vanilla client is sent it, which shows it in the
+/// spawner: a plugin's type as the vanilla one it's shown as, and what rides it too (CAL-2193). None
+/// where it's sent as it is.
+pub fn shown_entity(r: Registries, entity: Tag) -> Tag? {
+    if r.spawned == none { return none }
+    let Tag.Compound(given) = entity else return none
+    var out = given.copy()
+    var changed = false
+    if let Tag.Str(named) = given.find("id") {
+        if let shown = r.shown_type(named.copy()) {
+            out = as_type(given, shown)
+            changed = true
+        }
+    }
+    if let Tag.List(riders) = given.find("Passengers") {
+        var all = List<Tag>()
+        for rider in riders {
+            if let shown = shown_entity(r, rider) {
+                all.push(shown)
+                changed = true
+            } else {
+                all.push(rider.copy())
+            }
+        }
+        out.insert(String("Passengers"), Tag.List(all))
+    }
+    return if changed { some(Tag.Compound(out)) } else { none }
 }
 
 /// How the custom item `item`, a whole ID, is shown, or `none` where it isn't one with a base.

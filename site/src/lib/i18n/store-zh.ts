@@ -98,6 +98,7 @@ export const STORE_ZH: StoreDict = {
 		capabilities: '能力',
 		grant: '（启用 require-trusted-plugins 时需要授权，受信任的插件除外）',
 		ownerGrant: '（启用 require-trusted-plugins 时需要授权）',
+		alwaysGrant: '（始终需要服主明确授权）',
 	},
 	capabilities: {
 		events: '响应游戏事件',
@@ -128,11 +129,13 @@ export const STORE_ZH: StoreDict = {
 		mine_from_origin: '玩家走远后继续替其挖掘，范围为距第一个方块 16 格以内（可另设距离）',
 		mining_observer: '读取玩家挖掘的内容，以及反矿透在附近向其显示的内容',
 		visibility_control: '在一段时间内对某个玩家启用更严格的反矿透',
+		reserved_loot: '按战利品表预留尚未打开的箱子和木桶',
 		whole_world: '从任何调用中访问所有玩家、方块和实体',
 		data_folder: '读写 plugins 中的一个文件夹，例如它原来的 Java 插件文件夹',
 		hold_tick: '一次最多可让服务器等待 5 秒',
 		web: '在服务器的地址上提供本机程序的网页',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
+		ore_settings: '更改下次启动时生效的服务器矿石隐藏设置',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

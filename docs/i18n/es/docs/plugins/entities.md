@@ -54,14 +54,16 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lee la entidad, como se indica arriba. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Jugadores por orden de conexión, seguidos de las demás entidades por ID. | `out_of_region` si algún chunk de la caja está fuera de la región. `bad_argument` para una caja con los extremos invertidos o de más de 1024 chunks. |
+| `entities_in_box(world, box)` | Jugadores por orden de conexión, seguidos de las demás entidades por ID. | `out_of_region` si algún chunk de la caja está fuera de la región. `bad_argument` para una caja con los extremos invertidos o de más de 1024 chunks. `stale_handle` para un mundo que no está cargado. |
 | `entity_filter(spec)` | El filtro para lo que pide `spec`, un compuesto NBT con `types`, `type_tag` y `category`, todos opcionales. El mismo `spec` siempre da el mismo filtro. [`@entity_filter`](events.md#entity-filters) la llama. | `bad_argument` para una clave o categoría desconocida o un valor de otro tipo. `bad_layout` para bytes que no son un compuesto NBT. `budget_exceeded` a partir de 64 filtros en un plugin. `not_found` después de la carga para un filtro que el plugin no creó. |
 | `entity_matches(entity, filter)` | Si una entidad, sea o no un jugador, pasa un filtro. | `bad_handle` o `stale_handle` para un filtro que no es del plugin. `out_of_region`. |
-| `entity_spawn(world, kind, at, nbt)` | Encola una aparición en esta región, como hace `/summon`, y devuelve su handle. `nbt` es un compuesto NBT con datos adicionales, o vacío. | `denied` para un tipo que no se puede invocar, o uno que la dificultad pacífica no permite. `bad_argument` para una posición fuera del mundo o un `nbt` con `Passengers`. `out_of_region`. `wrong_phase` en una llamada `mob_ai`, y en un manejador de `"player_death"` cuando la muerte ocurre durante el tick de las entidades. |
+| `entity_spawn(world, kind, at, nbt)` | Encola una aparición en esta región, como hace `/summon`, y devuelve su handle. `nbt` es un compuesto NBT con datos adicionales, o vacío. | `denied` para un tipo que no se puede invocar, o uno que la dificultad pacífica no permite. `bad_argument` para una posición fuera del mundo, un `nbt` con `Passengers` o una etiqueta que no es un compuesto. `bad_layout` para bytes que no son una única etiqueta NBT. `bad_handle` para un `kind` que no es un tipo de entidad. `stale_handle` para un mundo que no está cargado. `out_of_region`. `wrong_phase` en una llamada `mob_ai`, y en un manejador de `"player_death"` cuando la muerte ocurre durante el tick de las entidades. |
 | `entity_remove(entity)` | Elimina una entidad que no sea un jugador sin matarla ni soltar objetos. | `denied` para un jugador. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teletransporta una entidad local. Si un jugador sale de la región, el traslado pasa por la barrera. | `bad_argument` para una posición fuera del mundo o un ángulo que no es finito. `bad_handle` o `stale_handle` para el mundo. `denied` en un manejador de `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Fija la velocidad, en bloques por tick. | `bad_argument` para un eje que no es finito o que pasa de 10 en cualquiera de los dos sentidos. `out_of_region`. |
+| `entity_swing(entity, hand, kind, duration, to_self)` | Programa el movimiento sin reiniciar la fuerza del ataque. Mano principal 0 y secundaria 1. Tipo 0 sin animación, 1 para un golpe y 2 para una estocada. Duración en ticks. Con `to_self` lo ve también el jugador. La llamada tiene éxito sin movimiento durante la primera mitad de uno anterior, o si el objeto en la mano del jugador no permite moverla. Un movimiento no se puede terminar antes, así que uno largo oculta los demás de la entidad durante la mitad de su duración. | `bad_argument` si la entidad no es un ser vivo, la mano o el tipo se desconocen o la duración es negativa. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Daña según las reglas del servidor, como hace `/damage`. `source` es un tipo de daño y `attacker`, un mob de esta región, o el handle nulo si no hay ninguno. No se atribuye a ningún jugador, aunque un mob que un jugador hirió en los últimos 100 ticks sigue contando como muerte suya. | `bad_argument` para una cantidad negativa o que no es finita, un `source` que no es un tipo de daño, o un atacante que es un jugador o un animal domado con dueño. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Encola un impacto visible sin causar daño ni empujar a la entidad. Elige un destinatario por llamada o usa `none` para todos los jugadores que siguen a la entidad. Un jugador no se sigue a sí mismo, así que activa `to_self` para mostrárselo también al afectado. `yaw` indica de dónde viene el golpe, en grados en sentido horario desde el frente. Inclina la cámara del afectado, y los demás ven la misma animación con cualquier ángulo. | `bad_argument` si la entidad no es un ser vivo o el ángulo no es finito. `stale_handle` para un destinatario que se fue o está muerto. `out_of_region` si la entidad o el destinatario están fuera de la región. |
 | `entity_heal(entity, amount)` | Cura hasta la salud máxima. | `bad_argument` para una cantidad negativa o que no es finita. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Añade un efecto. `duration` son ticks, o -1 para que no termine. `flags`: 1 ambiente, 2 mostrar partículas, 4 mostrar el icono. | `bad_argument` para una duración de 0 o menor que -1, un amplificador fuera de 0 a 255 u otro flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Quita un efecto. | `bad_argument` para algo que no es un efecto. `out_of_region`. |
@@ -106,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede pasarse de ella, y entonces `entities_in_box` falla con `out_of_region`.
 
+## Entidades de visualización e interacción {#displays-and-interactions}
+
+`calcite.displays` modifica entidades guardadas para todos los jugadores que las ven. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Crear y editar requiere `world_write` y los cambios se aplican al final del paso. Para que solo un jugador vea el objeto, usa uno virtual.
+
+`DisplayState.read` devuelve la transformación, la iluminación y el contenido. El ancho y la altura de una entidad de visualización determinan cuándo deja de dibujarse. En una interacción cambian su zona de detección. `Interaction.read` también devuelve el último ataque y el último uso, cada uno con el UUID del jugador y el tick de juego si existe.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+El último argumento de `DisplayEdit.apply` fija un nuevo retardo en ticks para iniciar la interpolación. El servidor lo envía a los espectadores y lo omite al guardar. `teleport_duration` admite de 0 a 59 ticks. `Brightness` fija la luz de bloque y la del cielo, ambas de 0 a 15. `clear_brightness` elimina el ajuste y la entidad vuelve a usar la luz del mundo. El editor rechaza dimensiones y duraciones negativas, transformaciones con valores no finitos y cuaterniones de rotación de longitud cero.
+
+Usa `DisplayEdit.spawn` con `DisplayKind.Item(some(stack))` para un `ItemEdit`. Las ediciones posteriores permiten cambiar `item_display` y conservar la pila. Combinar componentes de objetos no garantiza que se reemplace la pila entera. Para mostrar un bloque, proporciona un `BlockData` resuelto.
+
 ## Órdenes a mobs {#mob-orders}
 
 Un plugin puede decirle a un mob qué hacer sin reemplazar su IA. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` funcionan con cualquier mob de la región desde eventos, tareas y comandos, con la capacidad `providers`, en servidores desde 1.45. Este plugin manda a los gólems de hierro contra un jugador que ataca a otro:
@@ -143,6 +170,26 @@ El mob cumple una orden una vez, la próxima vez que piensa. Sus propias metas o
 
 Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`, o si su chunk no procesa entidades. Espera mientras `/tick freeze` está activo. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. Un mob de otra región devuelve `out_of_region`. Los objetivos que toma un mob y lo que puede golpear `mob_attack` son los mismos que en la [IA de mobs](providers.md#mob-ai).
 
+## Soportes para armaduras {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` devuelve las seis rotaciones, incluidos los valores predeterminados distintos de cero de brazos y piernas, y los indicadores `small`, `arms`, `base_plate`, `visible` y `marker`. Usa un `RegionCtx` o un `ServerCtx` con `whole_world`. Los cambios requieren `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Indica ángulos finitos en grados. Cada parte que modifiques recibe los tres ángulos. Los ejes omitidos toman el valor cero. Las demás partes y el equipo se conservan. Usa `edit.spawn(ctx, world, at)` para crear un soporte. Léelo o edítalo en una llamada posterior. Las vueltas completas se descartan, así que 405 se lee como 45.
+
+`state.locked(slot, lock)` comprueba un bloqueo explícito en una ranura de mano o armadura. `Disabled` excluye la ranura al elegir dónde va un objeto. `Add` impide ocupar una ranura vacía y `RemoveOrReplace` protege una ocupada. Ocultar los brazos o usar el soporte como marcador también afecta a la interacción. Los comandos aún pueden cambiar el equipo. Los dispensadores solo comprueban `Disabled`, que no retiene un objeto en la mano principal: usa `RemoveOrReplace` para eso. Pasa `false` a `set_lock` para quitar un bloqueo. Agrupa los cambios de bloqueo en una sola edición porque se guardan en el mismo número. Una segunda edición en la misma llamada parte de los bloqueos anteriores y deshace los cambios de bloqueo de la primera.
+
 ## Tipos de entidad personalizados {#custom-entity-types}
 
 Un tipo de entidad que un plugin [registra](registries.md) se genera con `entity_spawn`, y con `/summon` cuando es `summonable`. Su entidad tiene una posición, una rotación, etiquetas y lo demás que tiene toda entidad, con el tamaño del tipo, que puede ser 0 por 0. Se queda donde está salvo que el tipo tenga un [callback `physics`](registries.md#callbacks), que la mueve en cada tick. Al guardarse, conserva cada clave que el servidor no lee, como las del propio plugin.
@@ -171,14 +218,15 @@ pub struct Brute {
 
 | Clave en `mob` | Qué es |
 | --- | --- |
-| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.51, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. |
+| `base` | La criatura en la que se basa: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` o, desde la API 1.51, `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` o `minecraft:iron_golem`. Desde la API 1.55, también `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` y `minecraft:guardian`. |
 | `attributes` | Valores base por atributo (por defecto, los de la base). Una criatura empieza con toda su salud. `minecraft:scale` le da otro tamaño, que los clientes de vanilla muestran. Se rechaza un atributo que no tenga la base ni dé una meta de `goals`, o un valor fuera de su rango. |
 | `experience` | Lo que da cuando la mata un jugador, hasta 1.000.000 (por defecto, lo de la base). |
 | `name` | Cómo se llama cuando un cliente no tiene traducción para el tipo. |
 | `goals` | Lo que hace: `'base'` (por defecto), `'none'` o una [lista de metas](#goals-of-its-own). |
 | `sounds` | Cómo suena: `ambient`, `hurt`, `death` y `step`, cada uno el ID de un sonido o `'none'` (por defecto, los de la base), y `ambient_interval`, cuántos ticks calla como mínimo tras un sonido ambiental. Un ID que no sea `minecraft:` lo oyen los jugadores cuyo paquete de recursos lo tenga. Desde la API 1.51. |
+| `spawns` | Dónde [aparece por sí sola](#spawning-by-itself) (por defecto, en ningún sitio). Desde la API 1.53. |
 
-Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable` y los mismos `template`, `width`, `height` y `eye_height` de la base. Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
+Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`, `summonable`, los mismos `width`, `height` y `eye_height` de la base, y [`template` y `data`](#what-its-shown-as). Registrarlo con otra clave, también dentro de `mob`, devuelve `bad_argument`.
 
 - **Por qué se la toma:** por su base. Un gólem de hierro ataca a una basada en un zombi, y un aldeano al que esta mata puede convertirse en aldeano zombi. Está en todas las etiquetas de tipos de entidad en las que está su base, y un paquete de datos puede añadirla a más.
 - **Los selectores y predicados** usan su propio tipo: `@e[type=zombie]` no encuentra una basada en un zombi.
@@ -186,8 +234,8 @@ Además de `mob`, un tipo así admite `callbacks` (solo `interact`), `category`,
 - **Cuando un jugador la usa,** hace lo que hace su base, salvo que su [callback `interact`](registries.md#callbacks) se encargue del uso. Un clic puede llamarlo para la mano principal y luego para la secundaria, así que comprueba `hand`.
 - **El botín** sale de la tabla `<namespace>:entities/<path>` si la tiene el paquete de datos del plugin o del mundo; si no, de la de su base.
 - **Sigue siendo lo que es.** El agua, la nieve en polvo y los rayos no la convierten en otra criatura, no llama refuerzos y no aparece montada en otra criatura. Solo se reproduce con las de su propio tipo.
-- **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). No aparece por sí sola.
-- **Los clientes** ven la base, salvo que conozcan el tipo por su remapeo.
+- **Los límites de criaturas** la cuentan en su `category` (por defecto, la de la base). Solo aparece por sí sola donde lo dice [`spawns`](#spawning-by-itself).
+- **Los clientes** ven su [`template`](#what-its-shown-as) (por defecto, la base), salvo que conozcan el tipo por su remapeo.
 
 Las llamadas y reclamaciones que aceptan su ID y su callback `interact` llegaron con la API 1.49.
 
@@ -229,6 +277,78 @@ Cada una lleva una `priority` de 0 a 1000, la más baja primero, y estas claves:
 `target` es `minecraft:player` o una de las criaturas de vanilla, y nunca incluye el propio tipo. Las velocidades multiplican su velocidad de movimiento, por 3 como máximo. Las metas funcionan sin llamar a tu plugin, y `goal_add`, `goal_remove` y `goal_move` actúan junto a ellas, con los nombres de aquí. `goals` llegó con la API 1.50.
 
 Los límites: `distance` va de 1 a 64, `interval` de 0 a 1200 ticks y `chance` de 0 a 1, y un tipo lista 32 metas como máximo. Un tipo que se pasa de alguno no se registra: `bad_argument`.
+
+Una criatura basada en un vex, un fantasma, un ghast, un calamar o un calamar brillante solo se mueve con las metas de su base, así que su `goals` es `'base'` o `'none'`. Una basada en un delfín o un guardián no puede listar `FloatGoal`, `WaterAvoidingRandomStrollGoal` ni `PanicGoal`, que son para criaturas que caminan.
+
+### Cómo la ven los clientes {#what-its-shown-as}
+
+Un cliente que no conoce el tipo ve su `template`: la base u otra criatura de vanilla que indiques.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+Para el servidor sigue siendo su base y tiene el tamaño de la base, así que elige una de tamaño parecido. El cliente ve su nombre, salud, efectos, fuego, equipamiento y muerte, y si es una cría cuando ambas pueden serlo. No ve lo que solo tiene la base, como el collar de un lobo o el rayo de un guardián. El dragón del End no puede ser el `template`, ni tampoco nada que no sea una criatura.
+
+`data` le da valores propios, que solo se envían a los clientes que conocen el tipo. Se escriben como en el [ejemplo de un tipo simple](registries.md#callbacks), pero su `index` continúa después del último de la base:
+
+| Base | Primer `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+La criatura los guarda por nombre en `calcite:data`, dentro de su NBT. `entity_nbt_merge` con `{"calcite:data":{"brutes:mood":2}}` cambia uno. Si un valor falta o no encaja con su códec, cuenta el valor por defecto. Se rechazan los códecs que necesitan los registros del servidor, como `item` y `text`.
+
+`data` y un `template` distinto de la base llegaron con la API 1.55.
+
+### Aparición natural {#spawning-by-itself}
+
+`spawns` enumera los biomas donde la criatura aparece por sí sola, como las de vanilla:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Clave | Qué es |
+| --- | --- |
+| `biomes` | Un bioma, una etiqueta de biomas con `#` delante o una lista de ellos. Lo que no exista en el mundo se omite. |
+| `weight` | Con qué frecuencia se elige entre las criaturas de su `category` en ese lugar, de 1 a 10 000. El cerdo de vanilla tiene 10 en las llanuras. |
+| `min`, `max` | Cuántas aparecen en un grupo, de 1 a 64 (por defecto 1, y para `max` lo mismo que `min`). Fuera de los chunks nuevos, un grupo no pasa del máximo de la base, 4 en la mayoría. |
+
+- **La luz, el suelo y el espacio** son los de su base: una hecha sobre un zombi necesita oscuridad, y una hecha sobre una vaca, hierba y luz. Su `scale` no se tiene en cuenta.
+- **Su `category`** decide cada cuánto se intenta. Un `monster` puede aparecer en cualquier tick, mientras que un `creature` aparece en los chunks nuevos y después cada 400 ticks. Nada de `misc`, la del gólem de hierro, aparece por sí solo, así que un tipo hecho sobre él necesita otra `category`. Si no es la de su base, también decide si se queda: un `creature` permanece y cualquier otra desaparece cuando no hay ningún jugador cerca.
+- **Las estructuras** con criaturas propias, como una fortaleza del Nether, solo reciben esas.
+
+Un tipo enumera 32 entradas como máximo. Si un valor está fuera de su rango o el tipo no es `summonable`, no se registra: `bad_argument`. `spawns` llegó con la API 1.53.
+
+### Huevos generadores y generadores {#spawn-eggs-and-spawners}
+
+Los huevos generadores, los generadores y los generadores de desafíos aceptan el ID de los tipos `summonable` de tu plugin igual que el de uno de vanilla, desde Calcite 1.2. Uno que no es `summonable` no aparece.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Una criatura** aparece donde lo haría su base: una hecha sobre un zombi necesita oscuridad en un generador, y su huevo no hace nada en pacífico. Cualquier otro tipo solo necesita espacio para su tamaño.
+- **`MaxNearbyEntities`** cuenta las entidades de su propio tipo, no las de su base.
+- **El botón central del ratón** da en creativo el huevo de la base con el ID de la propia criatura.
+- **Los clientes vanilla** reciben la base o el `template`, o `minecraft:marker` si no hay ninguno. El huevo lleva entonces el ID del tipo en `custom_data`, como `"calcite:entity"`, que es del servidor: no lo pongas tú.
+- **Sin tu plugin,** un generador conserva el tipo y espera, mientras que un huevo lo pierde y queda como uno normal.
 
 ### Mientras el plugin no está cargado {#while-the-plugin-isnt-loaded}
 

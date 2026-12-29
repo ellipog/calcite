@@ -1,0 +1,95 @@
+/// Times server ticks with 20 players carrying 0, 12, or 35 full shulker boxes: both idle ticks
+/// (`broadcast_inventory`) and ticks where each player changes one hotbar slot holding an item
+/// with an active vanilla `inventory_changed` criterion (`minecraft:white_banner`).
+module rig.inv_changed_bench
+
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, stopped}
+import world.pos.{BlockPos}
+
+fn full_shulker_snbt() -> String {
+    var entries = List<String>()
+    for slot in 0..27 {
+        entries.push("\{slot:{slot},item:\{id:\"minecraft:stone\",count:64\}\}")
+    }
+    return "minecraft:shulker_box[minecraft:container=[{entries.join(",")}]]"
+}
+
+fn summarize(label: str, players: usize, shulkers: usize, taken: mut List<f64>) {
+    taken.sort_by(|a, b| a.total_cmp(b))
+    var sum = 0.0
+    for m in taken { sum += m }
+    println("{label} players={players} shulkers={shulkers} mean_ms={sum / f64.nearest(taken.len())} p50_ms={taken[taken.len() / 2]} p99_ms={taken[taken.len() * 99 / 100]}")
+}
+
+fn run_case(vanilla_in: Vanilla, players: usize, shulkers: usize, ticks: usize) {
+    var vanilla = vanilla_in.copy()
+    vanilla.world.settings.max_players = 100
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    let box = full_shulker_snbt()
+    for p in 0..players {
+        assert(rig.join("Alex{p}") == p)
+        rig.tick()
+        rig.accept_pending(p)
+        for i in 0..shulkers {
+            let slot_name = if i < 8 { "hotbar.{i + 1}" } else { "inventory.{i - 8}" }
+            rig.console("item replace entity Alex{p} {slot_name} with {box} 1")
+        }
+    }
+    rig.tick_n(5)
+    // Phase 1: idle ticks (no inventory changes)
+    var idle = List<f64>()
+    for _ in 0..ticks {
+        let began = unsafe { Instant.now() }
+        rig.tick_step()
+        idle.push(unsafe { Instant.now() }.secs_since(began) * 1000.0)
+        rig.settle()
+    }
+    summarize("idle", players, shulkers, mut idle)
+    // Phase 2: 1 hotbar slot change per player per tick with an active inventory_changed listener
+    for w in 0..5 {
+        let count = if w % 2 == 0 { 1 } else { 2 }
+        for p in 0..players {
+            rig.console("item replace entity Alex{p} hotbar.0 with minecraft:white_banner {count}")
+        }
+        rig.tick()
+    }
+    var active = List<f64>()
+    for t in 0..ticks {
+        let count = if t % 2 == 0 { 1 } else { 2 }
+        for p in 0..players {
+            rig.console("item replace entity Alex{p} hotbar.0 with minecraft:white_banner {count}")
+        }
+        let began = unsafe { Instant.now() }
+        rig.tick_step()
+        active.push(unsafe { Instant.now() }.secs_since(began) * 1000.0)
+        rig.settle()
+    }
+    summarize("active", players, shulkers, mut active)
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for n in [0usize, 12usize, 35usize] {
+        run_case(v, 20, n, 60)
+    }
+}

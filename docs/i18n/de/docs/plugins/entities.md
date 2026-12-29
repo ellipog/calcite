@@ -54,14 +54,16 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. |
+| `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_filter(spec)` | Liefert den Filter für die Angaben in `spec`, einem NBT-Compound mit den optionalen Schlüsseln `types`, `type_tag` und `category`. Dasselbe `spec` ergibt immer denselben Filter. [`@entity_filter`](events.md#entity-filters) ruft die Funktion auf. | `bad_argument` bei einem unbekannten Schlüssel, einer unbekannten Kategorie oder einem Wert vom falschen Typ. `bad_layout`, wenn die Bytes kein NBT-Compound ergeben. `budget_exceeded` bei mehr als 64 Filtern in einem Plugin. `not_found` nach dem Laden für einen Filter, den das Plugin nie erstellt hat. |
 | `entity_matches(entity, filter)` | Gibt an, ob eine Entität, auch ein Spieler, einem Filter entspricht. | `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. `out_of_region`. |
-| `entity_spawn(world, kind, at, nbt)` | Merkt wie `/summon` das Erzeugen einer Entität in dieser Region vor und gibt ihr Handle zurück. Für `nbt` übergibst du einen NBT-Compound mit Zusatzdaten oder lässt das Feld leer. | `denied`, wenn sich der Typ nicht beschwören lässt oder im Schwierigkeitsgrad „Friedlich“ unzulässig ist. `bad_argument` bei einer Position außerhalb der Welt oder wenn `nbt` den Schlüssel `Passengers` enthält. `out_of_region`. `wrong_phase` bei einem `mob_ai`-Aufruf sowie in einem `"player_death"`-Handler, wenn der Spieler während des Entitäts-Ticks stirbt. |
+| `entity_spawn(world, kind, at, nbt)` | Merkt wie `/summon` das Erzeugen einer Entität in dieser Region vor und gibt ihr Handle zurück. Für `nbt` übergibst du einen NBT-Compound mit Zusatzdaten oder lässt das Feld leer. | `denied`, wenn sich der Typ nicht beschwören lässt oder im Schwierigkeitsgrad „Friedlich“ unzulässig ist. `bad_argument` bei einer Position außerhalb der Welt, `nbt` mit `Passengers` oder bei einem Tag, das kein Compound ist. `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag ergeben. `bad_handle` für ein `kind`, das kein Entitätstyp ist. `stale_handle`, wenn die Welt nicht geladen ist. `out_of_region`. `wrong_phase` bei einem `mob_ai`-Aufruf sowie in einem `"player_death"`-Handler, wenn der Spieler während des Entitäts-Ticks stirbt. |
 | `entity_remove(entity)` | Entfernt eine Entität, ohne sie zu töten oder Gegenstände fallen zu lassen. | `denied` bei Spielern. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleportiert eine lokale Entität. Verlässt ein Spieler dabei die Region, erfolgt die Übergabe an der Synchronisationsbarriere. | `bad_argument` bei einer Position außerhalb der Welt oder einem nicht endlichen Winkel. `bad_handle` oder `stale_handle` für die Welt. `denied` in einem `"player_teleport"`-Handler. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Legt die Geschwindigkeit in Blöcken pro Tick fest. | `bad_argument`, wenn eine Komponente nicht endlich ist oder außerhalb von −10 bis 10 liegt. `out_of_region`. |
+| `entity_swing(entity, hand, kind, duration, to_self)` | Merkt einen Schwung vor, ohne die Angriffsstärke zurückzusetzen. Haupthand 0, Nebenhand 1. Art 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. Dauer in Ticks. Mit `to_self` sieht auch der Spieler die Bewegung. In der ersten Hälfte eines früheren Schwungs, oder wenn sich der Gegenstand in der Hand des Spielers nicht schwingen lässt, gelingt der Aufruf ohne Schwung. Ein Schwung lässt sich nicht vorzeitig beenden. Ein langer verdeckt daher die Hälfte seiner Dauer alle anderen Schwünge des Wesens. | `bad_argument`, wenn das Wesen nicht lebt, Hand oder Art unbekannt sind oder die Dauer negativ ist. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Fügt wie `/damage` nach den Schadensregeln des Servers Schaden zu. `source` gibt die Schadensart an, `attacker` einen Mob aus dieser Region oder das Null-Handle, falls es keinen Angreifer gibt. Der Schaden wird keinem Spieler zugerechnet. Hat ein Spieler den Mob in den letzten 100 Ticks verletzt, zählt die Tötung trotzdem für ihn. | `bad_argument` bei negativem oder nicht endlichem Schaden, wenn `source` keine Schadensart ist oder wenn ein Spieler oder ein gezähmtes Tier mit Besitzer angreift. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Merkt einen sichtbaren Treffer ohne Schaden oder Rückstoß vor. Pro Aufruf lässt sich ein Empfänger wählen, `none` steht für alle Spieler, die die Entität verfolgen. Spieler verfolgen sich nicht selbst, daher zeigt erst `to_self` den Treffer auch dem betroffenen Spieler. `yaw` gibt an, woher der Treffer kommt, in Grad von vorn im Uhrzeigersinn. Der Wert neigt die Kamera des betroffenen Spielers, alle anderen sehen bei jedem Winkel dieselbe Animation. | `bad_argument` bei einer nicht lebenden Entität oder einem nicht endlichen Winkel. `stale_handle` für einen Empfänger, der gegangen oder tot ist. `out_of_region`, wenn Entität oder Empfänger außerhalb der Region ist. |
 | `entity_heal(entity, amount)` | Heilt die Entität höchstens bis zu ihrer maximalen Gesundheit. | `bad_argument` bei einem negativen oder nicht endlichen Wert. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Fügt einen Statuseffekt hinzu. `duration` gibt die Dauer in Ticks an, −1 steht für unbegrenzte Dauer. Für `flags` gilt 1 für Umgebungseffekte, 2 für sichtbare Partikel und 4 für ein sichtbares Symbol. | `bad_argument` bei einer Dauer von 0 oder unter −1, einer Verstärkerstufe außerhalb von 0 bis 255 oder einem unbekannten Flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Entfernt einen Statuseffekt. | `bad_argument`, wenn der angegebene Wert kein Statuseffekt ist. `out_of_region`. |
@@ -106,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
 
+## Anzeige- und Interaktionsentitäten {#displays-and-interactions}
+
+`calcite.displays` bearbeitet gespeicherte Entitäten für alle, die sie sehen. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Erstellen und Bearbeiten erfordern `world_write` und wirken am Ende des Schritts. Für eine Anzeige, die nur ein Spieler sieht, eignet sich ein virtuelles Objekt.
+
+`DisplayState.read` liefert Transformation, Beleuchtung und Inhalt. Breite und Höhe einer Anzeige bestimmen, wann der Client sie ausblendet. Bei einer Interaktion ändern sie die Trefferbox. `Interaction.read` liefert auch den letzten Angriff und die letzte Benutzung, sofern vorhanden jeweils mit Spieler-UUID und Spieltick.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Das letzte Argument von `DisplayEdit.apply` legt die Startverzögerung der Interpolation in Ticks neu fest. Der Server sendet sie an die Betrachter und speichert sie nicht. `teleport_duration` nimmt 0 bis 59 Ticks an. `Brightness` setzt Blocklicht und Himmelslicht auf jeweils 0 bis 15. `clear_brightness` entfernt die Vorgabe, dann gilt wieder das Licht der Welt. Der Editor lehnt negative Maße und Dauern, nicht endliche Transformationen und Drehquaternionen der Länge null ab.
+
+Verwende `DisplayEdit.spawn` mit `DisplayKind.Item(some(stack))` für ein `ItemEdit`. Später lässt sich `item_display` ändern, während der Stapel erhalten bleibt. Das Zusammenführen von Gegenstandskomponenten kann einen Stapel nicht zuverlässig ersetzen. Für eine Blockanzeige gib ein aufgelöstes `BlockData` an.
+
 ## Anweisungen an Mobs {#mob-orders}
 
 Ein Plugin kann einem Mob sagen, was er tun soll, ohne seine KI zu ersetzen. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` und `mob_attack` funktionieren in Ereignissen, Aufgaben und Befehlen für jeden Mob der Region. Nötig sind die Berechtigung `providers` und ein Host ab 1.45. Dieses Plugin schickt Eisengolems einem Spieler hinterher, der einen anderen angreift:
@@ -143,6 +170,26 @@ Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine ei
 
 Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
 
+## Rüstungsständer {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` liefert die sechs Drehungen einschließlich der von null abweichenden Standardwerte für Arme und Beine sowie die Merkmale `small`, `arms`, `base_plate`, `visible` und `marker`. Verwende einen `RegionCtx` oder einen `ServerCtx` mit `whole_world`. Änderungen erfordern `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Gib endliche Winkel in Grad an. Für jedes angegebene Körperteil werden alle drei Winkel gesetzt. Ausgelassene Achsen erhalten den Wert null. Andere Körperteile und die Ausrüstung bleiben unverändert. Mit `edit.spawn(ctx, world, at)` erzeugst du einen neuen Ständer. Lies oder bearbeite ihn in einem späteren Aufruf. Volle Umdrehungen entfallen, 405 wird also als 45 gelesen.
+
+`state.locked(slot, lock)` prüft eine ausdrückliche Sperre für einen Hand- oder Rüstungsplatz. Bei `Disabled` wird der Platz bei der Auswahl übersprungen. `Add` verhindert das Belegen eines leeren Platzes und `RemoveOrReplace` schützt einen belegten Platz. Verborgene Arme und Markierungen beeinflussen ebenfalls die Interaktion. Befehle können die Ausrüstung weiterhin ändern. Werfer beachten nur `Disabled`. Das hält einen Gegenstand in der Haupthand nicht fest, verwende dafür `RemoveOrReplace`. Mit `false` bei `set_lock` hebst du eine Sperre auf. Fasse alle Änderungen an Sperren in einer Bearbeitung zusammen, da sie in derselben Zahl gespeichert werden. Eine zweite Bearbeitung im selben Aufruf geht von den alten Sperren aus und macht die Änderungen der ersten daran rückgängig.
+
 ## Eigene Entitätstypen {#custom-entity-types}
 
 Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins.
@@ -171,14 +218,15 @@ pub struct Brute {
 
 | Schlüssel in `mob` | Bedeutung |
 | --- | --- |
-| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` oder ab API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` oder `minecraft:iron_golem`. |
+| `base` | Der Mob, auf dem er aufbaut: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` oder ab API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` oder `minecraft:iron_golem`. Ab API 1.55 auch `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` und `minecraft:guardian`. |
 | `attributes` | Grundwerte je Attribut (Standard sind die der Basis). Ein Mob beginnt mit voller Gesundheit. `minecraft:scale` gibt ihm eine andere Größe, die auch Vanilla-Clients anzeigen. Ein Attribut, das weder die Basis noch ein Ziel aus `goals` mitbringt, oder ein Wert außerhalb seines Bereichs wird abgelehnt. |
 | `experience` | Die Erfahrung, wenn ein Spieler ihn tötet, höchstens 1.000.000 (Standard ist die der Basis). |
 | `name` | Sein Name, wenn ein Client keine Übersetzung für den Typ hat. |
 | `goals` | Was er tut: `'base'` (Standard), `'none'` oder eine [Liste von KI-Zielen](#goals-of-its-own). |
 | `sounds` | Wie er klingt: `ambient`, `hurt`, `death` und `step`, jeweils die ID eines Geräuschs oder `'none'` (Standard sind die der Basis), und `ambient_interval`, wie viele Ticks er nach einem Umgebungsgeräusch mindestens still ist. Eine ID ohne `minecraft:` hören Spieler, deren Ressourcenpaket sie enthält. Ab API 1.51. |
+| `spawns` | Wo er [von selbst spawnt](#spawning-by-itself) (Standard: nirgends). Ab API 1.53. |
 
-Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`, `summonable` und dieselben Werte wie bei der Basis für `template`, `width`, `height` und `eye_height` zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
+Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`, `summonable`, dieselben Werte wie bei der Basis für `width`, `height` und `eye_height` sowie [`template` und `data`](#what-its-shown-as) zulässig. Mit einem anderen Schlüssel, auch innerhalb von `mob`, gibt die Registrierung `bad_argument` zurück.
 
 - **Wofür er gehalten wird:** für seine Basis. Ein Eisengolem greift einen an, der auf einem Zombie aufbaut, und ein Dorfbewohner, den dieser tötet, kann zum Zombiedorfbewohner werden. Er gehört zu jedem Entitätstyp-Tag, zu dem seine Basis gehört, und ein Datenpaket kann ihn weiteren hinzufügen.
 - **Selektoren und Prädikate** richten sich nach seinem eigenen Typ: `@e[type=zombie]` findet keinen, der auf einem Zombie aufbaut.
@@ -186,8 +234,8 @@ Neben `mob` sind für einen solchen Typ `callbacks` (nur `interact`), `category`
 - **Benutzt ihn ein Spieler,** tut er, was seine Basis tut, sofern sein [`interact`-Callback](registries.md#callbacks) das nicht selbst übernimmt. Ein Klick kann ihn für die Haupthand und danach für die Zweithand auslösen, prüfe also `hand`.
 - **Beute** kommt aus der Beutetabelle `<namespace>:entities/<path>`, wenn das Datenpaket des Plugins oder der Welt sie enthält, sonst aus der seiner Basis.
 - **Er bleibt, was er ist.** Wasser, Pulverschnee und Blitze machen keinen anderen Mob aus ihm, er ruft keine Verstärkung und erscheint nicht auf einem anderen Mob reitend. Er vermehrt sich nur mit seinem eigenen Typ.
-- **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Er erscheint nicht von selbst.
-- **Clients** sehen die Basis, sofern sie den Typ nicht über ihre Registerzuordnung kennen.
+- **Mob-Obergrenzen** zählen ihn in seiner `category` (Standard ist die der Basis). Von selbst spawnt er nur dort, wo [`spawns`](#spawning-by-itself) es angibt.
+- **Clients** sehen sein [`template`](#what-its-shown-as) (Standard ist die Basis), sofern sie den Typ nicht über ihre Registerzuordnung kennen.
 
 Aufrufe und Registrierungen mit seiner ID sowie sein `interact`-Callback sind ab API 1.49 verfügbar.
 
@@ -229,6 +277,78 @@ Jedes hat eine `priority` von 0 bis 1.000, wobei die niedrigste zuerst kommt, un
 `target` ist `minecraft:player` oder einer der Vanilla-Mobs und schließt nie den eigenen Typ ein. Die Tempowerte werden mit seinem Bewegungstempo multipliziert und betragen höchstens 3. Die KI-Ziele laufen ohne Aufruf deines Plugins, und `goal_add`, `goal_remove` und `goal_move` wirken zusätzlich, mit den Namen von hier. `goals` ist ab API 1.50 verfügbar.
 
 Die Grenzen: `distance` liegt bei 1 bis 64, `interval` bei 0 bis 1.200 Ticks und `chance` bei 0 bis 1, und ein Typ führt höchstens 32 KI-Ziele auf. Überschreitet ein Typ eine davon, wird er nicht registriert: `bad_argument`.
+
+Ein Mob auf Basis eines Plagegeists, Phantoms, Ghasts, Tintenfischs oder Leuchttintenfischs bewegt sich nur durch die KI-Ziele seiner Basis, deshalb ist `goals` bei ihm `'base'` oder `'none'`. Auf Basis eines Delfins oder Wächters sind `FloatGoal`, `WaterAvoidingRandomStrollGoal` und `PanicGoal` nicht möglich, weil sie für Mobs gedacht sind, die laufen.
+
+### Wie Clients ihn sehen {#what-its-shown-as}
+
+Ein Client, der den Typ nicht kennt, sieht sein `template`: die Basis oder einen anderen Vanilla-Mob, den du angibst.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+Für den Server bleibt er seine Basis und hat deren Größe, wähle also einen etwa gleich großen Mob. Der Client sieht Name, Gesundheit, Effekte, Feuer, Ausrüstung und Tod und auch, dass er ein Jungtier ist, wenn beide eins sein können. Was nur die Basis hat, etwa das Halsband eines Wolfs oder den Strahl eines Wächters, sieht er nicht. Ein Enderdrache kann nicht `template` sein, und auch nichts, was kein Mob ist.
+
+`data` gibt ihm eigene Werte, die nur Clients erhalten, die den Typ kennen. Du schreibst sie wie im [Beispiel für einen einfachen Typ](registries.md#callbacks), aber ihr `index` zählt nach dem letzten der Basis weiter:
+
+| Basis | Erster `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+Der Mob speichert sie nach Namen unter `calcite:data` in seinen NBT-Daten. `entity_nbt_merge` mit `{"calcite:data":{"brutes:mood":2}}` ändert einen. Fehlt ein Wert oder passt er nicht zu seinem Codec, gilt der Standardwert. Codecs, die die Register des Servers brauchen, etwa `item` und `text`, werden abgelehnt.
+
+`data` und ein anderes `template` als die Basis sind ab API 1.55 verfügbar.
+
+### Von selbst spawnen {#spawning-by-itself}
+
+`spawns` listet die Biome auf, in denen der Mob wie die Mobs aus Vanilla von selbst erscheint:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Schlüssel | Bedeutung |
+| --- | --- |
+| `biomes` | Ein Biom, ein Biom-Tag mit `#` davor oder eine Liste davon. Was es in der Welt nicht gibt, wird übergangen. |
+| `weight` | Wie oft er dort unter den Mobs seiner `category` ausgewählt wird, von 1 bis 10.000. Das Schwein aus Vanilla hat in der Ebene 10. |
+| `min`, `max` | Wie viele in einer Gruppe kommen, von 1 bis 64 (Standard ist 1, für `max` derselbe Wert wie `min`). Außerhalb neuer Chunks endet eine Gruppe bei der Höchstzahl der Basis, meist 4. |
+
+- **Licht, Boden und Platz** richten sich nach der Basis: Einer auf Basis eines Zombies braucht Dunkelheit, einer auf Basis einer Kuh Gras und Licht. Seine Skalierung (`scale`) zählt dabei nicht.
+- **Seine `category`** bestimmt, wie oft es versucht wird. Ein `monster` kann in jedem Tick erscheinen, ein `creature` in neuen Chunks und danach alle 400 Ticks. Aus `misc`, der Kategorie des Eisengolems, spawnt nichts von selbst, daher braucht ein Typ auf dessen Basis eine andere `category`. Weicht sie von der der Basis ab, bestimmt sie auch, wer bleibt: Ein `creature` bleibt erhalten, jeder andere verschwindet, wenn kein Spieler in der Nähe ist.
+- **Bauwerke** mit eigenen Mobs, etwa eine Netherfestung, erhalten nur diese.
+
+Ein Typ hat höchstens 32 Einträge. Ist ein Wert außerhalb seines Bereichs oder `summonable` nicht gesetzt, wird der Typ nicht registriert: `bad_argument`. `spawns` ist ab API 1.53 verfügbar.
+
+### Spawn-Eier und Spawner {#spawn-eggs-and-spawners}
+
+Spawn-Eier, Spawner und Prüfungsspawner nehmen ab Calcite 1.2 die ID eines Typs deines Plugins wie die eines Vanilla-Typs an, wenn für ihn `summonable` gesetzt ist. Andere Typen erscheinen nicht.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **Ein Mob** erscheint dort, wo seine Basis es könnte: Einer auf Basis eines Zombies braucht bei einem Spawner Dunkelheit, und auf „Friedlich“ bewirkt sein Ei nichts. Jeder andere Typ braucht nur Platz für seine Größe.
+- **`MaxNearbyEntities`** zählt Entitäten seines eigenen Typs, nicht die der Basis.
+- **Die mittlere Maustaste** gibt im Kreativmodus das Ei der Basis mit der ID des Mobs.
+- **Vanilla-Clients** erhalten die Basis oder das `template`, ohne beides `minecraft:marker`. Ein Ei enthält dann in `custom_data` unter `"calcite:entity"` die ID des Typs. Der Schlüssel ist dem Server vorbehalten, setze ihn also nicht selbst.
+- **Ohne dein Plugin** behält ein Spawner den Typ und wartet. Ein Ei verliert ihn und bleibt danach ein gewöhnliches.
 
 ### Wenn das Plugin nicht geladen ist {#while-the-plugin-isnt-loaded}
 

@@ -17,7 +17,7 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.log.{Entry}
 import server.play.{block_states}
-import storage.chunk.{ChunkRest, PackedRest, RestStore}
+import storage.chunk.{ChunkRest, PackedRest, RestStore, packed_block_entities}
 import test.support.hostile.{load_vanilla_data}
 import world.attributes.{Wearing}
 import world.block_entity_updates.{kind_of, place_of}
@@ -112,6 +112,7 @@ pub fn main() {
     check(after.n > 0 and after.loot == none, String("cart_output_of reflects unpacked items and cleared loot_table"))
 
     block_entity_lookup()
+    rest_indexes()
     item_defaults(v.registries)
     enchantment_checks(v.registries, lf, mf)
     collider_fast_path(lf, mf)
@@ -277,7 +278,52 @@ fn block_entity_lookup() {
     nan_store.put(3, PackedRest.of(nan_rest))
     let nan_at = nan_store.block_entity_at(3, 0, 0, 0) ?? panic("issue_32: block_entity_at missed a NaN place")
     check(place_of(nan_at) == some(BlockPos { x: 0, y: 0, z: 0 }), String("block_entity_at read a NaN place differently"))
-    check(store.has_block_entities(4) and not store.has_block_entities(6), String("RestStore.put caches be_offs/no_be_keys for non-meta_ready rests"))
+    check(store.has_block_entities(4) and not store.has_block_entities(6), String("RestStore.put missed block entity presence in a repacked rest"))
+}
+
+// A rest's serial and its block entity offset stay valid when storage moves or the
+// trailing entities are taken. Only putting a new rest gives the key a new serial.
+fn rest_indexes() {
+    let chest = parse_compound("\{id:\"minecraft:chest\",x:1,y:2,z:3\}")!
+    let empty = PackedRest.of(ChunkRest.empty(64))
+    for compressed in [false, true] {
+        var store = RestStore()
+        // Leave over 64 KiB before the test rest, enough to force compaction on removal.
+        for i in 0..1024 { store.put(i64(i), empty.copy()) }
+        let before = store.held()
+        var rest = ChunkRest.empty(24)
+        rest.post_processing[0] = some([1i16])
+        rest.entities.push(parse_compound("\{id:\"minecraft:pig\"\}")!)
+        rest.block_entities.push(chest.copy())
+        if compressed {
+            for _ in 0..32 { rest.block_entities.push(chest.copy()) }
+        }
+        let packed = PackedRest.of(rest)
+        let size = packed.len()
+        store.put(-1, packed)
+        let serial = store.serial(-1)!
+        check((store.held() - before < size) == compressed, String("unexpected rest compression"))
+        let bytes = store.block_entity_bytes(-1)!
+        check(packed_block_entities(bytes) == rest.block_entities, String("wrong packed block entities"))
+        check(store.take_entities(-1) == rest.entities, String("wrong trailing entities"))
+        check(store.take_marks(-1) == rest.post_processing, String("wrong marks"))
+        for i in 0..1024 { _ = store.take(i64(i)) }
+        check(store.held() < before / 2 and store.serial(-1) == some(serial), String("moving a rest changed its serial"))
+        check(store.block_entity_bytes(-1) == some(bytes) and store.block_entities(-1) == rest.block_entities, String("moving a rest changed its block entities"))
+        check(store.block_entity_at(-1, 1, 2, 3) == some(chest.copy()), String("lost chest after moving a rest"))
+        let repacked = store.copied(-1)!
+        store.put(-1, empty.copy())
+        check(store.serial(-1)! != serial and not store.has_block_entities(-1), String("replacement kept stale block entities"))
+        check(store.with_block_entities().is_empty() and store.block_entity_bytes(-1) == none and store.block_entities(-1).is_empty(), String("empty rest kept an offset"))
+        store.put(-1, repacked)
+        check(store.with_block_entities() == [-1i64] and store.block_entities(-1) == rest.block_entities, String("repacked rest lost its offset"))
+        let replaced = store.serial(-1)!
+        _ = store.take(-1)
+        check(store.serial(-1) == none and store.block_entity_at(-1, 1, 2, 3) == none, String("removed rest kept an index"))
+        store.shrink_idle()
+        store.put(-1, empty.copy())
+        check(store.serial(-1)! != replaced and not store.has_block_entities(-1), String("an idle store reused an old rest"))
+    }
 }
 
 // `t` as NBT, which has its compounds' order in it too.

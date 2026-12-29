@@ -54,14 +54,16 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Leser entiteten som beskrevet ovenfor. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Gir spillere i innloggingsrekkefølge, deretter andre entiteter sortert etter entitets-ID. | `out_of_region` hvis en av chunkene i boksen ligger utenfor regionen. `bad_argument` for en boks der hjørnene er byttet om, eller som dekker over 1024 chunker. |
+| `entities_in_box(world, box)` | Gir spillere i innloggingsrekkefølge, deretter andre entiteter sortert etter entitets-ID. | `out_of_region` hvis en av chunkene i boksen ligger utenfor regionen. `bad_argument` for en boks der hjørnene er byttet om, eller som dekker over 1024 chunker. `stale_handle` hvis verdenen ikke er lastet inn. |
 | `entity_filter(spec)` | Filteret for det `spec` ber om, en sammensatt NBT-tagg med `types`, `type_tag` og `category`, alle valgfrie. Samme `spec` gir alltid samme filter. Kalles av [`@entity_filter`](events.md#entity-filters). | `bad_argument` for en ukjent nøkkel eller kategori eller en verdi av feil type. `bad_layout` for byte som ikke er en sammensatt NBT-tagg. `budget_exceeded` ved mer enn 64 filtre i én plugin. `not_found` etter innlasting for et filter pluginen aldri laget. |
 | `entity_matches(entity, filter)` | Om en entitet, spiller eller ikke, slipper gjennom et filter. | `bad_handle` eller `stale_handle` for et filter som ikke er pluginens. `out_of_region`. |
-| `entity_spawn(world, kind, at, nbt)` | Legger en forespørsel om å summone en entitet i denne regionen i kø, som med `/summon`, og returnerer handlet. `nbt` er en sammensatt NBT-tagg med ekstra data, eller tom. | `denied` for en type som ikke kan summones, eller som ikke er tillatt på vanskelighetsgraden fredelig. `bad_argument` for en posisjon utenfor verdenen eller `nbt` med `Passengers`. `out_of_region`. `wrong_phase` i et `mob_ai`-kall, og i en håndterer for `"player_death"` når spilleren dør mens entitetene kjører ticken sin. |
+| `entity_spawn(world, kind, at, nbt)` | Legger en forespørsel om å summone en entitet i denne regionen i kø, som med `/summon`, og returnerer handlet. `nbt` er en sammensatt NBT-tagg med ekstra data, eller tom. | `denied` for en type som ikke kan summones, eller som ikke er tillatt på vanskelighetsgraden fredelig. `bad_argument` for en posisjon utenfor verdenen, `nbt` med `Passengers` eller en tagg som ikke er sammensatt. `bad_layout` for byte som ikke er én NBT-tagg. `bad_handle` for en `kind` som ikke er en enhetstype. `stale_handle` hvis verdenen ikke er lastet inn. `out_of_region`. `wrong_phase` i et `mob_ai`-kall, og i en håndterer for `"player_death"` når spilleren dør mens entitetene kjører ticken sin. |
 | `entity_remove(entity)` | Fjerner en entitet som ikke er en spiller, uten å drepe den eller slippe items. | `denied` for en spiller. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleporterer en lokal entitet. En spiller som teleporteres ut av regionen, går via barrieren. | `bad_argument` for en posisjon utenfor verdenen eller en vinkel som ikke er endelig. `bad_handle` eller `stale_handle` for verdenen. `denied` i en håndterer for `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Setter hastigheten, i blokker per tick. | `bad_argument` hvis en av aksene ikke er endelig eller er over 10 i en av retningene. `out_of_region`. |
+| `entity_swing(entity, hand, kind, duration, to_self)` | Legger en bevegelse i kø uten å nullstille angrepsstyrken. Hovedhånden er 0, den andre er 1. Type 0 uten bevegelse, 1 for et slag og 2 for et stikk. Varighet i tikk. Bruk `to_self` for å vise den til spilleren selv. Kallet lykkes uten bevegelse i den første halvdelen av en tidligere bevegelse, eller hvis gjenstanden i spillerens hånd ikke kan svinges. En bevegelse kan ikke avsluttes før tiden, så en lang skjuler figurens andre bevegelser i halve sin varighet. | `bad_argument` for en ikke-levende figur, ukjent hånd eller type eller negativ varighet. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Gir skade etter serverens skaderegler, som `/damage`. `source` er en skadetype, og `attacker` er en mob i denne regionen, eller null-handlet hvis ingen angriper. Ingen spiller får æren for skaden, men en mob som en spiller har skadet i løpet av de siste 100 tickene, regnes fortsatt som drept av spilleren. | `bad_argument` for en skade som er negativ eller ikke endelig, en `source` som ikke er en skadetype, eller en angriper som er en spiller eller et tamt dyr med eier. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Legger et synlig treff i kø uten skade eller tilbakeslag. Velg én mottaker per kall eller bruk `none` for alle spillere som følger entiteten. Spillere følger ikke seg selv, så slå på `to_self` for å vise treffet også til spilleren som treffes. `yaw` er retningen treffet kommer fra, i grader med klokken fra rett fram. Den vipper kameraet til spilleren som treffes, og alle andre ser den samme animasjonen uansett vinkel. | `bad_argument` hvis entiteten ikke er levende eller vinkelen ikke er endelig. `stale_handle` for en mottaker som har dratt eller er død. `out_of_region` hvis entiteten eller mottakeren er utenfor regionen. |
 | `entity_heal(entity, amount)` | Helbreder opptil maksimal helse. | `bad_argument` for en verdi som er negativ eller ikke endelig. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Legger til en mob-effekt. `duration` er i tick, eller -1 for ubegrenset varighet. `flags` er 1 for omgivelseseffekt, 2 for å vise partikler og 4 for å vise ikonet. | `bad_argument` for en varighet på 0 eller under -1, en forsterker utenfor 0 til 255 eller et annet flagg. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Fjerner en mob-effekt. | `bad_argument` for noe som ikke er en mob-effekt. `out_of_region`. |
@@ -106,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den trenger `events` og `world_write`. Nær kanten av en region kan boksen stikke utenfor, og da gir `entities_in_box` feilen `out_of_region`.
 
+## Visnings- og interaksjonsentiteter {#displays-and-interactions}
+
+`calcite.displays` endrer lagrede entiteter for alle som ser dem. Bruk `RegionCtx` eller `ServerCtx` med `whole_world`. Oppretting og endring krever `world_write` og trer i kraft ved slutten av steget. Bruk et virtuelt objekt når bare én spiller skal se det.
+
+`DisplayState.read` gir transformasjonen, belysningen og innholdet. Bredden og høyden på en visning styrer når klienten slutter å tegne den. På en interaksjon endrer de treffboksen. `Interaction.read` gir også siste angrep og siste bruk hvis de finnes, begge med spillerens UUID og tidspunktet i spilltikk.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Det siste argumentet til `DisplayEdit.apply` angir en ny forsinkelse i tikk før interpolasjonen starter. Serveren sender den til alle som ser visningen, og utelater den ved lagring. `teleport_duration` godtar 0 til 59 tikk. `Brightness` setter blokklys og himmellys fra 0 til 15 hver. `clear_brightness` fjerner overstyringen, slik at verden lyser opp visningen igjen. Redigereren avviser negative mål og varigheter, transformasjoner med ikke-endelige verdier og rotasjonskvaternioner med lengde null.
+
+Bruk `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` for en `ItemEdit`. Senere kan du endre `item_display` og beholde stabelen. Sammenslåing av gjenstandskomponenter erstatter ikke nødvendigvis hele stabelen. For en blokkvisning gir du en ferdig oppslått `BlockData`.
+
 ## Ordrer til mobs {#mob-orders}
 
 En plugin kan si hva en mob skal gjøre uten å erstatte AI-en. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` og `mob_attack` virker på alle mobs i regionen fra hendelser, oppgaver og kommandoer. Det krever rettigheten `providers` og en vert fra 1.45. Denne pluginen sender jerngolemer etter en spiller som angriper en annen:
@@ -143,6 +170,26 @@ Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen ti
 
 En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
 
+## Rustningsstativer {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` gir de seks rotasjonene, inkludert standardverdiene som er ulike null for armer og bein, og flaggene `small`, `arms`, `base_plate`, `visible` og `marker`. Bruk en `RegionCtx` eller en `ServerCtx` med `whole_world`. Endringer krever `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Oppgi endelige vinkelverdier i grader. Hver kroppsdel du angir, får alle tre vinklene. Utelatte akser får verdien null. Andre kroppsdeler og utstyret forblir uendret. Bruk `edit.spawn(ctx, world, at)` til å lage et nytt stativ. Les eller rediger det i et senere kall. Hele omdreininger fjernes, så 405 leses som 45.
+
+`state.locked(slot, lock)` sjekker om det er satt en bestemt lås på en hånd- eller rustningsplass. Med `Disabled` hoppes plassen over når spillet velger hvor en gjenstand skal plasseres. `Add` hindrer at en tom plass fylles, og `RemoveOrReplace` beskytter en opptatt plass. Skjulte armer og markører påvirker også hvordan spillere kan bruke stativet. Kommandoer kan fremdeles endre utstyret. Utskytere sjekker bare `Disabled`, som ikke holder på en gjenstand i hovedhånden: bruk `RemoveOrReplace` til det. Send `false` til `set_lock` for å fjerne en lås. Samle alle låsendringer i én redigering siden de lagres i ett og samme tall. En ny redigering i samme kall tar utgangspunkt i de gamle låsene og opphever låsendringene fra den første.
+
 ## Egendefinerte entitetstyper {#custom-entity-types}
 
 En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `entity_spawn` og med `/summon` hvis typen er `summonable`. Entiteten har posisjon, rotasjon, tagger og alt annet entiteter har. Størrelsen bestemmes av typen og kan være 0 × 0. Entiteten blir stående der den er, med mindre typen har en [`physics`-callback](registries.md#callbacks), som flytter den i hver tick. Ved lagring beholdes alle nøkler serveren ikke leser, for eksempel pluginens egne.
@@ -171,14 +218,15 @@ pub struct Brute {
 
 | Nøkkel i `mob` | Hva den er |
 | --- | --- |
-| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. |
+| `base` | Mobben den bygger på: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:spider`, `minecraft:cow`, `minecraft:pig` eller fra API 1.51 `minecraft:sheep`, `minecraft:chicken`, `minecraft:wolf`, `minecraft:creeper`, `minecraft:enderman` eller `minecraft:iron_golem`. Fra API 1.55 også `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex`, `minecraft:squid`, `minecraft:glow_squid`, `minecraft:dolphin` og `minecraft:guardian`. |
 | `attributes` | Grunnverdier for hvert attributt (standard er de samme som i basen). En mob starter med full helse. `minecraft:scale` gir den en annen størrelse, som vanilla-klienter også viser. Et attributt som verken basen eller et mål i `goals` gir den, eller en verdi utenfor området, blir avvist. |
 | `experience` | Erfaringen den gir når en spiller dreper den, opptil 1 000 000 (standard er det samme som basen). |
 | `name` | Hva den heter når klienten ikke har noen oversettelse av typen. |
 | `goals` | Hva den gjør: `'base'` (standard), `'none'` eller en [liste med mål](#goals-of-its-own). |
 | `sounds` | Hvordan den høres ut: `ambient`, `hurt`, `death` og `step`, hver med ID-en til en lyd eller `'none'` (standard er lydene til basen), og `ambient_interval`, hvor mange ticks den minst er stille etter en omgivelseslyd. En ID som ikke er `minecraft:`, høres av spillere som har den i ressurspakken sin. Fra API 1.51. |
+| `spawns` | Hvor den [spawner av seg selv](#spawning-by-itself) (standard er ingen steder). Fra API 1.53. |
 
-Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable` og de samme verdiene som basen for `template`, `width`, `height` og `eye_height`. Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
+Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`, `summonable`, de samme verdiene som basen for `width`, `height` og `eye_height`, og [`template` og `data`](#what-its-shown-as). Registrering med en annen nøkkel, også inne i `mob`, gir `bad_argument`.
 
 - **Hva den regnes som:** basen. En jerngolem angriper en som bygger på en zombie, og en landsbyboer den dreper, kan bli en zombielandsbyboer. Den er med i alle entitetstype-tagger basen er med i, og en datapakke kan legge den til i flere.
 - **Selektorer og predikater** går etter dens egen type: `@e[type=zombie]` finner ikke en som bygger på en zombie.
@@ -186,8 +234,8 @@ Ved siden av `mob` kan en slik type ha `callbacks` (bare `interact`), `category`
 - **Når en spiller bruker den,** gjør den det basen gjør, med mindre [`interact`-callbacken](registries.md#callbacks) dens håndterer bruken. Ett klikk kan kalle den for hovedhånden og så for den andre hånden, så sjekk `hand`.
 - **Loot** kommer fra loot-tabellen `<namespace>:entities/<path>` når datapakken til pluginen eller verdenen har den, ellers fra basens.
 - **Den forblir det den er.** Vann, puddersnø og lyn gjør den ikke om til en annen mob, den tilkaller ikke forsterkninger, og den rir ikke på en annen mob når den dukker opp. Den formerer seg bare med sin egen type.
-- **Mobgrensene** teller den i `category` (standard er basens). Den dukker ikke opp av seg selv.
-- **Klienter** ser basen, med mindre de kjenner typen gjennom ID-tilordningen sin.
+- **Mobgrensene** teller den i sin `category` (standard er den samme som basen). Den spawner bare av seg selv der [`spawns`](#spawning-by-itself) sier det.
+- **Klienter** ser [`template`](#what-its-shown-as) (standard er basen), med mindre de kjenner typen gjennom ID-tilordningen sin.
 
 Kall og registreringer som tar ID-en dens, og `interact`-callbacken kom med API 1.49.
 
@@ -229,6 +277,78 @@ Hvert mål har en `priority` fra 0 til 1000, der den laveste går først, og dis
 `target` er `minecraft:player` eller en av vanilla-mobbene, og gjelder aldri mobbens egen type. Fartene ganges med bevegelsesfarten og er høyst 3. Målene kjører uten kall til pluginen din, og `goal_add`, `goal_remove` og `goal_move` virker ved siden av dem, med navnene her. `goals` kom med API 1.50.
 
 Grensene: `distance` er 1 til 64, `interval` 0 til 1200 ticks og `chance` 0 til 1, og en type kan ha høyst 32 mål. En type som går over en av dem, blir ikke registrert: `bad_argument`.
+
+En mob som bygger på en vex, phantom, ghast, blekksprut eller glødeblekksprut, beveger seg bare med målene til basen, så `goals` er `'base'` eller `'none'` for den. En som bygger på en delfin eller guardian, kan ikke ha `FloatGoal`, `WaterAvoidingRandomStrollGoal` eller `PanicGoal`, som er for mobber som går.
+
+### Slik ser klientene den {#what-its-shown-as}
+
+En klient som ikke kjenner typen, ser `template`: basen, eller en annen vanilla-mob du oppgir.
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+For serveren er den fortsatt basen og har størrelsen til basen, så velg en som er omtrent like stor. Klienten ser navn, helse, effekter, ild, utstyr og død, og at den er en unge når begge kan være det. Den ser ikke det bare basen har, som halsbåndet til en ulv eller strålen til en guardian. En enderdrage kan ikke være `template`, og heller ikke noe som ikke er en mob.
+
+`data` gir den egne verdier, som bare sendes til klienter som kjenner typen. De skrives som i [eksempelet på en vanlig type](registries.md#callbacks), men `index` fortsetter etter den siste i basen:
+
+| Base | Første `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+Mobben lagrer dem etter navn under `calcite:data` i NBT-dataene sine. `entity_nbt_merge` med `{"calcite:data":{"brutes:mood":2}}` endrer én. Mangler en verdi, eller passer den ikke til codecen, gjelder standardverdien. Codecer som trenger registrene til serveren, som `item` og `text`, blir avvist.
+
+`data` og en annen `template` enn basen kom med API 1.55.
+
+### Å spawne av seg selv {#spawning-by-itself}
+
+`spawns` lister biomene der mobben kommer av seg selv, slik mobbene i vanilla gjør:
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| Nøkkel | Hva den er |
+| --- | --- |
+| `biomes` | Et biom, en biomtagg med `#` foran, eller en liste med slike. Det som ikke finnes i verdenen, hoppes over. |
+| `weight` | Hvor ofte den blir valgt blant mobbene i sin `category` der, fra 1 til 10 000. Grisen i vanilla har 10 på slettene. |
+| `min`, `max` | Hvor mange som kommer i en flokk, fra 1 til 64 (standard er 1, og for `max` det samme som `min`). Utenfor nye chunker stopper en flokk ved det meste basen kommer i, som oftest 4. |
+
+- **Lys, underlag og plass** er som for basen: En som er laget på en zombie, trenger mørke, og en som er laget på en ku, trenger gress og lys. Dens `scale` regnes ikke med.
+- **Dens `category`** avgjør hvor ofte det blir prøvd. Et `monster` kan komme hvert tick, mens en `creature` kommer i nye chunker og deretter hvert 400. tick. Ingenting i `misc`, som jerngolemen er i, spawner av seg selv, så en type laget på den trenger en annen `category`. Er den en annen enn basens, avgjør den også hvem som blir: En `creature` blir værende, og alle andre forsvinner når ingen spiller er i nærheten.
+- **Byggverk** med egne mobber, for eksempel en netherfestning, får bare dem.
+
+En type har høyst 32 oppføringer. En med en verdi utenfor området, eller som ikke er `summonable`, blir ikke registrert: `bad_argument`. `spawns` kom med API 1.53.
+
+### Spawnegg og spawnere {#spawn-eggs-and-spawners}
+
+Spawnegg, spawnere og prøvelsesspawnere tar ID-en til de `summonable` typene i pluginen din slik de tar en vanilla-type, fra Calcite 1.2. En type som ikke er `summonable`, kommer ikke.
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **En mob** kommer der basen ville kommet: En som er laget på en zombie, trenger mørke ved en spawner, og egget gjør ingenting på fredelig. Alle andre typer trenger bare plass til størrelsen sin.
+- **`MaxNearbyEntities`** teller entiteter av dens egen type, ikke av basens.
+- **Den midterste museknappen** gir en spiller i kreativ modus egget til basen med mobens egen ID.
+- **Vanilla-klienter** får basen eller `template`, eller `minecraft:marker` uten noen av dem. Et egg har da ID-en til typen i `custom_data` som `"calcite:entity"`. Den nøkkelen er serverens, så ikke sett den selv.
+- **Uten pluginen din** beholder en spawner typen og venter, mens et egg mister den og er et vanlig egg fra da av.
 
 ### Mens pluginen ikke er lastet inn {#while-the-plugin-isnt-loaded}
 

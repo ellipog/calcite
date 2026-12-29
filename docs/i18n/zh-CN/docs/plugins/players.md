@@ -9,6 +9,10 @@ description: 查找玩家、读取玩家所在的位置，以及向玩家发送�
 
 处于死亡界面的玩家仍然在线。其物品栏、饥饿值、经验和进度可以读取，但在玩家重生之前，更改这些内容或使用玩家实体的调用会以 `stale_handle` 失败。较旧版本的 Calcite 也会拒绝读取。
 
+要查看存活玩家的状态，请导入 `calcite.player_history.{PlayerHistory}`，在区域、服务器或实时处理器中调用 `try PlayerHistory.read(ctx, player)`。结果包括死亡界面显示的分数、睡眠时间、消耗度、已知的上一个游戏模式、是否看过终末之诗后的制作人员名单，以及幽匿尖啸体的警告信息。上次死亡地点和指定的重生点都可能为空。维度 ID 和方块坐标无法保证玩家可以在那里安全重生。
+
+该方法会一次读取整个实体的复合标签，受 `entity_nbt_read` 相同的区域限制和 1 MiB 大小限制。请在本次调用中复用结果。如果已有复合标签，直接使用 `PlayerHistory.from_nbt(tag)`。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -71,11 +75,30 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_game_mode(player)` | `GAME_MODE_SURVIVAL`、`GAME_MODE_CREATIVE`、`GAME_MODE_ADVENTURE` 或 `GAME_MODE_SPECTATOR`。 | `out_of_region`、`stale_handle`。 |
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_experience(player)` | 返回回调开始时已确认的 `ExperienceStatus`，包含等级 `level`、经验条比例 `progress` 和已保存的总值 `total`（`XpTotal`）。不包括 `player_give_experience` 尚未提交的更改。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `player_enchantment_seed(player)` | 返回附魔台为该玩家生成选项时使用的种子，为回调开始时的值。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | 玩家是否已完成 `minecraft:story/root` 等进度。仅当进度存在但尚未完成时返回 `false`。 | ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | 玩家打开的交易界面对应的 `Merchant`：商人的 `entity`、村民的交易经验 `xp` 和等级 `level`，以及 `flags`（1 表示是村民而不是流浪商人；2 表示有工作站点）。流浪商人的 `xp` 和 `level` 为 0。 | 没有打开交易界面时返回 `not_found`。`out_of_region`、`stale_handle`。 |
+
+单个区块用 `player_chunk_sent(player, chunk_x, chunk_z)`。多个区块只需调用一次 `player_sent_chunks(player)`，再用 `contains(x, z)`、`contains_key(key)` 或 `next()`。即使服务器已开始跟踪其中的实体，仍在等待首次发送的区块也不会计入。这些调用不会加载区块或等待客户端。快照一经取得就不再变化。需要重新发送的区块在等待期间不算已发送。在 live 实例的 `chunk_watch` 中，即将发出的区块还不计入。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+`next()` 的每个结果含世界、X 和 Z。`key()` 把 X 放在低 32 位，Z 放在高 32 位。用 `rewind()` 从头开始。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
 
 ## 更改玩家 {#changing-a-player}
 
@@ -88,13 +111,16 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_teleport_cost_points(player, to, points)` | 将花费 `points` 点经验值的传送请求加入队列，点数在任何等级价值都相同。计算的是达到玩家当前等级所需的点数加上经验条中的点数，而不是 `total`。其他方面与 `player_teleport_cost` 相同：只在到达时扣费，需要 `world_write`。 | `player_teleport_cost` 的错误，请求时点数不足返回 `denied`。 |
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |
 | `player_heal(player, amount)` | 调用成功后为本区域内仍存活的玩家恢复生命值，不超过当前上限。需要 `world_write`。变化通过普通生命值数据包发送。可以从 `item_consumed` 调用。 | 负数或非有限数值返回 `bad_argument`。不会复活已死亡的玩家。 |
+| `player_spin_attack(player, ticks, damage, item)` | 调用成功后让存活的玩家开始旋转攻击，持续 1 到 1200 游戏刻。新的旋转会替换之前的旋转，包括三叉戟引起的旋转，传入 0 则结束旋转。基础伤害须为非负有限数。传入 NBT 物品堆，空手攻击时传入空字节序列。副本不会损耗玩家双手的物品。以这种方式传入的斧不会使盾牌失效，空手旋转时主手中的剑仍可能触发横扫攻击。此调用不会产生推进、抬升或音效。撞击、时间耗尽或玩家变为旁观者时结束旋转。需要 `world_write`。 | 玩家是旁观者或正在骑乘时返回 `denied`，传入 0 游戏刻时除外。参数无效时返回 `bad_argument`，字节不是 NBT 时返回 `bad_layout`。玩家已死亡或正在离开时返回 `stale_handle`，不在此处时返回 `out_of_region`，没有实体时返回 `unsupported`。服务器尚不能读取物品堆时返回 `wrong_phase`。调用失败、玩家重生或切换世界时会丢弃请求。 |
 | `player_give_experience(player, points)` | 调用成功后为本区域内仍存活的玩家增加经验值，与 `/xp add <player> <points> points` 相同：等级、经验条和总量会更新并重新发送给客户端。负数 `points` 会扣除经验值，最低到 0。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_give_levels(player, levels)` | 调用成功后增加整数等级，与 `/xp add <player> <levels> levels` 相同。经验条的填充比例不变。负数 `levels` 会扣除等级，最低到 0 级且经验条清空。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_set_experience(player, experience)` | 替换等级、经验条和已保存的总量。传入先前读取的 `ExperienceStatus` 即可原样恢复，例如在小游戏结束后。不会播放升级音效。需要 `world_write`。 | 等级不在 0 到 238609311 之间、进度小于 0 或不小于 1、总量为负时返回 `bad_argument`。 |
 | `player_show_experience(player, level, progress)` | 仅在该玩家的客户端显示另一个等级和经验条，例如倒计时。其经验不变。显示会保留到下次发送真实经验为止。显示 `player_experience` 读取的值即可恢复。 | 等级为负或进度不在 0 到 1 之间时返回 `bad_argument`。 |
+| `player_set_enchantment_seed(player, seed)` | 调用成功后设置该种子。玩家正打开的附魔台会在下一刻重新生成选项。物品、种子和书架都相同时，选项始终相同。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `out_of_region`。 |
 | `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
+| `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. 预留村民未来的交易。如果同一村民的交易界面仍然打开，且客户端已声明该频道，则发送预览。没有交易时载荷为 0，否则为 1 后接原版交易编码。预留的交易会随村民保存，在升级时解锁。 `plugin.toml` 缺少 `protocol` 时返回 `unsupported`。交易按预览时村民所在的位置生成，价格不计声望和村庄英雄效果。原版探险家地图在对应等级解锁前可通过重置重新抽取。解锁时，服务器才会在后台从村民当前位置搜索目标。地图生成后才会显示对应的交易。找不到目标时，服务器会尝试同一交易集中的其他未用交易。仅当探险家地图修饰器后紧跟原版丢弃过滤器时才会推迟搜索。其他格式的数据包仍可能在当前游戏刻内搜索。重置时保留包含已生成地图的批次。载荷过大时跳过发送，不报错。每次重置或升级后需重新请求预览。 | 未打开交易界面或频道未注册时返回 `not_found`，流浪商人返回 `bad_argument`，插件无权使用频道时返回 `denied`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
-| `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。需要 `player_admin`。 |
+| `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。需要 `player_admin`。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_change_server(player, server)` | 按 `network.toml` 中的 ID，通过玩家现有的连接将其送往[群组服](../guide/network.md)中的另一台服务器。发送会排队：发起调用的处理器或回调返回后，会触发 `"player_change_server"`，被取消则不发送。在另一台服务器有位置之前，玩家继续在这里游戏。若没有位置，玩家会留下，并在聊天中得知原因。需要 `player_admin`。 | 服务器不在群组服中时返回 `not_found`。指定此服务器自身时返回 `bad_argument`。在 `"player_change_server"` 或 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
@@ -220,6 +246,10 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_food(player)` | 一个 `FoodStatus`：`food`（0 到 20）和 `saturation`（0 到 `food`），包含本次调用中此前所做的更改。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 设置这两个值并通知客户端。消耗度保持不变。需要 `world_write`。 | 超出上述范围时返回 `bad_argument`。 |
 | `player_open_book(player, book)` | 在玩家的屏幕上打开一本成书，但不把书交给玩家。`book` 是一个 NBT 物品堆。客户端不会告知翻页或关闭书本，因此需要玩家确认时请使用[对话框](virtual-objects.md)。需要 `virtual`。 | 物品堆不是带有 `written_book_content` 的 `minecraft:written_book`，或超过 1 MiB 时返回 `bad_argument`。 |
+
+`player_post_effects` 按顺序读取客户端对世界应用的着色器列表。`player_set_post_effects` 接受一组 ID，`player_change_post_effect` 接受一个 ID 和一个标记。两者均返回列表是否改变。传入空列表可清除所有效果。客户端通常在刻末收到更改。`player_resend_post_effects` 会在调用成功后请求重新发包。更改或重发需要 `world_write`。
+
+使用无名的 NBT 字符串列表，最多 1,024 个 ID，补全命名空间前后均不得超过 1 MiB。每个完整 ID 最长 32,767 个 ASCII 字节。NBT 格式错误返回 `bad_layout`，无效的 ID 或超限的列表返回 `bad_argument`。如果保存的列表已超限，读取、修改单项或重发时返回 `budget_exceeded`。仍可替换或清空整个列表。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

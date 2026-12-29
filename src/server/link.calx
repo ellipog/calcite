@@ -82,6 +82,9 @@ pub enum LocateStage {
     /// As a tick takes in the chunks vanilla's searches read, by the search's place among those
     /// answered whose reads are still to come.
     Reads(usize)
+    TradeStart
+    TradeSearch
+    TradeBiomes
 }
 
 /// What has come of a `locate` search (CAL-3075).
@@ -109,6 +112,11 @@ pub enum Input {
     Command(String)
     /// A command that came over RCON (CAL-508).
     Rcon(String)
+    /// A command an AI agent ran, by its call's number and its name (CAL-3707).
+    Agent(u64, String, String)
+    /// The server connected to the client of an AI agent's player (CAL-3710): the connection, the
+    /// agent's name, and when, on the loop's clock.
+    AgentPlayer(Conn, String, u64)
     Halt
     /// A restart by transfer the server was asked for, with why, and whether its new process
     /// accepts already, `send_restart_transfers`, or not, `restart_by_transfer` (CAL-910).
@@ -405,6 +413,11 @@ const GENERATORS: u8 = 85
 // The same of a plugin's world that opened, where its rollback had put back the list of its snapshot
 // since the start (CAL-3486).
 const WORLD_GENERATORS: u8 = 86
+// A command an AI agent ran: its call's number, its name and the command (CAL-3707).
+const AGENT: u8 = 87
+
+// An AI agent's player joined (CAL-3710): the connection, whose it is, and when.
+const AGENT_PLAYER: u8 = 88
 
 // The most characters what a data folder call asks may be: a plugin's ID and two paths.
 const MAX_FOLDER_CALL: i32 = 2048
@@ -588,6 +601,8 @@ pub fn kind_name(tag: u8) -> String {
         TERRAIN_RETRIED => String("asked again for chunks that couldn't be made"),
         GENERATORS => String("read which plugins generate the world"),
         WORLD_GENERATORS => String("opened a plugin's world with the generators of its snapshot"),
+        AGENT => String("ran an AI agent's command"),
+        AGENT_PLAYER => String("let an AI agent's player connect"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -705,6 +720,7 @@ pub struct Link {
     clocks: List<u8>? = none
     load_clocks: List<u8>? = none
     recorded_chunk_epochs: bool = false
+    old_save_order: bool = false
     plugin_roster: List<ReplayPlugin>? = none
     recorded_game_port: u16 = 0
     // Replaying: whether the recording ran natural spawning and random ticks by region.
@@ -1163,6 +1179,28 @@ impl Link {
             var w = Writer.new()
             w.raw(line.to_bytes())
             self.put(RCON, w)
+        }
+    }
+
+    /// Records a command the AI agent `name` ran as its call `number` (CAL-3707).
+    pub fn agent(mut self, number: u64, name: String, line: String) {
+        if self.recording() {
+            var w = Writer.new()
+            w.varlong(i64.wrap(number))
+            w.string(name, 32767)
+            w.raw(line.to_bytes())
+            self.put(AGENT, w)
+        }
+    }
+
+    /// Records that `c` is the connection to the client of the agent `name`'s player, at `now` (CAL-3710).
+    pub fn agent_player(mut self, c: Conn, name: String, now: u64) {
+        if self.recording() {
+            var w = Writer.new()
+            w.varlong(i64(c.id()))
+            w.varlong(i64.wrap(now))
+            w.string(name, 32767)
+            self.put(AGENT_PLAYER, w)
         }
     }
 
@@ -2458,18 +2496,23 @@ impl Link {
         return answer
     }
 
+    fn locate_record(mut self, stage: LocateStage) -> (Reader, usize)? {
+        if self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != LOCATED { return none }
+        let whose = locate_stage(stage)
+        if self.inputs[0].body.len() < whose.len() or self.inputs[0].body[..whose.len()] != whose[..] { return none }
+        let record = self.inputs.pop_first() else return none
+        return some((Reader.new(record.body), whose.len()))
+    }
+
     /// What has come of a `locate` search where the server looks for it, `stage`: `live`, recorded, as
     /// the clock decides it. None where it's still to come, or nothing searches off the tick. A replay
     /// has what the recording had there, so it answers and reads on the same ticks (CAL-3075); none
     /// as its command runs is a log made before these were kept.
     pub fn locate_came(mut self, stage: LocateStage, live: own LocateCame?) -> LocateCame? {
         if self.replaying() {
-            if self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != LOCATED { return none }
-            let whose = locate_stage(stage)
-            if self.inputs[0].body.len() < whose.len() or self.inputs[0].body[..whose.len()] != whose[..] { return none }
-            let record = self.inputs.pop_first() else return none
-            var r = Reader.new(record.body)
-            match read_located(mut r, whose.len()) {
+            let (reader, skip) = self.locate_record(stage) else return none
+            var r = reader
+            match read_located(mut r, skip) {
                 ok(came) => return some(came),
                 err(e) => self.damaged(e),
             }
@@ -2489,6 +2532,29 @@ impl Link {
             self.put(LOCATED, w)
         }
         return some(came)
+    }
+
+    // Only the head of the merchant queue is polled. Keep the samples on the tick
+    // they arrived, separately from the structure search that requested them.
+    pub fn trade_biomes(mut self, live: own List<i32>?) -> List<i32>? {
+        if self.replaying() {
+            let (reader, skip) = self.locate_record(LocateStage.TradeBiomes) else return none
+            var r = reader
+            match read_trade_biomes(mut r, skip) {
+                ok(values) => return some(values),
+                err(e) => self.damaged(e),
+            }
+            return none
+        }
+        let values = live else return none
+        if self.recording() {
+            var w = Writer.new()
+            w.raw(locate_stage(LocateStage.TradeBiomes))
+            w.count(values.len())
+            for value in values { w.varint(value) }
+            self.put(LOCATED, w)
+        }
+        return some(values)
     }
 
     /// Replaying, stops: what the recording kept of its plugins' clocks can't be read (CAL-1737).
@@ -2560,20 +2626,37 @@ impl Link {
     pub fn world(mut self, opened: bool) -> bool {
         if self.replaying() {
             var r = self.answer(WORLD) else return false
-            return match r.bool() {
+            let reads = match r.bool() {
                 ok(d) => d,
                 err(e) => {
                     self.damaged(e)
-                    false
+                    return false
                 },
             }
+            self.old_save_order = r.left() == 0
+            if not self.old_save_order {
+                let order = match r.u8() { ok(v) => v, err(_) => 0u8 }
+                if order != 1 or r.left() != 0 {
+                    self.stop("the log has an unknown chunk save order")
+                    return false
+                }
+            }
+            return reads
         }
         if self.recording() {
             var w = Writer.new()
             w.bool(opened)
+            // Older readers take just the first byte. New readers also need the
+            // save order and sleeping hopper reads to reproduce light steps.
+            w.u8(1)
             self.put(WORLD, w)
         }
         return opened
+    }
+
+    /// An older recording uses the previous save schedule and hopper reads.
+    pub fn replay_old_saves(self) -> bool {
+        return self.replaying() and self.old_save_order
     }
 
     /// Whether the server reads its entity chunks: `opened`, whether it opened its dimensions'
@@ -3007,6 +3090,21 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
             }
             return some(Input.Rcon(line))
         },
+        AGENT => {
+            let number = u64.wrap(try r.varlong())
+            let name = try r.string(32767)
+            let n = r.left()
+            let bytes = try r.bytes(n)
+            let line = String.from_utf8(bytes) else {
+                fail DecodeError { message: String("an agent's command isn't UTF-8") }
+            }
+            return some(Input.Agent(number, name, line))
+        },
+        AGENT_PLAYER => {
+            let c = Conn.from_id(u32.wrap(try r.varlong()))
+            let now = u64.wrap(try r.varlong())
+            return some(Input.AgentPlayer(c, try r.string(32767), now))
+        },
         HALT => return some(Input.Halt),
         RESTART_ASKED => {
             let hot = try r.bool()
@@ -3340,10 +3438,22 @@ fn locate_stage(stage: LocateStage) -> List<u8> {
         LocateStage.Asked(dim) => (0u8, dim),
         LocateStage.Answered(at) => (1u8, at),
         LocateStage.Reads(at) => (2u8, at),
+        LocateStage.TradeStart => (3u8, 0usize),
+        LocateStage.TradeSearch => (4u8, 0usize),
+        LocateStage.TradeBiomes => (5u8, 0usize),
     }
     w.u8(kind)
     w.varint(i32.wrap(at))
     return w.into_bytes()
+}
+
+fn read_trade_biomes(r: mut Reader, skip: usize) -> List<i32> ! DecodeError {
+    _ = try r.bytes(skip)
+    let count = try r.count(128 * 128)
+    var values = List<i32>()
+    for _ in 0..count { values.push(try r.varint()) }
+    if r.left() != 0 { fail DecodeError { message: String("trailing trade biome bytes") } }
+    return values
 }
 
 // What `locate_came` recorded, after the `skip` bytes that say whose it is.

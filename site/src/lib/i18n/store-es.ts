@@ -103,6 +103,7 @@ export const STORE_ES: StoreDict = {
 		capabilities: 'Capacidades',
 		grant: '(requiere una concesión con require-trusted-plugins activado, salvo que el plugin sea de confianza)',
 		ownerGrant: '(requiere una concesión con require-trusted-plugins activado)',
+		alwaysGrant: '(siempre requiere permiso explícito del propietario del servidor)',
 	},
 	capabilities: {
 		events: 'Reacciona a eventos del juego',
@@ -133,11 +134,13 @@ export const STORE_ES: StoreDict = {
 		mine_from_origin: 'Sigue minando en nombre de un jugador que se ha alejado, hasta a 16 bloques del primero si no fijas otra distancia',
 		mining_observer: 'Lee lo que minan los jugadores y lo que el anti-xray les muestra cerca',
 		visibility_control: 'Hace más estricto el anti-xray para un jugador durante un tiempo',
+		reserved_loot: 'Reserva cofres y barriles sin abrir según su tabla de botín',
 		whole_world: 'Llega a todos los jugadores, bloques y entidades desde cualquier llamada',
 		data_folder: 'Lee y escribe una carpeta de plugins, como la que usaba en Java',
 		hold_tick: 'Puede detener el servidor hasta 5 segundos seguidos',
 		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
+		ore_settings: 'Cambia cómo se ocultan los minerales en el servidor a partir del próximo inicio',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

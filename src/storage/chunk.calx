@@ -51,7 +51,7 @@ fn slice_metadata(bytes: List<u8>, spans: List<(str, usize)>, fields: mut Map<St
 }
 
 pub fn join_chunk_sections(state: SectionState) -> List<u8> {
-    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
+    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "calcite:flat_noise", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
     let after: List<str> = ["isLightOn", "retrogen", "entities", "UpgradeData", "block_ticks", "PostProcessing", "DataVersion", "fluid_ticks", "status"]
     var bytes: List<u8> = [10, 0, 0]
     for name in before {
@@ -1194,9 +1194,10 @@ impl PackedRest {
 /// size.
 pub struct RestStore {
     bytes: List<u8> = List<u8>()
-    // Each chunk's rest, by its packed position: where it starts in `bytes`, in the high half,
-    // and how long it is.
-    spans: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    // Each chunk's packed span and the serial of the rest put there (CAL-1748). The high
+    // half of the span is the start in `bytes`, the low half its length and compression flag.
+    // Moving the span or taking the entities off its end keeps the serial.
+    spans: OpenHashMap<i64, (u64, u64)> = OpenHashMap<i64, (u64, u64)>()
     // How many of the bytes are no chunk's.
     loose: usize = 0
     // The chunks whose marks for post-processing were taken out, which their rests keep until
@@ -1206,9 +1207,10 @@ pub struct RestStore {
     entity_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     // Chunks currently holding at least one post-processing mark, for O(1) `marked(k)`.
     marked_keys: OpenHashSet<i64> = OpenHashSet<i64>()
-    // Relative byte offset of block entities inside each chunk's span when precomputed, and
-    // whether the chunk has any block entities at all (O(1) fast path for empty chunks).
+    // Only rests with block entities have an entry. The offset is in the unpacked bytes,
+    // relative to the start of the rest, so it stays valid when the span moves.
     be_offs: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    // Most rests have no block entities. A hit here avoids a miss in the offset table.
     no_be_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     /// What each chunk's saved `structures` hold that spawning looks up, read as its rest is kept,
     /// for those whose aren't empty (CAL-570). Natural spawning asks for the starts at each step of
@@ -1223,9 +1225,6 @@ pub struct RestStore {
     index_log: bool = false
     index_changes: List<i64> = List<i64>()
     index_reset: bool = false
-    // Which rest each chunk's is, a number no rest kept before had, so a copy of its block
-    // entities made for an earlier one is known to be of another (CAL-1748).
-    serials: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     next_serial: u64 = 0
 }
 
@@ -1251,7 +1250,7 @@ impl RestStore {
         }
     }
 
-    fn append_rest(mut self, k: i64, raw: List<u8>) {
+    fn append_rest(mut self, k: i64, raw: List<u8>, serial: u64) {
         let start = self.bytes.len()
         if raw.len() >= REST_COMPRESS_MIN and raw.len() <= REST_DECOMPRESS_LIMIT {
             var comp = List<u8>()
@@ -1259,13 +1258,13 @@ impl RestStore {
             if comp.len() + 16 < raw.len() {
                 let len = comp.len()
                 self.bytes.extend(comp)
-                self.spans.insert(k, (u64(start) << 32) | SPAN_COMPRESSED | u64(len))
+                self.spans.insert(k, ((u64(start) << 32) | SPAN_COMPRESSED | u64(len), serial))
                 return
             }
         }
         let len = raw.len()
         self.bytes.extend(raw)
-        self.spans.insert(k, (u64(start) << 32) | u64(len))
+        self.spans.insert(k, ((u64(start) << 32) | u64(len), serial))
     }
     /// The chunks it keeps rests for, by their packed positions (CAL-449).
     pub fn keys(self) -> List<i64> {
@@ -1318,9 +1317,9 @@ impl RestStore {
                 self.marked_keys.insert(k)
             }
         }
-        self.append_rest(k, r.bytes)
         self.next_serial += 1
-        self.serials.insert(k, self.next_serial)
+        let serial = self.next_serial
+        self.append_rest(k, r.bytes, serial)
     }
 
     /// Whether it keeps a rest for the chunk at `k`.
@@ -1358,7 +1357,7 @@ impl RestStore {
             return
         }
         self.bytes = List<u8>()
-        self.spans = OpenHashMap<i64, u64>()
+        self.spans = OpenHashMap<i64, (u64, u64)>()
         self.loose = 0
         self.taken = OpenHashSet<i64>()
         self.entity_keys = OpenHashSet<i64>()
@@ -1371,13 +1370,11 @@ impl RestStore {
             self.index_changes.clear()
             self.index_reset = true
         }
-        self.serials = OpenHashMap<i64, u64>()
     }
 
     /// Takes the chunk at `k`'s rest out, if it has one, without the marks taken from it.
     pub fn take(mut self, k: i64) -> PackedRest? {
-        let span = self.spans.remove(k) else return none
-        _ = self.serials.remove(k)
+        let (span, _) = self.spans.remove(k) else return none
         self.entity_keys.remove(k)
         self.marked_keys.remove(k)
         _ = self.be_offs.remove(k)
@@ -1409,7 +1406,7 @@ impl RestStore {
     /// A copy of the chunk at `k`'s rest, if it has one, without the marks taken from it, which
     /// stays: what a chunk saved while it's held saves (CAL-145).
     pub fn copied(self, k: i64) -> PackedRest? {
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         let start = usize.wrap(span >> 32)
         let len = usize.wrap(span & SPAN_LEN_MASK)
         if span & SPAN_COMPRESSED != 0 {
@@ -1439,7 +1436,7 @@ impl RestStore {
     /// none in it. Its span's cut short to its byte of 0, from the end, so nothing moves (D588).
     pub fn take_entities(mut self, k: i64) -> List<Tag> {
         self.entity_keys.remove(k)
-        let span = self.spans.get(k) else return List<Tag>()
+        let (span, serial) = self.spans.get(k) else return List<Tag>()
         let start = usize.wrap(span >> 32)
         let len = usize.wrap(span & SPAN_LEN_MASK)
         if span & SPAN_COMPRESSED != 0 {
@@ -1449,7 +1446,7 @@ impl RestStore {
             raw[from] = 0
             let trimmed = raw[..from + 1]
             self.loose += len
-            self.append_rest(k, trimmed)
+            self.append_rest(k, trimmed, serial)
             self.tidy()
             return out
         }
@@ -1457,7 +1454,7 @@ impl RestStore {
         let out = entities_in(self.bytes, start, start + len)
         self.bytes[from] = 0
         let kept = from + 1 - start
-        self.spans.insert(k, (u64(start) << 32) | u64(kept))
+        self.spans.insert(k, ((u64(start) << 32) | u64(kept), serial))
         self.loose += taken - 1
         self.tidy()
         return out
@@ -1466,7 +1463,7 @@ impl RestStore {
     /// The block and fluid ticks the chunk at `k`'s rest has, if it has one, which come first in
     /// it (D322).
     pub fn ticks(self, k: i64) -> (List<SavedTick>, List<SavedTick>)? {
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             var at = 0usize
@@ -1493,7 +1490,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return none
         }
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1509,7 +1506,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return List<Tag>()
         }
-        let span = self.spans.get(k) else return List<Tag>()
+        let (span, _) = self.spans.get(k) else return List<Tag>()
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1527,7 +1524,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return false
         }
-        let span = self.spans.get(k) else return false
+        let (span, _) = self.spans.get(k) else return false
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1544,7 +1541,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return List<Tag>()
         }
-        let span = self.spans.get(k) else return List<Tag>()
+        let (span, _) = self.spans.get(k) else return List<Tag>()
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             if let off = self.be_offs.get(k) {
@@ -1565,7 +1562,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return List<Tag>()
         }
-        let span = self.spans.get(k) else return List<Tag>()
+        let (span, _) = self.spans.get(k) else return List<Tag>()
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1579,7 +1576,7 @@ impl RestStore {
     /// The structures' starts and references the chunk at `k`'s rest saved, as they were saved,
     /// which come after its block entities, none if it has no rest (CAL-221).
     pub fn structures(self, k: i64) -> Tag? {
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             return some(structures_at(raw, 0))
@@ -1605,7 +1602,7 @@ impl RestStore {
         if self.taken.contains(k) {
             return out
         }
-        let span = self.spans.get(k) else return out
+        let (span, _) = self.spans.get(k) else return out
         let compressed = span & SPAN_COMPRESSED != 0
         let raw_buf = if compressed { self.raw_span(span) } else { List<u8>() }
         var at = if compressed { 0usize } else { usize.wrap(span >> 32) }
@@ -1654,8 +1651,7 @@ impl RestStore {
         if self.index.remove(k) != none {
             self.index_changed(k)
         }
-        _ = self.serials.remove(k)
-        let span = self.spans.remove(k) else return
+        let (span, _) = self.spans.remove(k) else return
         self.loose += usize.wrap(span & SPAN_LEN_MASK)
         self.tidy()
     }
@@ -1672,7 +1668,8 @@ impl RestStore {
     /// Which rest the chunk at `k`'s is, if it has one: another rest kept for it has another
     /// number, and the bytes of its block entities don't change while it's kept (CAL-1748).
     pub fn serial(self, k: i64) -> u64? {
-        return self.serials.get(k)
+        let (_, serial) = self.spans.get(k) else return none
+        return some(serial)
     }
 
     /// The bytes of the block entities the chunk at `k`'s rest saved, their count and each, as
@@ -1682,7 +1679,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return none
         }
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1727,12 +1724,12 @@ impl RestStore {
         }
         var out = List<u8>()
         out.reserve(self.bytes.len() - self.loose)
-        var spans = OpenHashMap<i64, u64>()
-        for (k, span) in self.spans {
+        var spans = OpenHashMap<i64, (u64, u64)>()
+        for (k, (span, serial)) in self.spans {
             let start = usize.wrap(span >> 32)
             let len = usize.wrap(span & SPAN_LEN_MASK)
             let flag = span & SPAN_COMPRESSED
-            spans.insert(k, (u64(out.len()) << 32) | flag | u64(len))
+            spans.insert(k, ((u64(out.len()) << 32) | flag | u64(len), serial))
             out.extend(self.bytes[start..start + len])
         }
         self.bytes = out
@@ -2531,8 +2528,10 @@ pub struct SectionData {
     pub sky_light: List<i8>?
     // What vanilla throws when it writes the biomes, for biomes with a value past their palette's
     // end, which are plains here.
-    broken: ChunkError?
-    noise_broken: ChunkError? = none
+    // Allocate only for malformed sections. Successful loads need no
+    // storage for the exception and its message.
+    broken: Box<ChunkError>?
+    noise_broken: Box<ChunkError>? = none
 }
 
 /// A chunk as a save holds it, vanilla's `SerializableChunkData`.
@@ -2565,6 +2564,9 @@ pub struct ChunkData {
     pub structures: Tag
     /// Preserve in-memory `BiomeContainer` palette order on save for parked `ProtoChunk`s (CAL-1524).
     pub preserve_biome_palette: bool = false
+    /// Retained flat biomes before the chunk's first FULL step. The rescue
+    /// journal drops light even from finished chunks, so light can't tell us.
+    pub flat_noise: bool = false
     /// Decoration inputs, distinct from vanilla noise biomes and the upscaled blocks.
     pub provider_biomes: Shared<List<PalettedContainer>>? = none
     /// Optional packed rest streamed straight to NBT bytes without unpacking `Tag` trees.
@@ -2591,6 +2593,7 @@ impl ChunkData {
         return ChunkData {
             pos: pos,
             min_section: min_section,
+            flat_noise: chunk.flat_noise,
             provider_biomes: chunk.provider_biomes.copy(),
             last_update: 0,
             inhabited_time: 0,
@@ -2643,6 +2646,7 @@ impl ChunkData {
         return ChunkData {
             pos: pos,
             min_section: min_section,
+            flat_noise: chunk.flat_noise,
             provider_biomes: chunk.provider_biomes.copy(),
             last_update: 0,
             inhabited_time: 0,
@@ -2702,6 +2706,7 @@ impl ChunkData {
         return ChunkData {
             pos: pos,
             min_section: min_section,
+            flat_noise: chunk.flat_noise,
             provider_biomes: chunk.provider_biomes.copy(),
             last_update: 0,
             inhabited_time: 0,
@@ -3290,6 +3295,7 @@ impl ChunkData {
         var last_update: i64 = 0
         var inhabited_time: i64 = 0
         var light_correct = false
+        var flat_noise = false
         var heightmaps: List<List<i64>?> = [none, none, none, none, none, none]
         var raw_block_ticks = List<SavedTick>()
         var raw_fluid_ticks = List<SavedTick>()
@@ -3351,6 +3357,11 @@ impl ChunkData {
                     }
                 }
                 has_status = true
+            } else if eq_key(bytes, kstart, klen, "calcite:flat_noise") {
+                if (seen & 32768u32) != 0u32 or kind != 1u8 or at >= n { return none }
+                seen |= 32768u32
+                flat_noise = bytes[at] == 1u8
+                at += 1
             } else if eq_key(bytes, kstart, klen, "calcite:provider_biomes") {
                 // Only parked provider chunks need the extra palettes.
                 return none
@@ -3533,6 +3544,7 @@ impl ChunkData {
             entities: entities,
             block_entities: block_entities,
             structures: structs,
+            flat_noise: flat_noise,
         })
     }
     /// The chunk `root` holds, as vanilla's `parse` reads it for a world of `sections` sections
@@ -3633,6 +3645,7 @@ impl ChunkData {
             inhabited_time: inhabited_time,
             status: status,
             blending: blending,
+            flat_noise: byte_or(tags, "calcite:flat_noise", 0) == 1,
             provider_biomes: read_provider_biomes(format, tags, pos, min_section, sections, mut lines),
             retrogen: retrogen,
             upgrade: upgrade,
@@ -3797,10 +3810,10 @@ impl ChunkData {
     fn check_saved_sections(mut self) ! ChunkError {
         for i in 0..self.sections.len() {
             if self.sections[i].biomes != none {
-                if let e = self.sections[i].broken.take() { fail e }
+                if let e = self.sections[i].broken.take() { fail e.value.copy() }
             }
             if self.sections[i].noise_biomes != none {
-                if let e = self.sections[i].noise_broken.take() { fail e }
+                if let e = self.sections[i].noise_broken.take() { fail e.value.copy() }
             }
         }
     }
@@ -3817,6 +3830,10 @@ impl ChunkData {
             if record { spans.push(("block_entities", out.len())) }
             put_int_entry(mut out, "yPos", self.min_section)
             if record { spans.push(("yPos", out.len())) }
+            if self.flat_noise {
+                put_byte_entry(mut out, "calcite:flat_noise", 1)
+                if record { spans.push(("calcite:flat_noise", out.len())) }
+            }
             put_long_entry(mut out, "LastUpdate", self.last_update)
             if record { spans.push(("LastUpdate", out.len())) }
             pr.write_structures_entry(mut out)
@@ -3833,6 +3850,10 @@ impl ChunkData {
             if record { spans.push(("block_entities", out.len())) }
             put_int_entry(mut out, "yPos", self.min_section)
             if record { spans.push(("yPos", out.len())) }
+            if self.flat_noise {
+                put_byte_entry(mut out, "calcite:flat_noise", 1)
+                if record { spans.push(("calcite:flat_noise", out.len())) }
+            }
             put_long_entry(mut out, "LastUpdate", self.last_update)
             if record { spans.push(("LastUpdate", out.len())) }
             put_entry(mut out, "structures", self.structures)
@@ -3959,6 +3980,7 @@ impl ChunkData {
         root.insert("LastUpdate", Tag.Long(me.last_update))
         root.insert("InhabitedTime", Tag.Long(me.inhabited_time))
         root.insert("status", format.statuses.encode(me.status))
+        if me.flat_noise { root.insert("calcite:flat_noise", Tag.Byte(1)) }
         if let quarts = me.provider_biomes {
             root.insert("calcite:provider_biomes", provider_tag(format, quarts.value))
         }
@@ -3987,14 +4009,14 @@ impl ChunkData {
             }
             if let biomes = me.sections[i].biomes.take() {
                 if let e = me.sections[i].broken.take() {
-                    fail e
+                    fail e.value.copy()
                 }
                 let packed = if me.preserve_biome_palette { biomes.pack_preserving() } else { biomes.pack() }
                 fields.insert("biomes", container_tag(format, false, packed))
             }
             if let nb = me.sections[i].noise_biomes.take() {
                 if let e = me.sections[i].noise_broken.take() {
-                    fail e
+                    fail e.value.copy()
                 }
                 fields.insert("noise_biomes", container_tag(format, false, nb.pack()))
             }
@@ -4103,7 +4125,7 @@ fn read_section(format: ChunkFormat, min_section: i32, sections: i32, fields: ow
     }
     let block_light = try light(tags.remove("BlockLight"))
     let sky_light = try light(tags.remove("SkyLight"))
-    return SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: broken, noise_broken: noise_broken }
+    return SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: if let e = broken { some(Box(e.copy())) } else { none }, noise_broken: if let e = noise_broken { some(Box(e.copy())) } else { none } }
 }
 
 // Light as vanilla's `DataLayer` takes it: a byte array of 2,048 bytes, and nothing for anything

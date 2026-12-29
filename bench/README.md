@@ -287,12 +287,17 @@ The world came out the same on each, after each of the 340 ticks, with 35,469 bo
 
 ## Other benchmarks
 
+To compare how far chunks tick while both players see the same terrain, follow
+[Two stationary clients at view distance 32](simulation-distance.md).
+
 These print their results, or write them where they're told. None is recorded in `results/`. Each one's header, or `--help`, has its options.
 
 | Benchmark | What it times |
 | --- | --- |
 | [`boot.calx`](boot.calx) | Starting with a folder datapack of about 40 MiB of JSON, with a warm cache and a cold one. `--base PATH` compares two builds |
 | [`scoreboard_journal_bench.calx`](../src/rig/scoreboard_journal_bench.calx) | Five server ticks with a rescue journal, with and without a score change before each batch |
+| [`scoreboard_cmd_bench.calx`](../src/rig/scoreboard_cmd_bench.calx) | Silent datapack loops of 2,000 `/scoreboard players add` and `/scoreboard players operation` commands |
+| [`if_blocks_bench.calx`](../src/rig/if_blocks_bench.calx) | `/execute if blocks` (`all` and `masked`) over 32×32×32 (32,768-block) matching regions |
 | [`hoppers.calx`](hoppers.calx) | A 100×100 field of 1 to 10 layers of barrels and hoppers, on Calcite or a Java server. `--mixed` adds furnaces, mobs, items and minecarts |
 | [`technical.calx`](technical.calx) | Hopper chains, item sorters, furnace arrays, redstone, pistons and hopper minecarts, on Calcite or a Java server |
 | [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
@@ -302,15 +307,26 @@ These print their results, or write them where they're told. None is recorded in
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
 | [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |
 | [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |
+| [`hopper_shulker_bench.calx`](../src/rig/hopper_shulker_bench.calx) | Server ticks as 64 hoppers pull from 64 double chests filled with plain stone stacks or full shulker boxes |
 | [`bone_meal_chests_bench.calx`](../src/rig/bone_meal_chests_bench.calx) | The slowest tick of one bone meal on grass, alone and beside 1,344 full chests, as they were placed and once loaded again |
 | [`macro_bench.calx`](../src/rig/macro_bench.calx) | Repeated calls to a 20-line macro function rotating four argument sets, beside a plain function doing the same |
+| [`storage_loop_bench.calx`](../src/rig/storage_loop_bench.calx) | A datapack function interleaving 200 `data modify storage` and `scoreboard players add` commands with 0 to 500 storage entries |
 | [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
 | [`villager_gossip_bench.calx`](../src/rig/villager_gossip_bench.calx) | Server ticks in a 200-villager trading hall where each villager holds 0, 1, or 20 gossip entries |
+| [`poi_query_bench.calx`](../src/rig/poi_query_bench.calx) | `Pois.in_range` spatial queries (radius 48 and 128) across an 81-chunk village area |
 | [`spawn_terrain_bench.calx`](../src/rig/spawn_terrain_bench.calx) | Server ticks with parallel natural spawning active and two hoppers transferring an item inside a chunk holding 0, 256, or 1,024 full chests |
+| [`data_get_bench.calx`](../src/rig/data_get_bench.calx) | `/data get` inside datapack functions across 200 villagers (`Pos[0]` scaled, `Pos`, whole entity) and 200-entry command storage |
+| [`data_merge_bench.calx`](../src/rig/data_merge_bench.calx) | 200 `/data merge storage` commands updating a top-level or nested key inside a 500-key command storage compound |
+| [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
+| [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
 | [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players |
 | [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
+| [`packet_cache_bench.calx`](../src/rig/packet_cache_bench.calx) | Cached chunk packet hits when 20 players teleport into chunks holding 256 and 1,024 signs |
+| [`clone_bench.calx`](../src/rig/clone_bench.calx) | `/clone` of 4,096 and 16,384 block volumes with 0 and 100 wandering mobs loaded |
+| [`inv_adv_bench.calx`](../src/rig/inv_adv_bench.calx) | `inventory_changed` advancement checks across 20 players with warm plans, 20 distinct first-time items, and after a revoked advancement |
+| [`if_items_bench.calx`](../src/rig/if_items_bench.calx) | `/execute if items` across a full 27-slot chest and a 36-slot player inventory |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
 | [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |

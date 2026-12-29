@@ -9,9 +9,10 @@ import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
 import registry.registries.{Registries}
+import server.alloc_trim.{BgTrim, idle_pool}
 import server.configuration.{Configuration}
 import server.link.{Link}
-import server.network.{ALLOC_IDLE_TICKS, LoginSettings, Network, StatusInfo}
+import server.network.{ALLOC_IDLE_TICKS, AllocTrimGate, LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
 import std.env.{os}
@@ -83,9 +84,57 @@ fn test_idle_trim_reaches_the_pool() {
     println("ok test_idle_trim_reaches_the_pool")
 }
 
+// Same pool release as a loaded server, with a full sweep accepted by the
+// background worker. Immediate stop must join that sweep before RSS is read.
+fn sweep_pool() {
+    idle_pool()
+    var trimmer = BgTrim.new()
+    assert(trimmer.request_sweep())
+    trimmer.stop()
+}
+
+fn test_quiet_sweep_reaches_the_pool() {
+    sweep_pool()
+    let before = held()
+    fill()
+    let filled = held()
+    sweep_pool()
+    let after = held()
+    let kept = filled - before
+    println("bg sweep {before} kB, filled {filled} kB, trimmed {after} kB, on {unsafe { workers() }} threads")
+    assert(kept > 500, "the pool kept too little to tell")
+    assert((after - before) * 8 < kept, "after a background sweep, {after - before} of {kept} kB are still held")
+    println("ok test_quiet_sweep_reaches_the_pool")
+}
+
+// A sprint can reach another quiet spell before a sweep has finished.
+// A login or save in the meantime must restart the entire quiet interval.
+fn test_sweep_still_running() {
+    for turn in 0..3 {
+        var gate = AllocTrimGate.new()
+        for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+            assert(not gate.step(false, false, false))
+        }
+        for _ in 0..3 {
+            assert(not gate.step(false, false, false, true))
+        }
+        assert(not gate.step(true, false, false))
+        if turn != 0 {
+            assert(not gate.step(false, turn == 1, turn == 2, true))
+            for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+                assert(not gate.step(false, false, false))
+            }
+        }
+        assert(gate.step(false, false, false))
+        assert(not gate.step(false, false, false))
+    }
+}
+
 pub fn main() {
+    test_sweep_still_running()
     if os() == "linux" and unsafe { cx_alloc_trim_test(0, 0) } == 1 {
         test_idle_trim_reaches_the_pool()
+        test_quiet_sweep_reaches_the_pool()
     }
     println("ok")
 }

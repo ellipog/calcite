@@ -34,7 +34,7 @@ pub struct LampItem {
 | Attribut | Registrerar |
 | --- | --- |
 | `@block(id, template:)` | Ett block som beter sig som `template` (standard `minecraft:stone`). Varje fält är en av dess egenskaper: en `bool` har värdena `false` och `true`, ett heltal värdena i `@range(min, max)`, som ryms i dess typ och inte räknar från en `i32` förbi 2 147 483 647, och en `String` värdena i `@values("a", "b")`, skrivna med gemena bokstäver, siffror och `_`. Varje fälts standardvärde är en literal, och standardvärdena är dess standardtillstånd. Ett block har högst 65 536 tillstånd. |
-| `@item(id, base:)` | Ett föremål vars definitionsnycklar är dess fält med sina standardvärden: `max_stack` (`i32`), `components` (en `String` med SNBT för ett compound, som `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` och `crafting_remainder` (`String`), `creative`, `swings` och `breaks_blocks` (`bool`), `use_duration` (`i32`) och `callbacks` (en `List<String>` med literaler). `base` kan vara argumentet i stället för ett fält. Ett fält med ett annat namn eller en annan typ, eller ett värde som servern nekar, som en `max_stack` utanför 1 till 99 eller en `block` eller `base` som inte är ett id, får bygget att misslyckas. |
+| `@item(id, base:)` | Ett föremål vars definitionsnycklar är dess fält med sina standardvärden: `max_stack` (`i32`), `components` (en `String` med SNBT för ett compound, som `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` och `crafting_remainder` (`String`), `creative`, `swings` och `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (en `List<String>` med literaler), `reloadable` och `retired` (`bool`). `base` kan vara argumentet i stället för ett fält. Ett fält med ett annat namn eller en annan typ, eller ett värde som servern nekar, som en `max_stack` utanför 1 till 99 eller en `block` eller `base` som inte är ett id, får bygget att misslyckas. |
 | `@entity(id)` | En entitetstyp, på samma sätt, med `template` och `display` (`String`), `width`, `height` och `eye_height` (`f32`), `category` (`String`), `tracking_range` och `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` och `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (en `String` med SNBT för en lista med 3 tal), `mob` (en `String` med SNBT för en compound), `data` (en `String` med SNBT för en lista med plats-compounds) och `callbacks` (`List<String>`). Servern kontrollerar en `data`-plats `codec`, och att dess `default` passar den, när den laddar pluginen. |
 
 Nycklar som ett fält inte kan ge, som ett blocks `resistance` eller dess redstonesignal i vissa tillstånd, går genom `registry_register` och `block_states_register` i en egen del. Samma lampa, lika sprängtålig som sten och med en redstonesignal på 15 när den lyser:
@@ -87,6 +87,26 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 
 `id_resolve` hittar egna poster via namn, som den hittar vanilla-poster.
 
+Ett `calcite.registry_sets.RegistrySet` sparar poster från ett register i den ordning du lade till dem. `add` och `add_entry` ger false för dubbletter. `names` ger en ögonblicksbild. `entries` slår upp namnen för det aktuella anropet.
+
+Använd `from_nbt` och `to_nbt` för predikat som tar ett namn, en lista med namn eller en tagg som `#minecraft:logs`. Taggen bevaras. `contains` kontrollerar de aktuella paketen med `id_in_tag`. Det kan misslyckas under inläsning eller om taggen är okänd. För taggar ger `names` värdet `none` och `entries` ger `unsupported`. `entries` ger `not_found` om en omladdning har tagit bort ett av namnen. `contains` fungerar fortfarande för de andra. I en [liveinstans](live-instance.md) listar `live_tag` vad en tagg innehåller. I ett `"feature"`-anrop kan bara blocktaggar kontrolleras, och en tagg som inte finns innehåller ingenting.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## Spelhändelser {#game-events}
+
+Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anropssammanhang för att hämta handtaget för ett steg. Skicka det till `ctx.game_event_info` för att läsa räckvidden (`range`) på 16 block och frekvensen (`frequency`) på 1. Det kräver ingen extra behörighet. Ett insticksprogram med en live-instans kan skicka händelsen med `live_game_event`.
+
+Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens. Ett insticksprograms egen händelse ger `unsupported`.
+
 ## Vad som kan registreras {#what-can-be-registered}
 
 | Register | Definitionsnycklar |
@@ -105,7 +125,11 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` eller `neutral`; `color`, `0xRRGGBB`; `instant`. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, dess sprite i klientens `map_decorations`-atlas (standard dess eget id); `show_on_item_frame`, om den ritas på en karta i en ram (standard false); `track_count`, om den räknas mot de 256 dekorationer som en karta kan ha innan den inte tar emot fler fanor (standard false). Märken av den sätts på kartor med [`live_map_mark`](live-instance.md#marks-on-maps). En klient utan den får dem inte skickade. |
 
-Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Varje annat register, som biomer, förtrollningar och skadetyper, behåller definitionen som den angavs, vilket är postens datapaketinnehåll; värden kontrollerar det inte.
+Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
+
+Ett block vars definition har `container` är också bara nåbart av en annan plugins live-instans när definitionen har `container_shared: 1b`; utan den ger anropen `not_found` och blockets instans tillfrågas inte, medan trattar, utmatare och tillverkare fortfarande når det.
+
+Ett block vars definition har `storage: 1b` låter andra plugins instanser nå dess resurslager med `live_storage_read` och `live_storage_move` och en `StorageKind`: föremål, vätska eller energi. Dess instans svarar på `storage_read` och `storage_move`, och svarar ingenting för typer den inte stöder. Utan `storage` ger sådana anrop `not_found`, och blockets instans tillfrågas inte. Det platsbaserade gränssnittet `container` är fortfarande separat, för trattar och inventarier. Ett plugin på anroparens sida kan använda de typade lagren i [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Block som vrids {#blocks-that-turn}
 
@@ -124,6 +148,58 @@ Var och en är en heltalsarray med ett tal för vart och ett av blockets tillst�
 ```
 
 En lista av en annan längd, eller med ett tal som inte är ett av blockets tillstånd, nekas med `bad_argument`: av `registry_register` där definitionen har `properties`, och annars av `block_states_register`. Ett block som aldrig får tillstånd vrids inte.
+
+## Förtrollningar {#enchantments}
+
+Med `registries` kan du registrera en `Enchantment` vid inläsning eller skicka datapaketets fält som NBT till `registry_register(REGISTRY_ENCHANTMENT, ...)`. Servern kör de vanilla-effekter i `effects` som den stöder. Använd en händelsehanterare i pluginen för att ge en egen statuseffekt. Här använder pluginen även `events` och `world_write` för att ge en erfarenhetspoäng per nivå vid varje attackförsök, även när målet inte tar skada.
+
+```calx
+import calcite.{AbiError, GlobalCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.enchantments.{Enchantment, level_on}
+import calcite.kit.{Event, Part}
+
+@plugin(id: "runes", api: "1.42")
+pub struct Runes {
+    start: Start
+    study: Study
+}
+
+pub struct Start {}
+
+impl Part for Start {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let edge = Enchantment {
+            id: "runes:edge",
+            title: "Edge",
+            supported: ["#minecraft:swords"],
+            slots: ["mainhand"],
+            max_level: 3,
+            exclusive: ["minecraft:sharpness"],
+        }
+        _ = try edge.register(ctx)
+    }
+}
+
+@on("player_attack_entity")
+pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let slot = try ctx.player_selected_slot(player)
+    let held = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    let level = try level_on(ctx, held, "runes:edge")
+    if level > 0 { try ctx.player_give_experience(player, level) }
+}
+```
+
+Prova `/enchant @s runes:edge 2` med ett svärd i handen. `level_on` läser aktiva nivåer, `stored_in` läser lagrade nivåer och `book` skapar en förtrollad bok. `Levels.of` väljer komponenten för en `ItemEdit`. Med `Levels.set` tar 0 bort förtrollningen och 1 till 255 anger nivån utan kontroll av vanliga gränser och konflikter. Använd `Levels.put` innan du bygger stapeln.
+
+Vanilla-klienter får posten vid konfigurationen. Lägg till dess ID i `#minecraft:in_enchanting_table` i ett datapaket för att erbjuda förtrollningen vid bordet. Behåll samma ID efter omstart. Ett dubblerat ID i ett paket stoppar inläsningen, och en omladdning kan inte ta bort en förtrollning.
+
+En förtrollning kan hänvisa till föremål, block, entitetstyper, ljud och statuseffekter som en plugin registrerar senare. I kopian som skickas till en vanilla-klient utelämnar servern de effekter som klienten inte kan läsa. Om en referens fortfarande saknar mål när paketen har lästs in varnar Calcite och hoppar över den berörda delen. Från API 1.56 kan du kontrollera `last_error` efter `bad_argument` för en ogiltig definition. Äldre pluginer, även de för 1.0, kan fortfarande skicka noll byte eller valfri sammansatt NBT-tagg. Calcite behåller läsbara fält, använder standardvärden för resten och varnar en gång per berörd definition.
+
+Om pluginen eller paketet saknas vid start behåller ett känt föremål giltiga egna nivåer i `calcite:inactive_enchantments` i stapelns rot, separat från `custom_data`. När definitionen är tillbaka återställer den vanliga kodeken nivåerna när det sparade föremålet läses eller när en plugin lämnar tillbaka en stapel från sitt förråd. En uttrycklig borttagning av komponenten har företräde. Annars gäller den aktuella nivån framför en sparad nivå med samma ID.
+
+Från API 1.56 kan `ItemEdit` och `inventory_set` bevara fältet vid kopiering av en stapel. En ny stapel saknar fältet. För äldre API-versioner döljer Calcite fältet vid läsning av inventariet och i händelsernas föremålsfält. Calcite kan behålla nivåerna om pluginen läser stapeln och skriver en motsvarande ändring till samma plats i samma anrop. Vid kopiering till en annan plats kan nivåerna gå förlorade. Säkerhetskopiera innan du tar bort föremålstyper eller byter till en äldre server.
 
 ## Återanrop {#callbacks}
 
@@ -231,6 +307,36 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 Ett eget block namnger sin blockentitetstyp i `block_entity`. Med `ticks: 1b` på den typen får dess registrerande plugin ett återanrop varje tick som blockentiteten kan ticka, i blockentitetsordning. Målet är blockentitetstypens posthandtag; indata är `BLOCK_CALLBACK_TICK` följt av `BlockTickCall`, och svaret måste vara tomt. Använd `block_entity_nbt_read` och `block_entity_nbt_merge` för dess sparade data. Med `sync: 1b` (standard) skickas ändrad data och initial chunkdata till klienter som har en ommappning eller en vanilla-vy av typen.
 
+## Arketyper för svavelkuber {#sulfur-cube-archetypes}
+
+Använd `calcite.sulfur` för att beskriva vad som händer när en svavelkub sväljer ett block. Spara JSON från `cube_file` på den returnerade sökvägen i datapaketet. `Archetype.read` tar emot JSON direkt. `Archetype.live` använder `live` för att läsa filen från det valda paketet med högst prioritet och returnerar `not_found` om den saknas.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` tar ett taggnamn utan inledande `#`. Den separata föremålstaggen `#minecraft:sulfur_cube_swallowable` styr vilka föremål kuben kan svälja. Flera arketyper kan gälla för samma föremål.
+
+`ExplosionSettings.fuse` är ett positivt antal tick. `SoundSettings.push_sound_cooldown` anges i sekunder. Använd `DamageAmount` för fast kontaktskada, likformig fördelning, begränsad normalfördelning eller trapetsfördelning. `location_based_effects` bevarar JSON för varje effekt och dess valfria villkor. Servern kontrollerar innehållet och registerreferenserna när paketet läses in.
+
 ## Klienter {#clients}
 
 Biomer, dimensionstyper, förtrollningar och skadetyper är synkroniserade register: servern skickar dem till varje klient när den konfigureras, och egna poster läggs till i det som skickas.
@@ -253,9 +359,13 @@ Sätt `display` på en block- eller entitetsdefinition till ett id för en före
 
 Ett föremåls `base` är ett vanilla-föremål som inte är luft, och varje klient får en stack av föremålet skickad som en stack av dess bas: föremålets egna komponenter över basens, med `custom_data` som håller `"calcite:item"` satt till föremålets id. Så stacken har föremålets namn, stackstorlek och andra komponenter, och ser ut som sin bas. Ett föremål utan eget `item_name` namnges av sin översättningsnyckel, `item.<namespace>.<path>`, som ett resurspaket kan ange, och annars av sin sökväg med versal begynnelsebokstav: `lamps:lamp` blir `Lamp`. Recept, receptboken och komponenter som listar föremål, som `repairable`, anger basen där de skulle ange föremålet. Föremålstaggar utelämnar föremålet, och dess statistik skickas inte.
 
-**Redigera ett registrerat föremål.** Med `reconfigure` kan samma plugin deklarera föremålet på nytt i `on_load` med andra värden för `swings` och `breaks_blocks`. Den kan även lägga till, ändra eller ta bort följande standardkomponenter från `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) och ändra varaktigheten för `use_cooldown`. Nedkylningsgruppen är fast. Övriga fält måste vara identiska, inklusive basen, stackgränsen, återanropen och pluginens data.
+**Kompatibla ändringar.** Med `reconfigure` kan samma plugin deklarera föremålet på nytt i `on_load` med andra värden för `swings` och `breaks_blocks`. Den kan även lägga till, ändra eller ta bort följande standardkomponenter från `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) och ändra varaktigheten för `use_cooldown`. Nedkylningsgruppen är fast. Övriga fält måste vara identiska, inklusive basen, stackgränsen, återanropen och pluginens data.
 
 Befintliga stackar använder de nya standardvärdena, förutom de komponenter som stacken själv har ändrat eller tagit bort. Om du till exempel ändrar `item_model` uppdateras trollstaven som en spelare redan håller i handen, medan en stav med egen modell förblir oförändrad. Vid ogiltiga standardvärden eller ett misslyckat byte i arbetstrådarna gäller den gamla definitionen fortfarande.
+
+**Ersätta ett föremål.** Med `reconfigure` kan du sätta `ItemType.reloadable` till `true` eller ange `reloadable:1b` i den nya definitionen. Använd samma plugin och samma namn. Båda definitionerna måste bygga på ett vanilla-föremål. Du kan ändra basen, stackgränsen, komponenterna och återanropsfunktionerna utan att ändra det numeriska id:t. Sätt `max_stack` till 1 för föremål med hållbarhet. Om gränsen sänks behålls större stackar tills de delas. Deklarera föremålen före recepten som använder dem.
+
+**Inaktivera ett föremål.** Utelämna ett omladdningsbart föremål vid omladdningen eller ange enbart `{retired:1b}`. Namnet och id:t förblir reserverade. Gamla stackar visas som barriärer. Föremålet saknar återanropsfunktioner och går inte längre att slå upp i registret. Anropa `calcite.item_types.retire_item(ctx, name)` varje gång servern startar så länge föremålet finns i sparade världar. Återställ stackarna genom att deklarera det ursprungliga namnet igen med `reloadable:1b`.
 
 Servern nekar ett föremål utan `base` om inte pluginen har behörigheten `modded_clients`, eftersom bara en klient med en mod som lägger till föremålet kan visa det.
 
@@ -268,6 +378,44 @@ En utmatare släpper ett föremål från en plugin, vad den än gör med `base`,
 `custom_data` får klienten skriva i kreativt läge, som i vanilla, så en kreativ spelare kan skapa en stack av vilket eget föremål som helst genom att ge en stack av dess bas markören. Servern gör den till det egna föremålet, utan pluginens egna komponenter, som klienten aldrig får skickade. Ett föremål med `creative` satt till false (standard true) kan inte skapas på det sättet. Servern ignorerar en kreativ plats som det skulle fylla, och i kreativt läge kan en stack som är eller håller ett sådant inte flyttas eller tas bort: klienten får platsen skickad igen.
 
 `"calcite:item"` i `custom_data` tillhör servern: `registry_register` nekar en föremålsdefinition vars komponenter sätter den, och `item_make` nekar komponenter som sätter den.
+
+## Mönster och målningar {#patterns-and-paintings}
+
+Använd `calcite.artwork` för att skapa poster i ett datapaket. Spara JSON från `gallery_file` i `data/gallery/painting_variant/dawn.json` innan du packar filerna. Lägg texturen i ett resurspaket. Målningar kan vara 1 till 16 block breda och höga. Både titel och konstnär är valfria.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| Mapp i datapaketet | Skapa JSON | Läs JSON | Läs med `live` |
+| --- | --- | --- | --- |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+Live-anropen läser filen från det valda paketet med högst prioritet och returnerar `not_found` om filen saknas. Beskrivningar av rustningsdekorationer, målningstitlar och konstnärsnamn behåller textformateringen. Om du utelämnar `decal` blir värdet false.
+
+På en `ItemEdit` stöder `ArmorTrim.set` och `ArmorTrim.read` både namngivna och inbäddade poster. Detsamma gäller `set_banner_layers` och `banner_layers`. Inbäddade beskrivningar av rustningsdekorationer använder `Tag`. Använd `TrimMaterialRef.set` för en smidesingrediens. `set_painting` och `set_pottery_pattern` tar registernycklar. Anropa `build` för att kontrollera referenserna.
 
 ## Recept {#recipes}
 
@@ -326,9 +474,38 @@ impl Part for Recipes {
 
 Varje typ börjar med `minecraft:`. I tillverkningstyperna lämnar `"player_only": true` receptet åt spelare: tillverkarblock hoppar över det. För att låta ett recept bero på vem som tillverkar det kontrollerar du i [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredienser utanför tillverkningsrutnätet är vanilla-föremål. Ett resultat kan vara ett av pluginens egna föremål om det redan är registrerat och har en `base`.
 
-Ett datapaketsrecept med samma namn vinner. Ett ändrat eller nytt recept kräver en omstart av servern: en live-omladdning nekas.
+Ett recept med samma namn i ett datapaket har företräde. Som standard måste en plugin ange samma recept när den laddas om.
+
+Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`. Behåll namnet för att ändra ett recept, välj ett nytt namn för att lägga till ett recept eller utelämna receptet för att ta bort det. Vid en lyckad omladdning behålls pluginernas ordning och servern uppdaterar receptböckerna och förhandsvisningarna i öppna tillverkningsfönster. Om servern nekar omladdningen gäller de gamla recepten fortfarande.
 
 Anropet misslyckas med `bad_argument` för en definition som inte går att läsa eller är över 8192 byte, eller ett namn över 256 byte eller i en annan namnrymd, `conflict` för ett namn som redan används, `budget_exceeded` efter 256 recept för pluginen eller 1024 för alla pluginer, och `wrong_phase` efter laddningen.
+
+## Instrument och jukeboxlåtar {#instruments-and-jukebox-songs}
+
+Använd `calcite.sounds` för att skapa JSON för ett datapaket. Spara resultatet av `song_file()` som `data/bells/jukebox_song/chime.json` innan du packar det. För ett instrument skickar du ett `Instrument<Json>` till `Instrument.json` och använder `data/bells/instrument/chime.json`. Tider anges i sekunder. Med `registries` registrerar `register_sound` en ljudhändelse vid inläsning.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+Med `live` läser `JukeboxSong.live` och `Instrument.live` filen från det valda paket med högst prioritet som innehåller den. Om filen saknas får du `not_found`. Använd `JukeboxSong.read` eller `Instrument.read` för JSON du redan har. På en `ItemEdit` anger `set_song` låtens nyckel och `song_of` läser den nyckel som gäller. `InstrumentRef.set` och `InstrumentRef.read` stöder även ett `Instrument<Tag>` som definieras direkt i föremålet. Referenserna kontrolleras när du bygger föremålet.
 
 ## I ett datapaket {#in-a-data-pack}
 

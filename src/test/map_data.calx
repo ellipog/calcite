@@ -10,11 +10,19 @@
 /// while a plugin is away.
 module test.map_data
 
+import math.mth.{SinTable}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
-import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapSent, Maps, decoration_type}
+import test.cal_2849.{flat_level, state}
+import world.chunk.{BlockStates}
+import world.level_writer.{UPDATE_ALL}
+import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapSent, Maps, decoration_type, filled_map}
+import worldgen.facts.{Facts}
 
 fn check(got: String, want: str, what: str) {
     if got != String(want) {
@@ -194,6 +202,41 @@ fn marks() {
     check("{errors[0].contains("Not a mark of a: 5")} {errors[0].contains(#"Not a mark of a: {key:"x"}"#)} {errors[0].contains("Not a list: 7")}", "true true true", "their errors")
 }
 
+// The first two steps just clip the corner of a zoomed-out map. The sampled
+// blocks are outside the circle that changes pixels, but still check banners.
+fn drawn_banners() {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let r = Registries { synced: [biomes], builtin: builtin_registries() }
+    let blocks = r.find_builtin(String("block"))!
+    let fluids = r.find_builtin(String("fluid"))!
+    let f = Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    var level = flat_level(f, r, 1)
+    assert(level.set_block(-1, -60, -1, state(f, "blue_banner"), UPDATE_ALL))
+    assert(level.set_block(15, -60, -1, state(f, "white_banner"), UPDATE_ALL))
+    var maps = Maps()
+    let colors = maps.map_colors(f)
+
+    // Two heights in the last block of one pixel, a replaced banner one pixel east,
+    // and a missing one 256 blocks south that shares a bit but isn't sampled.
+    let saved = parse(String(#"{dimension:"minecraft:overworld",xCenter:992,zCenter:992,scale:4b,colors:[B;],banners:[{pos:[I;-1,-60,-1],color:"blue"},{pos:[I;-1,-58,-1]},{pos:[I;15,-60,-1],color:"black"},{pos:[I;-1,-60,255]}]}"#))!
+    var errors = List<String>()
+    var d = MapData.read(saved, mut errors)!
+    assert(errors.is_empty() and d.counted() == 4)
+    assert(d.set_mark(String("a"), String("k"), String("a:station"), (40, false), -1.0, -1.0, none, []))
+    var p = Carrier { entity: 1, serial: 1, name: String("A"), dimension: d.dimension.copy(), x: -128.0, z: -128.0, y_rot: 0.0f32, maps: [], hidden: false }
+    d.dirty = false
+    assert(d.update(f, level, colors, p, false, false)!.is_empty())
+    assert(d.dirty and d.counted() == 3)
+    assert(d.take_asked() == [(String("a"), String("k"))])
+
+    p.x += 16.0
+    d.dirty = false
+    assert(d.update(f, level, colors, p, false, false)!.is_empty())
+    assert(d.dirty and d.counted() == 2 and d.take_asked().is_empty())
+    check(shown(d), #"4 true false false banners=[{color:"blue",pos:[I;-1,-60,-1]},{pos:[I;-1,-60,255]}]"#, "unchanged and unsampled banners stay")
+}
+
 // The next of `n` numbers.
 fn roll(seed: mut u64, n: u64) -> usize {
     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
@@ -270,8 +313,94 @@ fn settles() {
     assert(left_out > 1000, "{left_out} passes were left out")
 }
 
+fn pixels() {
+    var shared = MapData.fresh(0.0, 0.0, 0, false, false, String("minecraft:overworld"))
+    for i in 0..shared.colors.len() {
+        shared.colors[i] = u8.wrap(i + i / 128)
+    }
+    let stack = filled_map(7)
+    var players = Carriers()
+    for id in 1..=2 {
+        let p = Carrier { entity: id, serial: 1, name: "P{id}", dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [(String("minecraft:filled_map"), 7)], hidden: false }
+        players.add(p.copy())
+        _ = shared.tick_carried_by(p, stack, 7, players, 0, none)
+    }
+    let sent = shared.update_for(1, 1) ?? panic("first viewer")
+    let first = sent.patch ?? panic("initial map pixels")
+    assert(first.colors == shared.colors)
+    let original = shared.colors[7 * 128]
+    // Dirty rectangles include unchanged pixels between the two edits, in row order.
+    for (x, y, w, h) in [(0, 7, 128, 3), (125, 126, 3, 2), (126, 0, 2, 128), (0, 0, 1, 128), (127, 2, 1, 126), (9, 127, 119, 1), (0, 125, 128, 3), (127, 127, 1, 1)] {
+        let start = x + y * 128
+        let end = start + w - 1 + (h - 1) * 128
+        let last_color = shared.colors[usize.wrap(end)] ^ 1
+        assert(shared.set_pixel(end, last_color))
+        if start != end {
+            let first_color = shared.colors[usize.wrap(start)] ^ 1
+            assert(shared.set_pixel(start, first_color))
+        }
+        let update = shared.update_for(1, 1) ?? panic("missing map update")
+        let patch = update.patch ?? panic("missing dirty pixels")
+        assert(patch.x == x and patch.y == y and patch.width == w and patch.height == h)
+        var expected = List<u8>()
+        for row in 0..h {
+            for col in 0..w {
+                expected.push(shared.colors[usize.wrap(start + row * 128 + col)])
+            }
+        }
+        assert(patch.colors == expected)
+        assert(shared.update_for(1, 1) == none)
+    }
+    assert(first.colors[7 * 128] == original)
+    // The second viewer has yet to receive anything, even after the first drained each edit.
+    let initial = shared.update_for(2, 1) ?? panic("second viewer")
+    let full = initial.patch ?? panic("full map")
+    assert(full.colors == shared.colors)
+    let bottom = shared.colors[16383] ^ 1
+    assert(shared.set_pixel(16383, bottom))
+    assert(shared.update_for(1, 2) == none)
+    let early = shared.update_for(1, 1) ?? panic("early update")
+    let single = early.patch ?? panic("one pixel")
+    let top = shared.colors[127] ^ 1
+    assert(shared.set_pixel(127, top))
+    let late = shared.update_for(2, 1) ?? panic("late update")
+    let column = late.patch ?? panic("whole column")
+    assert(column.x == 127 and column.y == 0 and column.width == 1 and column.height == 128)
+    for row in 0..128 {
+        assert(column.colors[usize.wrap(row)] == shared.colors[usize.wrap(row * 128 + 127)])
+    }
+    let next = shared.update_for(1, 1) ?? panic("next update")
+    let last = next.patch ?? panic("top pixel")
+    assert(last.x == 127 and last.y == 0 and last.colors == [top])
+    assert(shared.update_for(2, 1) == none)
+    assert(shared.set_pixel(16383, bottom ^ 1))
+    assert(single.x == 127 and single.y == 127 and single.colors == [bottom])
+    assert(column.colors[127] == bottom and full.colors[16383] != bottom)
+}
+
+// An all-water preview uses every stripe. The edge and the odd rows keep their old colors.
+fn preview_stripes() {
+    var data = MapData.fresh(0.0, 0.0, 0, true, true, String("minecraft:overworld"))
+    data.colors = [5u8; 16384]
+    data.draw_preview([true; 16384])
+    let table = SinTable.new()
+    for z in 0..128 {
+        let wave = i32.saturate(table.sin(f64(f32.nearest(f64(z)))) * 7.0f32)
+        for x in 0..128 {
+            var expected = 5u8
+            if z > 0 and z < 127 and z % 2 == 0 and x > 0 and x < 127 {
+                let band = (x + wave) / 8 % 5
+                expected = u8.wrap(60 + band.min(4 - band))
+            }
+            assert(data.colors[usize.wrap(z * 128 + x)] == expected, "preview at {x},{z}")
+        }
+    }
+}
+
 pub fn main() {
+    preview_stripes()
     marks()
+    drawn_banners()
     // A bad banner or frame is left out, and the rest kept.
     check(read(#",banners:[{pos:[I;1,2,3]},{color:"red"},5,{pos:[I;4,5,6],color:"blue"}]"#), #"0 true false false banners=[{pos:[I;1,2,3]},{color:"blue",pos:[I;4,5,6]}] [Not a map: 5; No key pos in MapLike[{color:"red"}]]"#, "banners")
     check(read(#",frames:[{pos:[I;1,2,3],rotation:90,entity_id:7},{pos:[I;1,2,3]},{pos:[I;4,5,6],rotation:"x",entity_id:8},{pos:[I;9,9,9],rotation:0,entity_id:9}]"#), #"0 true false false frames=[{entity_id:7,pos:[I;1,2,3],rotation:90},{entity_id:9,pos:[I;9,9,9],rotation:0}] [Not a number; No key entity_id in MapLike[{pos:[I;1,2,3]}]; No key rotation in MapLike[{pos:[I;1,2,3]}]]"#, "frames")
@@ -333,6 +462,7 @@ pub fn main() {
     let sent = shared.update_for(1, 1) ?? panic("filled map carried")
     let decorations = sent.decorations ?? panic("decorations sent")
     check("{decorations.len()}", "1", "explorer map's decoration gone")
+    pixels()
     settles()
     // `Maps.moved` and `Maps.restore`: single map, multiple maps, metadata, and merging entries
     // added while lent out (with restored entries taking precedence on duplicate IDs).

@@ -54,14 +54,16 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。 |
+| `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。読み込まれていないワールドは `stale_handle`。 |
 | `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
 | `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |
-| `entity_spawn(world, kind, at, nbt)` | `/summon` と同じように、リージョン内での召喚を予約し、ハンドルを返します。`nbt` は追加データの NBT コンパウンドか、空です。 | 召喚できない種類、または難易度ピースフルでは許可されない種類は `denied`。ワールドの外の位置、または `Passengers` を含む `nbt` は `bad_argument`。`out_of_region`。`mob_ai` の呼び出しの中と、エンティティのティック中に起きた死亡の `"player_death"` ハンドラーの中では `wrong_phase`。 |
+| `entity_spawn(world, kind, at, nbt)` | `/summon` と同じように、リージョン内での召喚を予約し、ハンドルを返します。`nbt` は追加データの NBT コンパウンドか、空です。 | 召喚できない種類、または難易度ピースフルでは許可されない種類は `denied`。ワールドの外の位置、`Passengers` を含む `nbt`、またはコンパウンドでないタグは `bad_argument`。1 つの NBT タグでないバイト列は `bad_layout`。`kind` がエンティティタイプでない場合は `bad_handle`。読み込まれていないワールドは `stale_handle`。`out_of_region`。`mob_ai` の呼び出しの中と、エンティティのティック中に起きた死亡の `"player_death"` ハンドラーの中では `wrong_phase`。 |
 | `entity_remove(entity)` | プレイヤー以外のエンティティを、倒さずアイテムも落とさずに削除します。 | プレイヤーは `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 同じリージョンのエンティティをテレポートします。リージョンをまたぐプレイヤーの移動はバリアで処理します。 | ワールドの外の位置、または有限でない角度は `bad_argument`。ワールドについては `bad_handle` または `stale_handle`。`"player_teleport"` ハンドラーの中では `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 速度を設定します。単位は 1 ティックあたりのブロック数です。 | 有限でない軸、または正負どちらかの向きに 10 を超える軸は `bad_argument`。`out_of_region`。 |
+| `entity_swing(entity, hand, kind, duration, to_self)` | 攻撃力をリセットせずに腕振りを予約する。メインハンドは 0、オフハンドは 1。動作なしは 0、振り下ろしは 1、突きは 2。時間はティック単位。`to_self` で本人にも送る。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は、腕を振らずに呼び出しが成功する。腕振りは途中で終了できないため、長い腕振りはその時間の半分の間、ほかの腕振りを隠す。 | 生物以外、未知の手や動作、負の時間は `bad_argument`。`out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | `/damage` と同じように、サーバーのルールに従ってダメージを与えます。`source` はダメージタイプで、`attacker` はこのリージョンのモブ、いなければヌルハンドルです。どのプレイヤーの功績にもなりませんが、プレイヤーが直近 100 ティック以内に傷つけたモブは、そのプレイヤーのキルとして数えられます。 | 負または有限でない量、ダメージタイプでない `source`、または攻撃者がプレイヤーか、飼い主のいる手なずけられた動物の場合は `bad_argument`。`out_of_region`。 |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | ダメージやノックバックを与えずに被弾の演出をキューに入れます。表示先は呼び出しごとに 1 人、または `none` で追跡中の全プレイヤーです。プレイヤーは自分自身を追跡しないため、本人にも見せるには `to_self` を有効にします。`yaw` は攻撃が来た方向で、正面を 0 度とする時計回りの角度です。本人の視点の傾きだけに使われ、ほかのプレイヤーにはどの角度でも同じ演出が見えます。 | 対象が生物でないか、角度が有限でなければ `bad_argument`。表示先が退出済みか死亡中なら `stale_handle`。対象または表示先がリージョン外なら `out_of_region`。 |
 | `entity_heal(entity, amount)` | 最大体力まで回復します。 | 負または有限でない量は `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | ステータス効果を付与します。`duration` の単位はティックで、-1 なら終わりがありません。`flags`：1 環境効果、2 パーティクルを表示、4 アイコンを表示。 | 0 または -1 より小さい持続時間、0 から 255 の範囲外の増幅値、ほかのフラグは `bad_argument`。`out_of_region`。 |
 | `entity_remove_effect(entity, effect)` | ステータス効果を取り除きます。 | ステータス効果でないものは `bad_argument`。`out_of_region`。 |
@@ -106,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 `events` と `world_write` が必要です。リージョンの端の近くでは範囲がリージョンの外に出ることがあり、その場合 `entities_in_box` は `out_of_region` で失敗します。
 
+## 表示エンティティとインタラクション {#displays-and-interactions}
+
+`calcite.displays` は保存対象のエンティティを編集します。変更はそのエンティティを追跡する全員に反映されます。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。生成と編集には `world_write` が必要で、ステップの終了時に反映されます。特定のプレイヤーだけに見せる場合は仮想オブジェクトを使います。
+
+`DisplayState.read` は変換、明るさ、表示内容を返します。表示エンティティの幅と高さは描画を省略するかどうかの判定に使われます。インタラクションでは当たり判定の大きさが変わります。`Interaction.read` では最後の攻撃と使用の記録があれば、それぞれのプレイヤーの UUID とゲーム内のティックも取得できます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+`DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。`clear_brightness` を使うとこの設定を解除し、ワールドの明るさに戻せます。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
+
+`ItemEdit` を使うには `DisplayEdit.spawn` に `DisplayKind.Item(some(stack))` を渡します。後からスタックを保持したまま `item_display` を変更できます。アイテムのコンポーネントをマージしてもスタック全体を確実に置き換えることはできません。ブロックを表示するには解決済みの `BlockData` を渡します。
+
 ## モブへの命令 {#mob-orders}
 
 プラグインは、モブの AI を置き換えなくても行動を指示できます。`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target`、`mob_attack` は、イベント、タスク、コマンドから、リージョン内のどのモブにも使えます。`providers` ケイパビリティと 1.45 以降のホストが必要です。次のプラグインは、ほかのプレイヤーを攻撃したプレイヤーにアイアンゴーレムを向かわせます：
@@ -143,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
 
+## 防具立て {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` は、腕と脚のゼロ以外の既定値を含む6か所の回転と、`small`、`arms`、`base_plate`、`visible`、`marker` の各フラグを返します。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。変更には `world_write` が必要です。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+角度は度単位の有限値で指定します。指定した部位では3軸すべての角度が設定され、省略した軸はゼロになります。他の部位と装備は変わりません。新しい防具立てを作るには `edit.spawn(ctx, world, at)` を使い、後の呼び出しで読み取りや編集を行います。1回転分は取り除かれるため、405 は 45 として読み取られます。
+
+`state.locked(slot, lock)` は手または防具のスロットに明示的なロックがあるかを調べます。`Disabled` はアイテムの装備先を選ぶ際にそのスロットを除外します。`Add` は空きスロットへの装備を防ぎ、`RemoveOrReplace` は装備済みのアイテムを保護します。腕の非表示とマーカー設定もプレイヤーの操作に影響します。コマンドでは引き続き装備を変更できます。ディスペンサーが確認するのは `Disabled` だけです。`Disabled` では利き手のアイテムを保護できないため、その場合は `RemoveOrReplace` を使います。ロックの解除には `set_lock` に `false` を渡します。すべてのロックは1つの数値に保存されるため、変更は1回の編集にまとめます。同じコールバック内の2回目の編集は元のロックを基準にするため、1回目のロックの変更を取り消してしまいます。
+
 ## カスタムのエンティティタイプ {#custom-entity-types}
 
 プラグインが[登録](registries.md)したエンティティタイプは、`entity_spawn` で、また `summonable` なら `/summon` でスポーンします。そのエンティティは、位置、回転、タグなど、どのエンティティにもあるものを持ち、大きさはその種類のもので、0 × 0 にもできます。種類に [`physics` コールバック](registries.md#callbacks)がなければ、その場にとどまります。あれば、そのコールバックがティックごとに動かします。保存するときは、プラグイン自身のキーなど、サーバーが読まないキーをすべて残します。
@@ -171,14 +218,15 @@ pub struct Brute {
 
 | `mob` のキー | 内容 |
 | --- | --- |
-| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。 |
+| `base` | もとになるモブ：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`、API 1.51 以降は `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman`、`minecraft:iron_golem` も含むどれか。API 1.55 以降は `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`、`minecraft:guardian` も指定できます。 |
 | `attributes` | 属性ごとの基本値（既定はもとのモブの値）。モブは体力が満タンの状態で始まります。`minecraft:scale` で大きさが変わり、バニラのクライアントにもその大きさで表示されます。もとのモブにも `goals` のゴールにもない属性や、範囲外の値は拒否されます。 |
 | `experience` | プレイヤーが倒したときの経験値。最大 1,000,000（既定はもとのモブの値）。 |
 | `name` | クライアントにその種類の翻訳がないときの呼び名。 |
 | `goals` | 行動の内容。`'base'`（既定）、`'none'`、または[ゴールのリスト](#goals-of-its-own)。 |
 | `sounds` | 音。`ambient`、`hurt`、`death`、`step` にそれぞれ音の ID か `'none'`（既定はもとのモブの音）、`ambient_interval` に環境音のあと静かにしている最短のティック数を指定します。`minecraft:` 以外の ID は、その音をリソースパックに持つプレイヤーに聞こえます。API 1.51 以降。 |
+| `spawns` | [自然に現れる](#spawning-by-itself)場所（既定ではどこにも現れません）。API 1.53 以降。 |
 
-`mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable` と、もとのモブと同じ値の `template`、`width`、`height`、`eye_height` です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
+`mob` のほかに指定できるのは、`callbacks`（`interact` のみ）、`category`、`summonable`、もとのモブと同じ値の `width`、`height`、`eye_height`、そして [`template` と `data`](#what-its-shown-as) です。ほかのキーがあると（`mob` の中でも）、登録は `bad_argument` を返します。
 
 - **何として扱われるか：** もとのモブです。ゾンビをもとにしたモブはアイアンゴーレムに攻撃され、それに倒された村人は村人ゾンビになることがあります。もとのモブが入っているエンティティタイプのタグにはすべて入り、データパックでさらに追加できます。
 - **セレクターと述語**は独自の種類で判断します。`@e[type=zombie]` は、ゾンビをもとにしたモブを選びません。
@@ -186,8 +234,8 @@ pub struct Brute {
 - **プレイヤーが使ったとき**は、[`interact` コールバック](registries.md#callbacks)が処理しない限り、もとのモブと同じ動作をします。1 回のクリックで、メインハンド、続いてオフハンドについて呼ばれることがあるため、`hand` を確認してください。
 - **ドロップ**は、プラグインかワールドのデータパックにルートテーブル `<namespace>:entities/<path>` があればそれを、なければもとのモブのものを使います。
 - **ほかのモブには変わりません。** 水、粉雪、雷で別のモブになることはなく、増援を呼ばず、スポーン時にほかのモブに乗ることもありません。繁殖は同じ種類どうしだけです。
-- **モブの上限**では、その `category`（既定はもとのモブのもの）で数えます。自然にはスポーンしません。
-- **クライアント**には、リマップでその種類を知っている場合を除き、もとのモブとして表示されます。
+- **モブの上限**では、その `category`（既定はもとのモブのもの）で数えられます。自然に現れるのは [`spawns`](#spawning-by-itself) で指定した場所だけです。
+- **クライアント**には、リマップでその種類を知っている場合を除き、[`template`](#what-its-shown-as)（既定はもとのモブ）として表示されます。
 
 この ID を受け取る呼び出しと取得、および `interact` コールバックは API 1.49 で追加されました。
 
@@ -229,6 +277,78 @@ pub struct Bull {
 `target` は `minecraft:player` かバニラのモブで、自分と同じ種類は対象になりません。速さは移動速度に掛ける倍率で、最大 3 です。これらのゴールはプラグインを呼び出さずに動きます。`goal_add`、`goal_remove`、`goal_move` も、ここにある名前で併用できます。`goals` は API 1.50 で追加されました。
 
 制限：`distance` は 1 から 64、`interval` は 0 から 1,200 ティック、`chance` は 0 から 1 で、1 つのタイプに指定できるゴールは最大 32 個です。どれかを超えたタイプは登録されず、`bad_argument` になります。
+
+ヴェックス、ファントム、ガスト、イカ、ヒカリイカをもとにしたモブは、もとのモブのゴールでしか動かないため、`goals` は `'base'` か `'none'` にします。イルカとガーディアンをもとにしたモブには、歩くモブ向けの `FloatGoal`、`WaterAvoidingRandomStrollGoal`、`PanicGoal` を指定できません。
+
+### クライアントでの見え方 {#what-its-shown-as}
+
+その種類を知らないクライアントには `template` が表示されます。もとのモブか、指定した別のバニラのモブです。
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+サーバーにとってはもとのモブのままで、大きさも同じなので、同じくらいの大きさのモブを選んでください。クライアントには、名前、体力、効果、炎、装備、死亡が表示され、どちらも子どもになれるモブなら子どもであることも表示されます。オオカミの首輪やガーディアンのビームなど、もとのモブだけにあるものは表示されません。エンダードラゴンと、モブではないものは `template` にできません。
+
+`data` を使うと独自の値を持たせられます。値は、その種類を知っているクライアントだけに送られます。書き方は[通常の種類の例](registries.md#callbacks)と同じですが、`index` はもとのモブの最後の値の次から続けます。
+
+| もとのモブ | 最初の `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+値は、モブの NBT の `calcite:data` に名前ごとに保存されます。`{"calcite:data":{"brutes:mood":2}}` を渡して `entity_nbt_merge` を呼ぶと変更できます。値がないか、コーデックに合わない場合は既定値になります。`item` や `text` のように、サーバーのレジストリが必要なコーデックは使えません。
+
+`data` と、もとのモブ以外の `template` は API 1.55 で追加されました。
+
+### 自然なスポーン {#spawning-by-itself}
+
+`spawns` には、バニラのモブのように自然に現れるバイオームを並べます。
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| キー | 内容 |
+| --- | --- |
+| `biomes` | バイオーム、先頭に `#` を付けたバイオームのタグ、またはそれらのリスト。ワールドにないものは飛ばされます。 |
+| `weight` | そこで同じ `category` のモブの中から選ばれる頻度。1 から 10,000 まで。バニラのブタは平原で 10 です。 |
+| `min`、`max` | 一度に現れる群れの数。1 から 64 まで（既定は 1、`max` は `min` と同じ）。新しいチャンク以外では、群れはもとのモブの最大数までで、多くは 4 です。 |
+
+- **明るさ、地面、空間**の条件はもとのモブと同じです。ゾンビをもとにしたモブには暗さが、ウシをもとにしたモブには草と明るさが必要です。モブの `scale` は考慮されません。
+- **`category`** によって試される頻度が決まります。`monster` は毎ティック現れることがあり、`creature` は新しいチャンクと、その後は 400 ティックごとに現れます。アイアンゴーレムの `misc` では何も自然に現れないため、それをもとにしたタイプには別の `category` が必要です。もとのモブと異なる場合は、残るかどうかも決まります。`creature` は残り、それ以外は近くにプレイヤーがいないと消えます。
+- **独自のモブを持つ構造物**、たとえばネザー要塞には、そのモブだけが現れます。
+
+1 つのタイプに指定できるのは 32 項目までです。値が範囲外のタイプや `summonable` でないタイプは登録されず、`bad_argument` になります。`spawns` は API 1.53 で追加されました。
+
+### スポーンエッグとスポナー {#spawn-eggs-and-spawners}
+
+Calcite 1.2 以降、スポーンエッグ、スポナー、トライアルスポナーは、プラグインの `summonable` なタイプの ID をバニラのタイプと同じように受け取ります。`summonable` でないタイプは現れません。
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **モブ**は、もとのモブが現れる場所に現れます。ゾンビをもとにしたモブはスポナーでは暗さが必要で、ピースフルではそのエッグは何もしません。ほかのタイプに必要なのは、その大きさ分の空間だけです。
+- **`MaxNearbyEntities`** は、もとのモブではなく、そのタイプ自身のエンティティを数えます。
+- **マウスの中ボタン**を使うと、クリエイティブのプレイヤーは、そのモブ自身の ID が入った、もとのモブのエッグを得ます。
+- **バニラのクライアント**には、もとのモブか `template` が送られ、どちらもなければ `minecraft:marker` が送られます。そのときエッグの `custom_data` の `"calcite:entity"` にタイプの ID が入ります。これはサーバーのものなので、自分で設定しないでください。
+- **プラグインがないとき**、スポナーはタイプを保ったまま待ちます。エッグはタイプを失い、それからは普通のエッグになります。
 
 ### プラグインが読み込まれていない間 {#while-the-plugin-isnt-loaded}
 

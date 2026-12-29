@@ -1,0 +1,71 @@
+/// Flat biome sources through normal saves and the chunk journal.
+module test.flat_biome_saves
+
+import nbt.tag.{Tag}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, Whole, journal_bytes, journal_sections_cached, prepare, saved_bytes}
+import server.log.{Entry}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, join_chunk_sections}
+import storage.region.{External, Stored}
+import storage.regions.{ChunkRead}
+import world.chunk.{BlockStates, Chunk}
+import world.light.{LightStates}
+import world.pos.{ChunkPos}
+
+// `bytes`, as a region file's sectors hold a chunk, read.
+fn read_of(bytes: own List<u8>) -> ChunkRead {
+    let length = i64.wrap((bytes.len() + 4095) / 4096 * 4096)
+    return ChunkRead.Stored(Stored { sectors: bytes, length: length, external: External.None })
+}
+
+// A rescue snapshot omits light for every chunk, including finished ones.
+// Only a retained neighbour still carries its original flat noise quarts.
+pub fn main() {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    biomes.add(Identifier { namespace: "minecraft", path: "desert" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin_registries() })!
+    let c = ChunkContext { format: format, table: BlockStates.new([1], [1], 2), min_section: -4, sections: 1, sky_light: true }
+    let pos = ChunkPos { x: -9, z: -3 }
+    let block = (-132, -52, -48)
+    let states = LightStates.new()
+    var cache = SaveCache.new()
+    var decoder = LoadCache.new()
+    for pending in [true, false] {
+        var chunk = Chunk.new(c.table, -64, 1, 0)
+        assert(chunk.fill_biomes(pos.x, pos.z, block, block, 1, [true, true]) == 1, "missing corner biome")
+        chunk.flat_noise = pending
+        let rest = ChunkRest.empty(1)
+        let snapshot = Whole { chunk: chunk.copy().into_shared(), rest: PackedRest.of(rest.copy()), light_on: false }
+        let saved = ChunkData.generated(c.format, pos, chunk, rest.copy()).write(c.format)!
+        var tree = List<u8>()
+        saved.write_unnamed(mut tree)
+        let Tag.Compound(root) = saved else panic("missing chunk data")
+        assert(root.contains("calcite:flat_noise") == pending, "unexpected flat noise tag")
+        var lines = List<Entry>()
+        let parsed = ChunkData.parse(c.format, -4, 1, root, mut lines)!!
+        assert(parsed.flat_noise == pending, "flat noise lost in tag read")
+        var raw = List<u8>()
+        ChunkData.generated_for_save_packed(c.format, pos, chunk, snapshot.rest.copy(), none).write_bytes_cached(c.format, mut raw, mut cache)!
+        assert(raw == tree, "packed save differs from chunk tags")
+        let direct = ChunkData.parse_bytes(c.format, -4, 1, raw, mut decoder) else panic("flat chunk missed direct reader")
+        assert(direct.flat_noise == pending, "flat noise lost in direct read")
+        let split = journal_sections_cached(c, pos, snapshot, mut cache)!
+        assert(join_chunk_sections(split) == tree, "flat noise lost in section journal")
+        let bytes = saved_bytes(c, pos, chunk, rest, none, false, 0, 0, false, none)!
+        for encoded in [bytes, journal_bytes(c, pos, snapshot)!] {
+            let Loaded.Saved(back) = prepare(pos, read_of(encoded.copy()), c, states, mut lines) else panic("lost saved flat chunk")
+            assert(not back.lighted and back.chunk.value.flat_noise == pending, "incorrect noise or light after reload")
+            assert(back.chunk.value.biome_at(12, -52, 0) == 1, "lost saved biome")
+        }
+        assert(lines.is_empty(), "error reading the flat biome save")
+        var plugin = chunk.copy()
+        plugin.replace_section_biomes(0, [0u32; 64], 2)
+        assert(not plugin.flat_noise, "retained noise survived a plugin edit")
+        assert(chunk.fill_biomes(pos.x, pos.z, block, block, 1, [true, true]) == 0 and chunk.flat_noise == pending, "unchanged biome lost its noise")
+        assert(chunk.fill_biomes(pos.x, pos.z, block, block, 0, [true, true]) == 1 and not chunk.flat_noise, "retained noise survived a command edit")
+    }
+    println("ok")
+}

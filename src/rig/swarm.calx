@@ -7,10 +7,10 @@
 /// which everyone is sent. It runs for `SECONDS`, then prints what happened as one line of JSON, with
 /// times in milliseconds since it started:
 ///
-///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--held]
+///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--held] [--verify-view]
 ///
 /// `VIEW` is the server's view distance, which gives the chunks each player should have. It's
-/// the same each run, so runs can be compared, and isn't a test: bench/run.py runs it.
+/// the same each run, so runs can be compared. The benchmark is in `bench/run.calx`.
 ///
 /// The flags are for trying the server with views far wider, as with `force-view-distance`,
 /// and aren't in the benchmark: `--desired` is the chunks a tick the bots ask for, 25 unless
@@ -24,6 +24,13 @@
 /// bench/split_realistic.calx does: its clock stands still meanwhile, so the bots don't say at
 /// once all they'd have said by then, which gets them kicked for spam. It also prints a line as soon
 /// as every bot has its view.
+///
+/// For stationary trials, `--speed=0 --verify-view` checks every coordinate in the current
+/// view (distances 2 to 32). Without it the swarm estimates the first full view by packet
+/// count. With it `all_loaded_ms` dates the first time all connected bots hold their views
+/// together. `views_held` counts those with a full view at the end and `views_kept` those
+/// that never lost it since that first shared view. Join times stay the first time each bot
+/// had its view. With `--held` it prints all centers at the first shared view.
 module rig.swarm
 
 import auth.session.{SessionKeys, iv_pair, x25519_public_der}
@@ -37,11 +44,11 @@ import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.play.{ClientboundAddEntity, ServerboundAcceptTeleportation, ServerboundAttack, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ON_GROUND}
-import protocol.play.{ServerboundUseItem}
+import protocol.play.{ClientboundForgetLevelChunk, ClientboundSetChunkCacheCenter, ServerboundUseItem}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.builtin.{builtin_entries, builtin_names}
-import server.chunks.{in_view_count}
+import server.chunks.{in_view, in_view_all, in_view_count}
 import std.crypto.{X25519Key}
 import std.env.{args}
 import std.fs.{exists, write_text}
@@ -50,6 +57,7 @@ import std.json.{Json}
 import std.math.{cos, sin}
 import std.net.{Net, Conn, Event}
 import std.time.{Instant, Timestamp}
+import world.pos.{ChunkPos}
 
 // A player's walking speed, in blocks a tick: vanilla's 0.1 movement speed, as the client moves it.
 const WALK: f64 = 0.21585
@@ -175,6 +183,110 @@ fn a_bot_sent_back_goes_on_with_its_walk() {
     assert(roam.offset == 0.0)
 }
 
+// All entries lie in one server view, so the count of distinct coordinates proves coverage.
+// Do not accumulate the chunks a bot passed on its way here.
+struct CheckedView {
+    radius: i32
+    expected: u64
+    center: ChunkPos? = none
+    held: Set<(i32, i32)> = Set()
+    matching_radius: bool = true
+    // Set once all bots have their views together. Even a forget and a replacement
+    // in the same read break a continuous view.
+    unbroken: bool = false
+}
+
+impl CheckedView {
+    fn reset(mut self) {
+        self.unbroken = false
+        self.center = none
+        self.held.clear()
+    }
+
+    fn set_radius(mut self, sent: i32) {
+        self.matching_radius = sent == self.radius
+        if not self.matching_radius {
+            self.unbroken = false
+            self.held.clear()
+        }
+    }
+
+    fn move_to(mut self, at: ChunkPos) {
+        if let old = self.center {
+            if old.x == at.x and old.z == at.z { return }
+            self.unbroken = false
+            var kept: Set<(i32, i32)> = Set()
+            for p in in_view_all(at, self.radius) {
+                if self.held.contains((p.x, p.z)) { kept.insert((p.x, p.z)) }
+            }
+            self.held = kept
+        }
+        self.center = some(at)
+    }
+
+    fn forgot(mut self, x: i32, z: i32) {
+        if self.unbroken and self.held.contains((x, z)) { self.unbroken = false }
+        self.held.remove((x, z))
+    }
+
+    fn received(mut self, x: i32, z: i32) {
+        let at = self.center else return
+        if self.matching_radius and in_view(at, self.radius, x, z) { self.held.insert((x, z)) }
+    }
+
+    fn complete(self, connected: bool, x: f64, z: f64) -> bool {
+        let at = self.center else return false
+        return connected and self.matching_radius and u64(self.held.len()) == self.expected and at.x == i32.saturate((x / 16.0).floor()) and at.z == i32.saturate((z / 16.0).floor())
+    }
+}
+
+@test
+fn a_full_view_takes_every_coordinate_at_the_current_center() {
+    let here = ChunkPos { x: -2, z: 0 }
+    for radius in [2, 10, 32] {
+        var view = CheckedView { radius: radius, expected: u64(in_view_count(radius)) }
+        view.received(-2, 0)
+        assert(view.held.len() == 0)
+        view.move_to(here)
+        for p in in_view_all(here, radius) {
+            if p.x != -2 or p.z != 0 { view.received(p.x, p.z) }
+        }
+        view.received(-2 + radius + 1, 0)
+        view.received(-2 + radius + 2, 0)
+        view.received(-2 + radius + 1, radius + 1)
+        assert(not view.complete(true, -31.5, 0.5))
+        view.received(-2, 0)
+        assert(view.complete(true, -31.5, 0.5))
+        assert(not view.complete(false, -31.5, 0.5))
+        assert(not view.complete(true, -15.5, 0.5))
+        view.unbroken = true
+        view.received(-2, 0)
+        view.forgot(90, 0)
+        assert(view.unbroken and view.complete(true, -31.5, 0.5))
+        view.forgot(-2, 0)
+        assert(not view.complete(true, -31.5, 0.5))
+        view.received(-2, 0)
+        assert(not view.unbroken and view.complete(true, -31.5, 0.5))
+        view.unbroken = true
+        let next = ChunkPos { x: -1, z: 0 }
+        view.move_to(next)
+        assert(not view.unbroken and not view.complete(true, -15.5, 0.5))
+        for p in in_view_all(next, radius) {
+            if not in_view(here, radius, p.x, p.z) { view.received(p.x, p.z) }
+        }
+        assert(view.complete(true, -15.5, 0.5))
+        view.unbroken = true
+        view.move_to(next)
+        assert(view.unbroken and view.complete(true, -15.5, 0.5))
+        view.set_radius(radius + 1)
+        view.set_radius(radius)
+        assert(not view.unbroken and not view.complete(true, -15.5, 0.5))
+        view.received(-1, 0)
+        view.reset()
+        assert(view.center == none and view.held.len() == 0)
+    }
+}
+
 struct Bot {
     index: u64
     melee: bool = false
@@ -212,6 +324,7 @@ struct Bot {
     waiting: List<(i32, u64, i64)> = []
     answers: List<(i64, u64)> = []
     chunks: u64 = 0
+    view: CheckedView
     chats: u64 = 0
     next_chat: u64 = 0
     compression: i32 = -1
@@ -221,6 +334,15 @@ struct Bot {
 }
 
 impl Bot {
+    fn holds_view(self) -> bool {
+        return self.view.complete(self.placed and not self.closed and self.kicked == none and not self.died, self.x, self.z)
+    }
+
+    fn joined(mut self, now: u64) {
+        self.loaded_at = some(now)
+        self.next_chat = now + (self.index % 10) * SECOND
+    }
+
     fn send(mut self, net: Net, p: own List<u8>) {
         if not self.closed {
             net.write(self.conn, self.codec.encode(p)!)
@@ -325,10 +447,22 @@ impl Bot {
                         }
                     } else if name == "level_chunk_with_light" {
                         self.chunks += 1
-                        if self.loaded_at == none and self.chunks >= view_chunks {
-                            self.loaded_at = some(now)
-                            self.next_chat = now + (self.index % 10) * SECOND
+                        if self.view.radius != 0 {
+                            let (x, z) = (r.i32()!, r.i32()!)
+                            self.view.received(x, z)
+                        } else if self.loaded_at == none and self.chunks >= view_chunks {
+                            self.joined(now)
                         }
+                    } else if self.view.radius != 0 and name == "set_chunk_cache_center" {
+                        let at = ClientboundSetChunkCacheCenter.read(mut r)!
+                        self.view.move_to(ChunkPos { x: at.x, z: at.z })
+                    } else if self.view.radius != 0 and name == "set_chunk_cache_radius" {
+                        self.view.set_radius(r.varint()!)
+                    } else if self.view.radius != 0 and name == "forget_level_chunk" {
+                        let gone = ClientboundForgetLevelChunk.read(mut r)!
+                        self.view.forgot(gone.pos.x, gone.pos.z)
+                    } else if self.view.radius != 0 and (name == "respawn" or name == "start_configuration") {
+                        self.view.reset()
                     } else if name == "chunk_batch_finished" {
                         while let reply = self.join_replies.pop_first() {
                             self.send(net, reply)
@@ -434,13 +568,14 @@ fn pig_type() -> i32 {
 pub fn main() {
     let given = args()
     if given.len() < 5 {
-        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--use-every=MS] [--answers=PATH] [--held]")
+        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee[=X,Y,Z]] [--roam=N] [--use-item] [--use-every=MS] [--answers=PATH] [--held] [--verify-view]")
     }
     let port = u16.wrap(number(given[0]))
     let count = number(given[1])
     let rate = number(given[2])
     let seconds = number(given[3])
-    let view_chunks = u64(in_view_count(i32.wrap(number(given[4]))))
+    let distance = number(given[4])
+    var verify_view = false
     var desired: f32 = 25.0
     var speed: f64 = 1.0
     var walk_at_once = false
@@ -475,6 +610,8 @@ pub fn main() {
             use_every = some(number(flag[12..]).max(1) * 1000000)
         } else if flag.starts_with("--answers=") {
             answers = some(flag[10..])
+        } else if flag == "--verify-view" {
+            verify_view = true
         } else if flag == "--held" {
             may_hold = true
         } else if flag.starts_with("--wait-for-view=") {
@@ -489,6 +626,11 @@ pub fn main() {
             panic("swarm: what's {flag}?")
         }
     }
+    if verify_view and (distance < 2 or distance > 32 or count == 0) {
+        panic("swarm: --verify-view needs at least one bot and a view distance from 2 to 32")
+    }
+    let view_chunks = u64(in_view_count(i32.wrap(distance)))
+    let radius = if verify_view { i32.wrap(distance) } else { 0 }
     let net = Net.new()!
     var bots = List<Bot>()
     var bytes: u64 = 0
@@ -507,7 +649,7 @@ pub fn main() {
             let attacker = i == 0 and (melee or target != none)
             let step = if attacker { 0.0 } else { speed * WALK }
             assert(roam == 0 or step <= f64.nearest(roam), "--roam must be at least one step")
-            bots.push(Bot { index: i, melee: attacker, melee_at: target, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle), roam: Roam { radius: roam, length: step }, use_item: use_item, use_every: use_every })
+            bots.push(Bot { index: i, view: CheckedView { radius: radius, expected: view_chunks }, melee: attacker, melee_at: target, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle), roam: Roam { radius: roam, length: step }, use_item: use_item, use_every: use_every })
             let at = bots.len() - 1
             bots[at].send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
             bots[at].send(net, packet(ServerboundHello { name: "bot{i}", profile_id: Uuid.new(0, 0) }, State.Login))
@@ -541,6 +683,14 @@ pub fn main() {
         let after = clock.at(unsafe { Instant.now() }.nanos_since(start), may_hold)
         for i in 0..bots.len() {
             bots[i].handle(net, after, view_chunks, desired)
+            // Check once the batch, including any forgets or a disconnect, has been read.
+            if verify_view {
+                if bots[i].holds_view() {
+                    if bots[i].loaded_at == none { bots[i].joined(after) }
+                } else {
+                    bots[i].view.unbroken = false
+                }
+            }
             bots[i].use_when_due(net, after)
         }
         if after >= next_tick {
@@ -555,13 +705,23 @@ pub fn main() {
         if all_loaded == none and u64(bots.len()) == count {
             var loaded = true
             for b in bots {
-                if b.loaded_at == none {
+                if b.loaded_at == none or (verify_view and not b.holds_view()) {
                     loaded = false
                 }
             }
             if loaded {
                 all_loaded = some(after)
+                if verify_view {
+                    for i in 0..bots.len() { bots[i].view.unbroken = true }
+                }
                 if may_hold {
+                    if verify_view {
+                        for b in bots {
+                            if let c = b.view.center {
+                                println("bot{b.index} has {view_chunks} chunks around {c.x} {c.z} ({b.x}, {b.y}, {b.z})")
+                            }
+                        }
+                    }
                     println("every bot has its view")
                     flush()
                 }
@@ -570,14 +730,14 @@ pub fn main() {
         if let path = stop_file {
             if exists(path) {
                 if let file = answers { write_answers(file, bots) }
-                report(bots, bytes, all_loaded, after)
+                report(bots, bytes, all_loaded, after, verify_view)
                 return
             }
         }
         // Past `SECONDS`, it waits up to `--wait-for-view`'s seconds more for every bot to have
         // its view (CAL-1359).
         if after >= seconds * SECOND and (all_loaded != none or after >= (seconds + wait_for_view) * SECOND) {
-            report(bots, bytes, all_loaded, after)
+            report(bots, bytes, all_loaded, after, verify_view)
             return
         }
     }
@@ -594,7 +754,9 @@ fn write_answers(file: String, bots: List<Bot>) {
 }
 
 // The run as one line of JSON.
-fn report(bots: List<Bot>, bytes: u64, all_loaded: u64?, end: u64) {
+fn report(bots: List<Bot>, bytes: u64, all_loaded: u64?, end: u64, verify_view: bool) {
+    var held: u64 = 0
+    var kept: u64 = 0
     var joins = String()
     var chunks: u64 = 0
     var chats: u64 = 0
@@ -606,6 +768,10 @@ fn report(bots: List<Bot>, bytes: u64, all_loaded: u64?, end: u64) {
     // the chunks it had, and whether its connection closed.
     var stages = String()
     for b in bots {
+        if verify_view and b.holds_view() {
+            held += 1
+            if b.view.unbroken { kept += 1 }
+        }
         if b.closed {
             closed += 1
         }
@@ -640,6 +806,7 @@ fn report(bots: List<Bot>, bytes: u64, all_loaded: u64?, end: u64) {
             kicked.push_str("{entry}")
         }
     }
+    let views = if verify_view { ",\"views_held\":{held},\"views_kept\":{kept}" } else { String() }
     let loaded = if let at = all_loaded { "{at / 1000000}" } else { String("null") }
-    println("\{\"bots\":{bots.len()},\"joined\":{joined},\"closed\":{closed},\"died\":{died},\"join_ms\":[{joins}],\"all_loaded_ms\":{loaded},\"end_ms\":{end / 1000000},\"chunks\":{chunks},\"chats_received\":{chats},\"bytes\":{bytes},\"kicked\":[{kicked}],\"stages\":[{stages}]\}")
+    println("\{\"bots\":{bots.len()},\"joined\":{joined},\"closed\":{closed},\"died\":{died},\"join_ms\":[{joins}],\"all_loaded_ms\":{loaded}{views},\"end_ms\":{end / 1000000},\"chunks\":{chunks},\"chats_received\":{chats},\"bytes\":{bytes},\"kicked\":[{kicked}],\"stages\":[{stages}]\}")
 }

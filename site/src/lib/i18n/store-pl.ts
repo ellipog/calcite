@@ -164,6 +164,7 @@ export const STORE_PL: StoreDict = {
 		capabilities: 'Uprawnienia',
 		grant: '(przy włączonym require-trusted-plugins wymaga zgody, chyba że wtyczka jest zaufana)',
 		ownerGrant: '(przy włączonym require-trusted-plugins wymaga zgody)',
+		alwaysGrant: '(zawsze wymaga wyraźnej zgody właściciela serwera)',
 	},
 	capabilities: {
 		events: 'Reaguje na zdarzenia w grze',
@@ -194,11 +195,13 @@ export const STORE_PL: StoreDict = {
 		mine_from_origin: 'Kontynuuje wydobywanie po odejściu gracza, domyślnie w odległości do 16 bloków od pierwszego bloku',
 		mining_observer: 'Sprawdza, co wydobywają gracze i co pokazuje im w pobliżu ochrona przed X-ray',
 		visibility_control: 'Tymczasowo zaostrza ochronę przed X-ray dla danego gracza',
+		reserved_loot: 'Rezerwuje nieotwarte skrzynie i beczki według tabeli łupów',
 		whole_world: 'Przy każdym wywołaniu ma dostęp do wszystkich graczy, bloków i bytów',
 		data_folder: 'Odczytuje i zapisuje dane w jednym folderze w katalogu plugins, np. w dawnym folderze wtyczki Java',
 		hold_tick: 'Może wstrzymać pracę serwera na maksymalnie 5 sekund za każdym razem',
 		web: 'Udostępnia pod adresem serwera strony internetowe programu działającego na tym komputerze',
 		live: 'Korzysta z własnej pamięci, aby natychmiast odczytywać i zmieniać świat, jego byty oraz graczy',
+		ore_settings: 'Zmienia sposób ukrywania rud na serwerze od następnego uruchomienia',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -11,7 +11,7 @@ Wtyczka rejestruje wpisy podczas ładowania. Nowe identyfikatory trafiają na ko
 
 ## registry_register
 
-Rejestruje wpis podczas wczytywania wtyczki. Świat zapisuje jego identyfikator z przestrzenią nazw. Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot ze zgodnymi zmianami wartości domyślnych, `swings` lub `breaks_blocks` i zachować uchwyt.
+Rejestruje wpis podczas wczytywania wtyczki. Świat zapisuje jego identyfikator z przestrzenią nazw. Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot ze zgodnymi zmianami wartości domyślnych, `swings` lub `breaks_blocks` i zachować uchwyt. Jeśli przedmiot ma za podstawę przedmiot z vanilla, użyj `reloadable:1b`, by zastąpić definicję, lub `{retired:1b}`, by zarezerwować identyfikator dla zapisanych stosów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Wynik: `u32`. ID pierwszego stanu bloku. Kolejne ID są uporządkowane zgodnie z
 
 ## recipe_register
 
-Rejestruje recepturę podczas ładowania. Użyj prefiksu `minecraft:` z jednym z typów `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` lub `smithing_trim`. Paczki danych mają pierwszeństwo. Zmiany wymagają ponownego uruchomienia serwera. Limity wynoszą 256 receptur na wtyczkę i 1024 łącznie. W recepturach z określonym układem składników, bez określonego układu oraz w recepturach transmutacji ustaw `player_only` na true, aby wykluczyć automatyczne wytwarzanie i mieszanie barwników. Uprawnienia gracza sprawdzaj w `craft_item`. Wartość domyślna to false. W przypadku zdobienia zbroi podaj nazwany wzór `pattern` zamiast `result`. Serwer pomija receptury, dla których brakuje wzorów. Własną recepturę z przykładem `calcite:example` zarejestruj przez `recipe_register` po serializatorze. Z receptur z paczek danych, które używają własnego serializatora, zostaje tylko typ, dlatego przykłady trzeba podać przez to API.
+Rejestruje recepturę podczas ładowania. Użyj prefiksu `minecraft:` z jednym z typów `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` lub `smithing_trim`. Paczki danych mają pierwszeństwo. Domyślnie zmiany wymagają ponownego uruchomienia serwera. Przy ustawieniu `plugin-reload-registry-policy=reconfigure` udane przeładowanie zastępuje całą listę receptur tej wtyczki. Pominięte receptury są usuwane. Limity wynoszą 256 receptur na wtyczkę i 1024 łącznie. W recepturach z określonym układem składników, bez określonego układu oraz w recepturach transmutacji ustaw `player_only` na true, aby wykluczyć automatyczne wytwarzanie i mieszanie barwników. Uprawnienia gracza sprawdzaj w `craft_item`. Wartość domyślna to false. W przypadku zdobienia zbroi podaj nazwany wzór `pattern` zamiast `result`. Serwer pomija receptury, dla których brakuje wzorów. Własną recepturę z przykładem `calcite:example` zarejestruj przez `recipe_register` po serializatorze. Z receptur z paczek danych, które używają własnego serializatora, zostaje tylko typ, dlatego przykłady trzeba podać przez to API.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

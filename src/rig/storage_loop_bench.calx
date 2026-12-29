@@ -1,0 +1,73 @@
+/// Times a datapack function that interleaves `data modify storage` and `scoreboard players add`
+/// 200 times per call while the command storage namespace holds 0, 100, or 500 compound entries.
+module rig.storage_loop_bench
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"bench","min_format":129,"max_format":129}}"#
+
+fn run_case(base: Vanilla, entries: usize, rounds: usize) {
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let fns = join(packs.copy(), "bench/data/bench/function")
+    make_dir_all(fns.copy())!
+    write_text(join(packs.copy(), "bench/pack.mcmeta"), MCMETA)!
+    var lines = List<String>()
+    for i in 0..200 {
+        lines.push("data modify storage bench:state counter set value {i}")
+        lines.push("scoreboard players add #i bench 1")
+    }
+    write_text(join(fns, "loop.mcfunction"), lines.join("\n"))!
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("storage-bench"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("bench"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("bench"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for c in ["reload", "datapack enable \"file/bench\"", "gamerule spawn_mobs false", "scoreboard objectives add bench dummy"] {
+        rig.console(String(c))
+    }
+    for i in 0..entries {
+        rig.console("data modify storage bench:state k{i} set value \{a:{i},b:\"entry_{i}\",c:[1,2,3,4,5]\}")
+    }
+    rig.tick_n(5)
+    // Warm up
+    for _ in 0..5 {
+        rig.console("function bench:loop")
+        rig.tick()
+    }
+    var taken = List<f64>()
+    for _ in 0..rounds {
+        let began = unsafe { Instant.now() }
+        rig.console("function bench:loop")
+        taken.push(unsafe { Instant.now() }.secs_since(began) * 1000.0)
+        rig.tick_step()
+        rig.settle()
+    }
+    let got = answer(mut rig, "scoreboard players get #i bench")
+    assert(got.contains("{200 * (rounds + 5)}"), "function bench:loop did not run as expected: {got}")
+    taken.sort_by(|a, b| a.total_cmp(b))
+    var sum = 0.0
+    for m in taken { sum += m }
+    println("bench entries={entries} mean_ms={sum / f64.nearest(taken.len())} p50_ms={taken[taken.len() / 2]} p99_ms={taken[taken.len() * 99 / 100]}")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for n in [0usize, 100usize, 500usize] {
+        run_case(v, n, 25)
+    }
+}

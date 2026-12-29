@@ -9,13 +9,15 @@ import kit.{Event, Nbt, compound, field, one_tag, to_bytes}
 import std.nbt.{Tag}
 
 /// Match an exact registered ID. An omitted filter accepts either value.
-/// The host can apply a cooldown only to a handled player_use_item.
+/// A cooldown in an ability rule applies only to player_use_item.
 pub struct Ability {
     pub item: String
     pub trigger: u32 = EVENT_PLAYER_USE_ITEM
     pub hand: u32? = none
     pub sneaking: bool? = none
     pub cooldown_ticks: i32 = 0
+    /// On a handled use, leave the stack alone, replace it with some(stack) or clear it with some([]).
+    pub after_use: List<u8>? = none
 }
 
 /// Valid for this callback only. For a block or entity, read the target from
@@ -80,14 +82,17 @@ impl AbilityInput {
     }
 
     /// Claim at most one matching rule per input. Recheck the slot first.
-    /// Call before performing the ability. The host only applies the timer
-    /// if the stack is still unchanged after all handlers finish.
+    /// For player_use_item, set rule.after_use to some(stack) to spend a charge with the
+    /// cooldown, some([]) to empty the hand or none to leave the item alone.
+    /// An edit needs world_write and API 1.57. It waits for all handlers to
+    /// finish. Do not also write the slot.
     pub fn claim(mut self, ctx: RegionCtx, rule: Ability) -> bool ! AbiError {
         if ctx.token != self.invocation or not self.matches(rule) { return false }
         let ticks = rule.cooldown_ticks
         if ticks < 0 or ticks > 72000 or (ticks != 0 and self.trigger != EVENT_PLAYER_USE_ITEM) {
             fail AbiError { code: STATUS_BAD_ARGUMENT }
         }
+        if rule.after_use != none and self.trigger != EVENT_PLAYER_USE_ITEM { fail AbiError { code: STATUS_BAD_ARGUMENT } }
         if self.trigger != EVENT_PLAYER_SWING and (try ctx.event_cancelled()) { return false }
         if self.hand == HAND_MAIN and (try ctx.player_selected_slot(self.player)) != self.slot { return false }
         let bag = try ctx.player_inventory(self.player)
@@ -97,6 +102,11 @@ impl AbilityInput {
             // Check staged changes before touching the first handler's timer.
             let ok(live) = Event.read(self.trigger, try ctx.invocation_input()) else fail bad()
             if live.get<bool>("handled") ?? true { return false }
+            if let stack = rule.after_use {
+                // Empty bytes withdraw an optional field. An empty compound spends the last item.
+                let edit = if stack.is_empty() { to_bytes(Tag.Compound(LinkedMap<String, Tag>())) } else { stack.copy() }
+                try ctx.event_set_field("after_use", edit)
+            }
             try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(ticks)))
             try ctx.event_set_field("handled", to_bytes(Tag.Byte(1)))
         } else if self.trigger != EVENT_PLAYER_SWING {

@@ -95,6 +95,31 @@ They're wrappers for the SDK's `load`, `save` and `forget`, which take any type 
 
 When the fields change, raise `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. A record stored at an older version is passed to the `@migrate` function `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` before it's read. A renamed field can keep reading its old name with `@was("old")`. A record stored at a newer version than the plugin's isn't read: `of` logs why and fails with `bad_layout`.
 
+## Persistent data by key
+
+Use `calcite.persistent_data` when the keys vary at runtime. `PersistentData.new()` starts empty. `load(ctx, per)` and `save(ctx, per)` use one saved record per plugin and owner, separate from `@save`. Pass a `Per` from `calcite.kit`. The `persistence` capability and the 1 MiB record limit apply. In the global instance, `load_player` and `save_player` use a UUID and work offline too.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` or `/`. On items, `write_item` replaces the valid paths in your plugin’s namespace in `custom_data`. Other keys survive. Keys your plugin put on the item after `from_item`, with `put_data` too, are removed. Build the [edited item](inventories.md) before writing it to a slot. Clients can see this data. Keep authoritative values on the server.
+
+`set` and `get<T>` use `Nbt`, including lists and nested containers. Use `set_string` and `get_string` for strings, `set_tag` and `tag` for arrays and other raw tags. `keys()` returns a snapshot. `has` checks presence and `has_type` checks the stored `DataKind`. A missing path gives `none` or the fallback passed to `get_or`. A wrong type, even a different integer width, gives `bad_layout`. Inside an `@nbt` record a smaller integer is widened, as everywhere else.
+
+`copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
+
 ## Data calls
 
 These work in a region and the global instance, and need `persistence`.
@@ -119,6 +144,38 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | --- | --- | --- |
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
+
+## Config sections
+
+Use `calcite.configuration` for nested settings or keys known only at runtime. Paths follow TOML quoting rules. `quote` makes any name one part of a path, even one with a dot or a quote in it. Only a missing setting gets the fallback of 3. A bad path, wrong type or value outside the range fails.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
+
+## Server ore settings
+
+Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.68"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.
+
+`hide-ores` and `hide-ores-raycast` take `true` or `false`. `hide-ores-decoys` takes `false`, `veins`, `true` (also `veins`) or `full`. `hide-ores-extra-blocks` takes up to 64 registered block IDs separated by commas, such as `vault,trial_spawner`. An empty string clears the list. Keep the list within 4096 bytes including namespaces.
+
+A successful call queues the change. If the handler succeeds without a failure reply, Calcite writes the changes together off the tick thread for the next start. Check the log for the old and new values or a write error.
+
+Duplicate keys and a pending write return `conflict`. Expect `bad_argument` for an invalid key or value, `not_found` for an unknown block and `wrong_phase` outside a command, including suggestions. Recording, replay, shutdown and disabled writes return `denied`. The writer refuses settings controlled by the environment and ambiguous entries in the file.
 
 ## The data folder
 

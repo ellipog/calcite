@@ -1272,13 +1272,203 @@ int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 Wynik: `bytes`. Sufiks jako komponent tekstowy NBT lub pusty komponent tekstowy, jeśli nie ma sufiksu.
 
+## player_merchant_preview
+
+Rezerwuje przyszłe oferty i wysyła podgląd, jeśli menu tego samego osadnika jest nadal otwarte, a klient zgłosił kanał. Dane zawierają 0 dla pustej listy lub 1 i oferty zapisane w formacie podstawowej gry. Oferty są zapisywane i odblokowywane przy awansie. Brak `protocol` w `plugin.toml` powoduje zwrócenie `unsupported`. Oferty są losowane w miejscu pobytu osadnika w chwili podglądu. Ceny pomijają reputację i efekt Bohater wioski. Reset pozwala ponownie wylosować mapy odkrywcy z podstawowej gry do chwili odblokowania poziomu. Wtedy serwer szuka celów w tle z bieżącej pozycji osadnika. Oferty pojawiają się, gdy mapy są gotowe. Jeśli serwer nie znajdzie celu, próbuje innej niewykorzystanej oferty z tego samego zestawu. Odroczenie dotyczy tylko modyfikatora mapy odkrywcy z filtrem odrzucającym z podstawowej gry. Przy innym układzie pakietu danych wyszukiwanie może odbywać się w trakcie tego samego ticka. Zestawy z już utworzonymi mapami pozostają bez zmian. Zbyt duże pakiety są pomijane bez błędu. Po resecie lub awansie ponownie poproś o podgląd. `not_found` bez otwartego menu lub zarejestrowanego kanału. `bad_argument` dla wędrownego handlarza. `denied` przy braku uprawnień do kanału.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | zależne od wersji protokołu |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz z otwartym menu handlu. |
+| `channel` | `str` | Kanał fazy gry zarejestrowany przez wtyczkę. |
+
+W razie powodzenia zwraca 0.
+
+## player_enchantment_seed
+
+Odczytuje ziarno, na podstawie którego stół do zaklinania tworzy oferty gracza. Zmienia się ono po każdym zaklęciu. Nie uwzględnia oczekujących zmian.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `i32`. Ziarno.
+
+## player_set_enchantment_seed
+
+Po pomyślnym wywołaniu ustawia ziarno ofert stołu do zaklinania. Otwarty stół oblicza oferty ponownie w następnym takcie. Ten sam przedmiot, ziarno i biblioteczki dają te same oferty. Podanie obecnej wartości nic nie zmienia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `seed` | `i32` | Ziarno. Gracz zapisany z wartością 0 dostaje losowe ziarno przy następnym dołączeniu. |
+
+W razie powodzenia zwraca 0.
+
+## player_post_effects
+
+Wylicza w kolejności efekty przetwarzania obrazu gracza wraz ze zmianami z tego wywołania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Nienazwana lista NBT z ciągami zawierającymi pełne identyfikatory efektów.
+
+## player_set_post_effects
+
+Zastępuje listę po udanym wywołaniu. Zachowuje pierwsze wystąpienie każdego identyfikatora. Pusta lista usuwa wszystkie efekty.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `effects` | `bytes` | Nienazwana lista NBT do 1024 ciągów. Zarówno dane wejściowe, jak i lista z pełnymi identyfikatorami muszą się zmieścić w 1 MiB. |
+
+Wynik: `bool`. Czy lista się zmieniła.
+
+## player_change_post_effect
+
+Dodaje brakujący efekt na końcu albo usuwa pierwsze dopasowanie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `effect` | `str` | Identyfikator efektu. Domyślna przestrzeń nazw to `minecraft`. |
+| `add` | `bool` | True dodaje, false usuwa. |
+
+Wynik: `bool`. Czy lista się zmieniła.
+
+## player_resend_post_effects
+
+Po udanym wywołaniu ponownie wysyła bieżącą listę, nawet jeśli się nie zmieniła.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+W razie powodzenia zwraca 0.
+
+## player_chunk_sent
+
+Sprawdza wysłanie chunka w świecie gracza. Nie wczytuje go. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `chunk_x` | `i32` | X chunka. |
+| `chunk_z` | `i32` | Z chunka. |
+
+Wynik: `bool`. Prawda od wysłania chunka przez serwer, dopóki traktuje go jako wysłany. Nie potwierdza odbioru.
+
+## player_sent_chunks
+
+Kopiuje chunki wysłane graczowi, które serwer nadal uznaje za wysłane. Wywołanie wymaga dostępu do gracza. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Wszystkie wartości w kolejności little-endian: rozmiar nagłówka jako `u32` (obecnie 32), zasięg widzenia jako `i32`, uchwyt świata jako `u64`, następnie środek X, środek Z i szerokość jako `i32` oraz 4 bajty zerowe. Po nagłówku następuje jeden bit na chunk, od najniższego bitu każdego bajtu, z dopełnieniem do 8 bajtów: wiersze według X, a w wierszu według Z, od środka minus połowa szerokości zaokrąglona w dół. Ustawiony bit oznacza wysłany chunk. Szerokość 0 oznacza, że widoku jeszcze nie ma. Późniejsza wersja może wydłużyć nagłówek, więc pomiń tyle bajtów, ile podaje. Odczytuje to `SentChunks.read`.
+
+## player_spin_attack
+
+Rozpoczyna atak obrotowy gracza po udanym wywołaniu lub go kończy. Pchnięcie, uniesienie i dźwięk trójzębu są oddzielne. Zwraca `denied` dla obserwatora lub gracza, który na czymś jedzie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Żywy gracz w tym regionie. |
+| `ticks` | `i32` | Czas trwania w tickach, od 1 do 1200, lub 0, aby zakończyć trwający atak. |
+| `damage` | `f32` | Skończone, nieujemne obrażenia podstawowe przed uwzględnieniem odnowienia i innych modyfikatorów. |
+| `item` | `bytes` | Stos NBT jako oddzielna broń lub pusty ciąg bajtów dla ataku bez broni. |
+
+W razie powodzenia zwraca 0.
+
 ## player_change_server
 
 Przenosi gracza na inny serwer sieci w ramach istniejącego połączenia. Zlecenie trafia do kolejki. Po zakończeniu funkcji obsługi lub funkcji zwrotnej, która zleciła przeniesienie, wywoływane jest `player_change_server`, a anulowanie odrzuca zlecenie. Gracz gra tutaj dalej, dopóki drugi serwer nie ma dla niego miejsca. Jeśli go nie ma, gracz zostaje i dowiaduje się z czatu dlaczego. Zwraca `not_found` dla serwera spoza sieci, `bad_argument` dla tego serwera i `denied` w funkcji obsługi `player_transfer` lub `player_change_server`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 445 | 1.52 | region, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 476 | 1.86 | region, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

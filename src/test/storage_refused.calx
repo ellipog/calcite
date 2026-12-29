@@ -24,7 +24,7 @@ import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, ChunkJobs, HandedChunk, Whole}
+import server.chunk_jobs.{Ask, ChunkContext, ChunkGate, ChunkJobs, HandedChunk, Whole, check_zstd_section_jobs}
 import server.entity_io.{Ask as EntityAsk, EntityGate, EntityJobs}
 import server.i18n.{Locale, StoreEvent}
 import server.log.{Entry, Look}
@@ -37,6 +37,7 @@ import std.net.{Net}
 import std.path
 import std.thread
 import std.time.{Instant, Timestamp}
+import std.zstd
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import storage.pin.{pin_first}
 import storage.players.{PlayerFiles}
@@ -120,6 +121,7 @@ struct Disk {
     // Whether an instance that faults takes with it what no flush had.
     forgets: bool = false
     calls: List<String> = List<String>()
+    section_modes: List<u8> = List<u8>()
     // The records whose saves it refused so far.
     refused: Set<(u8, i64)> = Set<(u8, i64)>()
 }
@@ -311,6 +313,15 @@ impl Provider {
         put.send(disk)
     }
 
+    /// The section save modes received so far (0=delta, 1=snapshot, 2=zstd snapshot), cleared.
+    pub fn section_modes(self) -> List<u8> {
+        var (disk, put) = self.take()
+        let out = disk.section_modes.copy()
+        disk.section_modes.clear()
+        put.send(disk)
+        return out
+    }
+
     /// Another provider with what this one has now, that refuses the same.
     pub fn copied(self) -> Provider {
         let other = Provider.new()
@@ -371,6 +382,7 @@ struct MemoryInstance {
     // Whether it takes a chunk's sections as bytes alone.
     raw: bool = true
     batch_revisions: bool = false
+    zstd_sections: bool = false
     // Whether it's a recovery's, whose store flushes it as it closes whatever it came to.
     recovers: bool = false
     fault: String? = none
@@ -420,6 +432,7 @@ impl StorageInstance for MemoryInstance {
     fn open(mut self, id: StoreId) -> String? { return self.asked("open", none) }
     fn takes_sections(self) -> bool { return self.by_section }
     fn takes_raw_sections(self) -> bool { return self.by_section and self.raw }
+    fn takes_zstd_sections(self) -> bool { return self.by_section and self.zstd_sections }
     fn instance_fault(self) -> String? { return self.fault.copy() }
     fn last_revision(self) -> Known? { return self.read }
     fn batches(self) -> bool { return false }
@@ -488,6 +501,8 @@ impl StorageInstance for MemoryInstance {
         var result = RevisionWrite.Accepted
         if let entry = mutation.section_entry()! {
             check(self.raw or mutation.sections != none, "a provider that doesn't take bytes alone was given them")
+            let mode: u8 = if mutation.section_zstd { 2u8 } else if entry.snapshot { 1u8 } else { 0u8 }
+            disk.section_modes.push(mode)
             var state = if let had = disk.sections.find(key.1) { had.copy() } else { SectionState() }
             if disk.refuses.contains("changes {mutation.pos.x}") and not entry.snapshot {
                 result = RevisionWrite.Conflict
@@ -562,11 +577,12 @@ pub struct MemoryFactory {
     pub by_section: bool
     pub raw: bool = true
     pub batch_revisions: bool = false
+    pub zstd_sections: bool = false
 }
 
 impl InstanceFactory for MemoryFactory {
     fn make(mut self) -> dyn StorageInstance {
-        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw, batch_revisions: self.batch_revisions }
+        return MemoryInstance { provider: self.provider.copy(), by_section: self.by_section, raw: self.raw, batch_revisions: self.batch_revisions, zstd_sections: self.zstd_sections }
     }
 }
 
@@ -632,7 +648,7 @@ pub struct World {
 
 /// Opens one in a new world, its journal of `most` bytes before it's too big. With `whole` the journal
 /// keeps what a flush covers.
-pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT, batch_revisions: bool = false) -> World {
+pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false, packed: u64 = PACKED_LIMIT, batch_revisions: bool = false, zstd_sections: bool = false) -> World {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -646,7 +662,7 @@ pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u6
     let provider = Provider.new()
     var owners = StoreOwners.new()
     owners.set_retries_for_test(limit, retry, packed)
-    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw, batch_revisions: batch_revisions }
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw, batch_revisions: batch_revisions, zstd_sections: zstd_sections }
     var stores = if whole {
         owners.open_pinned(folder, pin.world, id.dimension, factory, WholeJournal { of: journal.copy() })!
     } else {
@@ -4370,6 +4386,201 @@ fn batched_failed_item_forgets_its_time(dir: String) {
     holds_chunk(after_p, 2, newer2, "retried chunk 2 after recovery")
 }
 
+// Pre-compressed Zstd section snapshots: refused save in a bulk batch is materialized from Zstd,
+// held by the journal and retried cleanly; a small mixed batch (fresh Zstd + existing delta) syncs
+// through `journal_all_or_restore`; and an unflushed bulk Zstd batch recovers after a crash.
+fn zstd_sections_refused_mixed_and_recovery(dir: String) {
+    var w = open_world(dir, "zstd-refused-mixed", by_section: true, batch_revisions: true, zstd_sections: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    check(chunks.takes_sections() and chunks.takes_zstd_sections(), "zstd store did not report zstd_sections")
+
+    // Warm up batching with chunk 0.
+    let s0 = sections_with([(0, 1u8), (1, 10u8)])
+    check(chunks.write([(at(0), some(zstd.compress(s0.encode_snapshot()!, 1, false)))], 1, mut lines).all_written(), "zstd warmup failed: {lines}")
+
+    // Bulk batch of 10 fresh Zstd chunks with chunk 3 refused: chunk 3 is materialized and held.
+    w.provider.refuse(["save 3"])
+    var fresh = List<(ChunkPos, List<u8>?)>()
+    for x in 1i32..11 {
+        let s = sections_with([(0, u8.wrap(x)), (1, 20u8)])
+        fresh.push((at(x), some(zstd.compress(s.encode_snapshot()!, 1, false))))
+    }
+    check(chunks.write(fresh, 1, mut lines).all_written(), "zstd bulk with refusal failed: {lines}")
+    holds_chunk(w.provider, 1, sections_with([(0, 1u8), (1, 20u8)]), "zstd accepted chunk 1")
+    check(w.provider.sections_of(3) == none, "zstd refused chunk 3 was stored early")
+
+    // Once refusal clears, held chunk 3 is delivered cleanly on retry.
+    w.provider.refuse([])
+    told(mut chunks, ["refused", "taken"], "a refused zstd chunk", mut lines)
+    holds_chunk(w.provider, 3, sections_with([(0, 3u8), (1, 20u8)]), "zstd held chunk 3 after retry")
+
+    // Small mixed batch (< 8 items): existing chunk 1 (becomes a delta) + brand-new chunk 20
+    // (prepared as zstd), synced in ONE atomic journal batch (1 sync, zero decompression of zstd).
+    let syncs_before_mixed = w.journal!.syncs()
+    _ = w.provider.section_modes()
+    let u1 = sections_with([(0, 91u8), (1, 20u8)])
+    let s20 = sections_with([(0, 20u8), (1, 22u8)])
+    let mixed: List<(ChunkPos, List<u8>?)> = [
+        (at(1), some(zstd.compress(u1.encode_snapshot()!, 1, false))),
+        (at(20), some(zstd.compress(s20.encode_snapshot()!, 1, false))),
+    ]
+    check(chunks.write(mixed, 2, mut lines).all_written(), "zstd mixed batch failed: {lines}")
+    check(w.journal!.syncs() == syncs_before_mixed + 1, "mixed delta+zstd batch should take 1 journal sync, got {w.journal!.syncs() - syncs_before_mixed}")
+    check(w.provider.section_modes() == [0u8, 2u8], "mixed batch should dispatch mode 0 delta then mode 2 zstd")
+    holds_chunk(w.provider, 1, u1, "zstd mixed batch delta chunk 1")
+    holds_chunk(w.provider, 20, s20, "zstd mixed batch fresh chunk 20")
+
+    // Mixed batch whose journal sync fails must fail atomically without leaving a partial batch
+    // synced: re-saving chunk 1 with different contents and crashing before flush must recover
+    // cleanly without `a provider revision was reused`.
+    var fw = open_world(dir, "zstd-mixed-sync-fail", by_section: true, batch_revisions: true, zstd_sections: true)
+    var fchunks = fw.stores.take(RecordKind.Chunk)!
+    let fbase1 = sections_with([(0, 1u8), (1, 10u8)])
+    check(fchunks.write([(at(1), some(zstd.compress(fbase1.encode_snapshot()!, 1, false)))], 1, mut lines).all_written(), "mixed-fail seed chunk 1: {lines}")
+    check(fchunks.sync() == none, "mixed-fail initial sync")
+    // Fail the next journal sync (the mixed delta + zstd batch).
+    fw.journal!.fail_syncs(1, 0)
+    let ffailed1 = sections_with([(0, 55u8), (1, 10u8)])
+    let fnew2 = sections_with([(0, 22u8), (1, 20u8)])
+    check(fchunks.write([
+        (at(1), some(zstd.compress(ffailed1.encode_snapshot()!, 1, false))),
+        (at(2), some(zstd.compress(fnew2.encode_snapshot()!, 1, false))),
+    ], 2, mut lines).all_written(), "mixed-fail save into memory: {lines}")
+    check(fw.source.snapshot(fw.id)!.is_empty(), "failed mixed batch must not leave a partial batch synced in the journal")
+    // Now journal works again; save chunk 1 with DIFFERENT contents (rev 2) + chunk 3 and crash before flush.
+    let fnext1 = sections_with([(0, 88u8), (1, 10u8)])
+    let fnew3 = sections_with([(0, 33u8), (1, 30u8)])
+    check(fchunks.write([
+        (at(1), some(zstd.compress(fnext1.encode_snapshot()!, 1, false))),
+        (at(3), some(zstd.compress(fnew3.encode_snapshot()!, 1, false))),
+    ], 3, mut lines).all_written(), "mixed-fail follow-up save: {lines}")
+    let fcrashed = "{dir}/zstd-mixed-sync-fail-crashed"
+    copy_dir_all(fw.case.copy(), fcrashed.copy())!
+    let fafter = fw.provider.after_a_crash()
+    let frec = next_start(fcrashed, fw.id.world, fafter, true, "03-00-01", mut lines)
+    check(match frec { Recovery.Done(_) => true, _ => false }, "recovery after failed mixed sync failed: {lines}")
+    holds_chunk(fafter, 1, fnext1, "recovered chunk 1 after failed mixed sync")
+    holds_chunk(fafter, 3, fnew3, "recovered chunk 3 after failed mixed sync")
+    // Chunk 2 is still held in memory after the failed sync, and a store closed before its retry
+    // reports it as refused.
+    let fbegan = unsafe { Instant.now() }
+    while fw.provider.sections_of(2) == none {
+        check(unsafe { Instant.now() }.nanos_since(fbegan) < 20000000000, "chunk 2 never came")
+        unsafe { thread.sleep(500000) }
+    }
+    check(fchunks.close() == none and fw.close() == none, "mixed-fail store didn't close")
+
+    // Unflushed bulk pregen re-save of chunks 1..10 (rev -> +1), then simulated crash recovery.
+    var resaved = List<(ChunkPos, List<u8>?)>()
+    for x in 1i32..11 {
+        let s = sections_with([(0, u8.wrap(100 + x)), (1, 30u8)])
+        resaved.push((at(x), some(zstd.compress(s.encode_snapshot()!, 1, false))))
+    }
+    check(chunks.write(resaved, 3, mut lines, [], true).all_written(), "zstd pregen re-save failed: {lines}")
+
+    // Normal 16-chunk autosave (`pregen = false`) with large section payloads where only
+    // `InhabitedTime` changes on half of the chunks and the other half are unchanged: must write
+    // tiny mode-0 deltas (not whole compressed chunks) and skip unchanged chunks.
+    var big_batch = List<(ChunkPos, List<u8>?)>()
+    for x in 30i32..46 {
+        var st = SectionState { revision: 1 }
+        for slot in 0u32..8 {
+            var block = List<u8>()
+            block.reserve(1024)
+            for k in 0usize..1024 { block.push(u8.wrap((x + i32.wrap(slot) + i32.wrap(k * 7)) & 255)) }
+            st.sections.insert(slot, block)
+        }
+        st.metadata.insert(String("InhabitedTime"), [1u8, 0, 0, 0, 0, 0, 0, 0])
+        big_batch.push((at(x), some(zstd.compress(st.encode_snapshot()!, 1, false))))
+    }
+    check(chunks.write(big_batch, 4, mut lines).all_written(), "zstd seed for autosave size check failed: {lines}")
+    check(chunks.sync() == none, "zstd sync before autosave size check failed")
+    let before_auto_bytes = journal_size("{w.case}/rescue")
+    var auto_batch = List<(ChunkPos, List<u8>?)>()
+    for x in 30i32..46 {
+        var st = SectionState { revision: 1 }
+        for slot in 0u32..8 {
+            var block = List<u8>()
+            block.reserve(1024)
+            for k in 0usize..1024 { block.push(u8.wrap((x + i32.wrap(slot) + i32.wrap(k * 7)) & 255)) }
+            st.sections.insert(slot, block)
+        }
+        let t: u8 = if x < 38 { 2u8 } else { 1u8 }
+        st.metadata.insert(String("InhabitedTime"), [t, 0, 0, 0, 0, 0, 0, 0])
+        auto_batch.push((at(x), some(zstd.compress(st.encode_snapshot()!, 1, false))))
+    }
+    check(chunks.write(auto_batch, 5, mut lines).all_written(), "zstd normal autosave failed: {lines}")
+    let auto_growth = journal_size("{w.case}/rescue") - before_auto_bytes
+    check(auto_growth > 0 and auto_growth < 4096, "normal autosave wrote whole chunks instead of tiny deltas: {auto_growth} bytes")
+    check(w.provider.sections_of(30)!.revision == 2, "modified autosave chunk 30 did not advance to rev 2")
+    check(w.provider.sections_of(40)!.revision == 1, "unchanged autosave chunk 40 was written again")
+
+    // Direct `sync_sections_zstd_batch_or_restore` must refuse a cut-short Zstd frame and leave
+    // all items intact in order without writing anything to the journal.
+    let zcase = "{dir}/zstd-journal-checks"
+    new_world(zcase)
+    let zpin = pin_first("{zcase}/world", "test-store", 1)!
+    let zid = StoreId { world: zpin.world.to_string(), dimension: String(DIMENSION) }
+    let zsource = LiveJournal.new("world", zid.world)
+    var zlines = List<Entry>()
+    var zjournal = LiveProviderJournal.open(setup_of(zcase, "entities-provider-minecraft_overworld", true), "{zcase}/world", zid.dimension, zsource.copy(), mut zlines)!
+    let zg1 = zstd.compress(sections_with([(0, 1u8), (1, 2u8)]).encode_snapshot()!, 1, false)
+    let zg2 = zstd.compress(sections_with([(0, 3u8), (1, 4u8)]).encode_snapshot()!, 1, false)
+    let zcut = zg1[..zg1.len() - 1].copy()
+    var zbad: List<(ChunkPos, u64, u64, List<u8>)> = [(at(1), 0u64, 1u64, zg1.copy()), (at(2), 0u64, 1u64, zcut.copy()), (at(3), 0u64, 1u64, zg2.copy())]
+    let took_bad = match zjournal.sync_sections_zstd_batch_or_restore(zid, mut zbad) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    check(not took_bad, "zstd journal accepted a cut-short frame")
+    check(zsource.snapshot(zid)!.is_empty(), "cut-short zstd batch wrote into the journal")
+    check(zbad.len() == 3 and zbad[0].0 == at(1) and zbad[0].3 == zg1 and zbad[1].0 == at(2) and zbad[1].3 == zcut and zbad[2].0 == at(3) and zbad[2].3 == zg2, "cut-short zstd batch did not restore items in order")
+
+    // `Saving.handed_contents` must transparently handle a Zstd-compressed `HandedChunk` too.
+    var hs = open_server(dir, "saver-half-sections-zstd", by_section: true)
+    var hasks = Receiver<Ask>()
+    var hsaver = hs.saving.chunks_of(String(DIMENSION), ChunkGate.of(hasks.sender()))
+    let hstate = sections_with([(0, 5u8), (1, 6u8)])
+    let hzbytes = zstd.compress(hstate.encode_snapshot()!, 1, false)
+    hsaver.take_chunks([HandedChunk { pos: at(1), bytes: Shared(hzbytes), number: 1u64 }], true)
+    let hsaid = answered(mut hasks, 1, "zstd handed sections")
+    check(hsaid == ["1 1 saved"], "zstd handed chunk came to {hsaid}")
+    let hgot = hs.provider.sections_of(1)!
+    check(hgot.sections == hstate.sections and hgot.revision == 1, "saver handed zstd chunk mismatch")
+    check(hs.stores.drain_rest().is_empty(), "the zstd handed server store didn't close")
+
+    // End-to-end `encode_save`, `patch_starts_job`, `IoState.pending_stored`, `Ask.Bulk(true/false)`
+    // through `step_io` (verifying mode 2 under bulk pregen and mode 0 after), and `ChunkJobs.hand_to_saver`.
+    var ew1 = open_world(dir, "zstd-e2e-jobs-1", by_section: true, batch_revisions: true, zstd_sections: true)
+    var ew2 = open_world(dir, "zstd-e2e-jobs-2", by_section: true, batch_revisions: true, zstd_sections: true)
+    let net = Net.new()!
+    check_zstd_section_jobs(chunk_context(), ew1.stores.take(RecordKind.Chunk)!, ew2.stores.take(RecordKind.Chunk)!, net.waker()!)
+    // First save -> mode 2, Ask.Bulk(true) re-save -> mode 2, Ask.Bulk(false) re-save -> mode 0 delta.
+    check(ew1.provider.section_modes() == [2u8, 2u8, 0u8], "IoState Ask.Bulk(true/false) did not drive mode 2 vs mode 0")
+    check(ew1.close() == none and ew2.close() == none, "zstd e2e job worlds didn't close")
+
+    let crashed = "{dir}/zstd-refused-mixed-crashed"
+    copy_dir_all(w.case.copy(), crashed.copy())!
+    let after = w.provider.after_a_crash()
+    let next = next_start(crashed, w.id.world, after, true, "03-00-00", mut lines)
+    check(match next { Recovery.Done(_) => true, _ => false }, "zstd crash recovery failed: {lines}")
+    holds_chunk(after, 1, sections_with([(0, 101u8), (1, 30u8)]), "recovered bulk zstd chunk 1")
+    holds_chunk(after, 10, sections_with([(0, 110u8), (1, 30u8)]), "recovered bulk zstd chunk 10")
+    holds_chunk(after, 20, s20, "recovered mixed fresh chunk 20")
+
+    check(chunks.close() == none and w.close() == none, "the zstd store didn't close")
+}
+
+fn journal_size(folder: String) -> u64 {
+    var total = 0u64
+    for name in list(folder.copy())! {
+        let p = "{folder}/{name}"
+        if let ok(meta) = metadata(p) { total += meta.size }
+    }
+    return total
+}
+
 pub fn main() {
     let dir = temp_dir()!
     for ends in [false, true] { stop_without_a_mark(dir, ends) }
@@ -4395,6 +4606,7 @@ pub fn main() {
     refused_sections(dir, false)
     batched_revisions_mixed_outcomes(dir)
     batched_failed_item_forgets_its_time(dir)
+    zstd_sections_refused_mixed_and_recovery(dir)
     first_saves_through_a_crash(dir)
     journal_checks_the_bytes(dir)
     past_the_limit(dir)

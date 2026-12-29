@@ -63,7 +63,7 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | `server_tick` | Liczba ticków od utworzenia świata, czyli czas gry w podstawowej wersji Minecrafta. | `unsupported` w wątkach roboczych generujących świat. |
 | `server_now_millis` | Liczba milisekund od początku epoki Uniksa. Serwer odczytuje ją i zapisuje raz, na początku ticka, więc każde wywołanie w tym ticku zwraca ten sam czas. Funkcja niedostępna podczas generowania świata. | |
 | `server_players` | Rekord `PlayerInfo` dla każdego gracza obecnego na serwerze na początku ticka. Rekordy mają stałą kolejność. Funkcja niedostępna podczas generowania świata. | `wrong_phase`, gdy host nie ma jeszcze listy graczy, np. podczas wczytywania wtyczki. |
-| `server_broadcast` | Wysyła wiadomość systemową do konsoli i wszystkich graczy na serwerze albo tylko do graczy z określonym uprawnieniem. Funkcja dostępna wyłącznie w zakresie regionalnym i globalnym. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego lub podano nieprawidłowy węzeł uprawnień. |
+| `server_broadcast` | Wysyła wiadomość systemową do konsoli i wszystkich graczy na serwerze albo tylko do graczy z określonym uprawnieniem. Funkcja dostępna wyłącznie w zakresie regionalnym i globalnym. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego, wiadomość przekracza 1 MiB lub podano nieprawidłowy węzeł uprawnień. `budget_exceeded`, gdy wywołanie wyczerpie bajty efektów. |
 | `server_protocol` | Wersja protokołu używanego przez serwer. | |
 | `server_game_version` | Wersja Minecrafta, np. `26.4.1`. | |
 | `random_u64` | 64 bity z własnego strumienia liczb losowych wtyczki w danym regionie, w instancji globalnej lub na danym etapie generowania chunka. Funkcja niedostępna w zakresie sieciowym. | |
@@ -82,6 +82,21 @@ Rejestry wskazujesz za pomocą stałych `REGISTRY_*`. Uchwyt zwrócony przez `id
 | `block_state_name` | Stan bloku z wyszczególnieniem wszystkich właściwości, np. `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument`, jeśli identyfikator wykracza poza zakres stanów. |
 | `text_parse` | Komponent tekstowy w formacie NBT utworzony z tekstu ze znacznikami, np. `<green>Hi <bold>{name}`. Z tej funkcji korzysta `kit.Text.parse`. | `unsupported` w wątkach roboczych generujących świat. |
 | `text_plain` | Zwykły tekst komponentu z angielskimi tłumaczeniami, tak jak w dzienniku serwera. Jeśli w podstawowej wersji gry brakuje klucza, funkcja zwraca tekst zastępczy komponentu lub sam klucz. Gdy serwer przy starcie wczytuje wtyczki, nie ma jeszcze w pamięci tekstów gry, więc próba tłumaczenia zawsze zwraca tekst zastępczy lub klucz. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego. `unsupported` w wątkach roboczych generujących świat. |
+
+## Wektory i prostopadłościany {#vectors-and-boxes}
+
+Moduł `calcite.geometry` pozwala wykonywać obliczenia na wartościach `Vec3`, `Location` i `Aabb` bez wywołań serwera. `rotate` przyjmuje kąty w radianach. `direction` odczytuje kąty obrotu i nachylenia w stopniach. Dla różnych światów `location_distance` zwraca `none`.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia. `player_location` to pozycja stóp gracza, więc przed celowaniem podnieś `y` do wysokości oczu, o 1,62 bloku dla stojącego gracza.
 
 ## Dostęp do całego świata {#the-whole-world}
 
@@ -120,7 +135,7 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | Wywołanie | Wynik | Możliwe błędy |
 | --- | --- | --- |
 | `server_worlds` | Rekord `WorldInfo` dla każdego wczytanego świata. Zawiera uchwyt świata, najmniejszą współrzędną Y i wysokość świata. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
-| `chunk_loaded` | Czy dany chunk jest wczytany. Możesz wskazać dowolny świat. Funkcja dostępna także w zakresie regionalnym i globalnym. Za pomocą [`terrain_request`](worlds-and-blocks.md) możesz poprosić o wczytanie brakującego chunka. Będzie dostępny po kilku tickach. | `stale_handle`, jeśli świat nie jest wczytany. |
+| `chunk_loaded` | Czy dany chunk jest wczytany. Możesz wskazać dowolny świat. Funkcja dostępna także w zakresie regionalnym i globalnym. Za pomocą [`terrain_request`](worlds-and-blocks.md) możesz poprosić o wczytanie brakującego chunka. Będzie dostępny po kilku tickach. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `stale_handle`, jeśli świat nie jest wczytany. |
 | `entity_world` | Świat, w którym znajduje się byt. Funkcja dostępna także w zakresie regionalnym. | `stale_handle` |
 | `entity_by_uuid` | Wczytany byt lub byt gracza obecnego na serwerze, wyszukany według UUID. Funkcja dostępna tylko w zakresie serwera. | `not_found` |
 | `player_has_played` | Czy gracz był już wcześniej na serwerze. Funkcja dostępna tylko w zakresie serwera. | |
@@ -128,7 +143,7 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | `world_uuid` | UUID świata, który pozostaje taki sam po ponownym uruchomieniu serwera. Jeśli w katalogu świata istnieje plik `uid.dat` z serwera Bukkit, to z niego pochodzi UUID. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. `stale_handle` |
 | `player_op_level` | Poziom operatora o podanym UUID, nawet jeśli nie ma go teraz na serwerze. Dla pozostałych graczy zwraca 0. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `player_sound`, `world_sound` | Odtwarzają dźwięk o nazwie podanej jak w poleceniu `/playsound`. Jego głośność reguluje suwak wskazany przez `SOUND_CATEGORY_*`. Funkcje dostępne także w zakresie regionalnym. | `bad_argument`, jeśli nazwa nie jest identyfikatorem lub wskazano nieznany suwak. |
-| `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym i globalnym. | `stale_handle` |
+| `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym i globalnym. | `bad_handle`, jeśli uchwyt nie należy do gracza. `stale_handle`, jeśli serwer nie zna gracza. `bad_argument`, jeśli wartość domyślna przekracza 6. `denied` przy wywołaniu w trakcie sprawdzania uprawnień przez samego dostawcę. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | Wartości ustawień `online-mode`, `max-players` i `level-name`. Funkcje dostępne także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `network_servers` | Serwery [sieci](../guide/network.md), do której należy ten serwer, łącznie z nim samym, jako lista NBT. Odczytuje ją `servers(ctx)` z SDK. Pusta dla serwera spoza sieci. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 

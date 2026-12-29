@@ -192,7 +192,7 @@ Die Server des Netzwerks, zu dem dieser Server gehört, er selbst eingeschlossen
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 444 | 1.52 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 475 | 1.86 | region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

@@ -11,7 +11,7 @@ Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist 
 
 ## registry_register
 
-Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget.
+Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget. Om föremålet bygger på ett vanilla-föremål kan du använda `reloadable:1b` för att ersätta definitionen eller `{retired:1b}` för att reservera id:t för sparade staplar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Resultat: `u32`. Blockets första tillstånds-id. Resten följer i mixed-radix-o
 
 ## recipe_register
 
-Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
+Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätts hela receptlistan för denna plugin vid en lyckad omladdning. Utelämnade recept tas bort. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Returnerar 0 vid framgång.
 
 ## recipe_stream
 
-Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:example genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara.
+Kodar recepten från den aktiva tabellen för modifierade klienter. Den tar med recept från inlästa datapaket och plugindeklarationer som en stödd vanilla-strömkodare kan representera. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i `calcite:example`. Recept endast för spelare tas med. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger `wrong_phase` innan recepten är klara.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialise
 
 ## recipe_holders_stream
 
-Kodar aktiva recept för modifierade klienter. Tar med kompatibla datapaketrecept, plugindeklarationer och player_only-recept. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i calcite:example genom recipe_register. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger wrong_phase innan recepten är klara.
+Kodar de aktiva recepten som vanillas recepthållare, inklusive de recepttyper som finns. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i `calcite:example`. Recept endast för spelare tas med. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger `wrong_phase` innan recepten är klara.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

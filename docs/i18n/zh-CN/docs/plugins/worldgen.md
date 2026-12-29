@@ -75,6 +75,12 @@ continues = ">=1.4, <2"
 
 如果之后有人更改了插件的设置，该世界仍使用已保存的设置，使新区块保持一致，并在每次启动时写入日志。按上文所述清除列表后，世界会改用新设置。服务端比较的是字节，因此相同的设置应提供相同的字节。插件的新版本会得到旧版本提供的配置，因此只有在能读取某个版本的配置时，才在 `continues` 中写明该版本。
 
+树可能长到相邻区块，影响那里后续的植被生成。要按固定顺序重现这些变化，可以使用 `calcite.population` (API 1.46 及以上)。用 `worldgen_config_offer` 提交 `population_config(x, z, width, depth, origins)`。前四个数字以区块为单位划分重复的窗口网格。每个要填充的区块 (起点) 只列一次，坐标相对于窗口内最小的 X 和 Z。需要时也可列出窗口外一圈区块内的起点。
+
+每次调用时，用 `for_stage(ctx)` 获取窗口，再用包含自有地形和随机数生成器的新 `Populator` 调用 `window.run(terrain)`。它按保存的顺序对每个起点用区块绝对坐标调用 `populate`。全部成功后，只写入请求的区块。随机数种子要由 `worldgen_raw_seed()` 和窗口的 `x`、`z` 得出，因为 `worldgen_seed()` 随区块而变。只用 `worldgen_raw_seed()` 时，每个窗口都会一模一样。每次请求都会重新填充整个窗口，请使用小窗口。玩家的探索路线不影响顺序。
+
+窗口间不共享改动，因此跨越窗口边缘的内容可能在那里被截断。要让外圈的起点与它在自己窗口中的结果一致，请用 `worldgen_raw_seed()` 和该起点自己的区块坐标为每个起点设定种子，并且不要让它依赖其他起点写入的内容。
+
 [世界与生成器的地图](../guide/maps.md)介绍如何在不启动服务端的情况下绘制生成器的地形，以及如何检查它每次是否生成相同的区块。
 
 ## 工作线程缓存 {#worker-cache}
@@ -124,13 +130,13 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_raw_seed()` | 原始世界种子（`i64`）。原版各维度共享此种子；动态世界使用 `world_create` 指定的种子。 | |
 | `worldgen_config()` | 插件用于当前所生成世界的配置：世界保存的配置，或通过 `worldgen_config_offer` 提供的配置。 | 如果没有则为空。 |
 | `worldgen_section_read(section_y)` | 一个 `ChunkSection`：按索引 `(y * 16 + z) * 16 + x` 排列的 4096 个方块状态 ID、64 个生物群系 ID，以及非空气方块数。`section_y` 是区块段的索引，即方块 Y 除以 16。 | 区块段超出世界范围时返回 `bad_argument`。 |
-| `worldgen_section_write(section_y, section)` | 无。宿主会重新计算 `non_air`。 | 区块段超出世界范围，或方块状态 ID、生物群系 ID 未知时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。 |
-| `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。 |
-| `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。 |
-| `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | 在阶段调用中使用 `id_resolve` 从 `REGISTRY_DENSITY_FUNCTION` 解析函数。采样使用正在生成的维度的种子和数据包，不消耗阶段的随机数。 |
+| `worldgen_section_write(section_y, section)` | 无。宿主会重新计算 `non_air`。 | 区块段超出世界范围，或方块状态 ID、生物群系 ID 未知时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。在 `initial_mobs` 中返回 `wrong_phase`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。高度图不存在，或高度超出该范围时返回 `bad_argument`。`heights` 不是 1024 字节时返回 `bad_layout`。在 `initial_mobs` 中返回 `wrong_phase`。 |
+| `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。坐标不是有限值或超出世界界限、非空 NBT 不是单个复合标签，或 NBT 含有 `Passengers` 时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；句柄不是实体类型时返回 `bad_handle`；NBT 格式错误时返回 `bad_layout`。 |
+| `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。NBT 格式错误时返回 `bad_layout`；NBT 不是单个复合标签，或 `id` 缺失、不是标识符、或未指名任何方块实体时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；在 `initial_mobs` 中返回 `wrong_phase`。 |
+| `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | 在阶段调用中使用 `id_resolve` 从 `REGISTRY_DENSITY_FUNCTION` 解析函数。采样使用正在生成的维度的种子和数据包，不消耗阶段的随机数。句柄不是密度函数注册表条目时返回 `bad_handle`。阶段没有密度源时返回 `wrong_phase`。采样失败时返回 `bad_argument`。 |
 
-`worldgen_sections_read()` 和 `worldgen_sections_write(bytes)` 一次传输整个阶段的区块段。缓冲区包含从下到上排列的恰好 `height / 16` 条小端序 `ChunkSection` 记录。使用 `ChunkSection.decode_all` 和 `ChunkSection.encode_all` 转换。读取包括待提交的写入；批量写入被拒绝时不会替换任何待提交的区块段。
+`worldgen_sections_read()` 和 `worldgen_sections_write(bytes)` 一次传输整个阶段的区块段。缓冲区包含从下到上排列的恰好 `height / 16` 条小端序 `ChunkSection` 记录。使用 `ChunkSection.decode_all` 和 `ChunkSection.encode_all` 转换。读取包括待提交的写入；批量写入被拒绝时不会替换任何待提交的区块段。`bytes` 不是 `height / 16` 条记录，或某条记录的 `reserved` 不为 0 时返回 `bad_layout`；方块状态 ID 或生物群系 ID 未知时返回 `bad_argument`；在 `initial_mobs` 中返回 `wrong_phase`。
 
 调用成功后才应用区块段、高度图和实体的更改。
 
@@ -140,8 +146,8 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | --- | --- | --- |
 | `worldgen_random_next(bits)` | 特征随机数的后续 `bits` 位，即 `BitRandomSource.next`。 | 位数不在 1 到 32 之间时返回 `bad_argument`。 |
 | `worldgen_height(heightmap, x, z)` | 该列中高度图计入的最高方块再往上一格，即 `getHeight`。 | 高度图不存在时返回 `bad_argument`。超出正在装饰的区块周围 3×3 个区块时返回 `out_of_region`。 |
-| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 一个盒子内的状态，每个为小端序 `u32`，依次按 Y、Z、X 排列。特征不能写入的位置为最大的 `u32`。 | 每边超过 33 个方块时返回 `bad_argument`。 |
-| `worldgen_blocks_write(blocks)` | 无。像矿石那样放下状态：不改变高度图和相邻方块，也不创建方块实体。 | 每个方块一行：X、Y、Z 和状态。特征不能写入的位置返回 `out_of_region`。 |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 一个盒子内的状态，每个为小端序 `u32`，依次按 Y、Z、X 排列。特征不能写入的位置为最大的 `u32`。 | 盒子的两个角颠倒，或每边超过 33 个方块时返回 `bad_argument`。 |
+| `worldgen_blocks_write(blocks)` | 无。像矿石那样放下状态：不改变高度图和相邻方块，也不创建方块实体。 | 每个方块一行：X、Y、Z 和状态。字节数不是 16 字节的整数倍时返回 `bad_layout`。某行的方块状态未知时返回 `bad_argument`。特征不能写入的位置返回 `out_of_region`。 |
 
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。[方块的性质](worlds-and-blocks.md#what-a-block-is-like)中的 `block_info` 和 `block_shape` 也可用，但在 `init` 和 `shutdown` 中返回 `wrong_phase`。
 

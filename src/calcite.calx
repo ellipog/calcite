@@ -98,6 +98,9 @@ import server.build_record.{note_build}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{log_sleep_pages, log_sleep_ports, log_sleep_unsupported}
 import server.sleep.{EmptyClock}
+import plugin.carry.{Carried}
+import server.moments.{GoingBack, STORE, Step, settle_at_start}
+import server.i18n.{log_moment_before_lost, log_moment_stuck, moment_not_back}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
@@ -115,7 +118,12 @@ import server.console.{ConsoleInput, ConsoleReader, StopNote, is_stop}
 import server.dashboard.{ToConsole, can_draw, place_of}
 import server.link.{FileRead, Link, run_http_helper as link_run_http_helper}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, OverloadTracker, Style}
-import server.management.{Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
+import server.access.{is_inet_address}
+import server.agent_mcp.{MCP_PATH}
+import server.agent_secrets.{Secrets}
+import server.agents.{AGENTS_DIR, AGENT_LOGS, Agents}
+import server.i18n.{log_agents_failed, log_agents_need_tls, log_agents_on}
+import server.management.{AgentSide, Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
 import server.rpc.{notification}
 import server.network.{LoginSettings, Network, ReadyFacts, StatusInfo, TICK_READS_WAIT_NANOS, ready_facts}
 import server.functions.{FunctionFiles}
@@ -171,6 +179,7 @@ import storage.convert.{ConvertOut, convert}
 import storage.pin.{Pin, journal_refusal, pin_first, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
+
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, has_shared_recovery, prepare_rescue_folder, preview_pinned_recovery, recover_in, recover_shared, recover_through, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
@@ -424,6 +433,142 @@ struct Managing {
     waker: Waker
 }
 
+// The port agents connect to with the management server off and no port set for it (CAL-3518). It
+// stays the same from start to start, as an agent's settings name it.
+const AGENT_PORT: u16 = 25585
+
+// The agents of `agent-tools` (CAL-3518), or why their file can't be read, which is logged. None
+// with the setting off.
+struct AgentsHere {
+    agents: Agents? = none
+    broken: String? = none
+}
+
+fn agents_here(config: CalciteConfig, out: mut Log) -> AgentsHere? {
+    if not config.agent_tools { return none }
+    return match Agents.load(AGENTS_DIR) {
+        ok(a) => some(AgentsHere { agents: some(a) }),
+        err(why) => {
+            let loc = out.locale()
+            say(mut out, Level.Error, log_agents_failed(loc, why), Look.Plain)
+            some(AgentsHere { broken: some(why) })
+        },
+    }
+}
+
+// What the management server's thread serves the agents with, `web` where vanilla's management
+// server is on that port too.
+fn agent_side(here: AgentsHere?, written: Properties, system_password: String?, config: CalciteConfig, web: bool) -> AgentSide? {
+    let found = here else return none
+    let agents = found.agents else return none
+    let keystore_password = tls_keystore_password(system_password, written.get(String("management-server-tls-keystore-password")) ?? String())
+    let secrets = Secrets.of([written.copy()], [config.velocity_secret.copy(), keystore_password])
+    return some(AgentSide { agents: agents.list.copy(), secrets: secrets, logs: AGENT_LOGS, dir: String("."), web: web })
+}
+
+// Whether only this computer can reach what listens on `host`.
+fn only_here(host: String) -> bool {
+    return host.to_lower_root() == "localhost" or host == "::1" or (host.starts_with("127.") and is_inet_address(host))
+}
+
+// Where agents connect, as they write it.
+fn agent_address(host: String, port: u16, tls: bool) -> String {
+    let at = if host.contains(":") { "[{host}]" } else { host.copy() }
+    return "{if tls { "https" } else { "http" }}://{at}:{port}{MCP_PATH}"
+}
+
+// The host and port the agents have with vanilla's management server off.
+fn agent_place(written: Properties) -> (String, u16) {
+    let host = written.get(String("management-server-host")) ?? String("localhost")
+    let port = u16.try_from(i32.parse(written.get(String("management-server-port")) ?? String("0")) ?? 0) ?? 0
+    return (host, if port == 0 { AGENT_PORT } else { port })
+}
+
+// The agents' side alone, on a thread of its own, with vanilla's management server off. None where
+// it can't start, which is logged, and the server runs without it.
+fn start_agents(written: Properties, system_password: String?, game: Net, side: own AgentSide, out: mut Log) -> Managing? {
+    let loc = out.locale()
+    let (host, port) = agent_place(written)
+    var cert: Certificate? = none
+    // Vanilla has TLS on by default with no keystore to serve it from, so an empty one is no TLS here.
+    if not (written.get(String("management-server-tls-keystore")) ?? String()).is_empty() {
+        match prepare_management_tls(written, system_password) {
+            ok(c) => cert = c,
+            err(why) => {
+                say(mut out, Level.Error, log_agents_failed(loc, why), Look.Plain)
+                return none
+            },
+        }
+    }
+    let tls = cert != none
+    if not tls and not only_here(host) {
+        say(mut out, Level.Error, log_agents_need_tls(loc, host), Look.Plain)
+        return none
+    }
+    let n = match Net.new() {
+        ok(n) => n,
+        err(e) => {
+            say(mut out, Level.Error, log_agents_failed(loc, bind_error(e)), Look.Plain)
+            return none
+        },
+    }
+    let address = if host.to_lower_root() == "localhost" { String("127.0.0.1") } else { host.copy() }
+    var failed: NetError? = none
+    var bound: u16 = 0
+    if let c = cert {
+        match n.listen_tls(address, port, c) {
+            ok(p) => bound = p,
+            err(e) => failed = some(e),
+        }
+    } else {
+        match n.listen(address, port) {
+            ok(p) => bound = p,
+            err(e) => failed = some(e),
+        }
+    }
+    if let e = failed {
+        n.free()
+        say(mut out, Level.Error, log_agents_failed(loc, "{agent_address(host, port, tls)}: {bind_error(e)}"), Look.Plain)
+        return none
+    }
+    say(mut out, Level.Info, log_agents_on(loc, agent_address(host, bound, tls)), Look.Plain)
+    return match serve_management(n, game, written, String(), bound, tls, some(side), mut out) {
+        ok(m) => some(m),
+        err(why) => {
+            say(mut out, Level.Error, log_agents_failed(loc, why), Look.Plain)
+            none
+        },
+    }
+}
+
+// Starts the management server's thread on `n`, which listens on `port` already.
+fn serve_management(n: own Net, game: Net, written: Properties, secret: String, port: u16, tls: bool, agents: own AgentSide?, out: mut Log) -> Managing ! String {
+    let game_waker = match game.waker() {
+        ok(w) => w,
+        err(e) => {
+            n.free()
+            fail bind_error(e)
+        },
+    }
+    let waker = match n.waker() {
+        ok(w) => w,
+        err(e) => {
+            n.free()
+            fail bind_error(e)
+        },
+    }
+    let told = Receiver<ToManagement>()
+    let to = told.sender()
+    let jobs = Receiver<Job>()
+    let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
+    let origins = origins_of(written.get(String("management-server-allowed-origins")) ?? String())
+    let threads = usize(unsafe { processors() }) * 2
+    // Only vanilla's management server has a heartbeat.
+    let beat = if let side = agents { if side.web { heartbeat } else { 0 } } else { heartbeat }
+    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret.copy(), origins: origins, heartbeat: beat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads, port: port, tls: tls, agents: agents }) }
+    return Managing { thread: thread, jobs: jobs, to: to, waker: waker }
+}
+
 // What the world's upgrade told the management server's clients, each a notification of
 // `JsonRpcNotificationService`'s `worldUpgrade*`, which go out before the server's made
 // (CAL-1170). The upgrade runs before any client could ask anything, so they're sent once it's
@@ -539,11 +684,9 @@ fn wait_for_port(host: String, port: u16) {
 // of its own that wakes the game's `Net` with its clients' requests. None where it can't start,
 // which is logged, as vanilla's start fails: a secret that isn't 40 letters and digits, a port
 // out of range, an invalid or missing TLS keystore, or an address it can't listen on.
-fn start_management(written: Properties, system_password: String?, game: Net, out: mut Log) -> Managing? {
-    return start_management_with(written, system_password, game, ManagementTls.Load, mut out)
-}
-
-fn start_management_with(written: Properties, system_password: String?, game: Net, tls: ManagementTls, out: mut Log) -> Managing? {
+//
+// `side` serves the agents on the same port, unless other computers can reach it without TLS.
+fn start_management_with(written: Properties, system_password: String?, game: Net, tls: ManagementTls, side: own AgentSide?, out: mut Log) -> Managing? {
     let secret = written.get(String("management-server-secret")) ?? String()
     if not valid_secret(secret) {
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: java.lang.IllegalStateException: Invalid management server secret, must be 40 alphanumeric characters")
@@ -610,30 +753,23 @@ fn start_management_with(written: Properties, system_password: String?, game: Ne
         }
     }
     out.log("ServerMain", Level.Info, "Json-RPC Management connection listening on {host}:{bound}")
-    let game_waker = match game.waker() {
-        ok(w) => w,
-        err(e) => {
-            n.free()
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
-            return none
+    var agents = side
+    if agents != none {
+        let loc = out.locale()
+        if has_tls or only_here(host) {
+            say(mut out, Level.Info, log_agents_on(loc, agent_address(host, bound, has_tls)), Look.Plain)
+        } else {
+            agents = none
+            say(mut out, Level.Error, log_agents_need_tls(loc, host), Look.Plain)
+        }
+    }
+    return match serve_management(n, game, written, secret, bound, has_tls, agents, mut out) {
+        ok(m) => some(m),
+        err(why) => {
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {why}")
+            none
         },
     }
-    let waker = match n.waker() {
-        ok(w) => w,
-        err(e) => {
-            n.free()
-            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {bind_error(e)}")
-            return none
-        },
-    }
-    let told = Receiver<ToManagement>()
-    let to = told.sender()
-    let jobs = Receiver<Job>()
-    let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
-    let origins = origins_of(written.get(String("management-server-allowed-origins")) ?? String())
-    let threads = usize(unsafe { processors() }) * 2
-    let thread = unsafe { Thread.spawn(Management { net: n, secret: secret, origins: origins, heartbeat: heartbeat, log: out.share(), jobs: jobs.sender(), game: game_waker, told: told, threads: threads, port: bound, tls: has_tls }) }
-    return some(Managing { thread: thread, jobs: jobs, to: to, waker: waker })
 }
 
 // The server icon from server-icon.png, or, where that isn't there, the world's own icon.png in
@@ -2045,15 +2181,16 @@ pub fn serve_with_packet_encoders(packet_encoders: usize?) ! String {
         }
         exit(0)
     }
+    // One whose server slept goes on with that server, whatever has been put beside it since.
+    let back = woken()
     // A `network.toml` here says which servers there are, and this process starts them all.
-    if hosts_network(arguments, parts.vanilla) {
+    if back == none and hosts_network(arguments, parts.vanilla) {
         // It has every player's connection to each.
         _ = raise_open_files()
         host_network(program_path(none), args())
     }
     // With `crash-guard`, the process started supervises the server, which it starts as a
-    // process of its own and starts again after a crash (CAL-1038). One whose server slept goes on.
-    let back = woken()
+    // process of its own and starts again after a crash (CAL-1038).
     if back != none or supervises(arguments) {
         // The supervisor has every player's connection too.
         _ = raise_open_files()
@@ -2509,12 +2646,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     let managed = written.get(String("management-server-enabled")) == some(String("true"))
     let mgmt_tls_sys_pw = system_property(arguments, String("management.tls.keystore.password"))
     var management: Managing? = none
+    var agents: AgentsHere? = none
     // A hot restart's program starts it once the old server, which has its port, has gone
     // (CAL-909).
-    if managed and replaying == none and handoff_flag == none {
+    if replaying == none and handoff_flag == none {
         if let n = net {
-            let started = start_management(written, mgmt_tls_sys_pw, n, mut out) else return
-            management = some(started)
+            agents = agents_here(config, mut out)
+            let side = agent_side(agents, written, mgmt_tls_sys_pw, config, managed)
+            if managed {
+                let started = start_management_with(written, mgmt_tls_sys_pw, n, ManagementTls.Load, side, mut out) else return
+                management = some(started)
+            } else if let alone = side {
+                management = start_agents(written, mgmt_tls_sys_pw, n, alone, mut out)
+            }
         }
     }
     // The world's folder, `--world`, else `level-name` (CAL-507).
@@ -2525,6 +2669,46 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             return
         },
     }
+    // Before anything reads the world, a going back to a moment (CAL-3709): what one that a stop or a crash
+    // cut off left is put right, or it's done where the server stopped for it. A hot restart's new process
+    // has the moment in place.
+    var going_back: GoingBack? = none
+    var not_back: (String, String)? = none
+    var moment_carried: List<u8> = []
+    if replaying == none and not prewarming {
+        if handoff_flag != none {
+            match GoingBack.read(String(STORE)) {
+                ok(some(g)) => if g.step == Step.Moving { going_back = some(g) },
+                ok(none) => {},
+                err(why) => {
+                    // It can't tell whose world this is, and the old process puts its own back.
+                    out.log("ServerMain", Level.Error, "The going back to a moment can't be read: {why}")
+                    out.flush()
+                    exit(1)
+                },
+            }
+        } else {
+            let starts_on = match level_path(universe, level_id) {
+                ok(p) => p,
+                err(_) => String(),
+            }
+            match settle_at_start(String(STORE), starts_on, server_locale) {
+                ok(s) => {
+                    going_back = s.back.copy()
+                    not_back = s.not_back.copy()
+                    moment_carried = s.carried.copy()
+                    for e in s.lines { main_log(mut out, e) }
+                    if let why = s.not_kept { out.write("ServerMain", Level.Warn, log_moment_before_lost(Locale.En, why), Look.Words(log_moment_before_lost(server_locale, why))) }
+                },
+                err(why) => {
+                    out.write("ServerMain", Level.Error, log_moment_stuck(Locale.En, why), Look.Words(log_moment_stuck(server_locale, why)))
+                    return
+                },
+            }
+        }
+    }
+    // The levels' randoms start from the moment's seed, so runs from one moment draw the same.
+    let randoms_from = if let g = going_back { some(g.to.seed) } else { parse_seed(config.level_random_seed) }
     // Then the world's folder is opened, as `validateAndCreateAccess` opens it: made if it's
     // missing, and locked. A replay reads the chunks its recording read from its log instead.
     var folder: WorldFolder? = none
@@ -2938,6 +3122,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
             }
         }
+        // Where the server stopped to go back, what the services held comes from the moment alone (CAL-3709).
+        if not moment_carried.is_empty() {
+            match Carried.decode(moment_carried) {
+                ok(c) => plugin_config.carried = some(c),
+                err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, "{e}"), Look.Words(log_restart_plugin_state(server_locale, "{e}"))),
+            }
+        }
         if let warm = warmed_plugins.take() {
             PluginHost.after_prewarm(plugin_config, mut link, warm)
         } else {
@@ -3159,6 +3350,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         level_name = name
     }
     // What `Main` writes to `level.dat` before the server starts, as it's loaded or made.
+    if gen_settings.overworld_type() == "minecraft:flat" {
+        if let data = mut picked { _ = data.start_flat() }
+    }
     let loaded_data = picked.copy()
     // The difficulty is server.properties', as `forceDifficulty` sets it as the server starts,
     // and a hardcore world's is hard.
@@ -3381,12 +3575,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             force_upgrade_told(dims, options.has("eraseCache"), options.has("recreateRegionFiles"), compression, language, mut out, mut pulse)
         }
     }
+    // The world's stores, opened further on. They're declared before `first_level`, so a start that's given up
+    // lets go of that first: a provider's journal waits for it, and closing its store for the journal (D2757).
+    var store_owners = StoreOwners.new()
+    var stores = List<DimensionStores>()
     // Then `level.dat` is written with what was loaded, as `Main`'s `access.saveDataTag(data)`
     // writes it before `MinecraftServer.spin`, so a new world has one even if its start goes no
     // further, and `level.dat_old` is the copy before it (CAL-1211). A hot restart's program
     // leaves it, as the old server, which just saved it, may yet run on.
     // A world this version saved has nothing to upgrade, so there the saver writes it, and the start goes on
-    // meanwhile. No other file of the world is written before it (CAL-3152, D2670).
+    // meanwhile. No other save goes to the world before it (CAL-3152, D2670, D2757).
     // A new world's seed and generators are written right before it, or a start that then fails, as on a
     // port that's taken, would leave a world that has lost them. If they can't be written, or the start ends
     // between the two, there's no `level.dat`, so the next start makes the world anew (CAL-3119, D2685). As
@@ -3396,7 +3594,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if let f = folder {
             if let d = loaded_data {
                 let level = FirstLevel.new(f.path.copy(), d.write(unsafe { Timestamp.now() }.unix_ms))
-                if current and pinned == none {
+                if current {
                     first_level = some(level)
                 } else {
                     var save_lines = List<Entry>()
@@ -3430,7 +3628,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, mut paper, world, rules, props, parse_seed(config.level_random_seed), mut first_level, mut link, mut out)
+    let world_state = world_state_of(folder, mut paper, world, rules, props, randoms_from, mut first_level, mut link, mut out)
     say_paper_settings(folder, paper, world, server_locale, mut out)
     pulse.beat()
 
@@ -3485,8 +3683,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // folder (CAL-1716). Where one fails to open, or an `--rng-*` argument below doesn't read,
     // those opened are let go as the server returns, before it ends: each kind's lets go of its
     // instance and waits, and the last flushes and closes it (CAL-1867).
-    var store_owners = StoreOwners.new()
-    var stores = List<DimensionStores>()
     if let f = folder {
         let provider_journal_id = if pinned != none { hex(random_bytes(16)) } else { String() }
         let provider_journal_start = if pinned != none { unsafe { Timestamp.now() }.unix_ms } else { 0 }
@@ -3499,7 +3695,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 let factory = try pinned_factory!.in_dimension(f.path, id.dimension)
                 let provider_setup = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: provider_journal_id.copy(), started_ms: provider_journal_start, prefix: "{PROVIDER_PREFIX}{hex(id.dimension.to_bytes())}", provider_records: true, locale: server_locale }
                 var lines = List<Entry>()
-                let journal = try LiveProviderJournal.open(provider_setup, f.path, id.dimension, LiveJournal.new(rescue_level, pin.world.to_string()), mut lines)
+                let live = LiveJournal.new(rescue_level, pin.world.to_string())
+                let journal = if let level = first_level {
+                    try LiveProviderJournal.open_after(provider_setup, f.path, id.dimension, live, level.written())
+                } else { try LiveProviderJournal.open(provider_setup, f.path, id.dimension, live, mut lines) }
                 var opened = match store_owners.open_pinned(f.path, pin.world, id.dimension, factory, journal) {
                     ok(s) => s,
                     err(refused) => fail refused.words(Locale.En),
@@ -3507,7 +3706,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 let why = opened.open_provider(mut lines)
                 for e in lines { main_log(mut out, e) }
                 // By this name, as its reads fail, what's the plugin's own words can be told (CAL-2931).
-                if let issue = why { fail "StorageProviderException: {issue}" }
+                if let issue = why {
+                    // This one isn't among `stores` yet, so it would close before `first_level` is let go of.
+                    first_level = none
+                    fail "StorageProviderException: {issue}"
+                }
+                if let level = first_level { opened.write_after(level) }
                 stores.push(opened)
             } else {
                 var opened = try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes)
@@ -3574,6 +3778,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
     } else if replaying != none {
         network.replay_counts()
+    } else if let g = going_back {
+        network.count_from_moment(g.to)
+    }
+    if let g = going_back {
+        if not g.run { network.load_in_order() }
     }
     var players: PlayerFiles? = none
     if let f = folder {
@@ -3622,8 +3831,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
     }
     if let base = parse_seed(config.level_random_seed) {
-        network.seed_entities(base)
+        network.seed_entities(randoms_from ?? base)
         network.save_by_ticks()
+    } else if let base = randoms_from {
+        network.seed_entities(base)
     } else {
         network.seed_entities_at_random()
     }
@@ -3855,6 +4066,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         network.set_management(to, waker, heartbeat, props.gamemode)
     }
+    if let here = agents.take() {
+        let AgentsHere { agents: kept, broken: why } = here
+        network.set_agents(kept, why)
+        if let m = management.take() {
+            network.reach_agents(m.to.copy(), m.waker)
+            management = some(m)
+        }
+    }
     // Which plugins generate the world is saved before any chunk of it is (CAL-3447), and now that
     // nothing else stops the start (CAL-3448). A hot restart's program saves it as it takes over.
     let world_folder: String? = if let f = folder { some(f.path.copy()) } else { none }
@@ -3887,6 +4106,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
     }
+    if let (name, why) = not_back {
+        out.write("Server thread", Level.Warn, moment_not_back(Locale.En, name, why), Look.Words(moment_not_back(server_locale, name, why)))
+        network.note_moment(moment_not_back(Locale.En, name, why))
+    }
+    if adoption == none {
+        if let g = going_back { network.begin_moment(g.to, g.run) }
+    }
     // A hot restart's program: the players readied and taken over, then the management server,
     // whose port the old one freed as it said go (CAL-909).
     let carried = adoption != none or (replaying != none and network.replay_adoption())
@@ -3912,6 +4138,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 restarter.ip = some(carried_ip)
             }
         }
+        taking.moment = going_back != none
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
             let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.listen_ip(), restarter.test_once(), world_folder, clearing, mut out)
@@ -3968,6 +4195,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         // The control channel, which the server's loop says `running` on once it has run a while,
         // which lets the old server go.
+        // The world is this process's now, so a start after a crash keeps it. The old process takes the
+        // server back where that can't be noted.
+        if let g = mut going_back {
+            if let err(why) = g.done() {
+                out.log("Server thread", Level.Error, "The going back to the moment {g.to.name} couldn't be noted: {why}")
+                out.flush()
+                exit(1)
+            }
+            restarter.came_back_by(g.copy())
+            network.begin_moment(g.to, g.run)
+        }
         let pending = taking.take_pending()
         restarter.took_over_with(taking.into_control(), unsafe { Instant.now() }, pending)
         // The old server's management and RCON listeners close as it says go, a moment before
@@ -3980,16 +4218,34 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if props.enable_rcon {
             wait_for_port(props.listen_ip(), u16.try_from(props.rcon_port) ?? 0)
         }
-        if managed and replaying == none {
+        if replaying == none {
             if let n = net {
-                // The players are this server's now: one that can't start it runs on without it.
-                match start_management_with(written, mgmt_tls_sys_pw, n, prepared_tls, mut out) {
-                    some(started) => {
-                        let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
-                        network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)
-                        management = some(started)
-                    },
-                    none => out.log("ServerMain", Level.Error, log_restart_mgmt_failed(server_locale)),
+                let here = agents_here(config, mut out)
+                let side = agent_side(here, written, mgmt_tls_sys_pw, config, managed)
+                if let these = here {
+                    let AgentsHere { agents: kept, broken: why } = these
+                    network.set_agents(kept, why)
+                }
+                if managed {
+                    // The players are this server's now: one that can't start it runs on without it.
+                    match start_management_with(written, mgmt_tls_sys_pw, n, prepared_tls, side, mut out) {
+                        some(started) => {
+                            let heartbeat = i32.parse(written.get(String("status-heartbeat-interval")) ?? String("0")) ?? 0
+                            network.set_management(some(started.to.copy()), some(started.waker), heartbeat, props.gamemode)
+                            management = some(started)
+                        },
+                        none => out.log("ServerMain", Level.Error, log_restart_mgmt_failed(server_locale)),
+                    }
+                } else if let alone = side {
+                    let (agent_host, agent_port) = agent_place(written)
+                    wait_for_port(if agent_host.to_lower_root() == "localhost" { String("127.0.0.1") } else { agent_host }, agent_port)
+                    management = start_agents(written, mgmt_tls_sys_pw, n, alone, mut out)
+                }
+                if config.agent_tools {
+                    if let m = management.take() {
+                        network.reach_agents(m.to.copy(), m.waker)
+                        management = some(m)
+                    }
                 }
             }
         }
@@ -4131,6 +4387,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The world's lock is the restarter's while the server runs, as a hot restart hands it on
     // (CAL-909), and its holder, where there is one, hears its signals.
     restarter.folder = folder.take()
+    restarter.rescue = rescue_folder(universe.copy(), rescue_level.copy())
     restarter.watch_holder(net!)
     let update_exe = restarter.target_program(config.restart_binary.copy())
     restarter.set_update_exe(update_exe.copy())
@@ -4163,6 +4420,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
         if managed {
             ports.push(String("management-server-enabled"))
+        }
+        if config.agent_tools {
+            ports.push(String("agent-tools"))
         }
         if not restarter.can_sleep() {
             say(mut out, Level.Warn, log_sleep_unsupported(loc), Look.Plain)
@@ -4253,7 +4513,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         if supervised { return }
         if again == none { say(mut out, Level.Info, log_launch_upgraded(loc, program.copy()), Look.Plain) }
         if next != none { return }
-        let started: String? = if let holder = restarter.holder_id() {
+        let started: String? = if flag(arguments, "--member") != none {
+            // One it started itself would be no part of its network.
+            some(String("its network, which starts it, can't be reached"))
+        } else if let holder = restarter.holder_id() {
             match name_next(holder, program) {
                 ok(_) => none,
                 err(e) => some(e),
@@ -4302,7 +4565,7 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
         if q.plugins_due(now / 1000000) {
             q.set_plugins(network.query_plugins())
         }
-        q.serve(now / 1000000, network.player_names())
+        q.serve(now / 1000000, network.people_names())
     }
     query = some(q)
     return mine
@@ -4716,12 +4979,10 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 network.halt()
             }
             // The management server's requests, each run as it comes, as vanilla's server runs
-            // the tasks `MinecraftApi.submit` gives it between ticks (CAL-509).
+            // the tasks `MinecraftApi.submit` gives it between ticks (CAL-509), and some of the agents'.
             if let taken = rpc_jobs.take() {
                 var queue = taken
-                while let job = queue.next() {
-                    network.rpc_job(job)
-                }
+                network.run_rpc_jobs(mut queue)
                 rpc_jobs = some(queue)
             }
             network.management_turn()
@@ -4885,6 +5146,25 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 restarter.cancel_prewarm()
                 network.preflush_clear()
                 network.set_restarting(false)
+            }
+            // A moment asked for, saved or gone back to between ticks as a restart is (CAL-3709).
+            var moment_due = not network.stopping() and not network.stop_queued() and restarter.moment_due(net, mut network)
+            if moment_due {
+                if let up = mut updater { moment_due = up.begin_restart() }
+            }
+            if moment_due {
+                if let w = watch.take() {
+                    var s = w
+                    s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
+                    watch = some(s)
+                }
+                restarter.moment_turn(net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when.copy(), mut out)
+                let moment_now = unsafe { Instant.now() }.nanos_since(start)
+                next = moment_now + network.tick_nanos()
+                overload.reset(next, next)
+                if not network.stopping() {
+                    if let up = mut updater { up.end_restart() }
+                }
             }
             // A `stop` typed and waiting for the next tick runs before a restart freezes the
             // server, as it'd be left behind otherwise (CAL-1756).
@@ -5405,6 +5685,7 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     s.terrain_ticket_limit = usize.wrap(config.plugin_terrain_tickets)
     s.terrain_ready_ticks = u64.wrap(config.plugin_terrain_ready_ticks)
     let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)
+    s.hang_seconds = limit
     s.hold_ms = hold_tick_ms(limit)
     s.hold_start_ns = hold_start_ns(limit)
     s.tick_wait_ns = tick_wait_ns(limit)

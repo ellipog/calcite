@@ -1,0 +1,150 @@
+module test.chunk_views
+
+import registry.builtin.{builtin_entries}
+import std.palette.{PalettedContainer}
+import world.biome_palette.{BiomeContainer}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, Section, WORLD_SURFACE}
+
+fn block_id(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn default_state(name: str) -> u32 {
+    let b = block_id(name)
+    return first_states()[b] + default_offsets()[b]
+}
+
+fn layer_counts() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    var s = Section.new(table, 0)
+    assert(s.ensure_y_mask(table) == 0u16)
+    _ = s.set_block(table, 0, 15, 0, stone)
+    _ = s.set_block(table, 0, 0, 0, stone)
+    _ = s.set_block(table, 1, 0, 0, stone)
+    assert(s.non_empty_y_mask() == 0x8001u16)
+
+    // The two copies must each retain the second block in the bottom layer.
+    var other = s.copy()
+    _ = s.set_block(table, 0, 0, 0, AIR_STATE)
+    _ = other.set_block(table, 1, 0, 0, default_state("cave_air"))
+    assert(s.non_empty_y_mask() == 0x8001u16 and other.non_empty_y_mask() == 0x8001u16)
+    s.recount(table)
+    assert(s.ensure_y_mask(table) == 0x8001u16)
+    _ = s.set_block(table, 1, 0, 0, AIR_STATE)
+    assert(s.non_empty_y_mask() == 0x8000u16)
+    _ = s.set_block(table, 0, 15, 0, AIR_STATE)
+    assert(s.non_empty_y_mask() == 0u16)
+    _ = s.set_block(table, 0, 3, 0, stone)
+    assert(s.non_empty_y_mask() == 8u16 and other.non_empty_y_mask() == 0x8001u16)
+
+    var full = Section.from(table, PalettedContainer.new(stone, table.block_strategy()), BiomeContainer.new(0, table.biome_count()))
+    assert(full.ensure_y_mask(table) == 0xFFFFu16)
+    for i in 0..255 {
+        _ = full.set_block(table, i & 15, 7, i >> 4, AIR_STATE)
+    }
+    assert(full.non_empty_y_mask() == 0xFFFFu16)
+    _ = full.set_block(table, 15, 7, 15, AIR_STATE)
+    assert(full.non_empty_y_mask() == 0xFF7Fu16)
+    _ = full.set_block(table, 1, 7, 2, stone)
+    assert(full.non_empty_y_mask() == 0xFFFFu16)
+}
+
+fn same_heights(a: Chunk, b: Chunk) {
+    for kind in 0..HEIGHTMAP_KINDS {
+        for col in 0..256 {
+            assert(a.height(kind, col & 15, col >> 4) == b.height(kind, col & 15, col >> 4), "heightmap {kind} at {col & 15}, {col >> 4}")
+        }
+    }
+}
+
+fn shared_heights() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    // All 12 bits of a saved height survive sharing, even above the usual
+    // 4064 blocks. The other maps are uniform at the chunk's bottom.
+    for bottom in [-2048, 64] {
+        var tall = Chunk.new(table, bottom, 254, 0)
+        let count = tall.heightmap_longs(WORLD_SURFACE).len()
+        assert(tall.set_heightmap(WORLD_SURFACE, [-1i64; count]) == none)
+        let original = tall.copy()
+        tall.share()
+        assert(tall.height(WORLD_SURFACE, 15, 15) == bottom + 4095)
+        same_heights(original, tall)
+        let read = tall.without_packed()
+        assert(tall.set_heightmap(WORLD_SURFACE, [0i64; count]) == none)
+        assert(tall.height(WORLD_SURFACE, 0, 0) == bottom)
+        same_heights(original, read)
+    }
+}
+
+// Water holds no random fluid ticks. Keep the last source until its
+// removal, including when a write takes a shared section back.
+fn fluid_sections() {
+    let table = BlockStates.new([1, 2], [1, 2], 2)
+    let water = default_state("water")
+    let lava = default_state("lava")
+    let stone = default_state("stone")
+    let wet = Section.from(table, PalettedContainer.new(water, table.block_strategy()), BiomeContainer.new(0, 2))
+    assert(wet.fluids() == 4096 and wet.ticking_fluids() == 0)
+    let mixed = Chunk.of_mixed(0, [wet.copy()], [some(Shared(wet.copy())), none], [255u8, 0u8])
+    assert(mixed.section_has_fluid(0) and mixed.section_has_fluid(1))
+    for height in [1usize, 24, 63, 64, 65, 254] {
+        var rows = List<Section?>()
+        for _ in 0usize..height { rows.push(none) }
+        var c = Chunk.of_with_empty(-64, rows, [0u32; height], table)
+        let before = c.copy_to_read()
+        for i in 0usize..height {
+            if i != 0 and i != 63 and i != 64 and i + 1 != height { continue }
+            let y = -64 + i32.wrap(i) * 16
+            assert(c.set_block(table, 1, y, 2, water) == some(AIR_STATE))
+            assert(c.section_has_fluid(i) and not c.section_ticks(i))
+            assert(c.set_block(table, 1, y, 2, water) == none)
+            assert(c.set_block(table, 2, y, 3, lava) == some(AIR_STATE))
+            assert(c.section_has_fluid(i) and c.section_ticks(i))
+        }
+        c.share()
+        let saved = c.without_packed()
+        for i in 0usize..height {
+            let changed = i == 0 or i == 63 or i == 64 or i + 1 == height
+            assert(not before.section_has_fluid(i))
+            assert(c.section_has_fluid(i) == changed and saved.section_has_fluid(i) == changed)
+            if not changed { continue }
+            let y = -64 + i32.wrap(i) * 16
+            _ = c.set_block(table, 2, y, 3, stone)
+            assert(c.section_has_fluid(i) and not c.section_ticks(i))
+            _ = c.set_block(table, 1, y, 2, AIR_STATE)
+            assert(not c.section_has_fluid(i) and saved.section_has_fluid(i))
+            assert(c.section(i).fluids() == 0 and saved.section(i).fluids() == 2)
+        }
+    }
+
+    // Count again from the blocks, replacing both an overcount and an undercount.
+    let strategy = table.block_strategy()
+    let low = Section.from_counted(strategy, PalettedContainer.new(stone, strategy), BiomeContainer.new(0, 2), 4096, 0, 1, 0, 0, 0, 0)
+    let high = Section.from_counted(strategy, PalettedContainer.new(water, strategy), BiomeContainer.new(0, 2), 4096, 0, 0, 0, 0, 0, 0)
+    var c = Chunk.of(0, [low, high])
+    c.share()
+    assert(c.section_has_fluid(0) and not c.section_has_fluid(1))
+    c.recount(table)
+    assert(not c.section_has_fluid(0) and c.section_has_fluid(1))
+
+    // of_mixed can name the same section twice. The second read must
+    // still see the write through the first index.
+    var alias = Chunk.of_mixed(0, [Section.new(table, 0)], [none, none], [0u8, 0u8])
+    _ = alias.set_block(table, 1, 0, 2, water)
+    assert(alias.section_has_fluid(1) and alias.section(1).fluids() == 1)
+}
+
+pub fn main() {
+    fluid_sections()
+    layer_counts()
+    shared_heights()
+    println("ok")
+}

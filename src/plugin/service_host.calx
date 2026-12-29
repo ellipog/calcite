@@ -22,7 +22,7 @@ import plugin.abi_v1.{
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
-    TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
+    TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, TaskInfo,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
@@ -38,7 +38,7 @@ import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.pause_dialogs.{PauseDialogs}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
-import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec_with}
+import plugin.virtual.{Draft, Step, VirtualTable, object_handle, object_id, read_spec_given, read_spec_with, read_step}
 import plugin.web.{Asked, Route, RouteTable, valid_page}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -166,6 +166,12 @@ pub interface World {
 
     /// The name of the world `handle` names, or `none`.
     fn world_name(self, handle: u64) -> String?
+
+    /// The handle of the world `name`, or 0 where it isn't loaded.
+    fn world_handle(self, name: String) -> u64 {
+        _ = name
+        return 0
+    }
 }
 
 /// What the server says of itself to plugins that ask, as Bukkit's do (CAL-2839).
@@ -259,6 +265,15 @@ impl World for Snapshot {
             }
         }
         return none
+    }
+
+    fn world_handle(self, name: String) -> u64 {
+        for (h, known) in self.worlds {
+            if known == name {
+                return h
+            }
+        }
+        return 0
     }
 }
 
@@ -400,6 +415,7 @@ pub struct Call {
     // Set for guarded loader calls (zero outside a player session).
     guarded_player: u64? = none
     command: bool = false
+    task_id: u64 = 0
     staged: IoQueue? = none
     pub input: List<u8>
     pub output: List<u8>
@@ -838,16 +854,30 @@ impl ServiceHost {
     }
 
     fn update_virtual(self, plugin: String, draft: mut Draft, id: u64, bytes: List<u8>, states: u32, worlds: List<String>?, items: Shared<ItemCodecs>?) -> i32 {
+        if let step = read_step(bytes) {
+            match self.virtuals.entity_world(plugin, draft, id) {
+                ok(some(world)) => {
+                    if not known_world(world, worlds) { return STATUS_NOT_FOUND }
+                    return match self.virtuals.stage_step(mut draft, id, step) {
+                        ok => STATUS_OK,
+                        err(s) => s,
+                    }
+                },
+                ok(none) => {},
+                err(s) => return s,
+            }
+        }
         let (kind, before) = match self.virtuals.before_update(plugin, draft, id) {
             ok(b) => b,
             err(s) => return s,
         }
-        let spec = match read_spec_with(kind, bytes, states, some(before), items) {
+        var given = Step {}
+        let spec = match read_spec_given(kind, bytes, states, some(before), items, mut given) {
             ok(s) => s,
             err(s) => return s,
         }
         if spec.border == none and spec.hud == none and spec.dialog == none and not known_world(spec.world, worlds) { return STATUS_NOT_FOUND }
-        return match self.virtuals.stage_update(plugin, mut draft, id, spec) {
+        return match self.virtuals.stage_update(plugin, mut draft, id, spec, some(given)) {
             ok => STATUS_OK,
             err(s) => s,
         }
@@ -1524,7 +1554,7 @@ impl ServiceHost {
 
     /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
     /// load if `load`, with `input`: the token to call it with.
-    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>, player: u64? = none, command: bool = false) -> CtxToken {
+    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>, player: u64? = none, command: bool = false, task_id: u64 = 0) -> CtxToken {
         self.serial = (self.serial + 1) & 0xffffff
         if self.serial == 0 {
             self.serial = 1
@@ -1543,6 +1573,7 @@ impl ServiceHost {
             region: region,
             guarded_player: player,
             command: command,
+            task_id: task_id,
             input: if input.is_empty() { [] } else { input.copy() },
             output: [],
             replies: [],
@@ -2489,6 +2520,10 @@ impl HostV1 for ServiceHost {
         return self.permissions.register_namespace(self.plugin_of(ctx), prefix, granted_to)
     }
 
+    fn permission_list(mut self, ctx: CtxToken, in_namespaces: bool, after: String, limit: u32, out: mut List<u8>) -> i32 {
+        return self.permissions.page(in_namespaces, after, limit, mut out)
+    }
+
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
         if not player.is(HANDLE_PLAYER) {
             return STATUS_BAD_HANDLE
@@ -2624,8 +2659,81 @@ impl HostV1 for ServiceHost {
         return STATUS_OK
     }
 
+    fn task_current(mut self, ctx: CtxToken, out: mut AbiHandle) -> i32 {
+        let id = self.calls[usize(ctx.slot())]!.task_id
+        if id == 0 { return STATUS_NOT_FOUND }
+        out = handle_of(HANDLE_TASK, id)
+        return STATUS_OK
+    }
+
+    fn task_queued(mut self, ctx: CtxToken, task: AbiHandle, out: mut bool) -> i32 {
+        if not task.is(HANDLE_TASK) or task.generation() == 0 { return STATUS_BAD_HANDLE }
+        let c = self.calls[usize(ctx.slot())] else return STATUS_BAD_HANDLE
+        out = self.scheduler.queued(c.tasks, c.plugin, id_of(task), self.region_of(ctx), self.session(c.guarded_player))
+        return STATUS_OK
+    }
+
+    fn task_pending(mut self, ctx: CtxToken, out: mut List<TaskInfo>) -> i32 {
+        let c = self.calls[usize(ctx.slot())] else return STATUS_BAD_HANDLE
+        let now = self.task_tick()
+        out.clear()
+        let region = self.region_of(ctx)
+        let player = self.session(c.guarded_player)
+        let tasks = if let batch = c.tasks {
+            self.scheduler.pending(batch, c.plugin, region, player)
+        } else {
+            self.scheduler.pending(TaskBatch {}, c.plugin, region, player)
+        }
+        for t in tasks {
+            let wait = t.due.saturating_sub(now)
+            var row = TaskInfo {
+                task: handle_of(HANDLE_TASK, t.id).raw,
+                delay: if wait <= 0 { 0 } else { u32.wrap(wait) },
+                period: t.period,
+                callback: t.callback,
+                owner: TASK_OWNER_GLOBAL,
+            }
+            match t.follows {
+                Follows.Global => {},
+                Follows.Player(who) => {
+                    row.owner = TASK_OWNER_PLAYER
+                    row.uuid_most = u64.wrap(who.most)
+                    row.uuid_least = u64.wrap(who.least)
+                },
+                Follows.Entity(who) => {
+                    row.owner = TASK_OWNER_ENTITY
+                    row.uuid_most = u64.wrap(who.most)
+                    row.uuid_least = u64.wrap(who.least)
+                },
+                Follows.Chunk(world, x, z) => {
+                    row.owner = TASK_OWNER_CHUNK
+                    row.world = self.world.world_handle(world)
+                    row.chunk_x = x
+                    row.chunk_z = z
+                },
+            }
+            out.push(row)
+        }
+        return STATUS_OK
+    }
+
+    fn task_cancel_all(mut self, ctx: CtxToken, out: mut u32) -> i32 {
+        let ci = usize(ctx.slot())
+        let plugin = self.plugin_of(ctx)
+        let region = self.region_of(ctx)
+        let player = self.session(self.calls[ci]!.guarded_player)
+        var batch = TaskBatch {}
+        if let c = mut self.calls[ci] { batch = c.tasks.take() ?? TaskBatch {} }
+        out = self.scheduler.stage_cancel_all(mut batch, plugin, region, player)
+        if let c = mut self.calls[ci] {
+            c.tasks = some(batch)
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
     fn task_cancel(mut self, ctx: CtxToken, task: AbiHandle) -> i32 {
-        if not task.is(HANDLE_TASK) {
+        if not task.is(HANDLE_TASK) or task.generation() == 0 {
             return STATUS_BAD_HANDLE
         }
         let plugin = self.plugin_of(ctx)

@@ -1,0 +1,110 @@
+/// A plugin's mob as a client without its type is shown it (CAL-3395, D2738): one of vanilla's mobs,
+/// its `template`. Such a client reads an entity's values by its own type's list and leaves on one
+/// that isn't as it has it there, so of the mob's values it's sent only those both have in the same
+/// place, and of its entity events only those any mob's client class knows.
+module server.shown_mobs
+
+import nbt.tag.{Accounter}
+import protocol.play.{ClientboundEntityEvent, ClientboundSetEntityData}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Reader, Writer}
+import registry.builtin.{builtin_entries}
+import world.entity_data.{BOOLEAN, BYTE, COMPONENT, FLOAT, LONG, OPTIONAL_BLOCK_POS, OPTIONAL_COMPONENT, OPTIONAL_LIVING_ENTITY_REFERENCE, PARTICLES, STRING}
+
+/// How a client is shown one of them: `slots`, how many of its values it's sent, and `other`,
+/// whether it's shown as another mob than its base.
+pub struct ShownMob {
+    pub slots: usize
+    pub other: bool
+}
+
+// The entity events every mob's client class takes the same, by their numbers: its death, its
+// spawning, a totem, a teleport, worn things breaking, honey, hands swapped and its poof. Then two
+// more that do nothing on most others: an attack's swing, and hearts. The rest are one class's own,
+// and a client casts what gets a guardian's or a sniffer's to it.
+const SHARED_EVENTS: [i32; 21] = [3, 4, 18, 20, 29, 30, 35, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 60, 65, 67, 68]
+
+/// Whether a packet of the ID `pid` is one `as_shown` may change.
+pub fn trims(pid: i32) -> bool {
+    return pid == ClientboundSetEntityData.id(State.Play) or pid == ClientboundEntityEvent.id(State.Play)
+}
+
+/// The packet `packet`, one of those `trims` says, of an entity the client is shown as `how`: as it
+/// may read it, or empty where there's nothing left of it to send.
+pub fn as_shown(packet: List<u8>, how: ShownMob) -> List<u8> {
+    var r = Reader.new(packet.copy())
+    match trimmed_from(mut r, how) {
+        ok(out) => return out,
+        err(_) => return List<u8>(),
+    }
+}
+
+fn trimmed_from(r: mut Reader, how: ShownMob) -> List<u8> ! DecodeError {
+    let all = r.left()
+    let pid = try r.varint()
+    if pid == ClientboundEntityEvent.id(State.Play) {
+        let entity = try r.i32()
+        let event = i32(i8.wrap(try r.u8()))
+        if how.other and not SHARED_EVENTS.any(|e| e == event) { return List<u8>() }
+        var same = Writer.new()
+        same.varint(pid)
+        same.i32(entity)
+        same.i8(i8.wrap(event))
+        return same.into_bytes()
+    }
+    _ = try r.varint()
+    let first = r.position()
+    var end = first
+    // They're in the order of their places.
+    while r.left() > 0 {
+        let at = try r.u8()
+        if usize(at) >= how.slots or not try skip(mut r) { break }
+        end = r.position()
+    }
+    if end == first { return List<u8>() }
+    r.rewind(0)
+    var out = if r.left() == all { try r.bytes(end) } else { List<u8>() }
+    out.push(255u8)
+    return out
+}
+
+// Reads past a value and its serializer's number before it; false for one that can't be told the end
+// of, which it and what follows are left out for.
+fn skip(r: mut Reader) -> bool ! DecodeError {
+    let kind = try r.varint()
+    match kind {
+        BYTE | BOOLEAN => _ = try r.u8(),
+        FLOAT => _ = try r.bytes(4),
+        LONG => _ = try r.varlong(),
+        STRING => _ = try r.string(32767),
+        COMPONENT => _ = try r.nbt(Accounter.unlimited()),
+        OPTIONAL_COMPONENT => if try r.bool() { _ = try r.nbt(Accounter.unlimited()) },
+        OPTIONAL_BLOCK_POS => if try r.bool() { _ = try r.bytes(8) },
+        OPTIONAL_LIVING_ENTITY_REFERENCE => if try r.bool() { _ = try r.bytes(16) },
+        PARTICLES => {
+            let most = r.left()
+            for _ in 0..try r.count(most) {
+                let id = try r.varint()
+                let names = builtin_entries(10)
+                if id < 0 or usize.wrap(id) >= names.len() { return false }
+                // Of those an effect shows, only this one has more than its type.
+                if names[usize.wrap(id)] == "entity_effect" { _ = try r.bytes(4) }
+            }
+        },
+        // A number, or an entry of a registry by its own.
+        _ => _ = try r.varint(),
+    }
+    return true
+}
+
+/// The entity that one of the packets `trims` says, of the ID `pid`, is about, 0 where it has none.
+pub fn trimmed_entity(pid: i32, packet: List<u8>) -> i32 {
+    var r = Reader.new(packet.copy())
+    if let err(_) = r.varint() { return 0 }
+    if pid == ClientboundEntityEvent.id(State.Play) {
+        if let ok(n) = r.i32() { return n }
+    } else if let ok(n) = r.varint() {
+        return n
+    }
+    return 0
+}

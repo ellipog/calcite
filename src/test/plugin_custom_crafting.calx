@@ -5,11 +5,13 @@
 /// without `crafting` is asked about nothing.
 module test.plugin_custom_crafting
 
+import nbt.snbt.{parse}
 import plugin.isolation.{Fault}
 import plugin.loader.{Notice}
 import std.env.{variable}
-import std.fs.{make_dir_all, write_text}
+import std.fs.{copy_dir_all, make_dir_all, write_text}
 import std.path.{join}
+import test.plugin_vanilla_items.{book_packet, kept_count, reloaded, seen, vanilla_client, wait_plugin_reload}
 import test.support.hostile.{Rig, answer, click_slot, stopped, use_on}
 import test.support.live_probe.{probe_server}
 import test.support.plugin_fixture.{fixture_dir, published, run_child}
@@ -20,9 +22,9 @@ const ID: str = "carbon"
 // `ItemCopyingRecipe`: one written sheet and blank ones make as many copies and one more. An ink
 // and a blank sheet make one that says so.
 const CARBON: str = #"
-import calcite.{AbiError, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_CRAFT, LOG_LEVEL_INFO, LiveCtx, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
+import calcite.{AbiError, CALL_KIND_LIVE, CALL_KIND_RELOAD, GlobalCtx, LIVE_CALL_CRAFT, LIVE_CALL_START, LOG_LEVEL_INFO, LiveCtx, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
 import calcite.abi
-import std.bytes.{put_u32_le, u32_le}
+import std.bytes.{find, put_u32_le, u32_le}
 import std.nbt.{encode_any, parse_snbt}
 
 fn nbt(text: String) -> List<u8> {
@@ -44,8 +46,17 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "copying", nbt("\{crafting:1b\}"))
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "reading", nbt("\{\}"))
     _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "example", nbt("\{crafting:1b\}"))
-    try ctx.recipe_register("crafting_example", "\{\"type\":\"carbon:example\",\"calcite:example\":\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:feather\"],\"result\":\{\"id\":\"minecraft:diamond\"\}\}\}")
-    _ = try ctx.registry_register(REGISTRY_ITEM, "sheet", nbt("\{base:'minecraft:paper'\}"))
+    let config = try ctx.config_read()
+    if not config.contains("example = false") {
+        try ctx.recipe_register("crafting_example", "\{\"type\":\"carbon:example\",\"calcite:example\":\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:feather\"],\"result\":\{\"id\":\"minecraft:diamond\"\}\}\}")
+    }
+    let sheet = if config.contains("ruled = true") {
+        nbt("\{base:'minecraft:paper',components:\{item_model:'carbon:ruled'\}\}")
+    } else { nbt("\{base:'minecraft:paper'\}") }
+    _ = try ctx.registry_register(REGISTRY_ITEM, "sheet", sheet)
+    if config.contains("ruled = ") {
+        try ctx.recipe_register("sheet", "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:flint\"],\"result\":\{\"id\":\"carbon:sheet\"\}\}")
+    }
     _ = try ctx.registry_register(REGISTRY_ITEM, "ink", nbt("\{base:'minecraft:ink_sac',crafting_remainder:'minecraft:glass_bottle'\}"))
 }
 
@@ -62,7 +73,21 @@ struct Carbon {}
 
 impl abi.LiveInstance for Carbon {
     fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
-        if kind != CALL_KIND_LIVE or target != u64(LIVE_CALL_CRAFT) { return 0 }
+        if kind == CALL_KIND_RELOAD {
+            var stream = List<u8>()
+            let n = abi.recipe_stream(ctx, "minecraft:crafting_shapeless", 0, mut stream)
+            if n < 0 { return n }
+            if find(stream, "carbon:ruled".to_bytes()) != none { return abi.log(ctx, LOG_LEVEL_INFO, "ruled") }
+            return abi.log(ctx, LOG_LEVEL_INFO, "reload")
+        }
+        if kind != CALL_KIND_LIVE { return 0 }
+        if target == u64(LIVE_CALL_START) or target == u64(LIVE_CALL_CRAFT) {
+            let live = LiveCtx { token: ctx }
+            if live.config_read()!.contains("trace = true") {
+                live.log(LOG_LEVEL_INFO, if target == u64(LIVE_CALL_START) { "start" } else { "craft" })!
+            }
+        }
+        if target != u64(LIVE_CALL_CRAFT) { return 0 }
         var input = List<u8>()
         let n = abi.invocation_input(ctx, mut input)
         if n < 0 { return n }
@@ -87,7 +112,8 @@ fn craft(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
         let feather = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:feather")).raw)
         if u32_le(input, offset + 4) != feather { return [] }
         var made = List<u8>()
-        put_u32_le(mut made, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond")).raw))
+        let product = if (try ctx.config_read()).contains("emerald = true") { String("minecraft:emerald") } else { String("minecraft:diamond") }
+        put_u32_le(mut made, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, product)).raw))
         put_u32_le(mut made, 1)
         return made
     }
@@ -184,6 +210,115 @@ fn click(rig: mut Rig, steve: usize, menu: i32, slot: i16, button: i8, mode: i32
     rig.tick_n(1)
 }
 
+fn reload_carbon(rig: mut Rig, steve: usize, path: String, settings: String) -> usize {
+    let from = kept_count(rig, steve)
+    write_text(path.copy(), "trace = true\n{settings}")!
+    let reply = answer(mut rig, String("plugin reload carbon"))
+    check(reply.contains("ready to reload"), reply.copy())
+    let notices = wait_plugin_reload(mut rig)
+    check(notices.any(reloaded), "reload {settings}: {notices}")
+    if settings.contains("example = true") or settings.contains("ruled = true") {
+        var order = List<String>()
+        for notice in notices {
+            if let Notice.Log(id, _, msg) = notice {
+                if id == ID { order.push(msg.copy()) }
+            }
+        }
+        if settings.contains("ruled = true") {
+            check(not order.is_empty() and order[0] == "ruled", "on_reload saw the old item model: {notices}")
+        } else {
+            check(order.join("; ") == "reload; start; craft", "crafting reload order: {notices}")
+        }
+    }
+    return from
+}
+
+// Before the data pack is present, a feather alone has no recipe. Keep it
+// in the same slot as the first live matcher appears, changes and goes away.
+fn reload_matcher(dir: String, shadow: bool) {
+    let scene = join(dir.copy(), if shadow { "matcher-shadow" } else { "matcher-reload" })
+    copy_dir_all(join(dir.copy(), "plugins"), join(scene.copy(), "plugins"))!
+    let folder = join(scene.copy(), "plugins/carbon")
+    make_dir_all(folder.copy())!
+    // Readers of the recipe stream must see it in on_reload, with or
+    // without whole_world. Only the second fixture asks in server scope.
+    let whole = if shadow { ", \"whole_world\"" } else { "" }
+    write_text(join(scene.copy(), "plugins/carbon.toml"), "id = \"carbon\"\nversion = \"1.0.0\"\napi_version = \"1.44\"\nprotocol = [779]\ncapabilities = [\"live\", \"registries\", \"modded_clients\"{whole}]\n")!
+    if shadow {
+        let recipes = join(folder.copy(), "data/carbon/recipe")
+        make_dir_all(recipes.copy())!
+        write_text(join(recipes, "crafting_example.json"), #"{"type":"carbon:example"}"#)!
+    }
+    let config = join(folder, "config.toml")
+    write_text(config.copy(), "example = false\n")!
+    var rig = probe_server(scene, ID)
+    rig.server.allow_registry_reload(true)
+    if shadow {
+        rig.console("reload")
+        rig.tick_n(3)
+    }
+    let steve = rig.join(String("Steve"))
+    rig.clients[steve].play_bytes = some([])
+    rig.console(String("gamemode survival Steve"))
+    rig.accept_pending(steve)
+    var client = vanilla_client()
+    let initial = kept_count(rig, steve)
+    put(mut rig, "player.crafting.0", "minecraft:feather")
+    rig.tick()
+    let first = seen(mut client, rig, steve, initial, "unmatched feather")
+    if shadow {
+        // The pack owns the only recipe, so the newly declared example
+        // changes no active declaration. Its matcher must still run again.
+        check(first.slots[0] == some(parse(#"{id:"minecraft:diamond",count:1}"#)!), "no pack result: {first.slots}")
+        let from = reload_carbon(mut rig, steve, config, "example = true\nemerald = true\n")
+        let packed = seen(mut client, rig, steve, from, "shadowed matcher")
+        check(packed.slots[0] == some(parse(#"{id:"minecraft:emerald",count:1}"#)!), "old pack result: {packed.slots}")
+        // Only the live answer changes under the default policy.
+        rig.server.allow_registry_reload(false)
+        let unchanged = reload_carbon(mut rig, steve, config, "example = true\n")
+        let refreshed = seen(mut client, rig, steve, unchanged, "strict reload")
+        check(refreshed.slots[0] == first.slots[0], "strict reload kept a stale matcher: {refreshed.slots}")
+        stopped(mut rig)
+        return
+    }
+    check(not first.slots.contains(0) or first.slots[0] == none, "unexpected result: {first.slots}")
+    let waiting = rig.configure("Alex")
+    let adding = reload_carbon(mut rig, steve, config, "example = true\n")
+    let shown = seen(mut client, rig, steve, adding, "first live matcher")
+    check(shown.slots[0] == some(parse(#"{id:"minecraft:diamond",count:1}"#)!), "missing matcher output: {shown.slots}")
+    rig.clients[waiting].play_bytes = some([])
+    rig.finish_join(waiting)
+    check(book_packet(rig, waiting, 0, "recipe_book_add"), "no recipe book after configuration")
+    let previous = rig.clients[steve].state_id
+
+    // The example and ID stay identical. Only the live answer changes.
+    let changing = reload_carbon(mut rig, steve, config, "example = true\nemerald = true\n")
+    let replaced = seen(mut client, rig, steve, changing, "new matcher answer")
+    check(replaced.slots[0] == some(parse(#"{id:"minecraft:emerald",count:1}"#)!), "old matcher output: {replaced.slots}")
+    check(not book_packet(rig, steve, changing, "update_recipes") and not book_packet(rig, steve, changing, "recipe_book_add"), "resent an unchanged book")
+    rig.send(steve, click_slot(0, previous, 0i16, 0i8, 0))
+    rig.tick()
+    passes(mut rig, String("items entity Steve player.crafting.0 minecraft:feather"))
+    has_none(mut rig, String("items entity Steve player.cursor *"))
+
+    let removing = reload_carbon(mut rig, steve, config, "example = false\n")
+    let empty = seen(mut client, rig, steve, removing, "removed matcher")
+    check(empty.slots.contains(0) and empty.slots[0] == none, "removed matcher still shown: {empty.slots}")
+    passes(mut rig, String("items entity Steve player.crafting.0 minecraft:feather"))
+    _ = reload_carbon(mut rig, steve, config, "example = true\nemerald = true\n")
+    let current = rig.clients[steve].state_id
+    rig.send(steve, click_slot(0, current, 0i16, 0i8, 0))
+    rig.tick()
+    passes(mut rig, String("items entity Steve player.cursor minecraft:emerald[minecraft:count=1]"))
+    has_none(mut rig, String("items entity Steve player.crafting.0 *"))
+
+    // The recipe stays the same. Its result needs the new item model in
+    // on_reload, even for a plugin without whole_world.
+    _ = reload_carbon(mut rig, steve, config, "example = false\nruled = false\n")
+    _ = reload_carbon(mut rig, steve, config, "example = false\nruled = true\n")
+    stopped(mut rig)
+}
+
 fn a_plugin_crafts() {
     if variable("CALCITE_CUSTOM_CRAFTING") == none {
         let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, CARBON, "\"live\", \"registries\"")
@@ -193,6 +328,8 @@ fn a_plugin_crafts() {
         return
     }
     let dir = variable("CALCITE_CUSTOM_CRAFTING")!
+    reload_matcher(dir, false)
+    reload_matcher(dir, true)
     let data = join(join(join(dir.copy(), "plugins"), ID), "data")
     for (path, text) in FILES {
         let slash = String(path).find_last("/")!

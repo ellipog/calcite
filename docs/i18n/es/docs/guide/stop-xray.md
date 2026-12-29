@@ -24,7 +24,7 @@ Los jugadores no instalan nada en ninguno de estos casos, y los que juegan limpi
    hide-ores=true
    ```
 
-2. Escribe `restart` en la consola. El registro dice entonces `Anti-xray: on`.
+2. Escribe `restart` en la consola. El registro dice entonces `Anti-xray: activado; bloques extra: ninguno`.
 
 Las menas, los cofres y los generadores con bloques sólidos en los seis lados se envían ahora como la piedra que los rodea. Cuando alguien rompe un bloque junto a uno de ellos, el que estaba oculto se envía tal cual en el mismo tick.
 

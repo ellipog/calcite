@@ -1,0 +1,371 @@
+/// A player's client with an anvil, a grindstone or an enchanting table open, as a vanilla client
+/// keeps one: it works out the result and the cost by itself as either input or the name changes,
+/// predicts its clicks, tells the server the hashes of what it then has, and takes what it's sent
+/// in the order it comes. What it shows is what the player sees.
+module test.support.menu_client
+
+import chat.component.{Component}
+import chat.language.{Language}
+import nbt.tag.{Tag}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundRenameItem}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader, Writer}
+import registry.codec.{Codecs}
+import registry.components.{ItemCodecs, apply_wire, item_stack, read_item_defaults}
+import registry.registries.{Registries}
+import registry.streams.{Decoded, Streams}
+import test.support.hostile.{Rig, Vanilla, named, packet, use_on}
+import world.anvil.{anvil_result, valid_name}
+import world.enchanting.{Enchanting, enchanting_of}
+import world.enchanting_table.{enchantable}
+import world.grindstone.{grind_result}
+import world.inventory.{Inventory}
+import world.menu.{ANVIL_MENU, Clicker, ENCHANTMENT_MENU, Effect, GRINDSTONE_MENU, Menu, Slots, count_of, same_stack, stack_in}
+import world.pos.{BlockPos}
+import world.states.{StateCodec}
+
+pub struct MenuClient {
+    pub at: usize
+    pub id: i32 = 0
+    pub state: i32 = 0
+    pub slots: Slots
+    pub cursor: Tag? = none
+    pub data: List<i32> = List<i32>()
+    pub level: i32 = 0
+    pub infinite: bool = false
+    // Every menu packet since it was last cleared, with its slot.
+    pub heard: List<String> = List<String>()
+    /// The same packets as they came.
+    pub raw: List<(String, List<u8>)> = List<(String, List<u8>)>()
+    named_for: Tag? = none
+    registries: Registries
+    codecs: Codecs
+    items: ItemCodecs
+    streams: Streams
+    enchanting: Enchanting
+    lang: Language
+}
+
+impl MenuClient {
+    pub fn new(at: usize, v: Vanilla) -> MenuClient {
+        let r = v.registries.value.copy()
+        var codecs = Codecs.new()
+        if let b = r.find_builtin(String("block")) { codecs.states = some(StateCodec.new(r.builtin[b])) }
+        codecs.frozen = true
+        codecs.nbt = true
+        _ = item_stack(mut codecs)
+        codecs.item_defaults = Shared(read_item_defaults(codecs, r)!)
+        var items = ItemCodecs.new(v.registries.copy())
+        items.bind_defaults()
+        return MenuClient { at: at, slots: Slots { inv: Inventory.empty() }, registries: r, codecs: codecs, items: items, streams: Streams.new(), enchanting: enchanting_of(v.registries.value), lang: v.lang.value.copy() }
+    }
+
+    /// Uses the block at `pos`, whose menu has `size` slots of its own and is of `kind`.
+    pub fn open(mut self, rig: mut Rig, pos: BlockPos, kind: i32, size: usize, sequence: i32) {
+        rig.tick()
+        self.pump(mut rig)
+        self.slots = Slots { inv: Inventory.empty(), kind: kind }
+        for _ in 0..size { self.slots.container.push(none) }
+        self.cursor = none
+        self.named_for = none
+        self.data = if kind == ENCHANTMENT_MENU { [0, 0, 0, 0, -1, -1, -1, -1, -1, -1] } else { [0] }
+        self.heard = []
+        rig.send(self.at, use_on(pos, sequence))
+        self.settle(mut rig)
+        assert(self.heard.any(|name| name == "open_screen"), "no menu opened: {self.heard}")
+    }
+
+    pub fn close(mut self, rig: mut Rig) {
+        rig.send(self.at, packet(ServerboundContainerClose { container_id: self.id }, State.Play))
+        self.settle(mut rig)
+    }
+
+    /// Lets the server run what it was sent, then takes what it sent back, till the client has no
+    /// more to say of it.
+    pub fn settle(mut self, rig: mut Rig) {
+        for _ in 0..4 {
+            rig.tick()
+            self.pump(mut rig)
+            if not self.name_first(mut rig) { return }
+        }
+        panic("the client and the server don't settle")
+    }
+
+    /// Takes what the client's been sent, in order.
+    pub fn pump(mut self, rig: mut Rig) {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        let raw = rig.clients[self.at].play_bytes.take() else panic("no packets kept")
+        rig.clients[self.at].play_bytes = some([])
+        for (kind, payload) in raw {
+            let name = names[usize.wrap(kind)].copy()
+            if name == "open_screen" or name == "set_cursor_item" or name == "set_experience" or name.starts_with("container_") { self.raw.push((name.copy(), payload.copy())) }
+            var rd = Reader.new(payload.copy())
+            if name == "open_screen" {
+                self.id = rd.varint()!
+                self.heard.push(name)
+            } else if name == "set_experience" {
+                _ = rd.f32()!
+                self.level = rd.varint()!
+            } else if name == "container_set_content" {
+                if rd.varint()! != self.id { continue }
+                self.state = rd.varint()!
+                let n = rd.varint()!
+                for slot in 0..n {
+                    let stack = self.stack(mut rd)
+                    self.put(usize.wrap(slot), stack)
+                }
+                self.cursor = self.stack(mut rd)
+                self.heard.push(name)
+            } else if name == "container_set_slot" {
+                if rd.varint()! != self.id { continue }
+                self.state = rd.varint()!
+                let slot = rd.i16()!
+                let stack = self.stack(mut rd)
+                self.put(usize.wrap(slot), stack)
+                self.heard.push("{name} {slot}")
+            } else if name == "container_set_data" {
+                if rd.varint()! != self.id { continue }
+                let slot = usize.wrap(rd.i16()!)
+                let value = i32(rd.i16()!)
+                self.data[slot] = value
+                if self.slots.kind == ANVIL_MENU { self.slots.anvil.cost = value }
+                self.heard.push("{name} {slot} {value}")
+            } else if name == "set_cursor_item" {
+                self.cursor = self.stack(mut rd)
+                self.heard.push(name)
+            }
+        }
+    }
+
+    fn stack(mut self, rd: mut Reader) -> Tag? {
+        return match self.streams.read_stack(mut rd, self.codecs, self.registries) {
+            Decoded.Empty => none,
+            Decoded.Stack(s) => {
+                let applied = apply_wire(mut self.codecs, s, self.registries)
+                assert(applied.error == none, "a client can't read the stack: {applied.error}")
+                applied.nbt
+            },
+            Decoded.Missing(m) => panic("a client can't read the stack: {m}"),
+            Decoded.Bad(m) => panic("a client can't read the stack: {m}"),
+        }
+    }
+
+    // A slot set as a packet sets it: an input's makes the result again, over whatever was there.
+    fn put(mut self, n: usize, stack: Tag?) {
+        let size = self.slots.container.len()
+        if n >= size {
+            self.slots.inv.set_menu_slot(n - size + 9, stack.copy())
+            return
+        }
+        self.slots.container[n] = stack.copy()
+        if n < 2 { self.work() }
+    }
+
+    // `slotsChanged` on the client.
+    fn work(mut self) {
+        let (a, b) = (self.slots.container[0].copy(), self.slots.container[1].copy())
+        if self.slots.kind == ANVIL_MENU {
+            let hover = match a { some(s) => self.hover(s), none => String() }
+            let (made, _) = anvil_result(mut self.slots.anvil, a, b, hover, self.infinite, self.items, self.enchanting)
+            self.slots.container[2] = made
+        } else if self.slots.kind == GRINDSTONE_MENU {
+            self.slots.container[2] = grind_result(a, b, self.items)
+        } else if self.slots.kind == ENCHANTMENT_MENU {
+            let empty = match a { some(s) => not enchantable(s, self.items), none => true }
+            if empty {
+                for i in 0usize..3 {
+                    self.data[i] = 0
+                    self.data[4 + i] = -1
+                    self.data[7 + i] = -1
+                }
+            }
+        }
+    }
+
+    pub fn hover(self, stack: Tag) -> String {
+        for name in ["minecraft:custom_name", "minecraft:item_name"] {
+            if let text = self.items.component(stack.copy(), String(name)) {
+                return Component.from_nbt(text)!.get_string(self.lang)
+            }
+        }
+        return String()
+    }
+
+    // The anvil's name box filled in as the first stack changes. Whether that told the server.
+    fn name_first(mut self, rig: mut Rig) -> bool {
+        if self.slots.kind != ANVIL_MENU or self.slots.container.len() < 3 { return false }
+        let first = self.slots.container[0].copy()
+        if same_stack(first, self.named_for) { return false }
+        self.named_for = first.copy()
+        let text = match first { some(s) => self.hover(s), none => String() }
+        return self.typed(mut rig, text)
+    }
+
+    /// The name box set to `text`: whether that told the server.
+    pub fn typed(mut self, rig: mut Rig, text: String) -> bool {
+        let first = self.slots.container[0].copy() else return false
+        var name = text.copy()
+        if self.items.component(first.copy(), String("minecraft:custom_name")) == none and name == self.hover(first) { name = String() }
+        let valid = valid_name(name.copy()) else return false
+        if self.slots.anvil.name == some(valid.copy()) { return false }
+        self.slots.anvil.name = some(valid)
+        self.work()
+        rig.send(self.at, packet(ServerboundRenameItem { name: name }, State.Play))
+        return true
+    }
+
+    /// Clicks `slot`, as the client does it before it hears from the server: what changed goes with
+    /// the click.
+    pub fn click(mut self, rig: mut Rig, slot: i32, button: i32 = 0, mode: i32 = 0) {
+        let size = self.slots.container.len() + 36
+        var before = List<Tag?>()
+        for n in 0..size { before.push(stack_in(self.slots, n)) }
+        var menu = Menu.of(size)
+        menu.carried = self.cursor.copy()
+        var fx = List<Effect>()
+        let who = Clicker { infinite: self.infinite, creative: self.infinite, levels: self.level }
+        _ = menu.click(mut self.slots, self.items, who, slot, button, mode, mut fx)
+        for e in fx {
+            match e {
+                Effect.Anvil | Effect.Enchanting => self.work(),
+                Effect.Anviled(cost, _) => if not self.infinite { self.level -= cost },
+                _ => {},
+            }
+        }
+        self.cursor = menu.carried.copy()
+        var changed = List<usize>()
+        for n in 0..size {
+            if not same_stack(before[n], stack_in(self.slots, n)) { changed.push(n) }
+        }
+        var w = Writer.new()
+        w.varint(self.id)
+        w.varint(self.state)
+        w.i16(i16.wrap(slot))
+        w.i8(i8.wrap(button))
+        w.varint(mode)
+        w.varint(i32.wrap(changed.len()))
+        for n in changed {
+            w.i16(i16.wrap(i32.wrap(n)))
+            self.hashed(stack_in(self.slots, n), mut w)
+        }
+        self.hashed(self.cursor, mut w)
+        rig.send(self.at, named(String("container_click"), w))
+    }
+
+    /// Presses an enchanting table's offer, where the client lets its player, and says whether it
+    /// did.
+    pub fn press(self, rig: mut Rig, button: i32) -> bool {
+        let cost = self.data[usize.wrap(button)]
+        let paid = self.infinite or (self.count(1) > button and self.level > button and self.level >= cost)
+        if cost <= 0 or self.slots.container[0] == none or not paid { return false }
+        self.force(mut rig, button)
+        return true
+    }
+
+    /// Presses it whatever the client makes of it.
+    pub fn force(self, rig: mut Rig, button: i32) {
+        rig.send(self.at, packet(ServerboundContainerButtonClick { container_id: self.id, button_id: button }, State.Play))
+    }
+
+    /// The three offers as the client shows them: each one's cost and its clue, "-" for none.
+    pub fn offers(self) -> List<String> {
+        var out = List<String>()
+        for n in 0usize..3 {
+            let id = self.data[4 + n]
+            let clue = if id < 0 or self.data[7 + n] < 0 { String("-") } else { "{self.enchanting.name(id)[10..]} {self.data[7 + n]}" }
+            out.push("{self.data[n]} {clue}")
+        }
+        return out
+    }
+
+    /// The enchantments on or in the stack in `slot`, in order of their names.
+    pub fn enchantments(self, slot: usize) -> String {
+        let stack = stack_in(self.slots, slot) else return String()
+        var out = List<String>()
+        for kind in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
+            if let Tag.Compound(levels) = self.items.component(stack.copy(), String(kind)) ?? Tag.End {
+                for (name, level) in levels { out.push("{name[10..]} {level.number_int() ?? 0}") }
+            }
+        }
+        out.sort()
+        return out.join(" + ")
+    }
+
+    fn hashed(self, stack: Tag?, w: mut Writer) {
+        let s = stack else {
+            w.bool(false)
+            return
+        }
+        let Tag.Compound(m) = s else panic("not a stack")
+        let Tag.Str(id) = m["id"].copy() else panic("no id")
+        w.bool(true)
+        w.varint(self.items.builtin_id("item", id) ?? panic("no item"))
+        w.varint(count_of(some(s.copy())))
+        var added = List<(i32, i32)>()
+        var removed = List<i32>()
+        if let Tag.Compound(p) = m.find("components") {
+            for (k, v) in p {
+                if k.starts_with("!") {
+                    removed.push(self.items.builtin_id("data_component_type", k[1..].copy()) ?? panic("no type {k}"))
+                } else {
+                    added.push((self.items.builtin_id("data_component_type", k.copy()) ?? panic("no type {k}"), self.items.component_hash(k.copy(), v)))
+                }
+            }
+        }
+        w.varint(i32.wrap(added.len()))
+        for (t, h) in added {
+            w.varint(t)
+            w.i32(h)
+        }
+        w.varint(i32.wrap(removed.len()))
+        for t in removed { w.varint(t) }
+    }
+
+    /// The stack the client shows in `slot`, as SNBT, "-" for none.
+    pub fn shows(self, slot: usize) -> String {
+        let stack = stack_in(self.slots, slot) else return String("-")
+        return stack.to_snbt()
+    }
+
+    /// The first slot of the player's whose stack is of `item`, by the menu's numbers.
+    pub fn find(self, item: String) -> i32 {
+        for n in self.slots.container.len()..(self.slots.container.len() + 36) {
+            if let stack = stack_in(self.slots, n) {
+                if stack.to_snbt().contains("\"minecraft:{item}\"") { return i32.wrap(n) }
+            }
+        }
+        panic("no {item} in the inventory")
+    }
+
+    /// Clicks the first stack of `item` among the player's own.
+    pub fn pick(mut self, rig: mut Rig, item: String) {
+        let slot = self.find(item)
+        self.click(mut rig, slot)
+    }
+
+    /// How many are in `slot`.
+    pub fn count(self, slot: usize) -> i32 { return count_of(stack_in(self.slots, slot)) }
+
+    /// Every stack of the player's own, in the menu's order.
+    pub fn bag(self) -> List<String> {
+        var out = List<String>()
+        for n in 0usize..36 { out.push(self.shows(self.slots.container.len() + n)) }
+        return out
+    }
+
+    /// What the cursor holds, as SNBT, "-" for nothing.
+    pub fn holds(self) -> String {
+        let stack = self.cursor else return String("-")
+        return stack.to_snbt()
+    }
+
+    /// An anvil's line under its result, as `AnvilScreen` says it: "-" for none.
+    pub fn label(self) -> String {
+        let cost = self.slots.anvil.cost
+        if cost <= 0 { return String("-") }
+        if cost >= 40 and not self.infinite { return String("Too Expensive!") }
+        if self.slots.container[2] == none { return String("-") }
+        return "Enchantment Cost: {cost}"
+    }
+}

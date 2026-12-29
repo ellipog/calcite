@@ -192,7 +192,7 @@ Los servidores de la red a la que pertenece este servidor, incluido él mismo, e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 444 | 1.52 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 475 | 1.86 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

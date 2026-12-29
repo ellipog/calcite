@@ -1,0 +1,144 @@
+/// Optimized `/clone` preserves solid, non-solid, block-entity, `move`, `masked`, `strict`,
+/// unsupported-block drops, and mob navigation updates while skipping redundant per-block
+/// navigation scopes outside active mob spheres.
+module test.clone_nav_fast
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, answer_fast, load_vanilla_data, one_player, stopped}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, _) = one_player(v, rsa, "{WORLDS}/clone_nav_fast", String("A"), true)
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule random_tick_speed 0"))
+    rig.console(String("tp A 0.5 -58 0.5 0 0"))
+    rig.accept_pending(0)
+    rig.tick_n(5)
+
+    // Summon wandering cows both far away (outside clone destination) and right beside destination.
+    for i in 0..8 {
+        rig.console_fast("summon minecraft:cow {-35 + i * 2}.5 -60 0.5")
+    }
+    rig.console_fast(String("summon minecraft:cow 12.5 -60 22.5"))
+    rig.tick_n(15)
+
+    // Source structure with solid block, block entities (chest + sign), and non-solid torch.
+    rig.console(String("setblock 0 -60 0 minecraft:stone replace"))
+    rig.console(String(#"setblock 1 -60 0 minecraft:chest{Items:[{Slot:0b,id:"minecraft:diamond",count:3}]} replace"#))
+    let sign_nbt = #"{front_text:{messages:['"CloneOK"','""','""','""']}}"#
+    rig.console("setblock 2 -60 0 minecraft:oak_sign{sign_nbt} replace")
+    rig.console(String("setblock 0 -59 0 minecraft:torch replace"))
+    rig.tick_n(2)
+
+    // 1. Normal clone to (10, -60, 20): fast path skips per-block navigation scopes for out-of-sphere blocks
+    // while preserving all block states, block-entity NBT, and non-solid torch.
+    let skips_before = rig.server.clone_nav_skips_for_test
+    rig.console(String("clone 0 -60 0 2 -59 0 10 -60 20 replace force"))
+    let skips_after = rig.server.clone_nav_skips_for_test
+    assert(skips_after > skips_before, "expected clone fast path to skip navigation scopes outside mob spheres")
+
+    let chest_items = answer(mut rig, String("data get block 11 -60 20 Items"))
+    assert(chest_items.contains("minecraft:diamond"), "cloned chest lost items: {chest_items}")
+    let sign_text = answer(mut rig, String("data get block 12 -60 20 front_text"))
+    assert(sign_text.contains("CloneOK"), "cloned sign lost text: {sign_text}")
+    let torch_ok = answer(mut rig, String("execute if block 10 -59 20 minecraft:torch"))
+    assert(torch_ok.contains("Test passed"), "cloned torch missing: {torch_ok}")
+
+    // 2. Non-strict clone that leaves an unsupported rail at destination drops via `neighborChanged`
+    // inside the hoisted `fill_block_set` navigation scope.
+    rig.console(String("setblock 20 -60 20 minecraft:stone replace"))
+    rig.console(String("setblock 20 -59 20 minecraft:rail replace"))
+    rig.console(String("setblock 30 -60 20 minecraft:air replace"))
+    rig.console(String("kill @e[type=item]"))
+    rig.console(String("clone 30 -60 20 30 -60 20 20 -60 20 replace force"))
+    rig.tick_n(2)
+    let dropped_rail = answer(mut rig, String(#"execute if entity @e[type=item,nbt={Item:{id:"minecraft:rail"}}]"#))
+    assert(dropped_rail.contains("Test passed"), "expected unsupported rail to drop during hoisted fill_block_set: {dropped_rail}")
+
+    // 2b. `masked` clone skips air and preserves existing blocks at destination.
+    rig.console(String("setblock 25 -60 20 minecraft:gold_block replace"))
+    rig.console(String("clone 30 -60 20 30 -60 20 25 -60 20 masked force"))
+    let gold_kept = answer(mut rig, String("execute if block 25 -60 20 minecraft:gold_block"))
+    assert(gold_kept.contains("Test passed"), "masked clone overwrote gold_block with air: {gold_kept}")
+
+    // 3. `clone ... move` clears source and moves block entity cleanly.
+    rig.console(String("clone 10 -60 20 12 -59 20 10 -60 30 replace move"))
+    rig.tick_n(2)
+    let moved_chest = answer(mut rig, String("data get block 11 -60 30 Items"))
+    assert(moved_chest.contains("minecraft:diamond"), "moved chest lost items: {moved_chest}")
+    let old_gone = answer(mut rig, String("execute if block 11 -60 20 minecraft:air"))
+    assert(old_gone.contains("Test passed"), "source chest not cleared by clone move: {old_gone}")
+
+    // 4. `clone ... strict` preserves blocks without neighbor updates.
+    rig.console(String("clone 10 -60 30 10 -60 30 15 -60 30 strict replace force"))
+    let strict_ok = answer(mut rig, String("execute if block 15 -60 30 minecraft:stone"))
+    assert(strict_ok.contains("Test passed"), "strict clone did not place stone: {strict_ok}")
+
+    stopped(mut rig)
+    mob_paths(v, rsa)
+    println("ok")
+}
+
+// A clone that opens a wall tells a mob whose path goes around it at the first block that opens,
+// as setting the same blocks one by one does. Told only at the end, it would walk through the gap.
+fn mob_paths(v: Vanilla, rsa: RsaKey) {
+    let (made_ref, _) = one_player(v, rsa, "{WORLDS}/clone_nav_paths_ref", String("A"), true)
+    let (made_opt, _) = one_player(v, rsa, "{WORLDS}/clone_nav_paths_opt", String("A"), true)
+    var by_block = made_ref
+    var cloned = made_opt
+    for cmd in [
+        "gamerule spawn_mobs false",
+        "fill -5 -61 -10 50 -61 50 minecraft:stone",
+        "fill -5 -60 -10 50 -58 50 minecraft:air",
+        "fill 3 -60 -3 3 -59 3 minecraft:stone",
+        "summon minecraft:zombie 6 -60 0 \{NoAI:1b,PersistenceRequired:1b\}",
+        "summon minecraft:zombie 40 -60 40 \{NoAI:1b,PersistenceRequired:1b\}",
+    ] {
+        _ = answer_fast(mut by_block, String(cmd))
+        _ = answer_fast(mut cloned, String(cmd))
+    }
+    set_paths(mut by_block)
+    set_paths(mut cloned)
+    let (_, before) = nav(cloned)
+    assert(nav(by_block).1 == before, "the mobs' paths differ before the clone")
+
+    for z in -2..1 {
+        for y in -60..-58 {
+            _ = answer_fast(mut by_block, "setblock 3 {y} {z} minecraft:air")
+        }
+    }
+    let opened = answer_fast(mut cloned, String("clone 20 -60 20 20 -59 22 3 -60 -2 replace force"))
+    assert(opened.contains("6"), "expected 6 cloned blocks: {opened}")
+    let (_, one_by_one) = nav(by_block)
+    let (seen, after) = nav(cloned)
+    assert(after == one_by_one, "a clone gave the mobs other paths:\nblocks={one_by_one}\nclone={after}")
+    assert(after != before and after.contains("last=100,delayed=true"), "expected the near mob to be told twice: {after}")
+    assert(after.contains("last=0,delayed=false"), "expected the far mob to keep its path: {after}")
+
+    // A clone no mob is near changes no path, but its blocks count as told.
+    _ = answer_fast(mut cloned, String("clone 3 -60 -3 3 -59 -3 20 -60 20 replace force"))
+    let (seen_far, after_far) = nav(cloned)
+    assert(after_far == after, "a clone far from the mobs changed a path: {after_far}")
+    assert(seen_far >= seen + 2, "the far clone's blocks were left untold: {seen} then {seen_far}")
+
+    stopped(mut by_block)
+    stopped(mut cloned)
+}
+
+fn set_paths(rig: mut Rig) {
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 2, "expected 2 mobs, got {ids.len()}")
+    rig.server.set_level_game_time_for_test(0, 100)
+    assert(rig.server.setup_mob_nav_for_test(0, ids[0], 0.0, -60.0, 0.0, 0, false), "the near mob has no path")
+    assert(rig.server.setup_mob_nav_for_test(0, ids[1], 48.0, -60.0, 40.0, 0, false), "the far mob has no path")
+}
+
+// How many changed blocks the mobs were told of, and each mob's path.
+fn nav(rig: Rig) -> (u64, String) {
+    let audit = rig.server.nav_audit_for_test(0)
+    let end = audit.find("|")!
+    let mobs = audit.find("|mobs=")!
+    return (u64.parse(audit["seen=".len()..end])!, audit[mobs..].copy())
+}

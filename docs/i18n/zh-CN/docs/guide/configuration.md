@@ -113,6 +113,15 @@ Calcite 启动时会按原版格式读取以下名单文件；若文件不存在
 
 修改在下次启动时生效，服务器启动时会说明开启了哪些。反矿透开启时，`/mspt` 会多一行显示它的耗时。
 
+插件只能更改 `calcite.properties` 中的这四项设置。插件必须在 `plugin.toml` 中申请 `ore_settings`，你还必须在 `plugins/capabilities.toml` 中显式授予此能力，即使设置了 `require-trusted-plugins=false` 或插件已受信任。请将 `oretools` 换成插件的 ID。
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+若同时列在 `deny` 中，则拒绝优先。重启后新授权生效。日志会记录插件 ID 和新旧值，或写入错误。已保存的更改在下次启动时生效。请使用已有且可写的 UTF-8 文件 `calcite.properties`，大小最多 256 KiB。每个要修改的键只能定义一次，并且必须写在一行内。
+
 ## 种子破解 {#seed-cracking}
 
 世界的种子决定了矿石、结构和战利品的位置。只要知道种子，或者根据游戏客户端看到的内容把它推算出来，就能离线绘制整个世界的地图，直奔钻石、要塞和远古城市。Calcite 是开源的，它如何由种子生成世界也不是秘密。
@@ -193,7 +202,9 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 插件可以向选定的玩家显示虚拟界面，而不更改世界记分板。
 
-默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](../plugins/registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。删除条目、进行不兼容的修改或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
+默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](../plugins/registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。插件还可以替换、停用或恢复自己注册的以原版物品为基础的物品。除了插件自身的配方外，对现有条目的其他修改以及对网络钩子的更改仍需 `/restart`。录制或回放期间不允许重载。
+
+使用 `reconfigure` 时，插件可以在执行 `/plugin reload` 时新增、修改或移除自己的[配方](../plugins/registries.md#recipes)。如果只有配方发生变化，玩家可继续游戏，客户端无需重新配置。
 
 [在线重载](../plugins/reloading.md#services)导出服务的插件时，服务器还会检查新版本能否保留调用方正在使用的句柄。
 
@@ -214,7 +225,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 若要改用插件的 `plugin.wasm`，把它的 ID 加入 `wasm-plugins`（以逗号分隔）。这样即使它有原生构建或不在 `trusted-plugins` 中，也会以 WASM 运行；列出的插件若没有 `plugin.wasm`，则不会加载。`wasm-plugins=*` 对所有带 `plugin.wasm` 的插件生效。没有它的插件按没有此设置时的方式加载，控制台会提及一次（“以原生方式运行：它没有可供 wasm-plugins=* 使用的 WASM 构建”）。`*` 和 ID 可以同时使用：列出但没有 `plugin.wasm` 的 ID 仍会被拒绝。
 
-强制以 WASM 运行的插件保留其权限：在 `require-trusted-plugins=true` 下，与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有原生插件才会加载包内的 `data/` 包。它的运行方式还有以下不同：
+强制以 WASM 运行的插件保留其权限：在 `require-trusted-plugins=true` 下，与原生方式相同，受信任的插件仍获得它请求的除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` 和 `protect_mining` 外的全部权限，且每项权限在 WASM 下都可用。它的 `data/` 包不会加载，因为只有原生插件才会加载包内的 `data/` 包。它的运行方式还有以下不同：
 
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
@@ -227,13 +238,13 @@ Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，�
 
 插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
 
-服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件的某次调用发生 panic 或超出 `plugin-tick-budget-ms` 时，只会停止这次调用，不会停止服务端，并在 `crash-reports/plugin-<time>-<id>.txt` 中留下报告。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。设为 `plugin-fault-limit=0` 时不会停用任何插件，`plugins/capabilities.toml` 中的 `fault-limit` 则为单个插件设置上限（[故障](../plugins/capabilities-and-budgets.md#faults)）。如果被停用的是负责权限的插件，则在服务端重启前，只有 4 级管理员拥有插件权限。设为 `plugin-permission-fallback=true` 可改用每项权限的默认值，这可能会让玩家获得原本被拒绝的权限。
+服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件的某次调用发生 panic 或超出 `plugin-tick-budget-ms` 时，只会停止这次调用，不会停止服务端，并在 `crash-reports/plugin-<time>-<id>.txt` 中留下报告。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。设为 `plugin-fault-limit=0` 时不会停用任何插件，`plugins/capabilities.toml` 中的 `fault-limit` 则为单个插件设置上限（[故障](../plugins/capabilities-and-budgets.md#faults)）。负责权限的插件被停用后，在服务器重启或其他插件接管之前，只有 4 级管理员保留原本开放的插件权限。设为 `plugin-permission-fallback=true` 可改用各项权限的默认值，玩家可能因此获得原本被拒绝的权限。如果 `plugins/overrides.toml` 中的 `permissions` 指定了有效的插件 ID，但没有插件接管权限，也适用这条规则。如果启动时出现这种情况，Calcite 会在日志中记录警告。更正指定的插件 ID 后，请重启服务器。Calcite 在启动时检查此设置，重载的插件接管、继续管理或放弃权限管理时也会检查。
 
-预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。在 Linux 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。Windows 和 macOS 不提供这段时间的长短，因此在那里会计入。如果服务端为守住自身的 tick 截止时间而中止某次调用，而插件的预算尚未用完，该调用的效果会被丢弃，但不计为故障。`plugin-worldgen-budget-ms`（默认 500）是插件生成的区块在每个阶段的预算。
+预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。在 Linux 和 Windows 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。由于系统不提供这段时间的长短，在 Windows 上，如果线程在差不多同一时间也休眠过或等待过别的东西，这段时间会计入；在 macOS 上则始终计入。如果服务端为守住自身的 tick 截止时间而中止某次调用，而插件的预算尚未用完，该调用的效果会被丢弃，但不计为故障。`plugin-worldgen-budget-ms`（默认 500）是插件生成的区块在每个阶段的预算。
 
 `plugin-terrain-tickets` 限制所有插件共享的待处理和生效中的[地形请求](../plugins/api/world.md#terrain_request)总数，默认值为 16，最小值为 1。每张票据最多等待 100 刻让目标区块完全加载。区块完全加载后，`plugin-terrain-ready-ticks`（默认 100，最小 1）控制票据的保留时长：设为 100 或更小时，会缩短剩余时间但不会延长；设为大于 100 时，会将已加载的区块保持对应刻数。较短的保留时间适合后台生成，但也可能导致插件尚未读取区块，区块就已卸载。调高这两项设置会允许同时生成或保留更多区块，也可能增加内存占用和世界存档大小。
 
-默认情况下（`require-trusted-plugins=false`），只要未被 `deny` 拒绝，插件就会获得 `plugin.toml` 中声明的所有已知权限，自动授予的高权限能力会在启动时记录。设为 `require-trusted-plugins=true` 时，高权限能力在 `plugins/capabilities.toml` 中授予；该文件也可用于收回权限或为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
+默认情况下（`require-trusted-plugins=false`），Calcite 会授予 `plugin.toml` 中声明的已知能力，但 `ore_settings` 和 `deny` 中列出的能力除外。Calcite 会在启动时记录授予的高权限能力。设为 `require-trusted-plugins=true` 时，高权限能力在 `plugins/capabilities.toml` 中授予；该文件也可用于收回权限或为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
 
 ```toml
 [plugins.homes]
@@ -245,7 +256,7 @@ heap-mb = 512
 
 导出服务的插件在其他插件的调用中运行，任何插件都可以调用它。对服务的每次调用都在上限处被停止，上限是该服务的 tick 预算与调用方剩余量减去 1 ms 两者中较小的那个，调用方最多为此付出这么多。CPU 时间超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束的服务算服务出错，而不是调用方出错；实际耗时超过上限四倍（且不少于 50 ms）的服务也是如此。这个实际耗时（包括该服务自己调用的服务的实际耗时）的上限不会超过调用方自身预算四倍中剩余的部分（调用方此前调用的服务的实际耗时也计入其中），也不会少于超过上限 2 ms；这部分用完后，调用方的服务调用会被拒绝。不过 tick 会等到服务停止：WebAssembly 服务在超过上限约 1 ms 内被停止，在系统计时器以 15.6 ms 为步长的 Windows 上为 16 ms 内；原生服务在燃料耗尽时被停止，其代码相对燃料运行得越慢，停止得越晚。像休眠的原生服务那样超过上限更多而出错的服务，每次都会让 tick 停顿更久，直到它的出错次数使其插件被禁用：按默认设置，一分钟内 5 次即被禁用。
 
-打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。未列入信任列表的原生插件也在没有沙箱的情况下运行，Calcite 会在加载未列入的原生库时记录警告，并在 `require-trusted-plugins=false` 自动授予高权限能力时在启动日志中列出它们。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。在严格模式（`require-trusted-plugins=true`）下，未列入的插件只获得 9 项基础权限或 `plugins/capabilities.toml` 中显式授予的权限，受信任的插件则获得除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 外的所有请求权限，这 8 项必须在 `plugins/capabilities.toml` 中显式授予。
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。未列入信任列表的原生插件也在没有沙箱的情况下运行，Calcite 会在加载未列入的原生库时记录警告，并在 `require-trusted-plugins=false` 自动授予高权限能力时在启动日志中列出它们。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。在严格模式（`require-trusted-plugins=true`）下，未列入的插件只获得 9 项基础权限或 `plugins/capabilities.toml` 中显式授予的权限，受信任的插件则获得除 `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` 和 `protect_mining` 外的所有请求权限，这 10 项必须在 `plugins/capabilities.toml` 中显式授予。
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 
@@ -293,6 +304,41 @@ Calcite 在 `cache/plugins/packs/` 中为每个由游戏端口提供的资源包
 - **负载：** 网页有自己的线程，访客不会拖慢游戏，但会共用服务器的带宽。所有网页合计最多有 1,000 个连接，等待发送的数据最多占用 64 MiB 内存。在 Linux 和 macOS 上，每个连接占用两个文件描述符。Calcite 会为此提高自身的上限，但如果 `ulimit -Hn` 低于 2,512，可容纳的连接会更少。
 - **重启：** 在 Linux 和 macOS 上启用 `crash-keep-players` 时，网页在崩溃和热重启期间保持可用。否则已打开的网页会断开，浏览器需要重新连接。
 - **Windows：** 游戏端口上的网页可能要等待耗时较长的刻。使用 `plugin-web-bind` 则不会。
+
+### AI 智能体 {#ai-agents}
+
+设置 `agent-tools=true` 后，Claude Code、Codex 等 AI 智能体可以通过 MCP 使用服务端，每个智能体都有自己的密钥。该功能默认关闭。
+
+1. 设置 `agent-tools=true` 并重启。日志会给出智能体的连接地址：`http://localhost:25585/mcp`；如果设置了 `management-server-port`，则使用该端口。
+2. 在控制台输入 `agents add <name> <level>`。密钥会写入 `agents/<name>.key`。
+3. 将地址和密钥交给智能体，密钥以 bearer token 的形式发送：`Authorization: Bearer <key>`。
+
+级别为 `look`、`play` 或 `full`。每个级别都包含前面级别的工具。
+
+- **`look`**：查看服务端状态和在线玩家、tick 耗时、内存和每个插件的开销、日志和设置，以及某个区域的方块、实体和地图。不会改动任何内容。
+- **`play`**：还有一个自己的玩家，名为 `AI-<name>`，可以加入、环顾四周、行走、聊天和离开。它不需要 Minecraft 账号，也不检查白名单，但你可以踢出或封禁它。它不占用玩家名额，睡觉时也不必等它。最多 8 个同时在线。智能体 10 分钟没有使用它，或者服务器重启、回到存档点时，它会离开。这个玩家看不到墙后的东西，但 `look` 的工具可以。
+- **`full`**：像控制台一样执行命令、更改设置并运行 tick。只应授予你愿意交出控制台的智能体。管理员会收到其命令执行结果的通知。它不能使用 `/agents`。与 RCON 一样，只有设置 `restart-into-from-rcon=true` 后，它才能更新 Calcite 和更改插件。它还可以[保存服务器的存档点](#moments)并返回该存档点。
+
+- **谁可以连接：** 只有本机上的程序。如需让其他计算机连接，请将 `management-server-host` 设为它们能访问的地址，并将 `management-server-tls-keystore` 设为你的证书。没有 TLS 时，智能体无法通过该地址连接。
+- **启用管理服务器时：** 智能体使用管理服务器的地址和端口。请设置 `management-server-port`，因为 0 会在每次启动时另选端口。
+- **日志：** 每个智能体的操作都记录在 `logs/agents/<name>.log` 中。
+- **机密信息：** 智能体看不到任何密码或密钥。玩家写的文字会标明来自玩家，智能体可以将其与你的指示区分开。日志和设置的其余内容它们都能看到，例如玩家的 IP 地址和世界种子。
+- **移除：** `agents remove <name>`。密钥立即失效。
+
+### 存档点 {#moments}
+
+`/moment save <name>` 会保存服务器此刻的全部状态：所有维度、玩家以及插件保存的内容。`/moment back <name>` 让服务器回到那一刻，玩家保持连接，只会看到加载画面。它适合尝试改动后再撤销，需要 4 级权限或控制台。
+
+- **返回之后：** 游戏会冻结，直到执行 `/tick unfreeze`。要立即继续运行，请使用 `/moment back <name> run`。
+- **保持现状的内容：** Calcite、插件及其 `config.toml`、设置、管理员、白名单、封禁和智能体。
+- **撤销返回：** 返回之前的服务器会保存为存档点 `before-going-back`，下次返回时会被替换。
+- **无法撤销的内容：** 插件通过网络做过的事，以及原生插件自行保存的文件。`save_moment` 和 `list_moments` 会告诉智能体哪些插件可能做过这些事。
+- **重新开始的内容：** 生物的目标、打开的箱子、挖到一半的方块，与重启后相同。
+- **空间：** 存档点位于 `moments` 文件夹，最多 10 个，`before-going-back` 不计入其中。磁盘支持时，未更改的文件会在存档点之间共享。必须保留 1 GB 可用空间。
+- **被拒绝的情况：** 服务器的世界由存储插件保存、正在录制输入、磁盘空间不足，或者需要移动的文件夹中有链接或本身是独立的磁盘。如果存档点来自其他世界或其他 Minecraft 版本，或者缺少生成其地形的插件，也无法返回。
+- **在 Windows 上，以及设置 `hot-restart=false` 时：** 服务器需要停止并重新启动才能返回，因此玩家必须重新加入。设置 `crash-guard=false` 时无法返回。
+
+存档点不是备份，因为它们与世界在同一块磁盘上。
 
 ### 插件目录 {#the-plugin-directory}
 

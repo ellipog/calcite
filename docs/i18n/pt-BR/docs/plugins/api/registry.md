@@ -11,7 +11,7 @@ Os plugins registram suas entradas ao carregar. Os novos IDs ficam no fim dos re
 
 ## registry_register
 
-Registra uma entrada ao carregar o plugin. Os mundos salvam o ID com namespace. Com `reconfigure`, o mesmo plugin pode declarar o item novamente com alterações compatíveis nos valores padrão, em `swings` ou em `breaks_blocks` e manter o identificador de referência.
+Registra uma entrada ao carregar o plugin. Os mundos salvam o ID com namespace. Com `reconfigure`, o mesmo plugin pode declarar o item novamente com alterações compatíveis nos valores padrão, em `swings` ou em `breaks_blocks` e manter o identificador de referência. Para um item com base do vanilla, use `reloadable:1b` para substituir a definição ou `{retired:1b}` para reservar o ID para as pilhas salvas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Resultado: `u32`. O primeiro ID de estado do bloco. Os demais seguem em ordem de
 
 ## recipe_register
 
-Registra uma receita durante o carregamento. Use o prefixo `minecraft:` com `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` ou `smithing_trim`. Pacotes de dados têm prioridade. Alterações exigem reiniciar o servidor. O limite é de 256 receitas por plugin e 1024 no total. Em receitas com formato, sem formato e de transmutação, defina `player_only` como true para excluir a fabricação automática e a mistura de corantes. Verifique as permissões do jogador em `craft_item`. O padrão é false. Para um ornamento, informe o identificador de `pattern` no lugar de `result`. O servidor ignora receitas cujo padrão não está disponível. Registre a receita personalizada e seu exemplo calcite:example por recipe_register após registrar o serializador. Receitas de serializadores personalizados dos datapacks mantêm apenas o tipo, portanto os exemplos devem ser declarados por esta API.
+Registra uma receita durante o carregamento. Use o prefixo `minecraft:` com `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` ou `smithing_trim`. Pacotes de dados têm prioridade. Por padrão, as alterações exigem reiniciar o servidor. Com `plugin-reload-registry-policy=reconfigure`, uma recarga bem-sucedida substitui toda a lista de receitas deste plugin. As receitas omitidas são removidas. O limite é de 256 receitas por plugin e 1024 no total. Em receitas com formato, sem formato e de transmutação, defina `player_only` como true para excluir a fabricação automática e a mistura de corantes. Verifique as permissões do jogador em `craft_item`. O padrão é false. Para um ornamento, informe o identificador de `pattern` no lugar de `result`. O servidor ignora receitas cujo padrão não está disponível. Registre a receita personalizada e seu exemplo calcite:example por recipe_register após registrar o serializador. Receitas de serializadores personalizados dos datapacks mantêm apenas o tipo, portanto os exemplos devem ser declarados por esta API.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## recipe_stream
 
-Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis de datapacks, declarações de plugins e receitas player_only. Serializadores de fabricação personalizados podem fornecer um exemplo shaped ou shapeless validado em calcite:example por recipe_register. Omite ingredientes com condições de componentes e matchers personalizados sem exemplo. Retorna wrong_phase antes de as receitas estarem prontas.
+Codifica as receitas da tabela ativa para clientes modificados. Inclui receitas de pacotes de dados carregados e declarações de plugins que um codec de fluxo vanilla compatível consiga representar. Serializadores de fabricação personalizados podem fornecer um exemplo shaped ou shapeless validado em `calcite:example`. Receitas apenas para jogadores são incluídas. Ingredientes com condições de componentes e matchers personalizados sem exemplo são omitidos. Retorna `wrong_phase` antes de as receitas estarem prontas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Resultado: `bytes`. A quantidade de grupos como VarInt. Cada grupo contém o ID 
 
 ## recipe_holders_stream
 
-Codifica receitas ativas para clientes modificados. Inclui receitas compatíveis de datapacks, declarações de plugins e receitas player_only. Serializadores de fabricação personalizados podem fornecer um exemplo shaped ou shapeless validado em calcite:example por recipe_register. Omite ingredientes com condições de componentes e matchers personalizados sem exemplo. Retorna wrong_phase antes de as receitas estarem prontas.
+Codifica as receitas ativas como recipe holders vanilla, incluindo os tipos de receita presentes. Serializadores de fabricação personalizados podem fornecer um exemplo shaped ou shapeless validado em `calcite:example`. Receitas apenas para jogadores são incluídas. Ingredientes com condições de componentes e matchers personalizados sem exemplo são omitidos. Retorna `wrong_phase` antes de as receitas estarem prontas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

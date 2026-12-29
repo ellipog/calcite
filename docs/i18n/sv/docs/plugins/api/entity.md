@@ -408,3 +408,46 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Filtret, ett av pluginens egna. |
 
 Resultat: `bool`. Om den går igenom.
+
+## entity_swing
+
+Köar en armrörelse om anropet lyckas. Entiteten måste vara levande. Anfallsstyrkan påverkas inte. Inget händer under första halvan av en tidigare sving, eller om föremålet i spelarens hand inte kan svingas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, varelse eller ett rustningsställ. |
+| `hand` | `u32` | 0 för huvudhanden, 1 för den andra. |
+| `kind` | `u32` | 0 utan rörelse, 1 för slag, 2 för stick. |
+| `duration` | `i32` | Grundtid i tick, minst noll. En sving kan inte avslutas i förtid. |
+| `to_self` | `bool` | Skicka även rörelsen till spelaren som svingar armen. |
+
+Returnerar 0 vid framgång.
+
+## entity_hurt_animation
+
+Vid ett lyckat anrop köas en träffanimation. Entiteten tar ingen skada och knuffas inte bort. Bara spelare som följer entiteten ser animationen, samt den träffade spelaren om du väljer den som mottagare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spelaren, moben eller rustningsstället som ska se ut att bli träffad. |
+| `yaw` | `f32` | Riktningen som träffen kommer från, i grader medurs från rakt fram. Värdet måste vara ändligt. Bara den träffade spelarens kamera använder det. |
+| `viewer` | [`handle:player`](README.md#handles) | En mottagare, även den träffade spelaren själv. Utan mottagare visas träffen för alla som följer entiteten utom den träffade spelaren. Kan vara nollhandtaget. |
+| `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
+
+Returnerar 0 vid framgång.

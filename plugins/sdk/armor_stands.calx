@@ -1,0 +1,196 @@
+/// Poses and player equipment locks on real armor stands.
+module armor_stands
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Vec3, World}
+import equipment.{Slot}
+import kit.{one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// A body part's rotation about each local axis, in degrees. Full turns are dropped: 405 reads back
+/// as 45.
+pub struct StandRotation {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+/// A restriction on a player's use of the slot. Equipment commands still work, and dispensers check
+/// only `Disabled`.
+pub enum StandLock {
+    /// Skip this slot when choosing where an item goes. It doesn't keep an item in the main hand.
+    Disabled
+    /// Keep what's already in the slot.
+    RemoveOrReplace
+    /// Leave the slot empty when a player tries to fill it.
+    Add
+}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn lock_bit(slot: Slot, lock: StandLock) -> i32 ! AbiError {
+    let bit = match slot {
+        Slot.MainHand => 0,
+        Slot.Feet => 1,
+        Slot.Legs => 2,
+        Slot.Chest => 3,
+        Slot.Head => 4,
+        Slot.OffHand => 5,
+        Slot.Body | Slot.Saddle => fail invalid(),
+    }
+    let shift = match lock {
+        StandLock.Disabled => 0,
+        StandLock.RemoveOrReplace => 8,
+        StandLock.Add => 16,
+    }
+    return 1 << (bit + shift)
+}
+
+fn check_stand(ctx: RegionCtx, entity: Entity) ! AbiError {
+    let current = try ctx.entity_snapshot(entity)
+    let stand = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:armor_stand")
+    if current.kind != stand.raw { fail invalid() }
+}
+
+fn saved(ctx: RegionCtx, entity: Entity) -> LinkedMap<String, Tag> ! AbiError {
+    let Tag.Compound(data) = try one_tag(try ctx.entity_nbt_read(entity)) else fail malformed()
+    return data
+}
+
+fn locks(data: LinkedMap<String, Tag>) -> i32 ! AbiError {
+    let Tag.Int(mask) = data.find("DisabledSlots") else fail malformed()
+    return mask
+}
+
+fn flag(data: LinkedMap<String, Tag>, key: str) -> bool ! AbiError {
+    let field = data.find(String(key)) else {
+        if key == "Marker" { return false }
+        fail malformed()
+    }
+    let Tag.Byte(value) = field else fail malformed()
+    return value != 0
+}
+
+fn rotation(poses: LinkedMap<String, Tag>, key: str, default_pose: StandRotation) -> StandRotation ! AbiError {
+    let pose = poses.find(String(key)) else return default_pose
+    let Tag.List(v) = pose else fail malformed()
+    if v.len() != 3 { fail malformed() }
+    let Tag.Float(x) = v[0] else fail malformed()
+    let Tag.Float(y) = v[1] else fail malformed()
+    let Tag.Float(z) = v[2] else fail malformed()
+    if not x.is_finite() or not y.is_finite() or not z.is_finite() { fail malformed() }
+    return StandRotation { x: x, y: y, z: z }
+}
+
+/// A snapshot. The stand omits default poses from its saved data.
+pub struct ArmorStand {
+    pub head: StandRotation
+    pub body: StandRotation
+    pub left_arm: StandRotation
+    pub right_arm: StandRotation
+    pub left_leg: StandRotation
+    pub right_leg: StandRotation
+    pub small: bool
+    pub arms: bool
+    pub base_plate: bool
+    pub visible: bool
+    pub marker: bool
+    mask: i32
+}
+
+impl ArmorStand {
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> ArmorStand ! AbiError {
+        let region = ctx.blocks_ctx()
+        try check_stand(region, entity)
+        let data = try saved(region, entity)
+        let Tag.Compound(poses) = data.find("Pose") else fail malformed()
+        return ArmorStand {
+            head: try rotation(poses, "Head", StandRotation {}),
+            body: try rotation(poses, "Body", StandRotation {}),
+            left_arm: try rotation(poses, "LeftArm", StandRotation { x: -10.0, z: -10.0 }),
+            right_arm: try rotation(poses, "RightArm", StandRotation { x: -15.0, z: 10.0 }),
+            left_leg: try rotation(poses, "LeftLeg", StandRotation { x: -1.0, z: -1.0 }),
+            right_leg: try rotation(poses, "RightLeg", StandRotation { x: 1.0, z: 1.0 }),
+            small: try flag(data, "Small"),
+            arms: try flag(data, "ShowArms"),
+            base_plate: not (try flag(data, "NoBasePlate")),
+            visible: not (try flag(data, "Invisible")),
+            marker: try flag(data, "Marker"),
+            mask: try locks(data),
+        }
+    }
+
+    /// Only the explicit lock. A marker or hidden arms can also prevent use.
+    pub fn locked(self, slot: Slot, lock: StandLock) -> bool ! AbiError {
+        return self.mask & (try lock_bit(slot, lock)) != 0
+    }
+}
+
+/// Only the fields to change. Give all three angles of each part you turn.
+pub struct StandEdit {
+    pub head: StandRotation? = none
+    pub body: StandRotation? = none
+    pub left_arm: StandRotation? = none
+    pub right_arm: StandRotation? = none
+    pub left_leg: StandRotation? = none
+    pub right_leg: StandRotation? = none
+    pub small: bool? = none
+    pub arms: bool? = none
+    pub base_plate: bool? = none
+    pub visible: bool? = none
+    pub marker: bool? = none
+    changed: i32 = 0
+    enabled: i32 = 0
+}
+
+fn turn(poses: mut LinkedMap<String, Tag>, key: str, pose: StandRotation?) ! AbiError {
+    let p = pose else return
+    if not p.x.is_finite() or not p.y.is_finite() or not p.z.is_finite() { fail invalid() }
+    poses.insert(String(key), Tag.List([Tag.Float(p.x % 360.0f32), Tag.Float(p.y % 360.0f32), Tag.Float(p.z % 360.0f32)]))
+}
+
+impl StandEdit {
+    /// Set or clear a lock. The last change to the same lock wins.
+    pub fn set_lock(mut self, slot: Slot, lock: StandLock, on: bool) ! AbiError {
+        let bit = try lock_bit(slot, lock)
+        self.changed |= bit
+        if on { self.enabled |= bit } else { self.enabled &= ~bit }
+    }
+
+    fn bytes(self, previous: i32) -> List<u8> ! AbiError {
+        var poses = LinkedMap<String, Tag>()
+        try turn(mut poses, "Head", self.head)
+        try turn(mut poses, "Body", self.body)
+        try turn(mut poses, "LeftArm", self.left_arm)
+        try turn(mut poses, "RightArm", self.right_arm)
+        try turn(mut poses, "LeftLeg", self.left_leg)
+        try turn(mut poses, "RightLeg", self.right_leg)
+        var data = LinkedMap<String, Tag>()
+        if not poses.is_empty() { data.insert("Pose", Tag.Compound(poses)) }
+        if let value = self.small { data.insert("Small", value.to_nbt()) }
+        if let value = self.arms { data.insert("ShowArms", value.to_nbt()) }
+        if let value = self.base_plate { data.insert("NoBasePlate", (not value).to_nbt()) }
+        if let value = self.visible { data.insert("Invisible", (not value).to_nbt()) }
+        if let value = self.marker { data.insert("Marker", value.to_nbt()) }
+        if self.changed != 0 { data.insert("DisabledSlots", Tag.Int((previous & ~self.changed) | self.enabled)) }
+        return to_bytes(Tag.Compound(data))
+    }
+
+    /// Queue one merge. All locks share one integer, so group changes in one edit.
+    /// A second edit queued in the same call starts from the old locks and undoes the first one's lock
+    /// changes. A stand spawned in the same call gives `stale_handle`.
+    pub fn apply<C: BlockCtx>(self, ctx: C, entity: Entity) ! AbiError {
+        let region = ctx.blocks_ctx()
+        try check_stand(region, entity)
+        let mask = if self.changed == 0 { 0 } else { try locks(try saved(region, entity)) }
+        try region.entity_nbt_merge(entity, try self.bytes(mask))
+    }
+
+    /// Queue a stand with the given poses, flags and locks.
+    pub fn spawn<C: BlockCtx>(self, ctx: C, world: World, at: Vec3) -> Entity ! AbiError {
+        let region = ctx.blocks_ctx()
+        let stand = try region.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:armor_stand")
+        return try region.entity_spawn(world, stand, at, try self.bytes(0))
+    }
+}

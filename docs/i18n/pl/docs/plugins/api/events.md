@@ -302,6 +302,10 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu. Od wersji 1.62. Opcjonalne. |
+| `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
+| `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
+| `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Gracz otwiera pojemnik.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
+| `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwierany jeszcze pojemnik. Od wersji 1.62. Opcjonalne. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać `roll` (losowania) lub `resume` (wznowienia zapisanego widoku). Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.62. Opcjonalne. |
 
 ## container_close
 
@@ -1035,8 +1042,9 @@ Zdarzenie występuje przed użyciem trzymanego stosu przez gracza, gdy użycie n
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Stos trzymany w ręce. |
 | `sneaking` | `bool` | nie | Czy według serwera gracz się skrada. |
-| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Serwer zachowa przedmiot i zastosuje tylko wskazany czas odnowienia. |
+| `handled` | `bool` | tak | Ustaw true, aby zastąpić zwykłe użycie. Żądany czas odnowienia dotyczy pierwotnego przedmiotu. Przedmiot pozostaje w ręce, chyba że zmieni go `after_use` lub transakcja. |
 | `cooldown_ticks` | `i32` | tak | Wartość od 1 do 72000 ustawia czas odnowienia w tickach dla domyślnej grupy stosu, niezależnie od tego, czy wtyczka obsłużyła użycie. Odliczanie zaczyna się w chwili użycia i zastępuje własny czas odnowienia przedmiotu. Wartość 0 nie uruchamia odliczania, a przy zwykłym użyciu przedmiot zachowuje własny czas odnowienia. |
+| `after_use` | `item` | tak | Proponowany stos. Wymaga `world_write`. Pusty tag złożony opróżnia rękę. Pusta sekwencja bajtów wycofuje propozycję. Nieprawidłowy stos, brak możliwości jego zapisu, zwiększenie liczby sztuk oraz zmiana identyfikatora przedmiotu lub obowiązującego `use_cooldown` dają `bad_argument`. Po transakcji w tym samym użyciu wynikiem jest `conflict`. Propozycja przepada, jeśli przy wyjściu z funkcji obsługi `handled` ma wartość false. `Observe` widzi propozycję przed jej zastosowaniem. Anulowanie użycia lub zmiana zawartości ręki odrzuca zmianę i czas odnowienia. Opcjonalne. |
 
 ## player_crafted
 
@@ -1279,6 +1287,7 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 | `item` | `str` | nie | Identyfikator w rejestrze przedmiotu będącego pociskiem lub stosu, z którego pocisk powstał, np. `minecraft:arrow`. Brak w przypadku haczyka wędki. Opcjonalne. |
 | `pos` | `vec3` | nie | Miejsce wystrzelenia, w blokach. |
 | `velocity` | `vec3` | tak | Prędkość początkowa w blokach na tick. Każda zmieniona składowa musi być skończoną liczbą od -10 do 10 włącznie. |
+| `fishing_max_distance` | `f64` | tak | Tylko przy zarzucaniu wędki. Jak daleko od właściciela może być haczyk, w blokach, początkowo 32. Handler może ustawić wartość powyżej 0 i do 512 i nie może jej usunąć. Opcjonalne. |
 
 ## recipe_book_place
 
@@ -1312,13 +1321,302 @@ Gracz kliknął blok lewym przyciskiem myszy. Zaczyna go kopać albo niszczy go 
 | `state` | `u32` | nie | ID stanu bloku nadane w czasie działania serwera. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
 
+## projectile_prepare
+
+Wywoływane raz przed załadowaniem kuszy, oddaniem salwy, rzutem przedmiotem, zarzuceniem wędki, rzuceniem oka Endera lub użyciem rakiety przez gracza. Anulowanie zachowuje amunicję, ładunek i wytrzymałość. Ładowanie i strzał to osobne czynności. Zwijanie żyłki i użycie Torpedy nie wywołują zdarzenia. Pominięcie pytania także blokuje użycie. Oko Endera pyta przed rozpoczęciem szukania twierdzy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
+| `item` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `ammo` | `item` | nie | Wybrany stos amunicji przed pobraniem lub pierwszy załadowany pocisk przy strzale z kuszy. Pole pomijane bez osobnej amunicji. Opcjonalne. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nie | Czy gracz ładuje broń, czy strzela. |
+| `power` | `f32` | nie | Siła strzału z łuku od 0,1 do 1. Brak dla innych przedmiotów. Opcjonalne. |
+
+## projectile_fired
+
+Wywoływane raz na każdy pocisk gracza przyjęty przez świat, w tym rzucone trójzęby, rakiety odpalone ręcznie i oczy Endera. Anulowany strzał i odmowa utworzenia pocisku nie wywołują zdarzenia. Następuje przed efektami zaklęć przy tworzeniu pocisku. Gdy gracz wyczerpie budżet lub zdarzenie jest zbyt duże, serwer może pominąć powiadomienie. Nie licz w ten sposób amunicji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz używający przedmiotu. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Użyta ręka. |
+| `item` | `item` | nie | Cały stos w ręce przed użyciem, wraz ze wszystkimi załadowanymi pociskami. |
+| `ammo` | `item` | nie | Dokładna strzała lub rakieta wystrzelona z broni. Pole pomijane bez osobnej amunicji. Opcjonalne. |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Przyjęty pocisk. Użyj tego uchwytu do rozpoznania go w `projectile_hit`. |
+| `shot` | `i64` | nie | Dodatni numer strzału w ramach bieżącego połączenia gracza. Wszystkie pociski w salwie mają ten sam numer. |
+| `index` | `i32` | nie | Pozycja w salwie liczona od 0, zawsze 0 dla pojedynczego strzału. Anulowane, odrzucone lub pominięte pociski pozostawiają luki. |
+
+## item_damage
+
+Przedmiot używany lub noszony przez gracza zaraz straci wytrzymałość. Anulowanie chroni przedmiot i pozwala dokończyć czynność.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+| `can_break` | `bool` | nie | Czy przy tym użyciu przedmiot może się zniszczyć. |
+
+## mob_item_damage
+
+Ekwipunek stworzenia zaraz straci wytrzymałość. Anulowanie zapobiega zużyciu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt używający lub noszący przedmiot. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `amount` | `i32` | tak | Ubytek wytrzymałości po uwzględnieniu zaklęć. Ustaw zero, aby mu zapobiec. |
+| `asked` | `i32` | nie | Koszt wytrzymałości przed uwzględnieniem zaklęć. |
+| `left` | `i32` | nie | Pozostała wytrzymałość przed zmianą. |
+| `max` | `i32` | nie | Maksymalna wytrzymałość. |
+
+## item_mend
+
+Doświadczenie ma naprawić przedmiot. Anulowanie pozostawia go bez zmian i przekazuje graczowi pozostałe doświadczenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `item` | `item` | nie | Stos przed zmianą. |
+| `slot` | `i32` | nie | Pierwotne miejsce w ekwipunku lub -1 dla przedmiotu na kursorze albo poza ekwipunkiem. |
+| `orb` | [`handle:entity`](README.md#handles) | nie | Kula doświadczenia. Pole pomijane przy doświadczeniu z wydobycia. Opcjonalne. |
+| `points` | `i32` | nie | Liczba dostępnych punktów doświadczenia. |
+| `amount` | `i32` | tak | Przywracana wytrzymałość. Może przekroczyć worth do wysokości uszkodzenia przedmiotu. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się byt. |
+| `equipment` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `target` | `i32` | tak | Miejsce przedmiotu do naprawy. Ustaw indeks w ekwipunku od 0 do 40. |
+| `worth` | `i32` | nie | Liczba punktów wytrzymałości, które można przywrócić dostępnym doświadczeniem. |
+| `left` | `i32` | tak | Zachowane doświadczenie od zera do points. Zwykły koszt jest zaokrąglany w dół i może wynosić zero. Opcjonalne. |
+
+## anvil_prepare
+
+Kowadło ustala wynik po zmianie któregoś stosu lub nazwy. Zdarzenie nie zachodzi, gdy pierwsze pole jest puste. Procedury obsługi ustalają wyświetlany wynik oraz koszt. Anulowanie pozostawia puste pole wyniku. Odbiór opróżnia pierwsze pole, zużywa `materials` przedmiotów z drugiego i `cost` poziomów oraz może uszkodzić kowadło. W trybie kreatywnym nie obowiązują koszt poziomów ani `limit`. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Kowadło, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `first` | `item` | nie | Stos w pierwszym polu. |
+| `second` | `item` | nie | Stos w drugim polu, pomijany, gdy jest pusty. Opcjonalne. |
+| `name` | `str` | nie | Wpisana nazwa do 50 znaków lub pusty ciąg. Klient wysyła nazwę po każdym naciśnięciu klawisza. |
+| `result` | `item` | tak | Wynik, nawet jeśli jest za drogi. Pomijany, gdy go nie ma. Można ustawić własny wynik. Opcjonalne. |
+| `cost` | `i32` | tak | Koszt w poziomach od 0 do 32767. Wartość 0 oznacza brak opłaty. |
+| `materials` | `i32` | tak | Liczba zużywanych przedmiotów z drugiego stosu, najwyżej tyle, ile zawiera stos. |
+| `limit` | `i32` | tak | Próg zbyt wysokiego kosztu, domyślnie 40, co najmniej 1. Sama zmiana nazwy jest zawsze możliwa. Klient od 40 poziomów wyświetla „Zbyt drogie!”, nawet gdy wolno odebrać wynik. |
+| `uncapped` | `item` | nie | Wynik bez ograniczenia poziomów zaklęć, pomijany, gdy nic się nie zmienia. Opcjonalne. |
+| `uncapped_cost` | `i32` | nie | Koszt wyniku `uncapped`. Może przekroczyć 32767. Procedura może ustawić `cost` najwyżej na 32767. Opcjonalne. |
+
+## grindstone_prepare
+
+Kamień szlifierski ustala wynik po zmianie jednego ze stosów. Zdarzenie nie zachodzi, gdy oba pola są puste. Procedury obsługi ustalają wynik, który gracz widzi i może odebrać. Anulowanie pozostawia puste pole wyniku. Odbiór opróżnia oba pola wejściowe. Oba pola wejściowe nadal przyjmują tylko przedmioty dozwolone przez grę, czyli takie, które mogą się zużywać lub mają zaklęcia. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Kamień szlifierski, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `first` | `item` | nie | Stos w górnym polu, pomijany, gdy jest pusty. Opcjonalne. |
+| `second` | `item` | nie | Stos w dolnym polu, pomijany, gdy jest pusty. Opcjonalne. |
+| `result` | `item` | tak | Wynik, pomijany, gdy go nie ma. Można ustawić własny wynik. Opcjonalne. |
+| `xp_min` | `i32` | tak | Najmniejsza liczba punktów doświadczenia, od 0 do 1000000. |
+| `xp_max` | `i32` | tak | Największa liczba punktów doświadczenia, od 0 do 1000000. Przy odbiorze liczba jest losowana pomiędzy obiema granicami. Wartości poniżej `xp_min` są traktowane jak `xp_min`. |
+
+## enchanting_prepare
+
+Stół do zaklinania oblicza oferty dla włożonego przedmiotu. Przy pustym polu zdarzenie nie zachodzi. Procedury obsługi ustalają wyświetlane oferty i działanie przycisków. Po anulowaniu nie ma ofert. Ziarno się nie zmienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Stół, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `item` | `item` | nie | Przedmiot. |
+| `enchantable` | `bool` | nie | Czy przedmiot można normalnie zakląć przy stole. Procedura może dodać oferty również dla innych przedmiotów. |
+| `shelves` | `i32` | nie | Liczba biblioteczek w zasięgu stołu, od 0 do 32. Gra uwzględnia najwyżej 15. |
+| `lapis` | `i32` | nie | Lazuryt w stole. |
+| `seed` | `i32` | nie | Ziarno użyte do utworzenia ofert. |
+| `offers` | `list:nbt` | tak | Trzy oferty od góry do dołu. Każda zawiera `required_level`, czyli wymagany poziom od 0 do 32767 (0 oznacza brak oferty), `enchantments`, czyli poziomy od 1 do 255 według identyfikatorów, oraz wskazówkę `clue` i `clue_level`. Bez `clue` serwer wybiera jedno z przyznawanych zaklęć, a pusty ciąg ukrywa wskazówkę. Oferty zużywają odpowiednio 1, 2 lub 3 poziomy i tyle samo lazurytu. Zmiana zaklęć aktualizuje wskazówkę, chyba że zmieniono ją równocześnie. |
+
+## enchanting_apply
+
+Gracz zamierza zakląć przedmiot przy stole do zaklinania. Poza trybem kreatywnym ma wymagany poziom i lazuryt. Anulowanie niczego nie zużywa, a oferty i ziarno pozostają bez zmian. Zdarzenie nie zachodzi, jeśli oferta nie daje żadnego zaklęcia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Stół, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `button` | `i32` | nie | Numer oferty, od 0 do 2 od góry do dołu. |
+| `item` | `item` | tak | Przedmiot przed zaklęciem. Można go zastąpić innym. Książka staje się potem zaklętą książką. |
+| `enchantments` | `nbt` | tak | Zaklęcia według identyfikatorów, z poziomami od 1 do 255. Wyższy poziom już obecnego zaklęcia pozostaje. Pusty znacznik złożony nic nie dodaje, pozostałe skutki nadal obowiązują. |
+| `clue` | `str` | nie | Zaklęcie pokazane graczowi, pomijane przy braku wskazówki. Opcjonalne. |
+| `clue_level` | `i32` | nie | Poziom `clue`. Opcjonalne. |
+| `required_level` | `i32` | nie | Poziom wymagany przez ofertę. |
+| `levels` | `i32` | tak | Zużywane poziomy, domyślnie od 1 do 3, co najmniej 0. Gracz w trybie kreatywnym także je traci. Jeśli inny gracz ma za mało poziomów, nic się nie dzieje. |
+| `lapis` | `i32` | tak | Zużywany lazuryt, domyślnie od 1 do 3, co najmniej 0. Tryb kreatywny nie zużywa lazurytu. Jeśli w pozostałych trybach zapas jest za mały, nic się nie dzieje. |
+
+## smithing_prepare
+
+Stół kowalski ma wynik dla obecnych składników. Procedury obsługi mogą zmienić wynik i zużycie szablonów oraz dodatków. Odebranie wyniku zawsze zużywa jeden przedmiot bazowy. Anulowanie pozostawia puste pole wyniku. Każdy kolejny wynik wymaga osobnej decyzji, również przy stosach składników. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Stół, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `recipe` | `str` | nie | Identyfikator pasującej receptury, jeśli istnieje. Obecnie zdarzenie zachodzi tylko wtedy, gdy receptura pasuje. Opcjonalne. |
+| `template` | `item` | nie | Stos szablonów, pomijany, gdy jest pusty. Opcjonalne. |
+| `base` | `item` | nie | Stos przedmiotów bazowych. |
+| `addition` | `item` | nie | Stos dodatków, pomijany, gdy jest pusty. Opcjonalne. |
+| `result` | `item` | tak | Wynik, który otrzyma gracz. Pole jest pomijane, jeśli nie ma wyniku. Ustaw pustą sekwencję bajtów, aby go usunąć. Opcjonalne. |
+| `template_cost` | `i32` | tak | Liczba zużywanych szablonów, od zera do liczby w polu. |
+| `addition_cost` | `i32` | tak | Liczba zużywanych dodatków, od zera do liczby w polu. |
+
+## projectile_enter_liquid
+
+Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocisk znajdzie się w cieczy po przebyciu odcinka poza nią, także w blokach wypełnionych wodą. Nie występuje, gdy pocisk zaczyna ruch w cieczy lub w niej pozostaje. Serwer sprawdza do 256 bloków na odcinek ruchu. Zdarzenia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk. Powiąż go ze zdarzeniem `projectile_fired`, aby ustalić, z jakiego przedmiotu został wystrzelony. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się pocisk. |
+| `pos` | `block_pos` | nie | Pierwszy blok tego ciągłego odcinka cieczy. |
+| `fluid` | `str` | nie | `minecraft:water` lub `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywy byt będący właścicielem pocisku, jeśli jest dostępny w tym świecie. Opcjonalne. |
+
+## jukebox_playlist_advance
+
+Szafa grająca zaraz wymieni płytę z pojemnikiem nad nią. Anulowanie pozostawia oba stosy na miejscu. Wskaźnik zostaje na wybranym slocie. Jeśli stara płyta miała zagrać ponownie, zagra. Pusta szafa może spróbować ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Szafa grająca. |
+| `playlist` | `block_pos` | nie | Pojemnik nad nią. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Migawka listy odtwarzania tylko do odczytu, ważna jedynie w tej procedurze. W przypadku podwójnej skrzyni tylko połowa nad szafą. |
+| `slot` | `i32` | nie | Wybrany slot listy odtwarzania, liczony od zera. |
+| `next_disc` | `item` | nie | Płyta w tym slocie. |
+| `current_disc` | `item` | nie | Płyta w szafie. Pole pomijane, gdy szafa jest pusta. Opcjonalne. |
+
+## experience_orb_rules
+
+Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światach w tym takcie. Każdy takt zaczyna się od ustawień gry Vanilla.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | tak | Na ile bloków poza każdy bok swojej obwiedni kula szuka innych do połączenia, od 0 do 8. Domyślnie 0,5. |
+| `combine_values` | `bool` | tak | Czy kule o dowolnych wartościach łączą się w jedną o wartości równej sumie, do 32 767 punktów doświadczenia. Domyślnie false: łączą się tylko te kule, co w Vanilla. |
+| `pickup_limit` | `i32` | tak | Ile kul gracz zbiera naraz, od 1 do 1024. Domyślnie 1. Przy opóźnieniu 0 mogą pochodzić z wielu stosów, w przeciwnym razie tylko z pierwszego. |
+| `pickup_delay` | `i32` | tak | Liczba ticków do następnego zebrania, od 0 do 20. Domyślnie 2. |
+
+## player_client_tick_end
+
+Serwer przetwarza pakiet `client_tick_end`, zanim wyzeruje flagi ruchu gracza. W trakcie jednego ticku serwera klient może wysłać kilka takich pakietów albo nie wysłać żadnego.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+
+## player_sign_command
+
+Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli może ona wykonywać polecenia. Anulowanie zatrzymuje to polecenie i pozostałe działania przypisane do kliknięcia. Tylko wtyczka z uprawnieniem `console` może zmienić polecenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który kliknął tabliczkę. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się tabliczka. |
+| `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
+| `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
+| `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## player_natural_spawning
+
+Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed naturalnym pojawianiem się mobów i tylko wtedy, gdy któryś rodzaj mobów jest poniżej swojego limitu. Serwer nie pyta o gracza, który się rozłącza, i liczy go z domyślnym promieniem. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
+| `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |
+
 ## player_change_server
 
 Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 86 | 1.52 | region | tak | `core` |
+| 102 | 1.86 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

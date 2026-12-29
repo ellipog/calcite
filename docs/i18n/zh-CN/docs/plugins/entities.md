@@ -54,14 +54,16 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。 |
+| `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
 | `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |
-| `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外，或 `nbt` 带有 `Passengers` 时返回 `bad_argument`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
+| `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外、`nbt` 带有 `Passengers`，或标签不是复合标签时返回 `bad_argument`。字节不是单个 NBT 标签时返回 `bad_layout`。`kind` 不是实体类型时返回 `bad_handle`。世界未加载时返回 `stale_handle`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
 | `entity_remove(entity)` | 移除非玩家实体，不杀死实体，也不掉落物品。 | 对玩家返回 `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 设置速度，单位为格每游戏刻。 | 某个轴的值不是有限值，或绝对值超过 10 时返回 `bad_argument`。`out_of_region`。 |
+| `entity_swing(entity, hand, kind, duration, to_self)` | 安排挥臂，不重置攻击强度。主手为 0，副手为 1。动作类型 0 表示无动作，1 表示挥击，2 表示刺击。时长以游戏刻为单位。设置 `to_self` 可让玩家本人也看到动作。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，调用仍会成功，但不会挥臂。挥臂无法提前结束，因此时长较长的挥臂会在其前半段遮住该实体的其他挥臂。 | 目标不是生物、手或动作类型未知，或时长为负数时返回 `bad_argument`。`out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | 将受击动画加入队列，不造成伤害或击退。每次调用指定一名观看者，或用 `none` 向所有追踪该实体的玩家显示。玩家不会追踪自己，因此要让受击玩家本人也看到，请启用 `to_self`。`yaw` 是攻击的来向，从正前方起顺时针计量，单位为度。它只会让受击玩家自己的视角倾斜，其他人在任何角度下看到的动画都相同。 | 实体不是生物或角度不是有限数值时返回 `bad_argument`。观看者已离开或已死亡时返回 `stale_handle`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |
@@ -106,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 展示实体与交互实体 {#displays-and-interactions}
+
+`calcite.displays` 编辑会随世界保存的实体，所有追踪该实体的玩家都能看到更改。使用 `RegionCtx` 或具有 `whole_world` 权限的 `ServerCtx`。生成和编辑需要 `world_write`，在当前步骤结束时生效。如果只想让一位玩家看到，请使用虚拟对象。
+
+`DisplayState.read` 返回变换、光照和展示内容。展示实体的宽度和高度用于判断是否剔除渲染。交互实体的宽度和高度则会改变判定箱。`Interaction.read` 还会返回上一次攻击和使用的记录，每条已有记录都含有玩家 UUID 和发生时的游戏刻。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+每次调用 `DisplayEdit.apply` 时，最后一个参数都会重新指定插值开始前的延迟，单位为游戏刻。服务器将此值发送给观察者，但不会保存。`teleport_duration` 接受 0 到 59 游戏刻。`Brightness` 分别设置方块光照和天空光照，取值范围均为 0 到 15。`clear_brightness` 会移除该设置，让展示实体重新使用世界光照。编辑器会拒绝负的尺寸和持续时间、包含非有限值的变换以及长度为零的旋转四元数。
+
+要使用 `ItemEdit`，请将 `DisplayKind.Item(some(stack))` 传给 `DisplayEdit.spawn`。之后可以修改 `item_display` 并保留物品堆。合并物品组件无法保证完整替换物品堆。展示方块时请传入已解析的 `BlockData`。
+
 ## 给生物的命令 {#mob-orders}
 
 插件不必替换生物的 AI，也能告诉它做什么。在事件、任务和命令中，`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack` 可用于区域内的任何生物，需要 `providers` 能力和 1.45 及以后的宿主。下面的插件会让铁傀儡追击攻击其他玩家的玩家：
@@ -143,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
 
+## 盔甲架 {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` 返回六个部位的旋转角度，包括手臂和腿部的非零默认值，以及 `small`、`arms`、`base_plate`、`visible` 和 `marker` 标志。使用 `RegionCtx` 或拥有 `whole_world` 权限的 `ServerCtx`。修改需要 `world_write` 权限。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+角度以度为单位，必须是有限值。每个指定的部位都会设置三个轴的角度，省略的轴默认为零。其他部位和装备保持原样。使用 `edit.spawn(ctx, world, at)` 创建盔甲架，在后续调用中读取或编辑它。整圈会被去掉，因此 405 读回时为 45。
+
+`state.locked(slot, lock)` 检查手部或盔甲槽位上明确设置的锁。`Disabled` 让游戏在选择物品放置位置时跳过该槽位。`Add` 禁止向空槽位放入物品，`RemoveOrReplace` 保护已有物品的槽位。隐藏手臂和标记模式也会影响玩家交互。命令仍然可以更换装备。发射器只检查 `Disabled`，而它无法保护主手中的物品：请为此使用 `RemoveOrReplace`。向 `set_lock` 传入 `false` 即可解除锁定。所有锁都保存在同一个整数中，请在一次编辑中完成所有锁定更改。同一回调中的第二次编辑以原来的锁为基础，会撤销第一次编辑对锁的更改。
+
 ## 自定义实体类型 {#custom-entity-types}
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。
@@ -171,14 +218,15 @@ pub struct Brute {
 
 | `mob` 中的键 | 含义 |
 | --- | --- |
-| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。 |
+| `base` | 作为基础的生物：`minecraft:zombie`、`minecraft:skeleton`、`minecraft:spider`、`minecraft:cow`、`minecraft:pig`，从 API 1.51 起还有 `minecraft:sheep`、`minecraft:chicken`、`minecraft:wolf`、`minecraft:creeper`、`minecraft:enderman` 或 `minecraft:iron_golem`。从 API 1.55 起还有 `minecraft:blaze`、`minecraft:phantom`、`minecraft:ghast`、`minecraft:vex`、`minecraft:squid`、`minecraft:glow_squid`、`minecraft:dolphin`和 `minecraft:guardian`。 |
 | `attributes` | 各属性的基础值（默认与基础生物相同）。生物生成时生命值是满的。`minecraft:scale` 改变它的大小，原版客户端也会照此显示。基础生物和 `goals` 中的 goal 都不提供的属性，或超出范围的值会被拒绝。 |
 | `experience` | 玩家杀死它时掉落的经验，最多 1,000,000（默认与基础生物相同）。 |
 | `name` | 客户端没有该类型的译名时显示的名称。 |
 | `goals` | 它的行为：`'base'`（默认）、`'none'` 或 [goal 列表](#goals-of-its-own)。 |
 | `sounds` | 它的声音：`ambient`、`hurt`、`death` 和 `step`，各为一个声音的 ID 或 `'none'`（默认与基础生物相同），以及 `ambient_interval`，即发出环境声后至少安静多少刻。不属于 `minecraft:` 的 ID，只有资源包中含有该声音的玩家才能听到。自 API 1.51 起可用。 |
+| `spawns` | 它[自然生成](#spawning-by-itself)的地点（默认不自然生成）。自 API 1.53 起可用。 |
 
-除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，以及与基础生物相同的 `template`、`width`、`height` 和 `eye_height`。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
+除 `mob` 外，这样的类型还可以有 `callbacks`（仅限 `interact`）、`category`、`summonable`，与基础生物相同的 `width`、`height` 和 `eye_height`，以及 [`template` 和 `data`](#what-its-shown-as)。使用其他键注册时（包括在 `mob` 中），返回 `bad_argument`。
 
 - **它被当作什么：** 基础生物。铁傀儡会攻击以僵尸为基础的生物，被这种生物杀死的村民可能变成僵尸村民。它属于基础生物所在的每个实体类型标签，数据包还可以把它加入更多标签。
 - **选择器和谓词**按它自己的类型判断：`@e[type=zombie]` 不会选中以僵尸为基础的生物。
@@ -186,8 +234,8 @@ pub struct Brute {
 - **玩家使用它时，**它的行为与基础生物相同，除非它的 [`interact` 回调](registries.md#callbacks)处理了这次使用。一次点击可能先为主手、再为副手调用它，因此请检查 `hand`。
 - **掉落物**来自战利品表 `<namespace>:entities/<path>`（如果插件或世界的数据包中有），否则来自基础生物的战利品表。
 - **它不会变成别的生物。** 水、细雪和闪电都不会把它变成其他生物，它不会召来增援，生成时也不会骑乘其他生物。它只与同类型的生物繁殖。
-- **生物上限**按它的 `category` 计算（默认与基础生物相同）。它不会自然生成。
-- **客户端**看到的是基础生物，除非通过重映射认识该类型。
+- **生物上限**按其 `category`（默认与基础生物相同）计算它。它只在 [`spawns`](#spawning-by-itself) 指定的地方自然生成。
+- **客户端**看到的是它的 [`template`](#what-its-shown-as)（默认是基础生物），除非通过重映射认识该类型。
 
 接受它的 ID 的调用和声明，以及它的 `interact` 回调，自 API 1.49 起可用。
 
@@ -229,6 +277,78 @@ pub struct Bull {
 `target` 是 `minecraft:player` 或某种原版生物，绝不包括该生物自己的类型。速度是其移动速度的倍数，最大为 3。这些 goal 运行时不会调用你的插件，`goal_add`、`goal_remove` 和 `goal_move` 可以与它们一起使用，名称以此处为准。`goals` 自 API 1.50 起可用。
 
 限制：`distance` 为 1 到 64，`interval` 为 0 到 1,200 刻，`chance` 为 0 到 1，一个类型最多列出 32 个 goal。超出任何一项的类型都不会被注册，返回 `bad_argument`。
+
+以恼鬼、幻翼、恶魂、鱿鱼或发光鱿鱼为基础的生物只靠基础生物自己的 goal 移动，因此它的 `goals` 只能是 `'base'` 或 `'none'`。以海豚或守卫者为基础的生物不能列出 `FloatGoal`、`WaterAvoidingRandomStrollGoal` 或 `PanicGoal`，这些用于会行走的生物。
+
+### 客户端看到的样子 {#what-its-shown-as}
+
+不认识该类型的客户端看到的是它的 `template`：基础生物，或你指定的另一种原版生物。
+
+```calx
+@entity("brutes:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:guardian'}"#
+    pub template: String = "minecraft:zombie"
+}
+```
+
+对服务器来说它仍是基础生物，大小也与基础生物相同，因此请选择大小相近的生物。客户端能看到它的名字、生命值、效果、火焰、装备和死亡；如果两者都可以是幼体，也能看到它是幼体。只有基础生物才有的东西，例如狼的项圈或守卫者的光束，客户端看不到。末影龙以及不是生物的实体不能作为 `template`。
+
+`data` 为它提供自己的值，只发送给认识该类型的客户端。写法与[普通类型的示例](registries.md#callbacks)相同，但 `index` 要接在基础生物的最后一个之后：
+
+| 基础生物 | 第一个 `index` |
+| --- | --- |
+| `minecraft:skeleton`, `minecraft:spider`, `minecraft:iron_golem`, `minecraft:blaze`, `minecraft:phantom`, `minecraft:ghast`, `minecraft:vex` | 17 |
+| `minecraft:squid`, `minecraft:guardian` | 18 |
+| `minecraft:sheep`, `minecraft:creeper`, `minecraft:enderman`, `minecraft:glow_squid` | 19 |
+| `minecraft:zombie`, `minecraft:cow`, `minecraft:chicken`, `minecraft:dolphin` | 20 |
+| `minecraft:pig` | 21 |
+| `minecraft:wolf` | 25 |
+
+这些值按名称保存在该生物 NBT 的 `calcite:data` 中。用 `{"calcite:data":{"brutes:mood":2}}` 调用 `entity_nbt_merge` 可以修改其中一个。缺少的值或不符合其编解码器的值按默认值处理。需要服务器注册表的编解码器（例如 `item` 和 `text`）会被拒绝。
+
+`data` 和不同于基础生物的 `template` 自 API 1.55 起可用。
+
+### 自然生成 {#spawning-by-itself}
+
+`spawns` 列出该生物像原版生物一样自然生成的生物群系：
+
+```calx
+@entity("brutes:boar")
+pub struct Boar {
+    pub mob: String = #"{base:'minecraft:pig',spawns:[
+        {biomes:'#minecraft:is_forest',weight:10,min:2,max:4},
+        {biomes:['minecraft:plains','minecraft:meadow'],weight:3}
+    ]}"#
+}
+```
+
+| 键 | 含义 |
+| --- | --- |
+| `biomes` | 一个生物群系、一个前面带 `#` 的生物群系标签，或由它们组成的列表。世界中没有的会被跳过。 |
+| `weight` | 在当地同一 `category` 的生物中被选中的频率，1 到 10,000。原版的猪在平原为 10。 |
+| `min`、`max` | 一群的数量，1 到 64（默认为 1，`max` 默认与 `min` 相同）。在新区块之外，一群不会超过基础生物的上限，多数为 4。 |
+
+- **光照、地面和空间**的要求与基础生物相同：以僵尸为基础的需要黑暗，以牛为基础的需要草方块和光照。不考虑它的 `scale`。
+- **`category`** 决定尝试的频率。`monster` 每刻都可能出现，`creature` 则在新区块中出现，之后每 400 刻尝试一次。铁傀儡所属的 `misc` 中没有任何生物会自然生成，因此以它为基础的类型需要另一个 `category`。如果与基础生物的不同，它还决定生物是否保留：`creature` 会保留，其他类别在附近没有玩家时会消失。
+- **结构**如果有自己的生物，例如下界要塞，就只会生成那些生物。
+
+一个类型最多列出 32 项。值超出范围或不是 `summonable` 的类型不会被注册：`bad_argument`。`spawns` 自 API 1.53 起可用。
+
+### 刷怪蛋和刷怪笼 {#spawn-eggs-and-spawners}
+
+从 Calcite 1.2 起，刷怪蛋、刷怪笼和试炼刷怪笼可以使用插件中 `summonable` 类型的 ID，与原版类型相同。不是 `summonable` 的类型不会出现。
+
+```
+/give @s pig_spawn_egg[entity_data={id:"brutes:brute"}]
+/setblock ~ ~ ~ spawner{SpawnData:{entity:{id:"brutes:brute"}}}
+```
+
+- **生物**出现的条件与基础生物相同：以僵尸为基础的生物在刷怪笼处需要黑暗，在和平难度下它的刷怪蛋不起作用。其他类型只需要能容纳其大小的空间。
+- **`MaxNearbyEntities`** 计算的是它自己类型的实体，而不是基础生物的。
+- **鼠标中键**会给创造模式玩家基础生物的刷怪蛋，其中带有该生物自己的 ID。
+- **原版客户端**收到的是基础生物或 `template`，两者都没有时是 `minecraft:marker`。此时刷怪蛋的 `custom_data` 中以 `"calcite:entity"` 保存该类型的 ID。这个键属于服务器，请不要自行设置。
+- **没有你的插件时**，刷怪笼会保留该类型并等待，刷怪蛋则会失去它，此后就是普通的刷怪蛋。
 
 ### 插件未加载时 {#while-the-plugin-isnt-loaded}
 

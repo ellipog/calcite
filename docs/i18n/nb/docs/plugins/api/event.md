@@ -30,7 +30,7 @@ Resultat: [`handle:subscription`](README.md#handles). Abonnementet.
 
 ## event_cancel
 
-Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbrutt til en senere håndterer eventuelt opphever avbrytelsen. Gir `denied` i en `observe`-håndterer eller når hendelsen ikke kan avbrytes, for eksempel ved enkelte `block_break`-hendelser. Endringene til hver håndterer trer i kraft når den returnerer, uansett om hendelsen til slutt avbrytes. Et veto i `player_break_check` eller `block_break_check` kan ikke oppheves, og et forsøk gir `denied`.
+Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbrutt til en senere håndterer eventuelt opphever avbrytelsen. Gir `denied` i en `observe`-håndterer eller når hendelsen ikke kan avbrytes, for eksempel ved enkelte `block_break`-hendelser. Endringene til hver håndterer trer i kraft når den returnerer, uansett om hendelsen til slutt avbrytes. Et veto i `player_break_check`, `block_break_check` eller `player_sign_command` kan ikke oppheves, og et forsøk gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Resultat: [`enum:EventFlag`](types.md#eventflag). Bitene i `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndtereren ikke kalles for de andre. Det virker for `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` og `portal_use`, og gir `bad_argument` for andre hendelser. For `projectile_hit` ser filteret på prosjektilet, ikke på det det treffer. En plugin kan abonnere på en hendelse én gang per prioritet, med eller uten filter. Andre gang returneres `conflict`.
+Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndtereren ikke kalles for de andre. Det virker for `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` og `portal_use`, og gir `bad_argument` for andre hendelser. For begge prosjektilhendelsene sjekker filteret selve prosjektilet. En plugin kan abonnere på en hendelse én gang per prioritet, med eller uten filter. Andre gang returneres `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

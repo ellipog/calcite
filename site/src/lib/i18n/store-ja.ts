@@ -98,6 +98,7 @@ export const STORE_JA: StoreDict = {
 		capabilities: '機能',
 		grant: '（require-trusted-plugins が有効な場合、信頼済みのプラグイン以外は許可が必要）',
 		ownerGrant: '（require-trusted-plugins が有効な場合は許可が必要）',
+		alwaysGrant: '（常にサーバー所有者の明示的な許可が必要）',
 	},
 	capabilities: {
 		events: 'ゲームのイベントに反応する',
@@ -128,11 +129,13 @@ export const STORE_JA: StoreDict = {
 		mine_from_origin: 'プレイヤーが離れた後も、最初のブロックから 16 ブロック以内（別の距離も設定可能）でそのプレイヤーとして採掘を続ける',
 		mining_observer: 'プレイヤーが掘ったものと、アンチ X-ray がその近くで見せたものを読み取る',
 		visibility_control: '特定のプレイヤーに対するアンチ X-ray を一定時間厳しくする',
+		reserved_loot: 'ルートテーブルに応じて未開封のチェストと樽を予約する',
 		whole_world: 'どの呼び出しからでもすべてのプレイヤー、ブロック、エンティティに届く',
 		data_folder: 'Java 版で使っていたフォルダーなど、plugins 内の 1 つのフォルダーを読み書きする',
 		hold_tick: '一度に最大 5 秒サーバーを待たせることがある',
 		web: 'このマシンのプログラムのウェブページをサーバーのアドレスで公開する',
 		live: '自身のメモリを保持したまま動き、ワールド、エンティティ、プレイヤーを即座に読み取り、変更する',
+		ore_settings: '次回の起動時から適用されるサーバーの鉱石の非表示設定を変更する',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
