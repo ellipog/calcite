@@ -666,6 +666,17 @@ Grund für das Erscheinen einer Entität.
 | `conversion` | 8 | Umwandlung einer anderen Entität, etwa bei der Heilung eines Zombiedorfbewohners. |
 | `other` | 9 | Alles andere, etwa ein fallen gelassener Gegenstand, ein Projektil, ein fallender Block, ein gebauter Golem oder ein Überfall. |
 
+### OrbSource
+
+Der Anlass für eine neue Erfahrungskugel. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `bottle` | 0 | Ein Erfahrungsfläschchen ist zerbrochen. |
+| `trade` | 1 | Ein Händler hat einen Handel belohnt. |
+| `breeding` | 2 | Tiere haben sich gepaart. |
+| `fishing` | 3 | Ein Spieler hat einen Fang eingeholt. |
+
 ### WorldgenStage
 
 Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen oder um eigene Logik erweitern kann.

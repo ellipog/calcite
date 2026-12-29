@@ -374,6 +374,7 @@ Una entidad está a punto de llegar a un mundo, sea cual sea su origen. Cancelar
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | El motivo por el que aparece la entidad. |
 | `parent` | [`handle:entity`](README.md#handles) | no | Presente al duplicarse un shulker: el shulker original, que ya se ha teletransportado. Cancelar impide la aparición del duplicado y deja al original en su destino. Es posible que versiones posteriores lo incluyan en otras apariciones, así que comprueba el tipo de la entidad. Opcional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | no | Qué dio lugar a este nuevo orbe de experiencia, si se conoce. Desde 1.114. Versiones posteriores pueden incluirlo en otros orbes, así que si falta trátalo como desconocido. Opcional. |
 
 ## entity_remove
 

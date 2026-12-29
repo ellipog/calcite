@@ -666,6 +666,17 @@ Hvorfor en entitet spawnet.
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
 | `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
 
+### OrbSource
+
+Belønningen som skapte en erfaringskule. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `bottle` | 0 | En erfaringsflaske knuste. |
+| `trade` | 1 | En kjøpmann ga en belønning for en handel. |
+| `breeding` | 2 | Dyr paret seg. |
+| `fishing` | 3 | En spiller dro inn en fangst. |
+
 ### WorldgenStage
 
 Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte eller pakke inn.
