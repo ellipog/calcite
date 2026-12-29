@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` prüft alle Einstellungen und gibt nur geänderte Felder zurück. Ohne Änderungen erhältst du einen leeren Verbund-Tag. Zusätzliche Felder in gewichteten Listen bleiben erhalten. Rufe `block_entity_nbt_merge` im selben Callback auf, um die Änderung einzureihen. Dafür sind `world_write` und `console` erforderlich. Das Zusammenführen ersetzt ganze Listen und kann keine Schlüssel löschen. Der Server prüft den Block und wendet seine eigenen Speicherregeln an.
+Beim Lesen werden die Feldtypen geprüft, damit du auch ungewöhnliche gespeicherte Werte korrigieren kannst. `patch()` prüft und liefert nur Felder, die vom ursprünglich gelesenen Stand abweichen. Ohne Änderungen erhältst du einen leeren Verbund-Tag. Eine geänderte Liste ersetzt die gesamte Liste. Zusätzliche Felder übernommener Einträge bleiben erhalten.
+
+Rufe `block_entity_nbt_merge` im selben Callback für den gelesenen Block auf. Damit reihst du die Änderung ein. Dafür brauchst du `world_write` und `console`. Der Server prüft den Block und wendet seine eigenen Speicherregeln an. Lies den Block nach jedem Zusammenführen erneut, bevor du ihn weiter bearbeitest.
+
+Bei beiden Spawner-Arten bleibt die bereits ausgewählte Kreatur erhalten, wenn du `potentials` änderst. Beim Zusammenführen lassen sich keine Schlüssel löschen. Würden beim Ersetzen von `next_spawn` eines gewöhnlichen Spawners Regeln, Ausrüstung oder andere Daten verloren gehen, liefert `patch()` den Fehler `bad_argument`. Ersetze stattdessen `potentials` und setze `delay = -1`, damit bei der Aktivierung neu gezogen wird. `SpawnPotential.of` prüft die Schreibweise der ID, ohne die Kreatur nachzuschlagen. Bei Prüfungs-Spawnern kannst du die Abklingzeit und die Spielerreichweite nur lesen.
 
 ## Änderungen rückgängig machen {#restoring-changes}
 

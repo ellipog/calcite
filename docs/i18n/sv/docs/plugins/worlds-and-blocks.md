@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` validerar alla inställningar och returnerar bara ändrade fält eller en tom sammansatt tagg om inget har ändrats. Extra fält i viktade listor bevaras. Använd `block_entity_nbt_merge` i samma återanrop för att köa ändringen. Både `world_write` och `console` krävs. En sammanfogning ersätter hela listor och kan inte radera nycklar. Servern kontrollerar blocket och tillämpar sina egna sparregler.
+Vid läsning kontrolleras fälttyperna så att du kan rätta ovanliga sparade värden. `patch()` kontrollerar och returnerar bara de fält som skiljer sig från den ursprungliga avläsningen. Utan ändringar får du en tom sammansatt tagg. En ändrad lista ersätter hela listan och behåller extra fält i de poster du tar med dig.
+
+Använd `block_entity_nbt_merge` i samma återanrop på blocket du läste för att köa ändringen. Både `world_write` och `console` krävs. Servern kontrollerar blocket och tillämpar sina egna sparregler. Läs blocket på nytt efter varje sammanfogning innan du redigerar det igen.
+
+På båda typerna av spawners behålls den mobb som redan valts när du ändrar `potentials`. En sammanfogning kan inte radera nycklar. Om du skulle förlora regler, utrustning eller andra data genom att ersätta `next_spawn` på en vanlig spawner ger `patch()` felet `bad_argument`. Ersätt `potentials` och ange `delay = -1` för en ny dragning vid aktivering. `SpawnPotential.of` kontrollerar hur ID:t är skrivet utan att slå upp mobben. För en trial spawner kan du bara läsa nedkylningstiden och spelarräckvidden.
 
 ## Återställa ändringar {#restoring-changes}
 

@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` validerer alle innstillinger og returnerer bare endrede felt eller en tom sammensatt tagg når ingenting er endret. Ekstra felt i vektede lister beholdes. Bruk `block_entity_nbt_merge` i samme tilbakekall for å legge endringen i kø. Både `world_write` og `console` kreves. En fletting erstatter hele lister og kan ikke slette nøkler. Serveren sjekker blokken og bruker sine egne lagringsregler.
+Ved lesing sjekkes felttypene, slik at du kan rette uvanlige lagrede verdier. `patch()` sjekker og returnerer bare feltene som avviker fra den opprinnelige avlesningen. Uten endringer får du en tom sammensatt tagg. En endret liste erstatter hele listen og beholder ekstra felt i oppføringene du tar med videre.
+
+Bruk `block_entity_nbt_merge` i samme tilbakekall på blokken du leste. Da legges endringen i kø. Du trenger både `world_write` og `console`. Serveren sjekker blokken og bruker sine egne lagringsregler. Les blokken på nytt etter hver fletting før du endrer den igjen.
+
+På begge typer spawnere beholder du mobben som allerede er valgt, når du endrer `potentials`. En fletting kan ikke slette nøkler. Hvis du ville mistet regler, utstyr eller andre data ved å erstatte `next_spawn` på en vanlig mobspawner, gir `patch()` feilen `bad_argument`. Erstatt `potentials` og sett `delay = -1` for å få en ny trekning ved aktivering. `SpawnPotential.of` sjekker skrivemåten til ID-en uten å slå opp mobben. For en trial spawner kan du bare lese nedkjølingstiden og spillerrekkevidden.
 
 ## Gjenopprette endringer {#restoring-changes}
 

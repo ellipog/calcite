@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` 验证所有设置并仅返回已更改的字段。没有更改时返回空复合标签。带权重的列表中的额外字段会保留。在同一次回调中调用 `block_entity_nbt_merge` 即可将更改加入队列。需要同时拥有 `world_write` 和 `console` 权限。合并会替换整个列表，无法删除键。服务器会检查方块并应用自身的保存规则。
+读取时会检查字段类型，因此你可以修复存档中的异常值。`patch()` 只校验并返回与初次读取时不同的字段。没有改动时返回空复合标签。修改列表会替换整个列表，保留下来的条目仍带有原来的额外字段。
+
+在同一次回调中，对刚读取的方块调用 `block_entity_nbt_merge`，将更改加入队列。需要同时拥有 `world_write` 和 `console` 权限。服务器会检查方块并应用自身的保存规则。每次合并完成后，先重新读取方块，再进行下一次编辑。
+
+对于两种刷怪笼，更改 `potentials` 都不会改变已经选中的生物。合并无法删除键。如果替换普通刷怪笼的 `next_spawn` 会丢失规则、装备或其他数据，`patch()` 会返回 `bad_argument`。此时可以替换 `potentials` 并设置 `delay = -1`，让刷怪笼在激活时重新抽取。`SpawnPotential.of` 只检查 ID 的格式，不会查找对应的生物。试炼刷怪笼的冷却时间和玩家检测范围为只读。
 
 ## 恢复更改 {#restoring-changes}
 

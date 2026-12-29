@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` validates all settings and returns only changed fields, or an empty compound if nothing changed. It preserves extra fields in weighted lists. Use `block_entity_nbt_merge` in the same callback to queue a change. Both `world_write` and `console` are required. A merge replaces lists and cannot delete keys. The host checks the block and applies its own save rules.
+Reading checks field types so you can repair unusual saved values. `patch()` checks and returns only the fields that differ from the original read. If nothing changed, it returns an empty compound. A changed list replaces the whole list and keeps extra fields on entries you carry over.
+
+In the same callback, use `block_entity_nbt_merge` on the block you read. This queues the edit and requires both `world_write` and `console`. The server checks the block and applies its save rules. Read the block again after each merge before editing it further.
+
+For both kinds of spawner, changing `potentials` leaves the mob already chosen in place. A merge cannot delete keys. If replacing `next_spawn` on a mob spawner would drop rules, equipment or other data, `patch()` gives `bad_argument`. Replace `potentials` and set `delay = -1` for a fresh draw on activation. `SpawnPotential.of` checks the ID syntax without looking up the mob. For trial spawners the cooldown and player range are read-only.
 
 ## Restoring changes
 

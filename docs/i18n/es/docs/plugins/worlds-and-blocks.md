@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` valida todos los ajustes y devuelve solo los campos modificados o una etiqueta compuesta vacía si nada cambió. Conserva los campos adicionales de las listas ponderadas. Llama a `block_entity_nbt_merge` en la misma función de retorno para poner el cambio en cola. Se requieren `world_write` y `console`. La combinación sustituye las listas completas y no permite borrar claves. El servidor comprueba el bloque y aplica sus propias reglas de guardado.
+Al leer se comprueban los tipos de los campos para que puedas corregir valores guardados inusuales. `patch()` valida y devuelve solo los campos que difieren de la lectura original. Si nada cambió, devuelve una etiqueta compuesta vacía. Una lista modificada sustituye a la lista completa y conserva los campos adicionales de las entradas que mantengas.
+
+Llama a `block_entity_nbt_merge` en la misma función de retorno y sobre el bloque que leíste. Así pones el cambio en cola. Necesitas tanto `world_write` como `console`. El servidor comprueba el bloque y aplica sus propias reglas de guardado. Vuelve a leer el bloque después de cada combinación antes de editarlo de nuevo.
+
+En ambos tipos de spawner, cambiar `potentials` conserva la criatura ya elegida. La combinación no puede borrar claves. Si al sustituir `next_spawn` en un spawner de criaturas se perderían reglas, equipamiento u otros datos, `patch()` devuelve `bad_argument`. Sustituye `potentials` y establece `delay = -1` para que se haga otro sorteo al activarse. `SpawnPotential.of` valida la sintaxis del ID sin buscar la criatura. En los spawners de desafío, el tiempo de recarga y el alcance de detección de jugadores son de solo lectura.
 
 ## Restaurar cambios {#restoring-changes}
 

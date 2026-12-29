@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` sprawdza wszystkie ustawienia i zwraca tylko zmienione pola lub pusty znacznik złożony, gdy nic się nie zmieniło. Zachowuje dodatkowe pola na listach ważonych. Aby dodać zmianę do kolejki, wywołaj `block_entity_nbt_merge` w tym samym wywołaniu zwrotnym. Wymagane są uprawnienia `world_write` i `console`. Scalanie zastępuje całe listy i nie pozwala usuwać kluczy. Serwer sprawdza blok i stosuje własne reguły zapisu.
+Podczas odczytu sprawdzane są typy pól, dzięki czemu możesz poprawić nietypowe zapisane wartości. `patch()` sprawdza i zwraca tylko pola, które różnią się od wartości z pierwszego odczytu. Bez zmian otrzymasz pusty znacznik złożony. Zmieniona lista zastępuje całą poprzednią listę i zachowuje dodatkowe pola wpisów, które przenosisz.
+
+W tym samym wywołaniu zwrotnym użyj `block_entity_nbt_merge` na odczytanym bloku, aby dodać zmianę do kolejki. Wymagane są uprawnienia `world_write` i `console`. Serwer sprawdza blok i stosuje własne reguły zapisu. Po każdym scaleniu odczytaj blok ponownie, zanim wprowadzisz kolejne zmiany.
+
+W obu rodzajach przywoływaczy zmiana `potentials` nie wpływa na już wylosowane stworzenie. Scalanie nie pozwala usuwać kluczy. Jeśli zastąpienie `next_spawn` w zwykłym przywoływaczu usunęłoby reguły, wyposażenie lub inne dane, `patch()` zwraca `bad_argument`. Zastąp `potentials` i ustaw `delay = -1`, aby przy aktywacji nastąpiło ponowne losowanie. `SpawnPotential.of` sprawdza składnię identyfikatora bez wyszukiwania stworzenia. W próbnym przywoływaczu czas odnowienia i zasięg wykrywania gracza są tylko do odczytu.
 
 ## Cofanie zmian {#restoring-changes}
 

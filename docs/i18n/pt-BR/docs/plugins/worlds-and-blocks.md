@@ -421,7 +421,11 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 }
 ```
 
-`patch()` valida todas as configurações e retorna apenas os campos alterados ou uma etiqueta composta vazia se nada mudou. Os campos extras nas listas ponderadas são preservados. Chame `block_entity_nbt_merge` no mesmo callback para enfileirar a alteração. São necessárias as permissões `world_write` e `console`. A mesclagem substitui listas inteiras e não permite excluir chaves. O servidor verifica o bloco e aplica suas próprias regras de gravação.
+A leitura verifica os tipos dos campos para que você possa corrigir valores salvos fora do comum. `patch()` valida e retorna apenas os campos que diferem da leitura original. Se nada mudou, retorna uma etiqueta composta vazia. Uma lista alterada substitui a lista inteira e preserva os campos extras das entradas que você mantiver.
+
+No mesmo callback, use `block_entity_nbt_merge` no bloco que você leu para enfileirar a alteração. São necessárias as permissões `world_write` e `console`. O servidor verifica o bloco e aplica suas próprias regras de gravação. Depois de cada mesclagem, leia o bloco novamente antes de fazer outra alteração.
+
+Nos dois tipos de gerador, mudar `potentials` mantém a criatura já escolhida. Uma mesclagem não pode excluir chaves. Se substituir `next_spawn` em um gerador de criaturas fizer com que se percam regras, equipamentos ou outros dados, `patch()` retorna `bad_argument`. Substitua `potentials` e defina `delay = -1` para que ocorra um novo sorteio na ativação. `SpawnPotential.of` verifica a sintaxe do ID sem consultar o registro de criaturas. No gerador do desafio, o tempo de recarga e o alcance de detecção de jogadores são somente leitura.
 
 ## Restaurar mudanças {#restoring-changes}
 
