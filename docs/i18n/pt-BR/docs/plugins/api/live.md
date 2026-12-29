@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | A mão que segura a vara, 0 para a principal ou 1 para a secundária. |
 
 Retorna a quantidade. O custo em pontos de durabilidade.
+
+## live_sign_editor
+
+Quem pode enviar texto para uma placa carregada. Retorna `not_found` se não houver editor ou a placa não estiver carregada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da placa. |
+| `x` | `i32` | X do bloco. |
+| `y` | `i32` | Y do bloco. |
+| `z` | `i32` | Z do bloco. |
+
+Resultado: [`layout:Uuid`](types.md#uuid). O UUID do editor.
+
+## live_sign_set_editor
+
+Reserva a placa para um jogador próximo que possa construir ou libera a placa. Para reservar, ambos os lados precisam ser editáveis e estar sem cera. Uma proteção ou outro editor resulta em `conflict`. Uma recusa resulta em `denied`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da placa. |
+| `x` | `i32` | X do bloco. |
+| `y` | `i32` | Y do bloco. |
+| `z` | `i32` | Z do bloco. |
+| `player` | [`handle:player`](README.md#handles) | Um jogador conectado neste mundo ou 0 para liberar a placa. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.

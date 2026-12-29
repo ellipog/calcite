@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
 
 Zwraca liczbę elementów. Koszt w punktach wytrzymałości.
+
+## live_sign_editor
+
+Kto może przesłać tekst na wczytaną tabliczkę. Zwraca `not_found`, gdy nikt nie edytuje tabliczki lub nie jest ona wczytana.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat tabliczki. |
+| `x` | `i32` | X bloku. |
+| `y` | `i32` | Y bloku. |
+| `z` | `i32` | Z bloku. |
+
+Wynik: [`layout:Uuid`](types.md#uuid). UUID osoby edytującej.
+
+## live_sign_set_editor
+
+Rezerwuje tabliczkę dla pobliskiego gracza z prawem budowania lub ją zwalnia. Rezerwacja wymaga dwóch edytowalnych stron bez wosku. Ochrona lub inny edytujący daje `conflict`, a odmowa `denied`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat tabliczki. |
+| `x` | `i32` | X bloku. |
+| `y` | `i32` | Y bloku. |
+| `z` | `i32` | Z bloku. |
+| `player` | [`handle:player`](README.md#handles) | Gracz online w tym świecie lub 0, aby zwolnić tabliczkę. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.

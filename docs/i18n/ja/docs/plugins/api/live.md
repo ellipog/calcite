@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | 釣竿を持っている手。メインハンドが 0、オフハンドが 1 です。 |
 
 件数を返します。 消費する耐久値のポイント数。
+
+## live_sign_editor
+
+読み込み済みの看板にテキストを送信できるプレイヤー。編集者がいない場合と看板が読み込まれていない場合は `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+
+結果: [`layout:Uuid`](types.md#uuid). 編集者の UUID。
+
+## live_sign_set_editor
+
+建築できる近くのプレイヤーのために看板を予約するか、予約を解除する。予約には両面が編集可能で、ハニカムで固定されていないことが必要。保護や他の編集者との競合は `conflict`、拒否は `denied`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+| `player` | [`handle:player`](README.md#handles) | このワールドでオンラインのプレイヤー。解除するには 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。

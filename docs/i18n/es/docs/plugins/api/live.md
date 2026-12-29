@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | La mano que lleva la caña, 0 para la principal o 1 para la secundaria. |
 
 Devuelve la cantidad. El coste en puntos de durabilidad.
+
+## live_sign_editor
+
+Quién puede enviar texto a un cartel cargado. Devuelve `not_found` si no hay editor o el cartel no está cargado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo del cartel. |
+| `x` | `i32` | X del bloque. |
+| `y` | `i32` | Y del bloque. |
+| `z` | `i32` | Z del bloque. |
+
+Resultado: [`layout:Uuid`](types.md#uuid). El UUID del editor.
+
+## live_sign_set_editor
+
+Reserva el cartel para un jugador cercano con permiso de construcción o lo libera. Para reservarlo, ambas caras deben ser editables y estar sin encerar. Una protección u otro editor da `conflict`. El rechazo da `denied`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo del cartel. |
+| `x` | `i32` | X del bloque. |
+| `y` | `i32` | Y del bloque. |
+| `z` | `i32` | Z del bloque. |
+| `player` | [`handle:player`](README.md#handles) | Un jugador conectado en este mundo o 0 para liberar el cartel. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.

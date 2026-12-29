@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Die Hand mit der Angel, 0 für die Haupthand oder 1 für die Nebenhand. |
 
 Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.
+
+## live_sign_editor
+
+Wer Text für ein geladenes Schild einreichen darf. Ohne Bearbeiter oder geladenes Schild lautet das Ergebnis `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt des Schilds. |
+| `x` | `i32` | Block-X. |
+| `y` | `i32` | Block-Y. |
+| `z` | `i32` | Block-Z. |
+
+Ergebnis: [`layout:Uuid`](types.md#uuid). Die UUID des Bearbeiters.
+
+## live_sign_set_editor
+
+Das Schild für einen nahen Spieler mit Baurecht reservieren oder freigeben. Zum Reservieren müssen beide Seiten bearbeitbar und ungewachst sein. Ein Schutz oder ein anderer Bearbeiter führt zu `conflict`, eine Ablehnung zu `denied`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt des Schilds. |
+| `x` | `i32` | Block-X. |
+| `y` | `i32` | Block-Y. |
+| `z` | `i32` | Block-Z. |
+| `player` | [`handle:player`](README.md#handles) | Ein Spieler, der in dieser Welt online ist, oder 0 zur Freigabe. Kann das Null-Handle sein. |
+
+Gibt bei Erfolg 0 zurück.

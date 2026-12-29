@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | The hand holding a fishing rod, 0 for main or 1 for off hand. |
 
 Returns the count. The durability cost in points.
+
+## live_sign_editor
+
+Who may submit text for a loaded sign. Gives `not_found` for no editor or no loaded sign.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The sign's world. |
+| `x` | `i32` | Block X. |
+| `y` | `i32` | Block Y. |
+| `z` | `i32` | Block Z. |
+
+Result: [`layout:Uuid`](types.md#uuid). The editor's UUID.
+
+## live_sign_set_editor
+
+Reserve the sign for a nearby player who can build, or release it. Both sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A refusal gives `denied`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The sign's world. |
+| `x` | `i32` | Block X. |
+| `y` | `i32` | Block Y. |
+| `z` | `i32` | Block Z. |
+| `player` | [`handle:player`](README.md#handles) | An online player in this world, or 0 to release the sign. May be the null handle. |
+
+Returns 0 on success.

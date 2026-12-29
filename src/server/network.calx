@@ -192378,6 +192378,22 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_sign_editor(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut PluginUuid) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_sign_editor(world, x, y, z, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_sign_set_editor(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, player: AbiHandle) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_sign_set_editor(world, x, y, z, player)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_block_entity_read(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
         let n = unsafe { network_at(self.at) }
@@ -195229,6 +195245,73 @@ impl Network {
         }
         self.live_changed(d, lent)
         return STATUS_OK
+    }
+
+    // The editor is held by the level, outside the saved sign. Check the height
+    // before packing a key so a Y coordinate can't wrap onto another sign.
+    fn live_sign(self, d: usize, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
+        let low = self.world.dims[d].min_y
+        if y < low or y >= low + self.world.dims[d].height { return none }
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return none }
+        let tag = self.levels[d].block_entity_tag(x, y, z) else return none
+        let Tag.Compound(m) = tag else return none
+        let sign = if let Tag.Str(id) = m.find("id") {
+            id == "minecraft:sign" or id == "minecraft:hanging_sign"
+        } else {
+            false
+        }
+        if not sign { return none }
+        return some(m)
+    }
+
+    fn on_live_sign_editor(self, world: AbiHandle, x: i32, y: i32, z: i32, out: mut PluginUuid) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        let key = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.levels[d].sign_editors.contains(key) { return STATUS_NOT_FOUND }
+        let (most, least) = self.levels[d].sign_editors[key]
+        if self.live_sign(d, x, y, z) == none { return STATUS_NOT_FOUND }
+        out = PluginUuid { most: u64.wrap(most), least: u64.wrap(least) }
+        return STATUS_OK
+    }
+
+    fn on_live_sign_set_editor(mut self, world: AbiHandle, x: i32, y: i32, z: i32, player: AbiHandle) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        let m = self.live_sign(d, x, y, z) else return STATUS_NOT_FOUND
+        if self.live_kept_at(d, f64(x), f64(y), f64(z)) { return STATUS_CONFLICT }
+        let key = BlockPos { x: x, y: y, z: z }.pack()
+        if player.raw == 0 {
+            _ = self.levels[d].sign_editors.remove(key)
+            return STATUS_OK
+        }
+        let editor = match self.sign_editor_for(d, x, y, z, m, player) {
+            ok(id) => id,
+            err(status) => return status,
+        }
+        if self.levels[d].sign_editors.contains(key) {
+            let current = self.levels[d].sign_editors[key]
+            return if current == editor { STATUS_OK } else { STATUS_CONFLICT }
+        }
+        self.levels[d].sign_editors.insert(key, editor)
+        return STATUS_OK
+    }
+
+    fn sign_editor_for(self, d: usize, x: i32, y: i32, z: i32, m: JavaHashMap<String, Tag>, player: AbiHandle) -> (i64, i64) ! i32 {
+        let slot = self.plugin_slot(player.raw) else fail STATUS_STALE_HANDLE
+        let held = self.connections[slot] else fail STATUS_STALE_HANDLE
+        let c = held.value else fail STATUS_STALE_HANDLE
+        if c.player.removed or c.gone or c.closing or not in_world(c) { fail STATUS_STALE_HANDLE }
+        if c.player.dim != d or c.player.mode == GameType.Spectator or not c.player.abilities.may_build { fail STATUS_DENIED }
+        if waxed_sign(m) or self.on_live_may_build(player, x, y, z) != 1 { fail STATUS_DENIED }
+        let reach = c.player.attributes.value(attribute_id(String("block_interaction_range")) ?? 0)
+        if not (block_box_reach(c, x, y, z) < reach * reach) { fail STATUS_DENIED }
+        // The incoming update can name either side of the sign.
+        for name in ["front_text", "back_text"] {
+            let Tag.Compound(side) = m.find(String(name)) else fail STATUS_DENIED
+            if not sign_editable(side, c.information.text_filtering_enabled) { fail STATUS_DENIED }
+        }
+        let profile = c.profile else fail STATUS_STALE_HANDLE
+        let id = profile.id
+        return (id.most, id.least)
     }
 
     fn on_live_light(self, world: AbiHandle, x: i32, y: i32, z: i32, kind: u32) -> i32 {

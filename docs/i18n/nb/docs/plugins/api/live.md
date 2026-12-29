@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Hånden med fiskestanga, 0 for hovedhånden eller 1 for den andre. |
 
 Returnerer antallet. Kostnaden i holdbarhetspoeng.
+
+## live_sign_editor
+
+Hvem som kan sende inn tekst til et innlastet skilt. Gir `not_found` hvis ingen redigerer eller skiltet ikke er lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verden til skiltet. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). UUID-en til den som redigerer.
+
+## live_sign_set_editor
+
+Reserver skiltet for en spiller i nærheten med byggerett, eller frigjør det. Begge sider må kunne redigeres og være uten voks for å reservere det. Vern eller en annen redigering gir `conflict`. Avslag gir `denied`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verden til skiltet. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `player` | [`handle:player`](README.md#handles) | En pålogget spiller i denne verdenen, eller 0 for å frigjøre skiltet. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.

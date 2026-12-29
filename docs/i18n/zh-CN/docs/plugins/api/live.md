@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
 
 返回数量。 应消耗的耐久度点数。
+
+## live_sign_editor
+
+可以向已加载的告示牌提交文本的玩家。没有编辑者或未加载告示牌时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 告示牌所在的世界。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
+
+结果： [`layout:Uuid`](types.md#uuid). 编辑者的 UUID。
+
+## live_sign_set_editor
+
+为附近有建造权限的玩家预留告示牌，或解除预留。预留时两面均须可编辑且未涂蜡。有保护或其他编辑者时返回 `conflict`，拒绝时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 告示牌所在的世界。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
+| `player` | [`handle:player`](README.md#handles) | 此世界中的在线玩家，传入 0 解除预留。 可以是空句柄。 |
+
+成功时返回 0。

@@ -2650,3 +2650,46 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
 
 Returnerar antalet. Kostnaden i hållbarhetspoäng.
+
+## live_sign_editor
+
+Vem som får skicka text till en inläst skylt. Ger `not_found` om ingen redigerar eller skylten inte är inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). Redigerarens UUID.
+
+## live_sign_set_editor
+
+Reservera skylten för en spelare i närheten med byggrätt eller frigör den. För att reservera måste båda sidorna gå att redigera och vara utan vax. Skydd eller en annan redigerare ger `conflict`. Avslag ger `denied`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.89 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_set_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+| `player` | [`handle:player`](README.md#handles) | En ansluten spelare i den här världen eller 0 för att frigöra skylten. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.
