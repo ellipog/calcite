@@ -87,6 +87,12 @@ grant = ["registries"]
 
 `id_resolve` は、バニラのエントリと同じようにカスタムエントリを名前で検索します。
 
+## ゲームイベント {#game-events}
+
+どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
+
+範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
@@ -109,7 +115,7 @@ grant = ["registries"]
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
-定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。
+定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
 
 ### 回転するブロック {#blocks-that-turn}
 

@@ -403,6 +403,23 @@ Damit die Instanz eines anderen Plugins den Ressourcenspeicher des Plugins errei
 
 Die Instanzen anderer Plugins erreichen den Speicher über `live_storage_read` und `live_storage_move`, mit 6 als Seite, wenn sie keine angeben, und einem `StorageKind`. Eine echte Bewegung (`simulate` ist falsch) an einem geschützten Block ergibt `conflict`, bevor der Besitzer gefragt wird. Beim Lesen und Simulieren ist das nicht so. Während die Instanz antwortet, kann sie nicht in den Speicher eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Speicher des eigenen Plugins. `not_found` kann auch bedeuten, dass die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Versuche es dann in einem späteren Tick erneut. Besitzer sollten zuerst prüfen und zuletzt schreiben: Ein Aufrufer darf `not_found` von `live_storage_move` nicht als Beweis nehmen, dass nichts bewegt wurde, denn ein Besitzer kann die Ressource bewegen und danach fehlschlagen, und keine Transaktion macht das rückgängig. Der Zugriff auf den Speicher eines anderen Plugins ist ab Plugin-API 1.69 möglich. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` (1.69) ist.
 
+Ein Plugin, das auf den Speicher eines anderen Plugins zugreift, kann statt der Bytes `calcite.transfer` verwenden. `ItemStorage`, `FluidStorage` und `EnergyStorage` nennen einen Block und eine Seite, und `views`, `insert` und `extract` arbeiten mit typisierten Werten. Vergleiche Varianten mit `same`, denn ihre Komponenten kommen in beliebiger Reihenfolge. Um eine Flüssigkeit von einem Tank in einen anderen zu bewegen, simuliere zuerst beide Enden:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Nimmt das letzte `insert` weniger auf, als entnommen wurde, oder schlägt es fehl, muss das Plugin den Rest zurücklegen oder behalten.
+
 ## Menüs {#menus}
 
 `live_menu_open(player, menu, title)` öffnet ein Menü und liefert dessen Fensternummer. Für `menu` kannst du jeden Menütyp verwenden. Vanilla-Typen wie `generic_9x1` aus `REGISTRY_MENU` funktionieren auf allen Clients. Eigene Menütypen des Plugins erfordern einen Client mit der Mod. Bei anderen Clients erhältst du `unsupported`. Bei leerem Titel sendet der Server nichts. So kann dein Plugin das Menü mit eigenen Nutzdaten öffnen.
@@ -479,6 +496,10 @@ Der Ordner `data/` deines Plugins ist ein [Datenpaket](registries.md#in-a-data-p
 | `live_data_fix` | Eine Struktur, ein Text, ein Blockzustand oder ein Stapel, den die Funktion von einer älteren Spielversion auf die aktuelle Version aktualisiert hat. |
 
 Lies die benötigten Daten bei `start` und erneut bei `reload` ein. So sparst du dir das Einlesen in jedem Tick. Bei beiden Aufrufen kannst du auch eigene Dateien des Plugins lesen, die Vanilla nicht verwendet, etwa Rezepte für deine Maschinen. Ein unbekannter Name liefert `not_found`. Solche Fehler übersieht man im Protokoll leicht. Lass deshalb einen Test alle Tags, Geräusche und Fortschritte nachschlagen, die im Code vorkommen.
+
+In `calcite.pack_entries` listet `pack_files(ctx, "recipe")` jede ausgewählte Datei einschließlich der Unterordner einmal auf, sortiert nach Datei-ID. Übergib eine vollständige ID wie `probe:recipe/turning/cog.json` an `ctx.live_resource`, um die Datei aus dem höchstpriorisierten Paket zu lesen, das sie enthält.
+
+`pack_keys(ctx, "recipe")` listet gültige Schlüssel der JSON-Einträge in derselben Reihenfolge auf, ohne den Inhalt zu lesen. Im Beispiel ergibt das `probe:turning/cog`. Mit `pack_keys(ctx, "recipe/turning")` lautet der Schlüssel `probe:cog`. Verwende ihn in `pack_value(ctx, "recipe/turning", "probe:cog")`. Nur das letzte `.json` entfällt. Ein leerer Ordner ergibt eine leere Liste.
 
 ### Tiervarianten {#animal-variants}
 

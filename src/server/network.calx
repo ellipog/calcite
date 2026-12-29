@@ -39,7 +39,7 @@ import nbt.snbt.{from_units, parse as parse_snbt, parse_compound, units_of}
 import java.character.{is_blank}
 import nbt.path.{NbtPath, Node, PathFailure, compare_nbt, parse as parse_path, too_deep}
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
-import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, read_any}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, merge_compound_changed, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
@@ -12111,6 +12111,8 @@ pub struct Network {
     pub scoreboard_fast_hits: u64 = 0
     /// Count of block reads handled via `ReadRow` in `blocks_matching`.
     pub blocks_match_fast_hits: u64 = 0
+    /// Count of `/data merge storage` commands entering the single-copy `CommandStorage.merge` path.
+    pub data_merge_storage_fast_hits: u64 = 0
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
     // The world's functions, read at the first tick, and their IDs and tags, by their places in
@@ -137842,15 +137844,33 @@ impl Network {
     fn data_command(mut self, source: Source, action: own DataAction) -> i32 ! Failure {
         match action {
             DataAction.Merge(target, nbt) => {
-                // `mergeData`: the old data copied and merged with the compound given, which
-                // must change it.
+                // `mergeData`: merge the given compound into the target, which must change it.
+                // Storage copies once via `CommandStorage.merge`; entities and blocks merge into a `java_copy` so item
+                // components reset to hash order (D1104).
                 let a = try self.data_accessor(source, target)
-                let old = self.data_read(a)
+                if let Accessor.Storage(id) = a {
+                    self.data_merge_storage_fast_hits += 1
+                    self.ready_storage(id.namespace.copy())
+                    if too_deep(nbt, 0) {
+                        fail Failure.alone(Component.translatable("arguments.nbtpath.too_deep", []))
+                    }
+                    if not self.world.storage.merge(id, nbt) {
+                        fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
+                    }
+                    if self.needs_success(source, true) {
+                        let told = self.data_modified(a)
+                        self.success(source, told, true)
+                    } else {
+                        self.grown_name = none
+                    }
+                    return 1
+                }
+                var result = self.data_read(a).java_copy()
                 if too_deep(nbt, 0) {
                     fail Failure.alone(Component.translatable("arguments.nbtpath.too_deep", []))
                 }
-                let result = merged_tag(old.java_copy(), nbt)
-                if old.java_equals(result) {
+                let changed = merge_tag_changed(mut result, nbt)
+                if not changed {
                     fail Failure.alone(Component.translatable("commands.data.merge.failed", []))
                 }
                 try self.data_write(a, result)
@@ -182520,6 +182540,19 @@ fn merged_tag(base: own Tag, nbt: Tag) -> Tag {
         _ => {},
     }
     return Tag.Compound(m)
+}
+
+fn merge_tag_changed(base: mut Tag, nbt: Tag) -> bool {
+    let Tag.Compound(other) = nbt else return false
+    if let Tag.Compound(mine) = mut base {
+        return merge_compound_changed(mut mine, other)
+    }
+    var made = JavaHashMap<String, Tag>()
+    _ = merge_compound_changed(mut made, other)
+    let result = Tag.Compound(made)
+    let changed = not base.java_equals(result)
+    base = result
+    return changed
 }
 
 // Whether `action` reads and changes command storage and nothing else, so no loot's rolled as it runs.

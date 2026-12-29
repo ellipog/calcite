@@ -403,6 +403,23 @@ Aby instancja innej wtyczki miała dostęp do magazynu zasobów tej wtyczki, def
 
 Instancje innych wtyczek mają dostęp do magazynu przez `live_storage_read` i `live_storage_move`. Gdy nie podają strony, używają wartości 6, a rodzaj określają przez `StorageKind`. Rzeczywiste przeniesienie (`simulate` ma wartość false) w chronionym bloku daje `conflict`, zanim właściciel zostanie zapytany. Odczyt i symulacja nie. Podczas odpowiadania instancja nie może zaglądać do magazynu trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy magazynie należącym do samej wtyczki. `not_found` może też oznaczać, że wyczerpał się czas w ticku na magazyny innych wtyczek, więc spróbuj ponownie w późniejszym ticku. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: wywołujący nie może uznać `not_found` z `live_storage_move` za dowód, że nic nie zostało przeniesione, bo właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Dostęp do magazynu innej wtyczki jest możliwy od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045` (1.69).
 
+Wtyczka, która korzysta z magazynu innej wtyczki, może użyć `calcite.transfer` zamiast bajtów. `ItemStorage`, `FluidStorage` i `EnergyStorage` wskazują blok i stronę, a `views`, `insert` i `extract` działają na wartościach z typem. Porównuj warianty przez `same`, bo ich komponenty przychodzą w dowolnej kolejności. Aby przenieść płyn z jednego zbiornika do drugiego, najpierw zasymuluj oba końce:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować.
+
 ## Menu {#menus}
 
 Funkcja `live_menu_open(player, menu, title)` otwiera menu i zwraca numer jego okna. W parametrze `menu` możesz podać dowolny typ menu. Typy z podstawowej wersji gry, na przykład `generic_9x1` z rejestru `REGISTRY_MENU`, działają u każdego klienta. Własny typ wtyczki wymaga klienta z modem. Dla pozostałych klientów funkcja zwraca `unsupported`. Jeśli podasz pusty tytuł, serwer nic nie wyśle. Pozwala to wtyczce otworzyć ekran za pomocą własnego komunikatu.
@@ -479,6 +496,10 @@ Katalog `data/` wtyczki to [paczka danych](registries.md#in-a-data-pack) z jej r
 | `live_data_fix` | Struktura, tekst, stan bloku lub stos przedmiotów ze starszej wersji gry po konwersji do bieżącej wersji. |
 
 Odczytaj potrzebne dane przy `start`, a następnie ponownie przy `reload`. Nie rób tego w każdym ticku. W obu wywołaniach możesz czytać własne pliki wtyczki, których podstawowa wersja gry nie używa, na przykład receptury dla maszyn wtyczki. Jeśli pod daną nazwą nic nie ma, funkcja zwraca `not_found`. Taki błąd łatwo przeoczyć w dzienniku, więc napisz test, który wyszuka każdy tag, dźwięk i postęp wymieniony w kodzie.
+
+W module `calcite.pack_entries` funkcja `pack_files(ctx, "recipe")` wymienia każdy wybrany plik raz, w kolejności identyfikatorów, również w podfolderach. Przekaż pełny identyfikator, np. `probe:recipe/turning/cog.json`, do `ctx.live_resource`, aby odczytać plik z paczki o najwyższym priorytecie, która go zawiera.
+
+`pack_keys(ctx, "recipe")` zwraca prawidłowe klucze wpisów JSON w tej samej kolejności bez odczytywania treści plików. W przykładzie otrzymasz `probe:turning/cog`. Z kolei `pack_keys(ctx, "recipe/turning")` zwraca `probe:cog`. Użyj go w `pack_value(ctx, "recipe/turning", "probe:cog")`. Usuwana jest tylko końcówka `.json`. Pusty folder daje pustą listę.
 
 ### Warianty zwierząt {#animal-variants}
 
