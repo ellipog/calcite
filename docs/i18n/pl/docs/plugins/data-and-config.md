@@ -167,6 +167,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
 
+`get_bools` odczytuje tablicę wartości logicznych, a `get_numbers` tablicę liczb całkowitych lub zmiennoprzecinkowych. Jedna wartość niewłaściwego typu przerywa odczyt. `fill_defaults` uzupełnia brakujące wartości domyślne również wewnątrz tabel. Istniejące tablice pozostają bez zmian. `fallbacks()` zwraca osobną kopię wartości domyślnych, również tych przesłoniętych przez bieżące ustawienia.
+
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 
 Poproś o `commands` i `ore_settings` w `plugin.toml` (`api_version = "1.68"`), a właściciela poproś o [jawne nadanie uprawnienia](../guide/configuration.md#anti-xray). Zezwól na wykonywanie polecenia tylko administratorom. W funkcji obsługi polecenia w zakresie regionu, globalnym lub serwera użyj `try ctx.ore_setting("hide-ores", "true")`. Każdy klucz podaj najwyżej raz w jednym poleceniu.

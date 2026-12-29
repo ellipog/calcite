@@ -167,6 +167,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
 
+`get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. `fallbacks()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
+
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
 Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.68"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.
