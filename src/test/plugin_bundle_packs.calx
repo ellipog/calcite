@@ -5,15 +5,19 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
 import plugin.bundle.{native_ext, target}
 import plugin.datapacks.{find_packs}
 import plugin.loader.{PluginHost, Settings}
+import plugin.reload.{MADE_FOLDER, prune_folders}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
 import server.log.{Entry}
-import std.env.{variable}
-import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.env.{os, variable}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe}
 import std.zip.{Writer, Zip}
 import storage.level.{DataPacks}
 import storage.symlinks.{AllowList}
-import test.support.plugin_compiler.{test_calx}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -63,14 +67,14 @@ fn on_load(ctx: u64) -> i32 {
     if first < 0 { return first }
     let made = abi.data_pack_file(ctx, "data/sample/recipe/item.json", "made".to_bytes())
     if made < 0 { return made }
-    return abi.data_pack_file(ctx, "data/other/worldgen/density_function/deep/scale.json", "0.5".to_bytes())
-}
-
-@export_c("calcite_v1_on_call")
-fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
-    // Only as it loads.
-    _ = abi.data_pack_file(ctx, "data/sample/recipe/late.json", "late".to_bytes())
-    return 0
+    for bad in ["data/sample/recipe", "data/sample/recipe/item.json/deep.json"] {
+        n += 1
+        if abi.data_pack_file(ctx, bad, "no".to_bytes()) != STATUS_BAD_ARGUMENT { return -n }
+    }
+    var kept = List<u8>()
+    let offered = abi.worldgen_config_offer(ctx, "minecraft:overworld", "0.5".to_bytes(), mut kept)
+    if offered < 0 { return offered }
+    return abi.data_pack_file(ctx, "data/other/worldgen/density_function/deep/scale.json", kept)
 }
 "#
 
@@ -86,44 +90,158 @@ fn build_maker(dir: String) -> List<u8> {
     return read(lib)!
 }
 
+const SANDBOXED: str = #"
+import calcite.{STATUS_UNSUPPORTED}
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    return if abi.data_pack_file(ctx, "data/sample/function/run.mcfunction", "say hi".to_bytes()) == STATUS_UNSUPPORTED { 0 } else { -1 }
+}
+"#
+// Finds the packs and lets go of them, as another process on the cache that has ended.
+fn passing(host: PluginHost) -> String {
+    let found = find_packs(host)
+    check(found.problems.is_empty() and found.packs.len() == 1, "one pack: {found.problems}")
+    return found.packs[0].root.copy()
+}
+
+fn maker_settings(dir: String, name: str) -> Settings {
+    let settings = Settings { dir: join(dir, "{name}-plugins"), cache: join(dir, "{name}-cache"), reports: join(dir, "reports") }
+    make_dir_all(settings.dir)!
+    return settings
+}
+
 // The files a plugin adds as it loads are in its data pack, over those it ships, for that start only.
-fn made_as_it_loads(dir: String, plain: List<u8>) {
+fn made_as_it_loads(dir: String, plain: List<u8>, maker: List<u8>) {
     let world = join(dir, "made-datapacks")
     make_dir_all(world)!
-    let settings = Settings { dir: join(dir, "made-plugins"), cache: join(dir, "made-cache"), reports: join(dir, "reports") }
-    make_dir_all(settings.dir)!
+    var settings = maker_settings(dir, "made")
+    settings.require_trusted = true
+    settings.trusted = ["sample"]
     let path = join(settings.dir, "sample.calcite")
     let meta = #"{"pack":{"description":"sample","min_format":129,"max_format":129},"calcite":{"below_world":true}}"#
-    write(path, bundle(build_maker(dir), "shipped", meta))!
+    write(path, bundle(maker, "shipped", meta))!
     var host = PluginHost.start(settings.copy(), [])
     check(host.load_order == [String("sample")], "the plugin that adds files loads: {host.take_notices()}")
     let found = find_packs(host)
-    let root = join(join(settings.cache, "made-packs"), "sample")
-    check(found.problems.is_empty() and found.packs.len() == 1 and found.packs[0].root == root, "one pack in a folder of its own: {found.problems}")
+    let made = join(settings.cache, MADE_FOLDER)
+    let root = found.packs[0].root.copy()
+    check(found.problems.is_empty() and found.packs.len() == 1 and root.starts_with(join(made, "sample-")), "one pack in a folder of its own: {found.problems}")
     let first = verify(world, found.packs, "made")
     check(read_text(join(root, "data/other/worldgen/density_function/deep/scale.json"))! == some(String("0.5")), "a new file in a new namespace")
     check(read_text(join(root, "pack.mcmeta"))! == some(String(meta)), "the shipped pack.mcmeta is kept")
+
+    // Another process with the same files has a folder of its own, which goes at the next start. The one
+    // in use stays.
+    let other = passing(host)
+    check(other == "{root}-2" and is_dir(other), "{other} beside {root}")
+    host.made_packs = found.locks
+    prune_folders(made, String())
+    check(is_dir(root) and not is_dir(other), "only the folder in use is kept")
+    host.made_packs = []
     // What an earlier start left there goes, and the same files make the same pack.
     write_text(join(root, "data/sample/recipe/old.json"), "old")!
-    check(verify(world, find_packs(host).packs, "made") == first, "only this start's files are in it")
+    let again = find_packs(host)
+    check(again.packs[0].root == root and verify(world, again.packs, "made") == first, "only this start's files are in it")
 
-    // A plugin's folder wins over its bundle, and what it adds wins over that too.
-    let local = join(settings.dir, "sample/data/sample/recipe")
-    make_dir_all(local)!
-    write_text(join(local, "item.json"), "local")!
-    _ = verify(world, find_packs(host).packs, "made")
-    remove_dir_all(join(settings.dir, "sample"))!
+    // A plugin's folder wins over its bundle, and what it adds wins over that too, overlays included.
+    let local = join(settings.dir, "sample")
+    let recipes = join(local, "data/sample/recipe")
+    let newer = join(local, "newer/data/sample/recipe")
+    make_dir_all(recipes)!
+    make_dir_all(newer)!
+    write_text(join(local, "pack.mcmeta"), #"{"pack":{"description":"sample","min_format":129,"max_format":129},"overlays":{"entries":[{"min_format":129,"max_format":129,"directory":"newer"}]}}"#)!
+    write_text(join(recipes, "item.json"), "local")!
+    write_text(join(newer, "item.json"), "overlay")!
+    write_text(join(newer, "sauce.txt"), "kept")!
+    let overlaid = find_packs(host)
+    _ = verify(world, overlaid.packs, "made")
+    check(read_text(join(overlaid.packs[0].root, "newer/data/sample/recipe/sauce.txt"))! == some(String("kept")), "the overlay's other files are kept")
+
+    // What can't be made says so, and the plugin has no pack rather than half of one.
+    remove_file(join(recipes, "item.json"))!
+    make_dir_all(join(recipes, "item.json"))!
+    write_text(join(recipes, "item.json/deep.json"), "deep")!
+    let clash = find_packs(host)
+    check(clash.packs.is_empty() and clash.problems.len() == 1 and clash.problems[0].contains("data/sample/recipe/item.json"), "a file where the pack has a folder: {clash.problems}")
+    remove_dir_all(join(recipes, "item.json"))!
+    if os() != "windows" {
+        let outside = join(dir, "outside")
+        make_dir_all(outside)!
+        write_text(join(outside, "item.json"), "outside")!
+        remove_dir_all(recipes)!
+        make_link(outside, recipes)!
+        let linked = find_packs(host)
+        check(linked.packs.is_empty() and linked.problems.len() == 1, "no pack with a link in it: {linked.problems}")
+        check(read_text(join(outside, "item.json"))! == some(String("outside")), "nothing's written through the link")
+        remove_file(recipes)!
+    }
+    remove_dir_all(local)!
     host.shutdown()
 
     // The next start without the calls has what's shipped, also with the folder still there.
     write(path, bundle(plain, "shipped", meta))!
     var later = PluginHost.start(settings.copy(), [])
     let packs = find_packs(later).packs
-    check(packs.len() == 1 and packs[0].root != root, "the shipped pack is back")
+    check(packs.len() == 1 and not packs[0].root.contains(MADE_FOLDER), "the shipped pack is back")
     check(verify(world, packs, "shipped") != first, "another pack has another fingerprint")
     later.shutdown()
 }
 
+// A world keeps the config a plugin makes its files from, though the plugin claims no generation.
+fn config_kept(dir: String, maker: List<u8>) {
+    let overworld = String("minecraft:overworld")
+    let settings = maker_settings(dir, "kept")
+    write(join(settings.dir, "sample.calcite"), bundle(maker, "shipped"))!
+    var host = PluginHost.start(settings.copy(), [])
+    check(host.pin_generators([overworld.copy(), String("minecraft:the_end")]), "there's something to keep: {host.take_notices()}")
+    let kept = host.settings.generators.copy()
+    check(kept.len() == 1 and kept[0].dimension == overworld and kept[0].pins.len() == 1 and kept[0].pins[0].plugin == "sample" and kept[0].pins[0].config == "0.5".to_bytes(), "the config is kept for the dimension it was offered for alone")
+    host.shutdown()
+
+    // A world that keeps another goes on with that one.
+    var older = maker_settings(dir, "older")
+    write(join(older.dir, "sample.calcite"), bundle(maker, "shipped"))!
+    older.generators = kept.copy()
+    older.generators[0].pins[0].config = "0.25".to_bytes()
+    var next = PluginHost.start(older.copy(), [])
+    let found = find_packs(next)
+    check(found.packs.len() == 1, "one pack: {found.problems}")
+    check(read_text(join(found.packs[0].root, "data/other/worldgen/density_function/deep/scale.json"))! == some(String("0.25")), "made from what the world keeps")
+    check(next.generator_problems([overworld.copy()]).is_empty() and not next.pin_generators([overworld.copy()]), "nothing to say or save")
+    next.shutdown()
+
+    // Without the plugin the world's new chunks would differ, so it says which is missing.
+    var empty = maker_settings(dir, "empty")
+    empty.generators = kept.copy()
+    var none_left = PluginHost.start(empty, [])
+    check(none_left.generator_problems([overworld]).len() == 1, "the plugin is missing")
+    none_left.shutdown()
+}
+
+// One in the sandbox can't add files, as its bundle's data/ is left out too.
+fn sandboxed(dir: String) {
+    if not has_wasm_ld() { return }
+    if test_calx() == none { return }
+    var notes = List<String>()
+    let library = match locate(none, variable("CI") != none, "cache", mut notes) {
+        ok(p) => p,
+        err(e) => {
+            println("no Wasmtime ({e}), so nothing runs in the sandbox")
+            return
+        },
+    }
+    let home = join(dir, "sandboxed")
+    check(build_plugin(home, "sandboxed", String(SANDBOXED), "\"registries\"", wasm: true), "built for the sandbox")
+    var settings = Settings { dir: join(home, "plugins"), cache: join(home, "cache"), reports: join(home, "reports") }
+    settings.wasm = some(WasmConfig { library: some(library) })
+    var host = PluginHost.start(settings, [])
+    check(host.load_order == [String("sandboxed")], "the call is refused, not the plugin: {host.take_notices()}")
+    let found = find_packs(host)
+    check(found.packs.is_empty() and found.problems.is_empty(), "and it has no pack: {found.problems}")
+    host.shutdown()
+}
 // The plugin's bundle, with `meta` as its pack.mcmeta unless that's empty.
 fn bundle(lib: List<u8>, value: String, meta: str = "") -> List<u8> {
     var zip = Writer.new()
@@ -208,7 +326,10 @@ fn beside_the_world(dir: String, lib: List<u8>) {
 fn exercise(dir: String) {
     let lib = build(dir)
     beside_the_world(dir, lib)
-    made_as_it_loads(dir, lib)
+    let maker = build_maker(dir)
+    made_as_it_loads(dir, lib, maker)
+    config_kept(dir, maker)
+    sandboxed(dir)
     let world = join(dir, "datapacks")
     make_dir_all(world)!
     var settings = Settings { dir: join(dir, "plugins"), cache: join(dir, "cache"), reports: join(dir, "reports"), require_trusted: true }

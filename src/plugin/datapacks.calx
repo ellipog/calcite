@@ -7,12 +7,18 @@
 /// ships work as a world's packs do, and a warm boot stays fast until a plugin's data changes.
 module plugin.datapacks
 
+import pack.meta.{read_meta}
 import pack.repository.{PluginPack}
-import plugin.bundle.{Artifact, ExtractError, Kind as ArtifactKind, PACK_META, extract_entry, extract_tree}
+import plugin.bundle.{Artifact, ExtractError, Kind as ArtifactKind, PACK_META, extract_entry, extract_tree, folders_of}
+import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.loader.{PluginHost, Problem, Settings}
 import plugin.manifest.{Manifest, id_problem}
 import plugin.notices.{why}
-import std.fs.{FsError, Kind, copy, copy_dir_all, is_dir, is_file, kind, make_dir_all, remove_dir_all, write}
+import plugin.reload.{MADE_FOLDER, lock_folder}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.fs.{FileLock, FsError, Kind, is_dir, is_file, kind, make_dir, make_dir_all, read, write}
+import std.hash.{sha256}
 import std.path.{join, parent_dir}
 import storage.symlinks.{listed, resolve}
 
@@ -21,6 +27,9 @@ import storage.symlinks.{listed, resolve}
 pub struct Found {
     pub packs: List<PluginPack>
     pub problems: List<String>
+    /// Of the folders in the plugin cache that hold made packs, for `PluginHost.made_packs` to keep while
+    /// the packs are used.
+    pub locks: List<FileLock> = []
 }
 
 /// Whether `name` can be a data pack's namespace, as vanilla's `Identifier` allows: lowercase
@@ -111,8 +120,9 @@ fn shipped_pack(out: mut Found, host: PluginHost, i: usize, id: String) {
 }
 
 // The pack a plugin comes with and the files it added as it loaded, which win over it, made anew
-// at each start in a folder of its own. A boot cache made ahead knows only the pack it comes with,
-// and isn't used for another folder.
+// at each start. Its folder is named by what's in it, as the boot cache knows a pack by its folder, and
+// is locked while a server uses it: another process on this cache with the same files makes its own.
+// A boot cache made ahead knows only the pack the plugin comes with.
 fn made_pack(out: mut Found, host: PluginHost, i: usize, id: String) {
     var shipped = Found { packs: [], problems: [] }
     shipped_pack(mut shipped, host, i, id)
@@ -120,28 +130,103 @@ fn made_pack(out: mut Found, host: PluginHost, i: usize, id: String) {
     out.problems.extend(shipped.problems)
     if refused { return }
     let from: String? = if shipped.packs.is_empty() { none } else { some(shipped.packs[0].root.copy()) }
-    let root = join(join(host.settings.cache, "made-packs"), id)
-    if let err(e) = write_pack(root, from, host.plugins[i].pack_files) {
-        out.problems.push("plugin {id}'s data pack: {e}")
-        return
+    match make_pack(host.settings.cache, id, from, host.plugins[i].pack_files) {
+        ok((root, lock)) => {
+            out.packs.push(PluginPack { plugin: id.copy(), root: root.copy() })
+            out.locks.push(lock)
+        },
+        err(e) => out.problems.push("plugin {id}'s data pack is left out: {e}"),
     }
-    out.packs.push(PluginPack { plugin: id.copy(), root: root })
 }
 
-fn write_pack(root: String, from: String?, files: Map<String, List<u8>>) ! FsError {
-    if is_dir(root) { try remove_dir_all(root) }
-    try make_dir_all(join(root, "data"))
-    if let shipped = from {
-        try copy_dir_all(join(shipped, "data"), join(root, "data"))
-        if is_file(join(shipped, PACK_META)) { try copy(join(shipped, PACK_META), join(root, PACK_META)) }
+fn make_pack(cache: String, id: String, from: String?, added: Map<String, List<u8>>) -> (String, FileLock) ! String {
+    return try write_pack(cache, id, try pack_with(id, from, added))
+}
+
+// The files of the pack at `from`, by their path in it, with `added` in place of those at the same
+// paths, in the pack's overlays too.
+fn pack_with(id: String, from: String?, added: Map<String, List<u8>>) -> Map<String, List<u8>> ! String {
+    var files = Map<String, List<u8>>()
+    var overlays = List<String>()
+    if let root = from {
+        try read_folder(mut files, resolve(root, String("data")), String("data"))
+        let meta = resolve(root, String(PACK_META))
+        if is_file(meta.copy()) {
+            let bytes = match read(meta.copy()) { ok(b) => b, err(e) => fail "{meta}: {e}" }
+            // What's wrong with it is said as the packs are found.
+            var logs = List<Entry>()
+            if let m = read_meta(id, some(bytes.copy()), mut logs) { overlays = m.overlays.copy() }
+            files.insert(String(PACK_META), bytes)
+        }
+        for overlay in overlays {
+            let folder = resolve(root, overlay)
+            if is_dir(folder.copy()) { try read_folder(mut files, folder, overlay) }
+        }
     }
+    var folders = Set<String>()
+    for (path, _) in files { for folder in folders_of(path) { folders.insert(folder.copy()) } }
+    for (path, bytes) in added {
+        if folders.contains(path) { fail "the plugin adds {path}, which is a folder in the pack it comes with" }
+        for folder in folders_of(path) {
+            if files.contains(folder) { fail "the plugin adds {path}, but {folder} is a file in the pack it comes with" }
+        }
+        for overlay in overlays { _ = files.remove("{overlay}/{path}") }
+        files.insert(path.copy(), bytes.copy())
+    }
+    return files
+}
+
+// The files under `folder`, by `name` and their path in it. A link could lead anywhere, so none is
+// followed or copied.
+fn read_folder(files: mut Map<String, List<u8>>, folder: String, name: String) ! String {
+    let names = match listed(folder) { ok(n) => n, err(e) => fail "{folder}: {e}" }
+    for one in names {
+        let path = resolve(folder, one)
+        match kind(path.copy()) {
+            ok(some(Kind.Dir)) => try read_folder(mut files, path, "{name}/{one}"),
+            ok(some(Kind.File)) => {
+                let bytes = match read(path.copy()) { ok(b) => b, err(e) => fail "{path}: {e}" }
+                files.insert("{name}/{one}", bytes)
+            },
+            ok(some(_)) => fail "{path} is a link, and a plugin that adds files can't have one in its pack",
+            ok(none) => fail "{path} went away as it was read",
+            err(e) => fail "{path}: {e}",
+        }
+    }
+}
+
+// Writes `files` to a folder of the plugin cache no other process uses, and gives it with its lock.
+fn write_pack(cache: String, id: String, files: Map<String, List<u8>>) -> (String, FileLock) ! String {
+    if cache.is_empty() { fail String("there's no plugin cache to make it in") }
+    var names = List<String>()
+    for (path, _) in files { names.push(path.copy()) }
+    names.sort()
+    var all = List<String>()
+    for path in names { all.push("{path} {hex(sha256(files[path]))}") }
+    let name = "{id}-{hex(sha256(all.join("\n").to_bytes()))[..32]}"
+    let dir = join(cache, MADE_FOLDER)
+    try cache_directory(dir.copy(), true)
+    for n in 1..65 {
+        let run = if n == 1 { name.copy() } else { "{name}-{n}" }
+        let lock = lock_folder(dir, run) else continue
+        let root = join(dir.copy(), run)
+        remove_cache_tree(root.copy())
+        if let err(e) = put_files(root, files) { fail "{e}" }
+        return (root, lock)
+    }
+    fail "{dir}: every folder for it is in use"
+}
+
+fn put_files(root: String, files: Map<String, List<u8>>) ! FsError {
+    // Fails where something the removal left alone is still there.
+    try make_dir(root.copy())
+    try make_dir_all(join(root.copy(), "data"))
     for (path, bytes) in files {
-        let file = join(root, path)
-        if let folder = parent_dir(file) { try make_dir_all(folder) }
+        let file = join(root.copy(), path)
+        if let folder = parent_dir(file.copy()) { try make_dir_all(folder) }
         try write(file, bytes)
     }
 }
-
 /// Candidate packs used only to warm the boot cache. Actual pack selection requires successful
 /// plugin loads and is done again after the handoff.
 pub fn prewarm_packs(settings: Settings, candidates: List<(String, Artifact, bool)>) -> Found {
