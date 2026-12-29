@@ -9,6 +9,10 @@ A plugin names a player with a `Player` handle. Handlers get one from the event 
 
 A player on the death screen is still online. Their inventory, food, XP and advancements can be read, but calls that change these or use the player's entity fail with `stale_handle` until they respawn. Older versions of Calcite refuse the reads too.
 
+For a snapshot of a living player, import `calcite.player_history.{PlayerHistory}` and call `try PlayerHistory.read(ctx, player)` in a region, server or live handler. It gives the death screen score, sleep timer, exhaustion, previous game mode if known, whether the player has seen the credits and their shrieker warnings. The last death and chosen spawn can each be absent. Their dimension IDs and block positions do not tell you whether it is safe to respawn there.
+
+This reads the full entity compound once, with the same region and 1 MiB limits as `entity_nbt_read`. Keep the result for the call. If you have the compound already, use `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
