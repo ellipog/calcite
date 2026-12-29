@@ -313,7 +313,10 @@ Med `agent-tools=true` kan AI-agenter som Claude Code och Codex använda servern
 2. Skriv `agents add <name> <level>` i konsolen. Nyckeln skrivs till `agents/<name>.key`.
 3. Ge agenten adressen, och nyckeln som bearer-token: `Authorization: Bearer <key>`.
 
-Nivån är `look`, `play` eller `full`. Än så länge finns det bara verktyg för `look`, och dem har alla nivåer. De visar hur det går för servern och vilka som är inne, ticktider, minne och vad varje plugin kostar, loggen och inställningarna, och blocken, entiteterna och en karta över ett område. De ändrar ingenting.
+Nivån är `look`, `play` eller `full`. Varje nivå har också verktygen från nivåerna före, och `play` har inga egna än.
+
+- **`look`** visar hur det går för servern och vilka som är inne, ticktider, minne och vad varje plugin kostar, loggen och inställningarna, och blocken, entiteterna och en karta över ett område. Den ändrar ingenting.
+- **`full`** kör kommandon som konsolen gör, ändrar inställningar och kör ticks. Ge den bara till en agent som du skulle låta använda konsolen. Operatörer får veta vad kommandona gör. Agenten kan inte använda `/agents`. Som över RCON kan den bara uppdatera Calcite och ändra plugins med `restart-into-from-rcon=true`.
 
 - **Vilka som kan ansluta:** Bara program på den här datorn. För andra sätter du `management-server-host` till en adress de når och `management-server-tls-keystore` till ditt certifikat. Utan TLS kan agenter inte ansluta där.
 - **Med hanteringsservern på:** Agenterna använder dess adress och port. Sätt `management-server-port`, eftersom 0 väljer en ny vid varje start.

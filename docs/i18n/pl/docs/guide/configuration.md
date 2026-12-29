@@ -313,7 +313,10 @@ Po ustawieniu `agent-tools=true` agenci AI, tacy jak Claude Code i Codex, mogą 
 2. Wpisz w konsoli `agents add <name> <level>`. Klucz zostanie zapisany w pliku `agents/<name>.key`.
 3. Podaj agentowi adres oraz klucz jako bearer token: `Authorization: Bearer <key>`.
 
-Poziom to `look`, `play` lub `full`. Na razie są tylko narzędzia poziomu `look`, dostępne na każdym poziomie. Pokazują stan serwera i graczy online, czasy ticków, pamięć i obciążenie przez każdą wtyczkę, log i ustawienia oraz bloki, byty i mapę wybranego obszaru. Niczego nie zmieniają.
+Poziom to `look`, `play` lub `full`. Każdy ma też narzędzia poprzednich poziomów, a `play` nie ma jeszcze własnych.
+
+- **`look`** pokazuje stan serwera i graczy online, czasy ticków, pamięć i obciążenie przez każdą wtyczkę, log i ustawienia oraz bloki, byty i mapę wybranego obszaru. Niczego nie zmienia.
+- **`full`** wykonuje polecenia tak jak konsola, zmienia ustawienia i uruchamia ticki. Daj go tylko agentowi, któremu powierzysz konsolę. Operatorzy widzą, co robią jego polecenia. Agent nie może używać `/agents`. Tak jak przez RCON, może aktualizować Calcite i zmieniać wtyczki tylko z `restart-into-from-rcon=true`.
 
 - **Kto może się połączyć:** Tylko programy na tym komputerze. Aby dopuścić inne, ustaw `management-server-host` na adres, do którego mają dostęp, a `management-server-tls-keystore` na swój certyfikat. Bez TLS agenci nie połączą się pod tym adresem.
 - **Przy włączonym serwerze zarządzania:** Agenci używają jego adresu i portu. Ustaw `management-server-port`, bo 0 oznacza nowy port przy każdym uruchomieniu.
