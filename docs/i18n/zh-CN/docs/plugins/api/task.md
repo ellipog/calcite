@@ -49,3 +49,63 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | 任务。 |
 
 成功时返回 0。
+
+## task_current
+
+返回正在运行此回调的任务。其他调用返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+结果： [`handle:task`](README.md#handles). 正在运行的任务。
+
+## task_queued
+
+检查本次调用能否看到此插件的任务在队列中。句柄已失效或任务属于其他插件时返回 false。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | 要检查的任务。 |
+
+结果： `bool`. 是否仍有待执行的任务。
+
+## task_pending
+
+列出此插件可见的任务，包括本次调用所做的更改。只有回调能获得捕获的数据。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： [`layouts:TaskInfo`](types.md#taskinfo). 每项待执行任务对应一条 `TaskInfo`。
+
+## task_cancel_all
+
+取消此插件可见的待执行任务，不论其所有者是谁，也包括 `@every` 的定时器。当前回调会继续运行。调用失败时会撤销这些取消操作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.72 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+结果： `u32`. 取消的任务数。
