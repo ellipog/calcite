@@ -1717,3 +1717,18 @@ Un pez ha empezado a acercarse, ha picado o se ha escapado. Este aviso no se pue
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | Lo que acaba de ocurrir en el anzuelo. |
 | `ticks` | `i32` | no | El nuevo contador de acercamiento o picada, o cero si el pez escapó. La lluvia y la cubierta afectan al ritmo de acercamiento. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |
+
+## player_block_contact
+
+Un jugador toca uno de los bloques integrados que enumera la guía de eventos, como el fuego o una telaraña. Las versiones posteriores pueden añadir más. Cancelar omite solo la reacción de ese bloque a ese contacto. El mismo bloque puede volver a preguntar en el siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que tocó el jugador. |
+| `state` | `u32` | no | El identificador de ejecución del estado del bloque. |

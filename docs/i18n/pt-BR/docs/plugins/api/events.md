@@ -1717,3 +1717,18 @@ Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
 | `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## player_block_contact
+
+Um jogador toca um dos blocos nativos listados no guia de eventos, como fogo ou uma teia. Versões posteriores podem adicionar outros. Cancelar ignora apenas a reação desse bloco a esse contato. O mesmo bloco pode perguntar de novo no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco tocado pelo jogador. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |

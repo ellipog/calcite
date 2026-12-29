@@ -1717,3 +1717,18 @@ A fish has started approaching, bitten or escaped. This notice cannot be cancell
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
 | `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
 | `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
+## player_block_contact
+
+A player touches one of the built-in blocks listed in the events guide, such as fire or a cobweb. Later versions may add more. Cancel to skip just this block's reaction for this contact. The same block can ask again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the player touched. |
+| `state` | `u32` | no | The block state's runtime ID. |

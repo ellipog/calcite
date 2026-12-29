@@ -1717,3 +1717,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | いいえ | 釣り針で起きた変化。 |
 | `ticks` | `i32` | いいえ | 魚が近づく間または食いついている間のカウンターの初期値。逃げた場合は 0 です。雨や空を遮るブロックで近づく速さが変わります。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |
+
+## player_block_contact
+
+火やクモの巣など、イベントガイドに挙げた組み込みブロックにプレイヤーが触れたときに発生します。今後のバージョンで増えることがあります。キャンセルすると、その接触に対するそのブロックの反応だけを省きます。次のティックに同じブロックで再び発生することがあります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | プレイヤーが触れたブロック。 |
+| `state` | `u32` | いいえ | ブロック状態の実行時 ID。 |
