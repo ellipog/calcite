@@ -19,8 +19,9 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.common.{ClientboundPostEffects}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSetEntityData, ClientboundSystemChat}
+import protocol.play.{ClientboundAddEntity, ClientboundSetEntityData, ClientboundSwingAnimation, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -47,7 +48,7 @@ const SEEDS: i64 = 7919
 const MAPPED: u32 = 7777
 
 const SPAWNER: str = ##"
-import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
 import calcite.attrs.{command, entity, on, plugin, task}
 import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -65,6 +66,7 @@ pub struct Spawner {
     joined: Joined
     later: Later
     ordered: Ordered
+    swinger: Swinger
     health: CheckHealth
     handover: Handover
     died: Died
@@ -163,6 +165,7 @@ pub fn joined(ctx: RegionCtx, event: Event) ! AbiError {
     nbt.insert(String("NoAI"), Tag.Byte(1i8))
     nbt.insert(String("Tags"), Tag.List([Tag.String(String("entity_probe"))]))
     let mob = try ctx.entity_spawn(world, kind, Vec3 { x: at.x, y: at.y, z: at.z }, to_bytes(Tag.Compound(nbt)))
+    try ctx.entity_swing(mob, 1, 2, 8, false)
     try ctx.entity_teleport(mob, Location { world: at.world, x: at.x + 1.0, y: at.y, z: at.z, yaw: 0.0f32, pitch: 0.0f32 })
     let avatar = try ctx.player_entity(player)
     let err(denied) = ctx.entity_remove(avatar) else panic("removed the player")
@@ -209,6 +212,11 @@ pub fn later(ctx: RegionCtx, _data: List<u8>) ! AbiError {
     assert(found.health == 8.0f32, "pig health: {found.health}")
     let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
     let source = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    try ctx.entity_swing(avatar, 1, 2, 12, true)
+    let shaders = to_bytes(Tag.List([Tag.String("creeper"), Tag.String("spawner:glow"), Tag.String("minecraft:creeper")]))
+    assert(try ctx.player_set_post_effects(player, shaders))
+    assert(not (try ctx.player_change_post_effect(player, "creeper", true)))
+    try ctx.player_resend_post_effects(player)
     try ctx.entity_damage(avatar, 3.0f32, source, none)
     try ctx.entity_heal(avatar, 1.0f32)
     try ctx.entity_add_effect(avatar, effect, 100, 0, 6)
@@ -225,6 +233,10 @@ pub fn check_health(ctx: RegionCtx, _data: List<u8>) ! AbiError {
     let avatar = try ctx.player_entity(player)
     let health = (try ctx.entity_snapshot(avatar)).health
     assert(health == 18.0f32, "player health: {health}")
+    let saved = to_bytes(Tag.List([Tag.String("minecraft:creeper"), Tag.String("spawner:glow")]))
+    assert((try ctx.player_post_effects(player)) == saved)
+    try ctx.player_resend_post_effects(player)
+    assert(try ctx.player_change_post_effect(player, "creeper", false))
     let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
     try ctx.entity_remove_effect(avatar, effect)
 }
@@ -236,6 +248,14 @@ pub fn ordered(ctx: RegionCtx, at: Vec3) -> Text {
     let mob = ctx.entity_spawn(world, kind, at, [])!
     ctx.entity_remove(mob)!
     return Text.plain("ordered")
+}
+
+@command("swinger")
+pub fn swinger(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let mob = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")!, at, [])!
+    ctx.entity_swing(mob, 1, 2, 9, false)!
+    return Text.plain("swinger")
 }
 
 @command("handover")
@@ -262,6 +282,8 @@ pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
     let stale = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!, Vec3 { x: here.x, y: here.y, z: here.z }, [])!
     let err(read) = ctx.entity_nbt_read(stale) else panic("read a not yet published entity")
     assert(read.code == STATUS_STALE_HANDLE)
+    let err(swing) = ctx.entity_swing(stale, 1, 2, 8, false) else panic("swung a marker")
+    assert(swing.code == STATUS_BAD_ARGUMENT)
     ctx.entity_remove(stale)!
     assert(from_bytes(ctx.entity_nbt_read(avatar)!)!.to_snbt().contains("Inventory"))
     let err(denied) = ctx.entity_nbt_merge(avatar, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged player NBT")
@@ -720,9 +742,45 @@ fn exercise(dir: String, runtime: String) {
     let seen = regional.clients[probe].play_bytes!.map(|p| names[usize.wrap(p.0)].copy())
     check(seen.contains("damage_event") and seen.contains("set_health") and seen.contains("set_entity_motion"), "missing player damage, health or velocity")
     check(seen.contains("update_mob_effect") and seen.contains("remove_mob_effect"), "missing player effect update")
+    let me = regional.clients[probe].id
+    let swung = regional.clients[probe].play_bytes!.any(|row| {
+        if names[usize.wrap(row.0)] == "swing_animation" {
+            var r = Reader.new(row.1.copy())
+            let swing = ClientboundSwingAnimation.read(mut r)!
+            swing.entity_id == me and swing.hand == 1 and swing.kind == 2 and swing.duration == 12
+        } else { false }
+    })
+    check(swung, "missing player swing")
+    var effects = List<List<String>>()
+    for row in regional.clients[probe].play_bytes! {
+        if names[usize.wrap(row.0)] == "post_effects" {
+            var r = Reader.new(row.1.copy())
+            let shaders = ClientboundPostEffects.read(mut r)!
+            if not shaders.effects.is_empty() { effects.push(shaders.effects.map(|id| id.to_string())) }
+        }
+    }
+    let shader_pair: List<String> = [String("minecraft:creeper"), String("spawner:glow")]
+    check(effects == [shader_pair.copy(), shader_pair, [String("spawner:glow")]], "post effects sent out of order")
     check(not entities(regional).any(|e| e.contains("entity_probe")), "the task did not remove the pig")
     check(said(mut regional, probe, "ordered 0.5 -60 3.5").contains("ordered"), "ordered command did not complete")
     check(not faulted(mut regional) and entities(regional).is_empty(), "spawn then remove was not applied in order")
+    // Someone already there sees a mob appear, and then the swing its spawner gave it.
+    regional.clients[probe].play_bytes = some([])
+    check(said(mut regional, probe, "swinger 0.5 -60 3.5").contains("swinger"), "swinger command did not complete")
+    var appeared: i32? = none
+    var mob_swings = List<String>()
+    for row in regional.clients[probe].play_bytes! {
+        let sent = names[usize.wrap(row.0)].copy()
+        if sent == "add_entity" {
+            var r = Reader.new(row.1.copy())
+            appeared = some(ClientboundAddEntity.read(mut r)!.entity_id)
+        } else if sent == "swing_animation" {
+            var r = Reader.new(row.1.copy())
+            let swing = ClientboundSwingAnimation.read(mut r)!
+            mob_swings.push("{some(swing.entity_id) == appeared} {swing.hand} {swing.kind} {swing.duration}")
+        }
+    }
+    check(mob_swings == [String("true 1 2 9")], "a spawned pig's swing: {mob_swings}")
     stopped(mut regional)
     death_draws(dir.copy(), wasm)
     handover_tape(dir, runtime.copy())

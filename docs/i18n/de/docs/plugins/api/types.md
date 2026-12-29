@@ -980,6 +980,7 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `heavy` | 79 | Ob ein Spieler unter Wasser für `isUnderWater` als außerhalb des Wassers gilt, sodass er dort läuft und nicht zu schwimmen beginnt. Atmung und Abbaugeschwindigkeit bleiben unverändert. Wird nicht gespeichert. |
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
+| `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
 
 ### LiveSlot
 

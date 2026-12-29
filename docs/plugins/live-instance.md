@@ -332,6 +332,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
+| `live_entity_get` | Reads one number of it, by a `LIVE_FIELD_*`. So far that's only `LIVE_FIELD_FISHING_MAX_DISTANCE`, how far a fishing hook may be from its owner. `live_entity` and `live_entity_read` give most of the others. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
@@ -342,6 +343,8 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
 | `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
+
+For a swing of your choice, `live_entity_swing_animation(entity, hand, kind, duration, to_self)` takes the same arguments as `entity_swing` and acts immediately. The first half of a swing blocks another one. An item that disables swinging in a player's hand also blocks it. `live_entity_swing` still uses a six-tick whack.
 
 An entity type of the plugin's is [registered](registries.md#what-can-be-registered) at load. Its state is kept as a block entity's is: a struct in memory, and `live_entity_keep` for what lasts. At `entity_unload` it's too late to keep anything. Either keep it as it changes, or answer `entity_save` with the NBT to keep, which comes right before the entity is saved or read.
 
@@ -475,6 +478,32 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 | `live_data_fix` | Brings a structure, a text, a block state or a stack from an older version of the game up to this one's. |
 
 Read what you need at `start` and again at `reload`, not in every tick. Both can read files of the plugin's own that vanilla has no use for, such as recipes of its own machines. A name nothing has gives `not_found`, and it's easy to log that and never look, so have a test look up every tag, sound and advancement the code names.
+
+### Animal variants
+
+Use `calcite.variants` for cats, chickens, cows, frogs, pigs, wolves and zombie nautiluses. Frogs and zombie nautiluses have skins only. Wolves use `Assets.Wolf` with wild, tame and angry textures. Save the two JSON values below at `Animal.Pig.skin_path("farm:reed")` and `Animal.Pig.sound_path("farm:reed")` respectively. Supply the texture in the resource pack.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Add `SpawnRule` entries to `spawn_conditions` for natural spawning. A rule without a condition matches everywhere. Builders repeat adult values when a required baby set is omitted. An explicit empty baby sound set stays empty. Cows share one sound set. Use `SkinVariant.read` and `SoundVariant.read` for JSON, or their `live` methods for the highest-priority selected pack containing the file. Readers require both sets where the format does.
 
 ## The ordinary API
 

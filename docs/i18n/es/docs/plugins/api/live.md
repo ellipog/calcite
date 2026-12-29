@@ -2456,3 +2456,44 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Si solo se informa de cuánto se movería. |
 
 Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.
+
+## live_entity_swing_animation
+
+Mueve el brazo de un ser vivo al instante. Sigue las reglas de `live_entity_swing` con la animación y la duración base que elijas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura o un soporte para armaduras. |
+| `hand` | `u32` | 0 para la mano principal, 1 para la secundaria. |
+| `kind` | `u32` | 0 sin animación, 1 para un golpe, 2 para una estocada. |
+| `duration` | `i32` | Duración base en ticks, como mínimo cero. |
+| `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_entity_get
+
+Lee uno de los números de una entidad que cambia `live_entity_set`. Por ahora solo `fishing_max_distance`, y cualquier otro devuelve `unsupported`. Devuelve `bad_argument` para una entidad que no tiene ese número y para un número que no existe, y `stale_handle` para una entidad que ya no está.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Cuál. |
+
+Resultado: `f64`. El número, 0 o 1 para uno que es verdadero o falso.

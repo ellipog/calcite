@@ -332,6 +332,7 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
+| `live_entity_get` | Lê um número dela, por um `LIVE_FIELD_*`. Por enquanto só `LIVE_FIELD_FISHING_MAX_DISTANCE`, o quanto um anzol pode ficar longe de seu dono. `live_entity` e `live_entity_read` dão a maioria dos outros. |
 | `live_entity_read`, `live_entity_write` | Os dados salvos dela, lidos e mesclados como `/data` faz. Mais lentas que as outras. |
 | `live_entity_kept`, `live_entity_keep` | Os dados do próprio plugin em uma entidade, qualquer uma, salvos com ela. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Machucam-na, fazem o que segue um ataque, dão ou tiram um efeito, enviam o evento dela aos clientes, balançam o braço dela. |
@@ -342,6 +343,8 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_watch` | Pede `entity_load`, `entity_unload` e `entity_tick` das entidades do vanilla de um tipo, ou `item_come`. |
 | `live_watchers` | Os jogadores que a veem. |
 | `live_collide`, `live_clip` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` recebe os mesmos argumentos de `entity_swing` e age na hora. A primeira metade do movimento impede outro. O item na mão do jogador também pode impedi-lo. `live_entity_swing` continua a usar um golpe de seis ticks.
 
 Um tipo de entidade do plugin é [registrado](registries.md#what-can-be-registered) no carregamento. O estado dela é guardado como o de uma entidade de bloco: um struct na memória, e `live_entity_keep` para o que dura. Em `entity_unload` já é tarde para guardar algo. Guarde quando mudar, ou responda a `entity_save` com o NBT a guardar, que vem logo antes de a entidade ser salva ou lida.
 
@@ -475,6 +478,32 @@ A pasta `data/` de um plugin é um [data pack](registries.md#in-a-data-pack) com
 | `live_data_fix` | Traz uma estrutura, um texto, um estado de bloco ou uma pilha de uma versão mais antiga do jogo para a desta. |
 
 Leia o que você precisa em `start` e de novo em `reload`, não a cada tick. As duas primeiras podem ler arquivos do próprio plugin que o vanilla não usa, como receitas das suas próprias máquinas. Um nome que não tem nada dá `not_found`, e é fácil registrar isso no log e nunca olhar, então tenha um teste que procure cada tag, som e progresso que o código cita.
+
+### Variantes de animais {#animal-variants}
+
+Use `calcite.variants` para gatos, galinhas, vacas, sapos, porcos, lobos e náutilos zumbis. Sapos e náutilos zumbis só têm variantes de aparência. Lobos usam `Assets.Wolf` com texturas para os estados selvagem, domesticado e irritado. Salve o primeiro valor JSON em `Animal.Pig.skin_path("farm:reed")` e o segundo em `Animal.Pig.sound_path("farm:reed")`. Inclua a textura no pacote de recursos.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Adicione entradas `SpawnRule` a `spawn_conditions` para o surgimento natural. Uma regra sem condição vale em qualquer lugar. Ao gerar o JSON, se você omitir um conjunto obrigatório para filhotes, os valores dos adultos serão copiados. Um conjunto de sons explicitamente vazio para filhotes permanece vazio. Vacas compartilham um único conjunto de sons. `SkinVariant.read` e `SoundVariant.read` leem JSON. Seus métodos `live` leem o arquivo do pacote selecionado de maior prioridade que o contém. A leitura exige os dois conjuntos quando o formato assim determina.
 
 ## A API comum {#the-ordinary-api}
 

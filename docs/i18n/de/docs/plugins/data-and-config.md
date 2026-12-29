@@ -145,6 +145,28 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 | `config_read()` | Gibt den Text von `config.toml` für den aktuellen Tick zurück. In Regionen und in der globalen Instanz verfügbar. | |
 | `config_write_default(toml)` | Legt die Konfigurationsdatei mit dem Inhalt von `toml` an oder ergänzt darin fehlende Schlüssel. Der Host schreibt die Datei, sobald das Plugin erfolgreich geladen wurde. `@config` ruft diese Funktion auf. Nur in der globalen Instanz während der Ladephase verfügbar. | `bad_argument`, wenn `toml` kein gültiges TOML ist. `io_error`, wenn sich die vorhandene Datei nicht lesen lässt. Schreibfehler protokolliert der Host. `wrong_phase` nach der Ladephase. |
 
+## Konfigurationsabschnitte {#config-sections}
+
+Mit `calcite.configuration` liest du verschachtelte Einstellungen oder Schlüssel, die erst zur Laufzeit bekannt sind. Für Pfade gelten die TOML-Regeln für Anführungszeichen. `quote` macht jeden Namen zu einem einzelnen Teil des Pfads, auch wenn er einen Punkt oder ein Anführungszeichen enthält. Nur bei einer fehlenden Einstellung gilt der Ersatzwert 3. Ein ungültiger Pfad, ein falscher Typ oder ein Wert außerhalb des Bereichs führt zu einem Fehler.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
+
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
 Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.68"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.

@@ -82,6 +82,24 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 | `player_selected_slot(player)` | Der Index des ausgewählten Slots in der Schnellzugriffsleiste von `0` bis `8` (wie in `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Ein `Merchant` für das geöffnete Handelsmenü mit der `entity` des Händlers, der Handelserfahrung `xp` und dem `level` des Dorfbewohners sowie `flags` (1 Dorfbewohner statt fahrender Händler, 2 hat einen Arbeitsplatz). Bei einem fahrenden Händler sind `xp` und `level` jeweils 0. | `not_found`, wenn kein Handelsmenü geöffnet ist. `out_of_region`, `stale_handle`. |
 
+Für einen Chunk genügt `player_chunk_sent(player, chunk_x, chunk_z)`. Für mehrere einmal `player_sent_chunks(player)` aufrufen und `contains(x, z)`, `contains_key(key)` oder `next()` nutzen. Ein Chunk vor dem ersten Versand fehlt, auch wenn der Server seine Entitäten schon verfolgt. Kein Aufruf lädt Chunks oder wartet auf den Client. Die Momentaufnahme bleibt unverändert. Ein Chunk, der neu gesendet werden muss, gilt nicht als gesendet, solange er wartet. In `chunk_watch` einer Live-Instanz zählen die Chunks, die gleich gesendet werden, noch nicht.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Jedes Ergebnis von `next()` hat eine Welt, X und Z. `key()` speichert X in den unteren und Z in den oberen 32 Bits. `rewind()` beginnt von vorn. Liefert `stale_handle` für einen Spieler, der gegangen ist oder nach seinem Tod in keiner Welt ist, `out_of_region` für einen in einer anderen Region, `wrong_phase`, solange der Client neu konfiguriert wird oder der Spieler die Welt wechselt, `not_found`, solange die Ansicht während der Aufzeichnung oder Wiedergabe zurückgehalten wird, und `unsupported` in einem Aufruf, der die Verbindung nicht erreicht.
+
 ## Spielerzustand ändern und Aktionen auslösen {#changing-a-player}
 
 | Aufruf | Wirkung | Fehler |
@@ -226,6 +244,10 @@ Für diese Aufrufe brauchst du ein Manifest für API 1.1. Der Spieler muss sich 
 | `player_food(player)` | Ein `FoodStatus` mit dem Nahrungswert `food` (0 bis 20) und der Sättigung `saturation` (0 bis `food`). Frühere Änderungen aus diesem Aufruf sind bereits enthalten. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Setzt beide Werte und übermittelt sie an den Client. Die Erschöpfung bleibt unverändert. Benötigt `world_write`. | `bad_argument` bei Werten außerhalb dieser Bereiche. |
 | `player_open_book(player, book)` | Öffnet ein beschriebenes Buch auf dem Bildschirm des Spielers, ohne es ihm zu geben. `book` ist ein Gegenstandsstapel im NBT-Format. Der Client meldet weder das Umblättern noch das Schließen des Buchs. Verwende für Bestätigungen daher einen [Dialog](virtual-objects.md). Benötigt `virtual`. | `bad_argument`, wenn der Stapel kein `minecraft:written_book` mit `written_book_content` ist oder mehr als 1 MiB umfasst. |
+
+`player_post_effects` liest die geordnete Liste der Shader, die der Client auf die Welt anwendet. `player_set_post_effects` nimmt eine Liste von IDs entgegen, `player_change_post_effect` eine ID und einen Schalter. Beide melden, ob sich die Liste geändert hat. Eine leere Liste entfernt alle Effekte. Änderungen erreichen den Client normalerweise am Ende des Ticks. `player_resend_post_effects` fordert bei erfolgreichem Aufruf ein neues Paket an. Ändern und erneutes Senden erfordern `world_write`.
+
+Verwende eine namenlose NBT-Liste aus Zeichenketten mit höchstens 1.024 IDs und 1 MiB vor und nach dem Ergänzen der Namensräume. Eine vollständige ID darf bis zu 32.767 ASCII-Bytes lang sein. Fehlerhaftes NBT ergibt `bad_layout`, eine ungültige ID oder eine zu große Liste `bad_argument`. Bei einer zu großen gespeicherten Liste liefern Lesen, Ändern eines Eintrags und erneutes Senden `budget_exceeded`. Die Liste lässt sich weiterhin ersetzen oder leeren.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
