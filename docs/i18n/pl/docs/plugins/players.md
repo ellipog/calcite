@@ -9,6 +9,10 @@ Wtyczka odwołuje się do gracza za pomocą uchwytu `Player`. Funkcja obsługi z
 
 Gracz na ekranie śmierci jest nadal online. Można odczytać jego ekwipunek, głód, doświadczenie i postępy, ale wywołania, które je zmieniają lub używają encji gracza, kończą się błędem `stale_handle`, dopóki gracz się nie odrodzi. Starsze wersje Calcite odrzucają także odczyty.
 
+Aby odczytać stan żywego gracza, zaimportuj `calcite.player_history.{PlayerHistory}` i wywołaj `try PlayerHistory.read(ctx, player)` w funkcji obsługi regionu, serwera lub live. Otrzymasz wynik z ekranu śmierci, czas snu, wyczerpanie, poprzedni tryb gry, jeśli jest znany, informację o obejrzeniu napisów końcowych oraz ostrzeżenia od sculkowych wrzeszczyków. Miejsce ostatniej śmierci i wybrany punkt odrodzenia mogą być nieznane. Identyfikator wymiaru i pozycja bloku nie gwarantują bezpiecznego odrodzenia.
+
+Wywołanie odczytuje raz cały złożony znacznik NBT bytu. Obowiązują te same ograniczenia regionu i limit 1 MiB co w `entity_nbt_read`. W ramach wywołania używaj ponownie wyniku. Jeśli masz już znacznik, użyj `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}

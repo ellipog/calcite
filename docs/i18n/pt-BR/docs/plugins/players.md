@@ -9,6 +9,10 @@ Um plugin identifica um jogador por um handle `Player`. Os handlers recebem um d
 
 Um jogador na tela de morte continua online. É possível ler o inventário, a comida, a experiência e os progressos dele, mas as chamadas que os alteram ou usam a entidade do jogador falham com `stale_handle` até ele renascer. Versões mais antigas do Calcite também recusam as leituras.
 
+Para consultar os dados de um jogador vivo, importe `calcite.player_history.{PlayerHistory}` e chame `try PlayerHistory.read(ctx, player)` em um manipulador de região, de servidor ou ao vivo. Você recebe a pontuação da tela de morte, o tempo de sono, a exaustão, o modo de jogo anterior se for conhecido, se o jogador já viu os créditos e os avisos dos emissores de gritos de sculk. O local da última morte e o ponto de renascimento escolhido podem estar ausentes. A dimensão e a posição do bloco não indicam se é seguro renascer lá.
+
+A chamada lê todo o composto da entidade uma vez, com os mesmos limites de região e de 1 MiB de `entity_nbt_read`. Reutilize o resultado durante a chamada. Se você já tem o composto, use `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
