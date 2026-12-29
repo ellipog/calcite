@@ -352,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Reading signs
+
+`Sign.read(ctx, world, pos)` reads a loaded sign or hanging sign in this region, or on the server with `whole_world`. `Sign.decode(ctx, bytes)` reads one saved compound up to 1 MiB. The snapshot includes `hanging`, `waxed` and `allow_op_features`. Both `front` and `back` give the dye `color`, `glowing`, four `messages` and optional `filtered_messages`. Each line keeps the original `component` and its `plain` text.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = try SignView.for_command(ctx, e)
+    let lines = side.filtered_lines else return none
+    return some(lines[0].copy())
+}
+```
+
+In `player_sign_command`, `SignView.for_command` reads the clicked side again before this command. Earlier commands may have changed the sign. The event omits the player’s filtering preference. `filtered_lines` contains only separately stored filtered text, or `none` if absent. Never send ordinary lines as a fallback. The saved flags grant no rights. Changing the command still requires `console`.
+
 ## Campfires
 
 `Campfire.read` reads a regular or soul campfire once in the current region, or on the server with `whole_world`. It checks each stack with the item codec. Use `slots` to inspect all four positions, or `slot(index)` for a checked index from 0 to 3. An empty position has `item == none` and can still have `elapsed` and `total` ticks. Editing an `ItemEdit` in the snapshot leaves the block alone.

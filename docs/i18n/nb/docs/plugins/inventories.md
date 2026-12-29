@@ -227,6 +227,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Lag en stjerne med `FireworkExplosion` og en `FireworkShape`. Listene `colors` og `fade_colors` beholder heltall med fortegn, gjentakelser og rekkefølge. Sett `has_trail` og `has_twinkle` uavhengig av hverandre. En rakett kan ha opptil 256 effekter. Innstillingen `flight_duration` går fra 0 til 255. En vanlig rakett arver 1. En tom `Fireworks`-komponent bruker 0.
 
+## Lagre plassene i en beholder {#saving-container-slots}
+
+Send `Items`-listen fra én blokkenhet til `ItemSlots.read_items`. Byten `Slot` leses uten fortegn, så `-1b` betyr plass 255. For `minecraft:container` bruker du `ItemSlots.read_container` med heltallet `slot` og det nøstede feltet `item`. Oppgi kapasiteten (0–256) hver gang for å beholde tomme plasser på slutten. Begge leserne avviser ugyldige oppføringer, duplikater og indekser utenfor området. Hele listen må overholde grensene på 2 MiB for gjenstandens NBT.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Begynn med `ItemSlots.empty(size)` eller en lagret liste. `get(slot)` gir en kopi eller `none`. `set(ctx, slot, stack)` sjekker den nye stabelen først. Send `none` for å tømme plassen. `items(ctx)` og `container(ctx)` gir bare de opptatte plassene i nummerrekkefølge, uten å skrive til inventaret.
+
+`edit.with_type(ctx, "iron_pickaxe")` lager en kontrollert kopi med samme antall, uttrykkelig angitte verdier og markeringer for fjerning. Andre komponenter arver standardverdiene fra den nye typen. Originalen forblir uendret selv om antallet overskrider den nye grensen.
+
 ## Lag stabler uten SDK-et {#building-stacks-without-the-sdk}
 
 | Kall | Hva det gjør | Mulige feil |

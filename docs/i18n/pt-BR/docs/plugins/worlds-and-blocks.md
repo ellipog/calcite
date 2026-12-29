@@ -352,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Leitura de placas {#reading-signs}
+
+`Sign.read(ctx, world, pos)` lê uma placa comum ou suspensa já carregada nesta região. No escopo do servidor, exige `whole_world`. `Sign.decode(ctx, bytes)` lê uma única tag composta salva de até 1 MiB. O registro inclui `hanging`, `waxed` e `allow_op_features`. A frente `front` e o verso `back` guardam a cor do corante `color`, o brilho `glowing`, as quatro linhas de `messages` e, quando presentes, as de `filtered_messages`. Cada linha mantém o componente original `component` e o texto simples `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = try SignView.for_command(ctx, e)
+    let lines = side.filtered_lines else return none
+    return some(lines[0].copy())
+}
+```
+
+Em `player_sign_command`, `SignView.for_command` lê novamente o lado clicado antes da execução deste comando. Um comando anterior pode ter alterado a placa. O evento não informa a preferência de filtragem do jogador. `filtered_lines` contém somente o texto filtrado salvo à parte ou `none` se estiver ausente. Nunca envie as linhas comuns no lugar das filtradas. Os indicadores salvos não concedem permissões. Alterar o comando continua exigindo `console`.
+
 ## Fogueiras {#campfires}
 
 `Campfire.read` lê uma única vez uma fogueira comum ou das almas na região atual ou no servidor com `whole_world`. O codec de itens verifica cada pilha. Use `slots` para ver as quatro posições ou `slot(index)` para validar um índice de 0 a 3. Uma posição vazia tem `item == none` e pode conservar os ticks de `elapsed` e `total`. Editar um `ItemEdit` da cópia mantém o bloco intacto.

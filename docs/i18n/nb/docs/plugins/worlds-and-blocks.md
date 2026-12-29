@@ -352,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Lese skilt {#reading-signs}
+
+`Sign.read(ctx, world, pos)` leser et innlastet skilt eller hengeskilt i denne regionen. På servernivå kreves `whole_world`. `Sign.decode(ctx, bytes)` leser én lagret sammensatt tagg på opptil 1 MiB. Øyeblikksbildet inneholder `hanging`, `waxed` og `allow_op_features`. Både forsiden `front` og baksiden `back` har fargen `color`, glødestatusen `glowing`, fire linjer i `messages` og eventuelt `filtered_messages`. Hver linje beholder den opprinnelige komponenten `component` og ren tekst i `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = try SignView.for_command(ctx, e)
+    let lines = side.filtered_lines else return none
+    return some(lines[0].copy())
+}
+```
+
+I `player_sign_command` leser `SignView.for_command` siden spilleren klikket på, på nytt før kommandoen kjøres. Tidligere kommandoer kan ha endret skiltet. Hendelsen oppgir ikke spillerens filterinnstilling. `filtered_lines` inneholder bare filtrert tekst som er lagret separat, eller `none` hvis den mangler. Send aldri de vanlige linjene i stedet. De lagrede flaggene gir ingen rettigheter. Det kreves fortsatt `console` for å endre kommandoen.
+
 ## Bål {#campfires}
 
 `Campfire.read` leser et vanlig bål eller et sjelebål én gang i den gjeldende regionen eller på serveren med `whole_world`. Kodeken for gjenstander sjekker hver stabel. Bruk `slots` for å se alle fire plassene eller `slot(index)` for å sjekke en indeks fra 0 til 3. En tom plass har `item == none`, men kan fortsatt ha tikkverdier i `elapsed` og `total`. Endringer i en `ItemEdit` i øyeblikksbildet lar blokken stå urørt.

@@ -469,6 +469,26 @@ As chamadas em tempo real leem o arquivo do pacote selecionado de maior priorida
 
 Em um `ItemEdit`, `ArmorTrim.set` e `ArmorTrim.read` aceitam entradas por nome ou definidas no próprio item, assim como `set_banner_layers` e `banner_layers`. As descrições de adornos incorporadas ao item usam `Tag`. Use `TrimMaterialRef.set` para um ingrediente de ferraria. `set_painting` e `set_pottery_pattern` recebem chaves de registro. Chame `build` para verificar as referências.
 
+### Estandartes e vasos decorados no mundo {#placed-banners-and-decorated-pots}
+
+Leia os blocos carregados na sua região ou use `whole_world` no servidor. Faça isso antes de enfileirar alterações para o mesmo bloco. `PlacedBanner.read` obtém a cor de fundo do estado do bloco e mantém a formatação do nome e a ordem das camadas. `DecoratedPot.read` cria uma cópia dos dados sem abrir o vaso. Ambos aceitam dados salvos por meio de `decode(ctx, state, bytes)`.
+
+Os lados `back`, `left`, `right` e `front` seguem a orientação do vaso. Cada lado aceita um modelo `ItemEdit` opcional. Um lado sem valor é diferente de um lado com um tijolo. Use `pot_decorations(ctx, item)` para ler os mesmos lados em um item. O modelo aceita até 99 unidades. Chame `build` para conferir o limite da pilha.
+
+`PotContents.Empty` indica um vaso vazio, `PotContents.Item` uma pilha guardada e `PotContents.Loot` uma tabela de saque ainda não sorteada com a respectiva semente. Se a semente for omitida, o valor lido será zero.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Receitas {#recipes}
 
 `recipe_register(name, definition)` adiciona uma receita enquanto o plugin carrega. `definition` é um texto JSON na forma que uma receita de data pack tem, com um `type` completo. A chamada exige `registries`.

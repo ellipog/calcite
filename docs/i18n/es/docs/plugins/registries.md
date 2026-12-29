@@ -469,6 +469,26 @@ Las llamadas en vivo leen el archivo del paquete seleccionado de mayor prioridad
 
 En un `ItemEdit`, `ArmorTrim.set` y `ArmorTrim.read` admiten entradas por nombre o definidas en el propio objeto, al igual que `set_banner_layers` y `banner_layers`. Las descripciones de adornos incluidas en el objeto usan `Tag`. Usa `TrimMaterialRef.set` para un ingrediente de herrería. `set_painting` y `set_pottery_pattern` requieren claves de registro. Llama a `build` para comprobar las referencias.
 
+### Estandartes y vasijas decoradas en el mundo {#placed-banners-and-decorated-pots}
+
+Lee los bloques cargados de tu región o usa `whole_world` en el servidor. Hazlo antes de poner cambios en cola para el mismo bloque. `PlacedBanner.read` obtiene el color de fondo del estado del bloque y conserva el formato del nombre y el orden de las capas. `DecoratedPot.read` toma una instantánea sin abrir la vasija. Ambos admiten datos guardados mediante `decode(ctx, state, bytes)`.
+
+Los lados `back`, `left`, `right` y `front` dependen de la orientación de la vasija. Cada lado admite una plantilla `ItemEdit` opcional. Un lado sin especificar se distingue de uno con un ladrillo. Usa `pot_decorations(ctx, item)` para leer los mismos lados en un objeto. Una plantilla admite hasta 99 unidades. Llama a `build` para comprobar el límite de la pila.
+
+`PotContents.Empty` indica una vasija vacía, `PotContents.Item` una pila guardada y `PotContents.Loot` una tabla de botín pendiente con su semilla. Si se omite la semilla, se lee como cero.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Recetas {#recipes}
 
 `recipe_register(name, definition)` añade una receta mientras se carga el plugin. `definition` es texto JSON con la forma que tiene una receta de un paquete de datos, con un `type` completo. Requiere `registries`.

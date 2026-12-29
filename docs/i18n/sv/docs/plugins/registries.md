@@ -469,6 +469,26 @@ Live-anropen läser filen från det valda paketet med högst prioritet och retur
 
 På en `ItemEdit` stöder `ArmorTrim.set` och `ArmorTrim.read` både namngivna och inbäddade poster. Detsamma gäller `set_banner_layers` och `banner_layers`. Inbäddade beskrivningar av rustningsdekorationer använder `Tag`. Använd `TrimMaterialRef.set` för en smidesingrediens. `set_painting` och `set_pottery_pattern` tar registernycklar. Anropa `build` för att kontrollera referenserna.
 
+### Placerade fanor och dekorerade krukor {#placed-banners-and-decorated-pots}
+
+Läs inlästa block i din region eller använd `whole_world` på servern. Läs innan du köar ändringar för samma block. `PlacedBanner.read` hämtar grundfärgen från blockets tillstånd och behåller namnets formatering och mönsterlagrens ordning. `DecoratedPot.read` tar en ögonblicksbild utan att öppna krukan. Båda kan läsa sparade data med `decode(ctx, state, bytes)`.
+
+Sidorna `back`, `left`, `right` och `front` utgår från krukans riktning. Varje sida kan ha en `ItemEdit`-mall. En sida utan värde skiljer sig från en sida med en tegelsten. Använd `pot_decorations(ctx, item)` för att läsa samma sidor på ett föremål. En mall kan ange upp till 99 föremål. Anropa `build` för att kontrollera gränsen för stapeln.
+
+`PotContents.Empty` anger en tom kruka, `PotContents.Item` en lagrad stapel och `PotContents.Loot` en tabell för byte med tillhörande frö innan bytet har lottats fram. Ett utelämnat frö läses som noll.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Recept {#recipes}
 
 `recipe_register(name, definition)` lägger till ett recept medan pluginen laddas. `definition` är JSON-text i samma form som ett datapaketsrecept har, med en fullständig `type`. Anropet kräver `registries`.

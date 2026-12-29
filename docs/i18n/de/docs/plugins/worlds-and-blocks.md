@@ -352,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Schilder lesen {#reading-signs}
+
+`Sign.read(ctx, world, pos)` liest ein geladenes Schild oder Hängeschild in dieser Region. Im Serverkontext ist dafür `whole_world` erforderlich. `Sign.decode(ctx, bytes)` liest ein einzelnes gespeichertes Compound-Tag bis 1 MiB. Die Momentaufnahme enthält `hanging`, `waxed` und `allow_op_features`. Vorderseite `front` und Rückseite `back` enthalten jeweils die Färbung `color`, den Leuchtstatus `glowing`, vier Zeilen in `messages` und gegebenenfalls `filtered_messages`. Jede Zeile behält die ursprüngliche Komponente `component` und den Klartext `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = try SignView.for_command(ctx, e)
+    let lines = side.filtered_lines else return none
+    return some(lines[0].copy())
+}
+```
+
+In `player_sign_command` liest `SignView.for_command` vor diesem Befehl die angeklickte Seite erneut. Frühere Befehle können das Schild bereits geändert haben. Das Ereignis enthält keine Filtereinstellung des Spielers. `filtered_lines` enthält nur den separat gespeicherten gefilterten Text oder `none`, falls dieser fehlt. Sende niemals ersatzweise die ungefilterten Zeilen. Die gespeicherten Flags erteilen keine Rechte. Für das Ändern des Befehls ist weiterhin `console` erforderlich.
+
 ## Lagerfeuer {#campfires}
 
 `Campfire.read` liest ein Lagerfeuer oder Seelenlagerfeuer einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Der Gegenstandscodec prüft jeden Stapel. `slots` liefert alle vier Plätze, `slot(index)` prüft den Index von 0 bis 3. Auf einem leeren Platz gilt `item == none`, doch `elapsed` und `total` können noch Tickwerte enthalten. Änderungen an einem `ItemEdit` der Momentaufnahme lassen den Block unverändert.

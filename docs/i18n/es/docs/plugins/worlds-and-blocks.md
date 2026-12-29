@@ -352,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Leer carteles {#reading-signs}
+
+`Sign.read(ctx, world, pos)` lee un cartel normal o colgante ya cargado en esta región. En el ámbito del servidor requiere `whole_world`. `Sign.decode(ctx, bytes)` lee una sola etiqueta compuesta guardada de hasta 1 MiB. La instantánea incluye `hanging`, `waxed` y `allow_op_features`. Tanto el anverso `front` como el reverso `back` indican el tinte `color`, el brillo `glowing`, las cuatro líneas de `messages` y, si existen, las de `filtered_messages`. Cada línea conserva el componente original `component` y el texto sin formato `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = try SignView.for_command(ctx, e)
+    let lines = side.filtered_lines else return none
+    return some(lines[0].copy())
+}
+```
+
+En `player_sign_command`, `SignView.for_command` vuelve a leer la cara pulsada antes de ejecutar este comando. Un comando anterior puede haber cambiado el cartel. El evento omite la preferencia de filtrado del jugador. `filtered_lines` solo contiene el texto filtrado que se guardó por separado. Si falta, devuelve `none`. Nunca envíes las líneas normales en su lugar. Los indicadores guardados no conceden permisos. Para cambiar el comando sigue haciendo falta `console`.
+
 ## Hogueras {#campfires}
 
 `Campfire.read` lee una sola vez una hoguera normal o de almas en la región actual o en el servidor con `whole_world`. El códec de objetos comprueba cada pila. Usa `slots` para consultar las cuatro posiciones o `slot(index)` para validar un índice de 0 a 3. Una posición vacía tiene `item == none` y puede conservar los ticks de `elapsed` y `total`. Editar un `ItemEdit` de la instantánea deja el bloque intacto.

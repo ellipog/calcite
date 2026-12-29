@@ -2,10 +2,10 @@
 /// Registry keys stay distinct from inline definitions on items and placed banners.
 module artwork
 
-import block_data.{BlockCtx}
-import calcite.{AbiError, BlockPos, LiveCtx, RegionCtx, STATUS_BUDGET_EXCEEDED, World}
-import item_nbt.{item_size}
-import items.{ItemEdit, new_item}
+import block_data.{BlockCtx, BlockData}
+import calcite.{AbiError, BlockPos, LiveCtx, RegionCtx, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import item_nbt.{item_bytes, item_size}
+import items.{ItemEdit, edit_item, new_item}
 import kit.{Ctx, one_tag, to_bytes}
 import pack_entries.{bad_entry, json_component, json_field, json_optional, json_whole, pack_value, resource_key, tag_component, tag_field}
 import std.json.{Json}
@@ -369,6 +369,159 @@ pub fn set_placed_banner_layers<C: BlockCtx>(ctx: C, world: World, pos: BlockPos
     var patch = LinkedMap<String, Tag>()
     patch.insert("patterns", value)
     try region.block_entity_nbt_merge(world, pos, to_bytes(Tag.Compound(patch)))
+}
+
+fn artwork_data(bytes: List<u8>, kind: str) -> LinkedMap<String, Tag> ! AbiError {
+    if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(data) = try one_tag(bytes) else fail bad
+    if let Tag.String(id) = data.find("id") {
+        if id != kind { fail bad_entry() }
+    } else {
+        fail bad
+    }
+    return data
+}
+
+/// A standing or wall banner. The state carries its rotation or facing and
+/// determines its base dye. The name keeps the original text component.
+pub struct PlacedBanner {
+    pub state: BlockData
+    pub base_color: String
+    pub wall: bool
+    pub custom_name: Tag? = none
+    pub layers: List<BannerLayer> = []
+}
+
+impl PlacedBanner {
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> PlacedBanner ! AbiError {
+        let region = ctx.blocks_ctx()
+        let state = try BlockData.at(region, world, pos)
+        return try PlacedBanner.decode(region, state, try region.block_entity_nbt_read(world, pos))
+    }
+
+    /// Pair a saved block entity with its state. Check the pattern holders
+    /// and the name against the same codecs used to build a banner item.
+    pub fn decode<C: Ctx>(ctx: C, state: BlockData, bytes: List<u8>) -> PlacedBanner ! AbiError {
+        let block = state.name()
+        if not block.starts_with("minecraft:") or not block.ends_with("_banner") { fail bad_entry() }
+        let wall = block.ends_with("_wall_banner")
+        let suffix = if wall { "_wall_banner" } else { "_banner" }
+        let color = try dye(block.trim_prefix("minecraft:").trim_suffix(suffix))
+        let data = try artwork_data(bytes, "minecraft:banner")
+        var out = PlacedBanner { state: state.copy(), base_color: color, wall }
+        var check = try new_item("white_banner")
+        if let name = data.find("CustomName") {
+            out.custom_name = some(try tag_component(name))
+            try check.set("custom_name", name)
+        }
+        if let patterns = data.find("patterns") {
+            out.layers = try read_layers(patterns)
+            try check.set("banner_patterns", patterns)
+        }
+        if out.custom_name != none or not out.layers.is_empty() { _ = try check.build(ctx) }
+        return out
+    }
+}
+
+/// Templates on a pot or its item, in the pot's own frame of reference.
+/// An absent side and an explicit brick stay distinct. A template can have
+/// up to 99 items. `build` checks whether it also fits a playable stack.
+pub struct PotDecorations {
+    pub back: ItemEdit? = none
+    pub left: ItemEdit? = none
+    pub right: ItemEdit? = none
+    pub front: ItemEdit? = none
+}
+
+// The component codec has checked every template and expanded bare IDs.
+// Keep the patch without applying the stack size limit to a template.
+fn pot_side(sides: LinkedMap<String, Tag>, key: str) -> ItemEdit? ! AbiError {
+    let value = sides.find(String(key)) else return none
+    let Tag.Compound(fields) = value else fail bad_entry()
+    let Tag.String(id) = fields.find("id") else fail bad_entry()
+    var item = try new_item(id.copy())
+    if let amount = fields.find("count") {
+        let Tag.Int(count) = amount else fail bad_entry()
+        item.set_amount(count)
+    }
+    if let patch = fields.find("components") {
+        let Tag.Compound(parts) = patch else fail bad_entry()
+        for (name, part) in parts {
+            if name.starts_with("!") {
+                try item.unset(name[1..])
+            } else {
+                try item.set(name.copy(), part)
+            }
+        }
+    }
+    return some(item)
+}
+
+/// The item's effective pot decorations, or none if it has no such component.
+pub fn pot_decorations<C: Ctx>(ctx: C, item: ItemEdit) -> PotDecorations? ! AbiError {
+    let value = try item.component(ctx, "pot_decorations") else return none
+    let Tag.Compound(sides) = value else fail bad_entry()
+    return some(PotDecorations {
+        back: try pot_side(sides, "back"),
+        left: try pot_side(sides, "left"),
+        right: try pot_side(sides, "right"),
+        front: try pot_side(sides, "front"),
+    })
+}
+
+/// A loot table is still waiting to be rolled. Reading never opens the pot.
+pub enum PotContents {
+    Empty
+    Item(ItemEdit)
+    Loot(String, i64)
+}
+
+pub struct DecoratedPot {
+    pub state: BlockData
+    pub decorations: PotDecorations
+    pub contents: PotContents
+}
+
+impl DecoratedPot {
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> DecoratedPot ! AbiError {
+        let region = ctx.blocks_ctx()
+        let state = try BlockData.at(region, world, pos)
+        return try DecoratedPot.decode(region, state, try region.block_entity_nbt_read(world, pos))
+    }
+
+    /// A complete saved snapshot. A side is an item template, but the item
+    /// inside is a stack and must pass the host's stack checks.
+    pub fn decode<C: Ctx>(ctx: C, state: BlockData, bytes: List<u8>) -> DecoratedPot ! AbiError {
+        if state.name() != "minecraft:decorated_pot" { fail bad_entry() }
+        let data = try artwork_data(bytes, "minecraft:decorated_pot")
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        var decorations = PotDecorations {}
+        if let sides = data.find("sherds") {
+            let Tag.Compound(fields) = sides else fail bad
+            for (side, _) in fields {
+                if side != "back" and side != "left" and side != "right" and side != "front" { fail bad }
+            }
+            var check = try new_item("decorated_pot")
+            try check.set("pot_decorations", sides)
+            let checked = try pot_decorations(ctx, check) else fail bad
+            decorations = checked
+        }
+        if data.contains("LootTableSeed") and not data.contains("LootTable") { fail bad }
+        var contents = PotContents.Empty
+        if let table = data.find("LootTable") {
+            let Tag.String(key) = table else fail bad
+            var seed = 0i64
+            if let field = data.find("LootTableSeed") {
+                let Tag.Long(n) = field else fail bad
+                seed = n
+            }
+            contents = PotContents.Loot(try resource_key(key), seed)
+        } else if let stack = data.find("item") {
+            contents = PotContents.Item(try edit_item(ctx, try item_bytes(stack)))
+        }
+        return DecoratedPot { state: state.copy(), decorations, contents }
+    }
 }
 
 // Paintings and pottery take registry keys only. Building the item checks

@@ -469,6 +469,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 在 `ItemEdit` 中，`ArmorTrim.set` 和 `ArmorTrim.read` 支持按名称引用条目，也支持内联定义。`set_banner_layers` 和 `banner_layers` 同样支持这两种方式。内联纹饰描述使用 `Tag`。使用 `TrimMaterialRef.set` 设置锻造材料。`set_painting` 和 `set_pottery_pattern` 接受注册表键。调用 `build` 可检查引用。
 
+### 已放置的旗帜和饰纹陶罐 {#placed-banners-and-decorated-pots}
+
+可以读取所在区域内已加载的方块，也可以在服务器作用域中使用 `whole_world`。请先读取，再将同一方块的更改加入队列。`PlacedBanner.read` 从方块状态获取底色，保留名称的文本样式和图案层的顺序。`DecoratedPot.read` 无需打开陶罐即可获取快照。两者都可以通过 `decode(ctx, state, bytes)` 读取已保存的数据。
+
+`back`、`left`、`right` 和 `front` 以陶罐的朝向为准。每一面都可以有一个 `ItemEdit` 模板。未指定的面与明确指定砖的面有区别。使用 `pot_decorations(ctx, item)` 可以从物品读取相同的四个面。模板最多可以包含 99 个物品。调用 `build` 检查堆叠上限。
+
+`PotContents.Empty`、`PotContents.Item` 和 `PotContents.Loot` 分别表示空罐、已存放的物品堆和待生成战利品的战利品表及其种子。省略种子时读到的值为零。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## 配方 {#recipes}
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。

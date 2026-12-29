@@ -352,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## 读取告示牌 {#reading-signs}
+
+`Sign.read(ctx, world, pos)` 可读取当前区域内已加载的告示牌或悬挂式告示牌。在服务器作用域中需要 `whole_world`。`Sign.decode(ctx, bytes)` 读取单个已保存的复合标签，大小上限为 1 MiB。快照包含 `hanging`、`waxed` 和 `allow_op_features`。正面 `front` 和背面 `back` 分别提供染料颜色 `color`、发光状态 `glowing`、四行 `messages` 以及可选的 `filtered_messages`。每行都保留原始组件 `component` 和纯文本 `plain`。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = try SignView.for_command(ctx, e)
+    let lines = side.filtered_lines else return none
+    return some(lines[0].copy())
+}
+```
+
+在 `player_sign_command` 中，`SignView.for_command` 会在执行本条命令前重新读取玩家点击的一面。先前的命令可能已更改告示牌。事件不包含玩家的文本过滤偏好。`filtered_lines` 只包含单独保存的过滤文本，缺失时为 `none`。请勿用普通文本代替并发送给玩家。保存的标志不会授予权限，修改命令仍需 `console`。
+
 ## 营火 {#campfires}
 
 `Campfire.read` 在当前区域内一次读取普通营火或灵魂营火的数据。通过服务器上下文读取时需要 `whole_world`。物品编解码器会检查每个物品堆。用 `slots` 查看全部四个位置，或用 `slot(index)` 检查索引是否在 0 到 3 之间。空位的 `item == none`，但 `elapsed` 和 `total` 仍可能保留游戏刻数。编辑快照中的 `ItemEdit` 不会改变方块。
