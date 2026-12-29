@@ -2595,3 +2595,79 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | 今后是否可以再次加入袭击。传入 true 时，附近的袭击可能在一秒内重新招募它。对未参与袭击的袭击者同样有效。 |
 
 是则返回 1，否则返回 0。
+
+## live_player_hook
+
+查找玩家在这个世界中当前使用的浮漂。玩家未抛竿时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 钓鱼的玩家。 |
+
+结果： [`handle:entity`](README.md#handles). 本次抛竿的浮漂。
+
+## live_hook_pull
+
+将钩住的实体拉向玩家，但不收竿。未钩住实体时返回 false。鱼线超过最大长度时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_hook_retrieve
+
+收回浮漂并返回应消耗的耐久度，不会磨损钓鱼竿。没有钓鱼竿时返回 `conflict`。鱼线超过最大长度时会直接收回，没有渔获，并返回 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
+| `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
+
+返回数量。 应消耗的耐久度点数。
+
+## live_craft_preview
+
+预览一次合成，不改变物品栏。按配方顺序查找，没有结果时返回 `not_found`，遇到尚未得到所属插件答复的配方时返回 `pending`。不会触发回调。这是在玩家合成栏或工作台中的合成，而不是在合成器中的合成。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，地图的配方会读取其中的地图。 |
+| `width` | `u32` | 网格的宽度，1 至 16。 |
+| `height` | `u32` | 其高度，1 至 16。 |
+| `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
+
+结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。

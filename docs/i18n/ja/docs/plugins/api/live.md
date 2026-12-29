@@ -2595,3 +2595,79 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | 再び襲撃に参加できるかどうか。true の場合、近くの襲撃が 1 秒以内に再び参加させることがあります。襲撃に参加していない襲撃者にも適用されます。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_player_hook
+
+このワールドでプレイヤーが投げている釣り針を探します。糸を垂らしていない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 釣りをしているプレイヤー。 |
+
+結果: [`handle:entity`](README.md#handles). 今回投げた釣り針。
+
+## live_hook_pull
+
+糸を巻き取らずに、針に掛かったものをプレイヤーの方へ引きます。何も掛かっていないときは false を返します。糸が最大の長さを超えている場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | プレイヤーとつながっている釣り針。保護されている場合や対象にアクセスできない場合は `conflict` を返します。釣り針がもうない場合は `stale_handle`、別のエンティティには `bad_argument` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_hook_retrieve
+
+針を回収し、消費するはずの耐久値を返します。釣竿の耐久値は変わりません。釣竿がない場合は `conflict` を返します。糸が最大の長さを超えている場合は、釣果なしで終わり 0 を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | プレイヤーとつながっている釣り針。保護されている場合や対象にアクセスできない場合は `conflict` を返します。釣り針がもうない場合は `stale_handle`、別のエンティティには `bad_argument` を返します。 |
+| `hand` | `u32` | 釣竿を持っている手。メインハンドが 0、オフハンドが 1 です。 |
+
+件数を返します。 消費する耐久値のポイント数。
+
+## live_craft_preview
+
+インベントリを変更せず、レシピの順に 1 回分のクラフト結果を調べます。結果がない場合は `not_found`、先に調べたレシピが所有プラグインの回答待ちなら `pending` を返します。コールバックは実行しません。クラフターではなく、プレイヤーのクラフト欄や作業台でのクラフトです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。地図のレシピはこのワールドの地図を読みます。 |
+| `width` | `u32` | グリッドの幅。1 から 16。 |
+| `height` | `u32` | 高さ。1 から 16。 |
+| `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
+
+結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。

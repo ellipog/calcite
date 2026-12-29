@@ -2595,3 +2595,79 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Om den får rekryteras igen. Med true kan en räd i närheten ta tillbaka den inom en sekund. Gäller även en angripare utanför en räd. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_player_hook
+
+Hittar spelarens fiskekrok i den här världen. Ger `not_found` om spelaren inte har kastat ut linan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Fiskaren. |
+
+Resultat: [`handle:entity`](README.md#handles). Kroken från det här kastet.
+
+## live_hook_pull
+
+Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom. En lina som är längre än sin största längd ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_retrieve
+
+Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`. En lina som är längre än sin största längd slutar utan fångst och ger 0.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+| `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
+
+Returnerar antalet. Kostnaden i hållbarhetspoäng.
+
+## live_craft_preview
+
+Förhandsvisar en tillverkning i receptordning utan att ändra något inventarium. Ger `not_found` om inget tillverkas eller `pending` om ett tidigare recept väntar på svar från sin plugin. Inget återanrop körs. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord, inte i en tillverkare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen vars kartor ett kartrecept läser. |
+| `width` | `u32` | Hur brett rutnätet är, 1 till 16. |
+| `height` | `u32` | Hur högt det är, 1 till 16. |
+| `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
+
+Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.

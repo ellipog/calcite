@@ -23,8 +23,9 @@ import protocol.play.{ClientboundGameEvent, ClientboundLogin, ClientboundPlayerA
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.agent_body.{Body, Going, Walked}
+import server.agent_hands.{Deed, FACES, Hands, SHIFT}
 import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
-import server.agent_view.{Kit, View, read_motion}
+import server.agent_view.{Items, Kit, View, read_motion}
 import server.agents.{AgentLevel}
 import server.chat.{is_illegal}
 import server.contain.{Site, contained_report}
@@ -72,9 +73,11 @@ const PLACES: usize = 5
 const PLACES_ONLY: usize = 100
 // How long a dead player lies, in ticks, before it comes back.
 const DEAD_TICKS: i32 = 20
-// `ClientboundGameEvent`'s change of the game mode, and holding shift in `ServerboundPlayerInput`.
+// `ClientboundGameEvent`'s change of the game mode.
 const MODE_CHANGED: u8 = 3
-const SHIFT: u8 = 32
+// The most blows of one `attack`, and how long `use_item` holds an item at most, in seconds.
+const BLOWS_MAX: i64 = 20
+const HOLDS_MAX: i64 = 20
 const FAILURES_MAX: i32 = 20
 const FAILED: str = "Your player left the game because of a bug in the server. Its log says more. Join again with join_game"
 
@@ -82,6 +85,8 @@ const FAILED: str = "Your player left the game because of a bug in the server. I
 pub fn plays(tool: String) -> bool {
     return match tool {
         "join_game" | "leave_game" | "say" | "listen" | "look_around" | "look_at" | "go_to" => true,
+        "break_block" | "use_block" | "use_item" | "attack" => true,
+        "inventory" | "click_slot" | "choose_slot" | "drop_item" | "close_menu" => true,
         _ => false,
     }
 }
@@ -117,7 +122,7 @@ pub struct AgentPlayers {
 
 impl AgentPlayers {
     /// Starts it. `server` wakes the server for an answer, and `facts` say what its blocks are.
-    pub fn start(server: Waker, lang: Language, facts: own Facts) -> AgentPlayers ! String {
+    pub fn start(server: Waker, lang: Language, facts: own Facts, items: own Items) -> AgentPlayers ! String {
         let net = match Net.new() {
             ok(n) => n,
             err(e) => fail "{e}",
@@ -134,7 +139,7 @@ impl AgentPlayers {
         let inbox = Receiver<ToPlayers>()
         let to = inbox.sender()
         let answers = Receiver<FromPlayers>()
-        _ = unsafe { Thread.spawn(Playing { net: net, inbox: inbox, answers: answers.sender(), server: server, lang: Shared(lang.copy()), facts: facts }) }
+        _ = unsafe { Thread.spawn(Playing { net: net, inbox: inbox, answers: answers.sender(), server: server, lang: Shared(lang.copy()), facts: facts, items: some(items) }) }
         return AgentPlayers { pipe: pipe, to: to, answers: answers, waker: waker }
     }
 
@@ -210,6 +215,9 @@ struct Client {
     id: i32 = 0
     view: View = View()
     body: Body? = none
+    hands: Hands
+    // The answer to what it did in the world it was taken out of.
+    cut: (u64, AgentAnswer)? = none
     dimension: String = String()
     mode: GameType = GameType.Survival
     dead: i32 = 0
@@ -351,13 +359,13 @@ impl Client {
                 let l = try ClientboundLogin.read(mut r)
                 self.id = l.player_id
                 self.body = none
-                self.enters(kit, l.spawn)
+                self.enters(kit, l.spawn, lang)
             },
             "respawn" => {
                 let s = try ClientboundRespawn.read(mut r)
                 // One who died starts anew; one who only goes to another world keeps what it has.
                 if s.data_to_keep & 1 == 0 { self.body = none }
-                self.enters(kit, s.spawn)
+                self.enters(kit, s.spawn, lang)
             },
             "player_position" => {
                 let p = try ClientboundPlayerPosition.read(mut r)
@@ -457,28 +465,34 @@ impl Client {
                 }
                 self.hears("chat", some(said.chat_type.name.short_string(lang, NAMED_MAX)), text)
             },
+            "open_screen" | "mount_screen_open" | "container_close" | "container_set_content" | "container_set_slot" | "container_set_data" | "set_cursor_item" | "set_player_inventory" | "set_held_slot" | "block_changed_ack" => {
+                // An item it can't read would otherwise keep it out of the game for as long as it carries it.
+                if let err(e) = self.hands.take(name, mut r, kit, lang) { self.hands.unread = some("Something it carries or has open can't be read: {e.message}") }
+            },
             _ => try self.view.take(name, mut r, lang),
         }
     }
 
     // It's in a world now, whose chunks and its place there come next.
-    fn enters(mut self, kit: Kit, s: SpawnInfo) {
+    fn enters(mut self, kit: Kit, s: SpawnInfo, lang: Language) {
+        if let done = self.stops(String("Your player went to another world"), lang) { self.cut = some(done) }
         self.view.enter(s.dimension_type)
         self.dimension = s.dimension.to_string()
         self.mode = s.game_type
         self.placed = false
         self.loaded = false
         self.dead = 0
+        self.hands.anew()
         if self.body == none { self.body = some(Body.new(kit, self.id, 0.0, 0.0, 0.0, 0.0f32, 0.0f32)) }
     }
 
     // A tick of it in the world. It's the answer to its walk, where that's over.
-    fn lives(mut self, net: Net, kit: Kit, now: u64) -> (u64, AgentAnswer)? {
+    fn lives(mut self, net: Net, kit: Kit, now: u64, lang: Language) -> (u64, AgentAnswer)? {
         var done: (u64, AgentAnswer)? = none
         if self.dead > 0 {
             self.dead += 1
             if self.dead == DEAD_TICKS { self.send(net, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play)) }
-            done = self.stops("Your player died")
+            done = self.stops(String("Your player died"), lang)
         } else if self.view.vehicle(self.id) != none {
             // Where it goes is where what it rides goes.
             let at = self.view.place(kit, self.id)
@@ -495,9 +509,9 @@ impl Client {
                 }
             }
             self.shifts(net, gets_off)
-            if late { done = self.stops("It can't get off what it rides") }
+            if late { done = self.stops(String("It can't get off what it rides"), lang) }
         } else if self.mode == GameType.Spectator {
-            done = self.stops("Your player is a spectator, which can't walk")
+            done = self.stops(String("Your player is a spectator, which can only look"), lang)
         } else {
             self.shifts(net, false)
             var said: List<u8>? = none
@@ -517,22 +531,39 @@ impl Client {
             }
             if let p = said { self.send(net, p) }
             if let how = ended {
-                let why: str? = match how {
+                let why: String? = match how {
                     Walked.Arrived => none,
-                    Walked.NoWay => some("There's no way on from here that it can walk. It doesn't open doors, climb, dig or build"),
-                    Walked.Stuck => some("Something's in its way"),
-                    Walked.TooLong => some("It's still on its way after 30 seconds. Ask again to go on"),
+                    Walked.NoWay => some(String("There's no way on from here that it can walk. It doesn't open doors, climb, dig or build on the way")),
+                    Walked.Stuck => some(String("Something's in its way")),
+                    Walked.TooLong => some(String("It's still on its way after 30 seconds. Ask again to go on")),
                 }
                 done = some((which, self.walked(why)))
             }
         }
+        // It walks or does something with its hands, never both.
+        if self.dead == 0 and self.mode != GameType.Spectator {
+            var came: (u64, String)? = none
+            if let b = mut self.body { came = self.hands.tick(kit, self.view, mut b, now, lang) }
+            if let (number, text) = came { done = some((number, self.acted(text))) }
+        }
+        self.sends(net)
         self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
         return done
     }
 
+    // Sends what its hands have to say.
+    fn sends(mut self, net: Net) {
+        let all = self.hands.out.copy()
+        self.hands.out.clear()
+        for p in all { self.send(net, p.copy()) }
+    }
+
+    fn acted(self, came: String) -> AgentAnswer { return AgentAnswer.Data(parse(#"{#{came},#{self.place()}}"#)!) }
+
     // Whether it'll answer the call `number`.
     fn waits(self, number: u64) -> bool {
         if let w = self.joining { if w.number == number { return true } }
+        if let j = self.hands.job { if j.number == some(number) { return true } }
         if let b = self.body { if let g = b.going { return g.number == number } }
         return false
     }
@@ -544,19 +575,26 @@ impl Client {
         self.send(net, packet(ServerboundPlayerInput { flags: if held { SHIFT } else { 0 } }, State.Play))
     }
 
-    // Ends its walk, where there's one: what to answer.
-    fn stops(mut self, why: str) -> (u64, AgentAnswer)? {
+    // Whether it's digging on at a block with nobody waiting for it.
+    fn digs_on(self) -> bool {
+        let j = self.hands.job else return false
+        return j.deed == Deed.Break and j.number == none
+    }
+
+    // Ends its walk, or what it does with its hands, where there's one: what to answer.
+    fn stops(mut self, why: String, lang: Language) -> (u64, AgentAnswer)? {
+        if let (number, came) = self.hands.stops(why, lang) { return some((number, self.acted(came))) }
         var which: u64? = none
         if let b = mut self.body {
             if let g = b.going { which = some(g.number) }
             b.going = none
         }
         let n = which else return none
-        return some((n, self.walked(some(why))))
+        return some((n, self.walked(some(why.copy()))))
     }
 
-    fn walked(self, why: str?) -> AgentAnswer {
-        let reason = if let w = why { #","why":#{Json.Str(String(w))}"# } else { String() }
+    fn walked(self, why: String?) -> AgentAnswer {
+        let reason = if let w = why { #","why":#{Json.Str(w.copy())}"# } else { String() }
         return AgentAnswer.Data(parse(#"{"arrived":#{why == none}#{reason},#{self.place()}}"#)!)
     }
 
@@ -590,7 +628,7 @@ impl Client {
             let name = if let n = self.view.name_of(e) { #","name":#{from_player(n)}"# } else { String() }
             var item = String()
             if let (which, count) = e.item {
-                if which < kit.items.len() { item = #","item":"minecraft:#{kit.items[which]}","count":#{count}"# }
+                if which < kit.item_names.len() { item = #","item":"minecraft:#{kit.item_names[which]}","count":#{count}"# }
             }
             seen.push((away, #"{"id":#{id},"type":"minecraft:#{kit.kinds[e.kind]}"#{name}#{item},"at":#{spot(x, y, z)}}"#))
         }
@@ -600,7 +638,7 @@ impl Client {
         let (yaw, pitch) = if let b = self.body { b.turned() } else { (0.0f32, 0.0f32) }
         var effects: List<String> = []
         if let b = self.body {
-            for e in b.living.effects {
+            for e in b.effects {
                 if e.id >= 0 and usize.wrap(e.id) < kit.effects.len() { effects.push(#"{"effect":"minecraft:#{kit.effects[usize.wrap(e.id)]}","level":#{e.amplifier() + 1}}"#) }
             }
         }
@@ -642,14 +680,77 @@ impl Client {
         }
     }
 
+    // What it does with its hands. Its answer is `some` where there's nothing to wait for.
+    fn works(mut self, net: Net, kit: Kit, call: AgentCall, now: u64, lang: Language) -> AgentAnswer? ! String {
+        if self.mode == GameType.Spectator { fail String("Your player is a spectator, which can only look") }
+        if self.dead > 0 { fail String("Your player is dead, and comes back in a second") }
+        let (n, until) = (call.number, now + CALL_NS)
+        let hand = if let given = call.arguments.get(String("off_hand")) { if given == Json.Bool(true) { 1 } else { 0 } } else { 0 }
+        // One has to close a menu before one does anything else, as a client's screen has it.
+        let in_menu = call.tool == "click_slot" or call.tool == "close_menu" or call.tool == "drop_item" or call.tool == "choose_slot"
+        if not in_menu { _ = self.hands.closes() }
+        var came: String? = none
+        let creative = self.mode == GameType.Creative
+        if let b = mut self.body {
+            match call.tool {
+                "break_block" => {
+                    let at = try block_given(call)
+                    came = try self.hands.breaks(kit, self.view, mut b, n, until, at, creative)
+                },
+                "use_block" => {
+                    let at = try block_given(call)
+                    var face: i32? = none
+                    if let given = call.arguments.get(String("side")) {
+                        let name = given.as_str() ?? String("?")
+                        let i = FACES.position(|f| f == name) else fail String("side has to be down, up, north, south, west or east")
+                        face = some(i32.wrap(i))
+                    }
+                    let sneaks = call.arguments.get(String("sneak")) == some(Json.Bool(true))
+                    try self.hands.uses_block(kit, self.view, mut b, n, until, at, face, hand, sneaks)
+                },
+                "use_item" => {
+                    if call.arguments.get(String("entity")) != none {
+                        try self.hands.uses_on(kit, self.view, mut b, n, until, i32.saturate(try given_number(call, "entity", 0, 2147483647)), hand)
+                    } else {
+                        let holds: i32? = if call.arguments.get(String("seconds")) == none { none } else { some(i32.saturate(try given_number(call, "seconds", 0, HOLDS_MAX) * 20.0)) }
+                        try self.hands.uses_item(b, n, until, hand, holds)
+                    }
+                },
+                "attack" => {
+                    let times = if call.arguments.get(String("times")) == none { 1 } else { i32.saturate(try given_number(call, "times", 1, BLOWS_MAX)) }
+                    try self.hands.attacks(kit, self.view, b, n, until, i32.saturate(try given_number(call, "entity", 0, 2147483647)), times)
+                },
+                "click_slot" => {
+                    let slot = i32.saturate(try given_number(call, "slot", -999, 1023))
+                    let how = if let given = call.arguments.get(String("how")) { given.as_str() ?? String("?") } else { String("left") }
+                    let hotbar: i32? = if call.arguments.get(String("hotbar")) == none { none } else { some(i32.saturate(try given_number(call, "hotbar", 0, 8))) }
+                    try self.hands.clicks(n, until, slot, how, hotbar)
+                },
+                "drop_item" => try self.hands.drops(n, until, call.arguments.get(String("all")) == some(Json.Bool(true))),
+                "choose_slot" => {
+                    self.hands.chooses(i32.saturate(try given_number(call, "slot", 0, 8)))
+                    came = some(#""holding":#{self.hands.holding(lang)}"#)
+                },
+                _ => {
+                    let closed = self.hands.closes()
+                    came = some(#""closed":#{closed}"#)
+                },
+            }
+        }
+        self.sends(net)
+        let text = came else return none
+        return some(self.acted(text))
+    }
+
     fn joined(self) -> AgentAnswer { return AgentAnswer.Data(parse("\{{self.place()}\}")!) }
 
     // The tools that are answered at once.
-    fn uses(mut self, net: Net, kit: Kit, call: AgentCall) -> AgentAnswer ! String {
+    fn uses(mut self, net: Net, kit: Kit, call: AgentCall, lang: Language) -> AgentAnswer ! String {
         return match call.tool {
             "say" => self.say(net, call),
             "look_around" => try self.look_around(kit, call),
             "look_at" => try self.look_at(kit, call),
+            "inventory" => AgentAnswer.Data(parse("\{{self.hands.listing(lang)}\}")!),
             _ => self.listen(),
         }
     }
@@ -696,6 +797,18 @@ fn given_number(call: AgentCall, name: str, least: i64, most: i64) -> f64 ! Stri
     return n
 }
 
+fn block_given(call: AgentCall) -> (i32, i32, i32) ! String {
+    return (floor(try given_number(call, "x", -30000000, 30000000)), floor(try given_number(call, "y", -4096, 4096)), floor(try given_number(call, "z", -30000000, 30000000)))
+}
+
+// Whether `tool` moves the player or its hands, so that it ends what it was doing.
+fn moves(tool: String) -> bool {
+    return match tool {
+        "go_to" | "break_block" | "use_block" | "use_item" | "attack" | "click_slot" | "choose_slot" | "drop_item" | "close_menu" => true,
+        _ => false,
+    }
+}
+
 // What's done with a client, which owns all of it that can change, so a panic in it takes no more than
 // that client along.
 struct Turn {
@@ -716,13 +829,14 @@ struct Turned {
 fn takes(t: own Turn) -> Turned {
     var c = t.client
     c.take(t.net, t.kit.value, t.lang.value)
-    return Turned { client: c }
+    let done = c.cut.take()
+    return Turned { client: c, answer: done }
 }
 
 // A tick of it goes by.
 fn lives_on(t: own Turn) -> Turned {
     var c = t.client
-    let done = c.lives(t.net, t.kit.value, t.now)
+    let done = c.lives(t.net, t.kit.value, t.now, t.lang.value)
     return Turned { client: c, answer: done }
 }
 
@@ -731,10 +845,20 @@ fn does(t: own Turn) -> Turned {
     var c = t.client
     let call = t.call else return Turned { client: c }
     if call.tool == "go_to" {
+        // One can't walk with a menu open.
+        _ = c.hands.closes()
+        c.sends(t.net)
         if let err(why) = c.go_to(call, t.now) { return Turned { client: c, answer: some((call.number, AgentAnswer.Failed(why))) } }
         return Turned { client: c }
     }
-    let answer = match c.uses(t.net, t.kit.value, call) {
+    if moves(call.tool) {
+        let came = match c.works(t.net, t.kit.value, call, t.now, t.lang.value) {
+            ok(a) => a,
+            err(why) => some(AgentAnswer.Failed(why)),
+        }
+        return Turned { client: c, answer: if let a = came { some((call.number, a)) } else { none } }
+    }
+    let answer = match c.uses(t.net, t.kit.value, call, t.lang.value) {
         ok(a) => a,
         err(why) => AgentAnswer.Failed(why),
     }
@@ -748,6 +872,7 @@ struct Playing {
     server: Waker
     lang: Shared<Language>
     facts: Facts
+    items: Items? = none
     clients: List<Client> = []
     // How many clients failed since the server started.
     failures: i32 = 0
@@ -765,7 +890,7 @@ impl Task for Playing {
     fn run(own self) {
         set_name("AI players")
         var me = self
-        let kit = Shared(Kit.new(me.facts.copy()))
+        let kit = Shared(Kit.new(me.facts.copy(), me.items.take()))
         me.serve(kit)
     }
 }
@@ -828,6 +953,9 @@ impl Playing {
         if let b = client.body {
             if let g = b.going { waits.push(g.number) }
         }
+        if let j = client.hands.job {
+            if let n = j.number { waits.push(n) }
+        }
         let net = self.net
         match isolate_owned(Turn { client: client, net: net, kit: kit.copy(), lang: self.lang.copy(), now: now, call: call.copy() }, what) {
             ok(t) => {
@@ -874,21 +1002,31 @@ impl Playing {
     // What to answer at once, or none where the client answers it.
     fn asked(mut self, kit: Shared<Kit>, call: AgentCall, now: u64) -> AgentAnswer? {
         let at = self.clients.position(|c| c.agent == call.agent) else {
+            // Its connection isn't here yet, and is turned away once it comes.
+            if call.tool == "leave_game" {
+                if let which = self.expected.position(|e| e.1.agent == call.agent) {
+                    let (_, join, _) = self.expected.remove(which)
+                    self.answer(join.number, AgentAnswer.Failed(String("Your player left the game")))
+                    return some(AgentAnswer.Data(parse(#"{"left":true}"#)!))
+                }
+            }
             let why = self.gone.remove(call.agent) else return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
             // What a player gave as the reason can be in it, as a kick's.
             return some(AgentAnswer.Data(parse(#"{"left":true,"why":#{from_player(why)}}"#)!))
         }
         self.clients[at].called = now
         if call.tool == "leave_game" {
-            if let (number, a) = self.clients[at].stops("Your player left the game") { self.answer(number, a.copy()) }
+            if let (number, a) = self.clients[at].stops(String("Your player left the game"), self.lang.value) { self.answer(number, a.copy()) }
             if let w = self.clients[at].joining { self.answer(w.number, AgentAnswer.Failed(String("Your player left the game"))) }
             self.net.close(self.clients[at].conn)
             _ = self.clients.remove(at)
             return some(AgentAnswer.Data(parse(#"{"left":true}"#)!))
         }
         if not self.clients[at].loaded { return some(AgentAnswer.Failed(String("The world is still loading for your player. Try again in a moment"))) }
-        if call.tool == "go_to" {
-            if let (number, a) = self.clients[at].stops("Another go_to came") { self.answer(number, a.copy()) }
+        // A block that's half dug is gone on with.
+        if moves(call.tool) and not (call.tool == "break_block" and self.clients[at].digs_on()) {
+            if let (number, a) = self.clients[at].stops("Another {call.tool} came", self.lang.value) { self.answer(number, a.copy()) }
+            self.clients[at].sends(self.net)
         }
         _ = self.turn(at, kit, now, some(call.copy()), does)
         return none
@@ -901,7 +1039,7 @@ impl Playing {
                 if let at = self.clients.position(|p| p.conn == c) {
                     _ = self.clients[at].codec.read_from(self.net, c)
                     _ = self.turn(at, kit, now, none, takes)
-                } else if let at = self.strangers.position(|s| s.0 == c) { self.known(at, now) }
+                } else if let at = self.strangers.position(|s| s.0 == c) { self.known(kit, at, now) }
             },
             Event.Closed(c) => {
                 // What came before the end is read first, as it can say why.
@@ -918,7 +1056,7 @@ impl Playing {
     }
 
     // The connection at `at` sent something: it's the server's once it's given a token.
-    fn known(mut self, at: usize, now: u64) {
+    fn known(mut self, kit: Shared<Kit>, at: usize, now: u64) {
         let c = self.strangers[at].0
         _ = self.net.read(c, mut self.strangers[at].1)
         if self.strangers[at].1.len() < TOKEN { return }
@@ -928,7 +1066,7 @@ impl Playing {
             return
         }
         let (_, call, until) = self.expected.remove(which)
-        var client = Client { agent: call.agent.copy(), conn: c, codec: Codec.new(), joining: some(Waiting { number: call.number, until: until }), called: now }
+        var client = Client { agent: call.agent.copy(), conn: c, codec: Codec.new(), hands: Hands.new(if let i = kit.value.items { some(i.codecs.copy()) } else { none }), joining: some(Waiting { number: call.number, until: until }), called: now }
         client.codec.push(sent[TOKEN..])
         client.begin(self.net)
         self.clients.push(client)
@@ -943,7 +1081,7 @@ impl Playing {
         for c in mut self.clients {
             // On its way to another world, or being configured anew.
             if not c.loaded {
-                if let d = c.stops("Your player went to another world") { done.push(d) }
+                if let d = c.stops(String("Your player went to another world"), self.lang.value) { done.push(d) }
             }
             if let w = c.joining {
                 if c.loaded {
@@ -974,7 +1112,7 @@ impl Playing {
             let why = self.clients[at].ended.copy() else continue
             var c = self.clients.remove(at)
             self.net.close(c.conn)
-            if let (number, a) = c.stops("Your player isn't in the game any more") { self.answer(number, a.copy()) }
+            if let (number, a) = c.stops(String("Your player isn't in the game any more"), self.lang.value) { self.answer(number, a.copy()) }
             if let w = c.joining {
                 // What a player gave as the reason can be in it, as a ban's.
                 self.answer(w.number, AgentAnswer.Data(parse(#"{"joined":false,"why":#{from_player(why)}}"#)!))
@@ -1004,11 +1142,11 @@ pub fn check_a_panic() {
     var clients: List<Client> = []
     var events: List<Event> = []
     for name in ["ann", "bob", "eve"] {
-        clients.push(Client { agent: String(name), conn: net.connect_local(pipe.copy())!, codec: Codec.new(), called: 0 })
+        clients.push(Client { agent: String(name), conn: net.connect_local(pipe.copy())!, codec: Codec.new(), hands: Hands.new(none), called: 0 })
         // On Windows a pipe takes the next one only once this one is let in.
         net.poll(20, mut events)
     }
-    let kit = Shared(Kit.new(facts.copy()))
+    let kit = Shared(Kit.new(facts.copy(), none))
     var p = Playing { net: net, inbox: inbox, answers: answers.sender(), server: net.waker()!, lang: Shared(Language.empty()), facts: facts, clients: clients }
     let call = AgentCall { agent: "bob", digest: "", level: AgentLevel.Play, tool: "listen", arguments: Json.Null, number: 7 }
     p.open = [7]

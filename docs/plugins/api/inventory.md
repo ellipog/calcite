@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | An unnamed NBT compound up to 262144 bytes, counting both before and after. The changes list holds 1 to 41 distinct slots. Each row has an Int slot and optional before and after stacks. A missing stack means empty. The optional give list adds 1 to 36 stacks after replacements. A command can send give alone. |
 
 Returns 0 on success.
+
+## item_crafting_remainder
+
+Returns the item one ingredient normally leaves in the crafting grid. One of it is left, with its default components. `not_found` for no remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during load or before the item registries are ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | The ingredient's item registry entry. |
+
+Result: [`handle:registry_entry`](README.md#handles). The remaining item's registry entry.
