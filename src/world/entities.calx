@@ -51,7 +51,7 @@ import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
-import world.clip.{BlockHit, border_collides, box_within_border, clip_collider, clip_including_border, widest_border}
+import world.clip.{BlockHit, border_collides, box_within_border, clip_collider, clip_including_border, liquid_entries, under_liquid, widest_border}
 import world.collision.{Aabb, CollisionBlocks, swept_rows}
 import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
@@ -114,7 +114,7 @@ import world.loot.{Asks, Attacked, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Doser, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt, pass_by}
+import world.thrown.{Doser, HOOK_BOBBING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt, pass_by}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -536,6 +536,14 @@ struct HitAsk {
     hit: ThrownHit?
     from: (i32, i32)
     cancelled: bool = false
+}
+
+// Whether plugins are yet to hear that a projectile went into a liquid, by what blocks did to it.
+fn liquid_waits(acted: List<Acted>) -> bool {
+    for a in acted {
+        if let Acted.Liquid(_) = a { return true }
+    }
+    return false
 }
 
 /// What an ender pearl that landed took of its owner, not a player, in their level, `pearl_take`
@@ -3091,6 +3099,8 @@ pub struct Entities {
     /// of `paused_arrow` or `paused_hook` (CAL-2763).
     pub asks_hits: bool = false
     hit_ask: HitAsk? = none
+    /// Only trace actual projectile moves when a plugin listens for liquid entries.
+    pub watches_liquids: bool = false
     /// Whether plugins are to be asked about what goes through a portal, `portal_use`, as its level
     /// sets it each tick (CAL-2763).
     pub asks_trips: bool = false
@@ -22588,12 +22598,26 @@ impl Entities {
         }
     }
 
+    // The projectile has moved only as far as its first contact. Report
+    // the liquid on that part of the path before the hit. If it flies on,
+    // the next segment starts where this one ended. Kept with what blocks
+    // did to it on the way, so its level shows them all in their order.
+    fn projectile_liquids<B: CollisionBlocks>(self, f: Facts, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), acted: mut List<Acted>, after: mut List<usize>, heard: usize) {
+        if not self.watches_liquids { return }
+        for (pos, lava) in liquid_entries(f, blocks, from, to) {
+            acted.push(Acted.Liquid((pos, lava)))
+            after.push(heard)
+        }
+    }
+
     // Whether plugins are to be asked about what a projectile's way `way` met, the entity `hit`,
     // else the block there, before it does anything of it: not the world border, nor air
-    // (CAL-2763).
-    fn asks_hit<B: CollisionBlocks>(self, f: Facts, blocks: B, way: BlockHit, hit: ThrownHit?) -> bool {
+    // (CAL-2763). `acted` is what blocks did to it that its level hasn't shown yet.
+    fn asks_hit<B: CollisionBlocks>(self, f: Facts, blocks: B, way: BlockHit, hit: ThrownHit?, acted: List<Acted>) -> bool {
         if not self.asks_hits {
-            return false
+            // An impact may discard the projectile within this same tick.
+            // Keep its snapshot available until the liquid handler runs.
+            if not self.watches_liquids or not liquid_waits(acted) { return false }
         }
         if hit != none {
             return true
@@ -26058,8 +26082,12 @@ impl Entities {
             b.bullet_start(target, f, m, blocks, border)
             let targets = self.bullet_targets(b, owner, players)
             let hit = b.nearest(targets)
+            let origin = (b.body.x, b.body.y, b.body.z)
+            // It goes along its whole motion, and then maybe through a portal.
+            let end = (origin.0 + b.body.vx, origin.1 + b.body.vy, origin.2 + b.body.vz)
             b.bullet_go(f, t, blocks, mut sounds)
-            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit) {
+            self.projectile_liquids(f, blocks, origin, end, mut b.acted, mut b.acted_after, sounds.len())
+            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit, b.acted) {
                 self.stop_fireball(i, b, hit, sounds.len())
                 return
             }
@@ -26078,9 +26106,11 @@ impl Entities {
             b.tick_start(f, m, blocks, border)
             let targets = self.fireball_targets(b, owner, players)
             let hit = b.nearest(targets)
+            let origin = (b.body.x, b.body.y, b.body.z)
             b.go(f, t, blocks, hit, mut sounds)
+            self.projectile_liquids(f, blocks, origin, (b.body.x, b.body.y, b.body.z), mut b.acted, mut b.acted_after, sounds.len())
             b.tick_end(f, t, blocks, min_y, fast_lava, owner, mut sounds)
-            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit) {
+            if not b.body.removed and self.asks_hit(f, blocks, b.way, hit, b.acted) {
                 self.stop_fireball(i, b, hit, sounds.len())
                 return
             }
@@ -26717,7 +26747,7 @@ impl Entities {
             p.spit_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds)
             let targets = self.thrown_targets(p, owner, players)
             let hit = p.nearest(targets)
-            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit, p.acted) {
                 self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
                 return
             }
@@ -26773,9 +26803,11 @@ impl Entities {
             let targets = self.thrown_targets(p, owner, players)
             let hit = p.nearest(targets)
             if p.attached == none {
+                let origin = (p.body.x, p.body.y, p.body.z)
                 p.rocket_move(f, m, t, blocks, mut sounds)
+                self.projectile_liquids(f, blocks, origin, (p.body.x, p.body.y, p.body.z), mut p.acted, mut p.acted_after, sounds.len())
             }
-            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit, p.acted) {
                 self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
                 return
             }
@@ -26805,7 +26837,7 @@ impl Entities {
             if look == 1 {
                 let targets = self.hook_targets(p, owner, players)
                 let hit = p.nearest(targets)
-                if self.asks_hit(f, blocks, p.way, hit) {
+                if self.asks_hit(f, blocks, p.way, hit, p.acted) {
                     self.spray_shown(mut p)
                     self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
                     return
@@ -26823,9 +26855,11 @@ impl Entities {
             p.tick_start(f, m, blocks, border, sounds.len())
             let targets = self.thrown_targets(p, owner, players)
             let hit = p.nearest(targets)
+            let origin = (p.body.x, p.body.y, p.body.z)
             p.go(f, t, blocks, hit, mut sounds)
+            self.projectile_liquids(f, blocks, origin, (p.body.x, p.body.y, p.body.z), mut p.acted, mut p.acted_after, sounds.len())
             p.tick_end(f, t, blocks, min_y, fast_lava, owner, mut sounds)
-            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit) {
+            if not p.body.removed and self.asks_hit(f, blocks, p.way, hit, p.acted) {
                 self.stop_thrown(i, p, HitAsk { hit: hit, from: from }, sounds.len())
                 return
             }
@@ -26856,7 +26890,9 @@ impl Entities {
             if not cancelled and not deflected {
                 self.spit_hit(mut p, f, blocks, hit, sounds.len())
             }
+            let origin = (p.body.x, p.body.y, p.body.z)
             p.spit_end(f, blocks)
+            self.projectile_liquids(f, blocks, origin, (p.body.x, p.body.y, p.body.z), mut p.acted, mut p.acted_after, sounds.len())
         } else if p.rocket {
             if deflected {
                 p.body.needs_sync = true
@@ -26931,7 +26967,15 @@ impl Entities {
     // `move(MoverType.SELF)`'s `getEntityCollisions`, `canBeCollidedWith` (CAL-418).
     fn hook_moves<B: CollisionBlocks + Rain + Gateways + MobLight>(self, p: mut ThrownItem, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
         p.body.others = self.boat_boxes_near(p.body)
+        let origin = (p.body.x, p.body.y, p.body.z)
+        // It bobs from the tick it is in a block of water, maybe still above the surface, and then
+        // up and down through it: only the first time under is an entry.
+        let told = p.went_under and p.hook_state == HOOK_BOBBING
         p.hook_end(f, m, t, blocks, mut sounds)
+        if self.watches_liquids and not told {
+            self.projectile_liquids(f, blocks, origin, (p.body.x, p.body.y, p.body.z), mut p.acted, mut p.acted_after, sounds.len())
+            p.went_under = under_liquid(f, blocks, p.body.x, p.body.y, p.body.z)
+        }
         p.body.others.clear()
     }
 
@@ -27654,7 +27698,13 @@ impl Entities {
                 owner = self.owner_of(a.owner, players)
             }
             let border = self.border ?? widest_border()
-            a.tick_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds)
+            let origin = (a.body.x, a.body.y, a.body.z)
+            let moving = a.tick_start(f, m, t, blocks, min_y, fast_lava, owner, border, mut sounds)
+            // A returning trident moves without collision checks in tick_start.
+            if not moving and a.body.no_physics {
+                self.projectile_liquids(f, blocks, origin, (a.body.x, a.body.y, a.body.z), mut a.acted, mut a.acted_after, sounds.len())
+            }
+            moving
         } else { panic("unexpected entity") }
         if steps {
             let Entity.Arrow(flying) = unbox_entity(bx) else panic("expected arrow")
@@ -27702,7 +27752,9 @@ impl Entities {
     fn arrow_steps<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, owner: OwnerView?, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = arrow
         if not a.body.removed {
+            let origin = (a.body.x, a.body.y, a.body.z)
             let hits = self.arrow_step(mut a, owner, f, m, t, blocks, players, mut sounds)
+            self.projectile_liquids(f, blocks, origin, (a.body.x, a.body.y, a.body.z), mut a.acted, mut a.acted_after, sounds.len())
             a.step_portal(blocks, sounds.len())
             if hits.is_empty() {
                 if not a.body.removed and not a.way.missed and a.way.border {
@@ -27711,7 +27763,7 @@ impl Entities {
                     a.turn_back()
                     a.body.needs_sync = true
                 } else if not a.body.removed and not a.way.missed {
-                    if self.asks_hit(f, blocks, a.way, none) {
+                    if self.asks_hit(f, blocks, a.way, none, a.acted) {
                         self.stop_arrow(i, a, sounds.len())
                         return
                     }
@@ -34575,6 +34627,7 @@ impl Entities {
                 Acted.Dismount(v) => Shown.Dismount(v),
                 Acted.Check => Shown.Check,
                 Acted.Redirected(r) => Shown.Redirected(r),
+                Acted.Liquid((at, lava)) => Shown.LiquidEntry(at, lava),
                 Acted.Destroyed(d) => Shown.Destroyed(d),
                 Acted.Crits((x, y, z)) => Shown.Spread(Spread { particle: String("minecraft:crit"), x: x, y: y, z: z, count: 15, dx: 0.2, dy: 0.2, dz: 0.2, speed: 0.0 }),
                 Acted.PassedFall(p) => Shown.PassedFall(p),

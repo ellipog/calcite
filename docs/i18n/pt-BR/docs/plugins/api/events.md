@@ -1517,3 +1517,19 @@ A bancada de ferraria encontrou um resultado para os itens atuais. Os manipulado
 | `result` | `item` | sim | O resultado que o jogador receberá, omitido quando não há resultado. Para removê-lo, defina uma sequência vazia de bytes. Opcional. |
 | `template_cost` | `i32` | sim | Quantos moldes usar, de zero à quantidade no espaço. |
 | `addition_cost` | `i32` | sim | Quantas adições usar, de zero à quantidade no espaço. |
+
+## projectile_enter_liquid
+
+Um projétil entrou na água ou na lava. O servidor registra cada entrada ao longo do trajeto, inclusive em blocos encharcados, e examina até 256 células por trecho. Surgir ou permanecer no líquido não conta como entrada. Não é possível cancelar este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil. Compare o identificador com o de `projectile_fired` para saber qual item o lançou. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do projétil. |
+| `pos` | `block_pos` | não | O primeiro bloco do trecho de líquido em que o projétil entrou. |
+| `fluid` | `str` | não | `minecraft:water` ou `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva à qual o projétil pertence, se estiver disponível neste mundo. Opcional. |

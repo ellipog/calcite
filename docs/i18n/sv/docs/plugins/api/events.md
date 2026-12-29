@@ -1517,3 +1517,19 @@ Smidesbordet har ett resultat för de aktuella ingredienserna. Hanterare kan än
 | `result` | `item` | ja | Resultatet som spelaren får, utelämnat när inget finns att ta. Ange en tom byteföljd för att ta bort resultatet. Valfritt. |
 | `template_cost` | `i32` | ja | Antalet smidesmallar som används, från noll till antalet på platsen. |
 | `addition_cost` | `i32` | ja | Antalet tillsatser som används, från noll till antalet på platsen. |
+
+## projectile_enter_liquid
+
+En projektil kom in i vatten eller lava. Varje gång projektilen kommer in i vätskan rapporteras det, även i vattenfyllda block. Det räknas inte om den startar eller stannar kvar i vätskan. Servern undersöker högst 256 block per rörelsesegment. Händelsen kan inte avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen. Matcha den mot `projectile_fired` för att hitta föremålet som sköt iväg den. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där projektilen finns. |
+| `pos` | `block_pos` | nej | Det första blocket i den här sammanhängande sträckan med vätska. |
+| `fluid` | `str` | nej | `minecraft:water` eller `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som äger projektilen, om den finns tillgänglig i den här världen. Valfritt. |

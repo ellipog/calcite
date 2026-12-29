@@ -1517,3 +1517,19 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `result` | `item` | 是 | 玩家将得到的产物，没有时省略。设为空字节序列可清空产物。 可选。 |
 | `template_cost` | `i32` | 是 | 消耗的模板数量，从零到该槽位内的数量。 |
 | `addition_cost` | `i32` | 是 | 消耗的附加材料数量，从零到该槽位内的数量。 |
+
+## projectile_enter_liquid
+
+弹射物在移动途中每次进入水或熔岩时都会触发，包括进入含水方块。起点在液体中或一直停留在液体中均不算进入。服务器对每段移动路径最多检查 256 格。此事件无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。与 `projectile_fired` 中的弹射物匹配，即可查到发射所用的物品。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 弹射物所在的世界。 |
+| `pos` | `block_pos` | 否 | 弹射物进入这段连续液体时经过的第一个方块。 |
+| `fluid` | `str` | 否 | `minecraft:water` 或 `minecraft:lava`。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 拥有该弹射物的生物实体，仅在当前世界中可获取时提供。 可选。 |

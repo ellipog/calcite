@@ -1517,3 +1517,19 @@ A smithing table has a result for its current inputs. Handlers can change the re
 | `result` | `item` | yes | What taking the result gives, left out for nothing. Set it with empty bytes to clear it. Optional. |
 | `template_cost` | `i32` | yes | How many templates to use, from zero to the number in the slot. |
 | `addition_cost` | `i32` | yes | How many additions to use, from zero to the number in the slot. |
+
+## projectile_enter_liquid
+
+A projectile crossed into water or lava. Reports each entry along its movement, including waterlogged blocks. Starting or staying in liquid is not an entry. The server examines up to 256 cells per movement segment. The event cannot be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The projectile. Match it against projectile_fired to recover the launching item. |
+| `world` | [`handle:world`](README.md#handles) | no | The projectile's world. |
+| `pos` | `block_pos` | no | The first block of this run of liquid. |
+| `fluid` | `str` | no | minecraft:water or minecraft:lava. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
