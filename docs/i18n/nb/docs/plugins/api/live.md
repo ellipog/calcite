@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. |
+| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. Fra API 1.97 kan `destination` for en vibrasjon også være en enhet. En eldre server avviser det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
 | `speed` | `f32` | Farten. |
@@ -2672,16 +2672,96 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 
 Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
 
-## live_explode_with_source
+## live_item_info
 
-Utløser en eksplosjon med en kilde. Andre plugins kan avbryte den, endre styrken eller skåne blokker. Chunken i sentrum må være lastet inn. Gir true hvis det smalt, false hvis eksplosjonen ble avbrutt.
+Leser det standardkomponentene til en gjenstand ikke sier, både for vanilla og plugins: blokken den plasserer, og om den kan ligge i beholdergjenstander. En shulkerboks kan ikke det, og heller ikke en plugin-gjenstand der definisjonen sier det med `can_fit_inside_container`, eller der blokken har en shulkerboks som `template`. `item_crafting_remainder` gir det den etterlater når den brukes i en oppskrift. Gir `bad_argument` for luft, `not_found` for en ukjent eller tilbaketrukket gjenstand og `unsupported` mens serveren ikke er klar.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | live | `live` | `live` | versjonsuavhengig |
+| 485 | 1.101 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t include_source);
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | `u32` | Objektets kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs binær NBT-compound: `block` (Long), `registry_entry`-håndtaket til blokken den plasserer, borte når den ikke plasserer noen, og `can_fit_inside_container` (Byte, 0 eller 1), om den kan ligge i en shulkerboks eller en bylt. Senere versjoner kan legge til nøkler.
+
+## live_fluid_info
+
+Leser hvordan en væske er: vann, lava eller væsken til en plugin. Med `world` er det slik væsken renner i den verdenen. Lava er raskere og renner lenger der dimensjonen har rask lava, som i Nether, og spillregler avgjør om to kilder med vann eller lava lager en tredje. Med 0 er det som i Overworld med standardreglene. Væsken til en plugin er lik i alle verdener. Gir `bad_argument` for `minecraft:empty`, `not_found` for en ukjent eller utgått væske, `stale_handle` for en verden som ikke er lastet inn, og `unsupported` mens serveren ikke er klar.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen den renner i, eller 0 for standardverdiene. Nullhandlet er tillatt. |
+| `fluid` | `u32` | Væskens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs binær NBT-sammensetning: `translation_key` (String), nøkkelen klienten oversetter til navnet; `block` og `bucket` (Long), `registry_entry`-handles for blokken og bøtta, utelatt når den ikke har noen; `tick_rate` (Int), antall tick mellom stegene; `spread` (Int), hvor mange blokker den renner på flat mark; `slope_distance` (Int), hvor langt den leter etter en vei ned; `source_conversion` (Byte, 0 eller 1), om to kilder lager en tredje; `physics` (String), `none`, `water` eller `lava`; og `fall_distance` (Float), andelen av et fall som er igjen etter hver bevegelse i den. Senere versjoner kan legge til nøkler og typer `physics`.
+
+## live_sign_editor
+
+Spilleren som har tur til å redigere et innlastet skilt. Serveren sjekker fortsatt teksten som sendes inn. Gir `not_found` hvis ingen redigerer eller skiltet ikke er lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verden til skiltet. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). UUID-en til den som redigerer.
+
+## live_sign_editor_set
+
+Reserver skiltet for en spiller i nærheten med byggerett, eller frigjør det. Begge sider må kunne redigeres og være uten voks for å reservere det. Vern eller en annen redigering gir `conflict`. Avslag gir `denied`. 0 frigjør skiltet uansett hvem som har det, så sjekk først med `live_sign_editor` at det er spilleren din.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verden til skiltet. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `player` | [`handle:player`](README.md#handles) | En pålogget spiller i denne verdenen, eller 0 for å frigjøre skiltet. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_explode_with_source
+
+Utløser en eksplosjon med en kilde. Andre plugins kan avbryte den, endre styrken eller skåne blokker. Chunken i sentrum må være lastet inn. Gir true hvis det smalt, false hvis ikke, som oftest fordi eksplosjonen ble avbrutt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
 ```
 
 | Parameter | Type | Beskrivelse |
@@ -2693,6 +2773,6 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Hva den gjør med blokker. |
 | `source` | [`handle:entity`](README.md#handles) | Enheten som utløste eksplosjonen. |
 | `damage` | `str` | Skadetypens ID, eller ingenting for den en eksplosjon har selv. |
-| `include_source` | `bool` | Om eksplosjonen kan skade og skyve bort kilden. Vanlige vern gjelder. |
+| `flags` | `u32` | Biter fra `LiveExplodeFlag`. Alle andre biter gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.

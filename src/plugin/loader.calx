@@ -44,7 +44,7 @@ import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_
 import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
-import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_EXPERIENCE_ORB_RULES, EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
@@ -114,6 +114,7 @@ import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
+import server.build_info.{BUILD_CPU}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
@@ -5265,6 +5266,7 @@ impl PluginHost {
             }
             self.fold_carried(id)
             self.load_order.push(id.copy())
+            if let s = mut self.services { s.value.plugin_started(id, p.manifest.version) }
         } else {
             p.guard.disable()
             self.drop_services(id)
@@ -8272,7 +8274,9 @@ impl PluginHost {
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skip(plugin, bit)
-                    if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
+                    // A swing nobody was asked about still shows (D2817), and a block still acts on the
+                    // player who touches it (D2838).
+                    if budget == Budget.Client and info.cancellable and cancellable and not observe and event != EVENT_PLAYER_SWING and event != EVENT_PLAYER_BLOCK_CONTACT { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
@@ -9083,6 +9087,7 @@ impl PluginHost {
                 self.drain_logs(mut p)
                 self.plugins.insert(i, p)
                 if final_stop {
+                    if let s = mut self.services { s.value.plugin_stopped(id) }
                     self.queue_change(i, PluginChange.Unload)
                     self.publish_changes(true, some(i))
                 }
@@ -9207,6 +9212,10 @@ impl PluginHost {
         // failed to open. In that case the link alone reports a live server.
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
+        // Plugins on another runtime may have started before the first built-in runtime.
+        for p in self.plugins {
+            if p.enabled { services.plugin_started(p.manifest.id, p.manifest.version) }
+        }
         services.use_recovered_data(self.settings.recovered_data.copy())
         if self.settings.require_trusted { services.permissions.keep_from_untrusted() }
         if let kept = self.idle.take() { services.store = kept }
@@ -10630,6 +10639,7 @@ fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> Nativ
         calx_version: calx_text.copy(),
         sdk: join(s.dir.copy(), "sdk"),
         cache: s.cache.copy(),
+        cpu: String(BUILD_CPU),
     }
     return match compile(r) {
         ok(got) => {
@@ -11931,6 +11941,7 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
+        if let s = mut self.services { s.value.plugin_started(id, self.plugins[i].manifest.version) }
         self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.

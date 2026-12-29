@@ -10,6 +10,7 @@ import { STUDIO, studioPath } from '@/lib/store/config';
 import { labelOf, readsMedia, STATUSES, type ProjectStatus } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Gate, WorkHead } from '../workspace';
+import { Credits } from './credits';
 import { Mark, StatusMark } from './parts';
 import { useStudio } from './shell';
 
@@ -31,20 +32,23 @@ export function Dashboard() {
 			{s.newProject}
 		</Link>
 	);
-	if (uploads === null && !projects.length) return <WorkHead title={s.projects} />;
 	if (!projects.length) {
 		return (
 			<>
 				<WorkHead title={s.projects} />
-				<Gate as="h2" title={s.publishFirst}>
-					{create}
-				</Gate>
+				<Credits />
+				{uploads !== null && (
+					<Gate as="h2" title={s.publishFirst}>
+						{create}
+					</Gate>
+				)}
 			</>
 		);
 	}
 	return (
 		<>
 			<WorkHead title={s.projects}>{create}</WorkHead>
+			<Credits />
 			{filters.length > 2 && (
 				<div className="filter-row" role="group" aria-label={s.filter}>
 					{filters.map(([key, label, n]) => (

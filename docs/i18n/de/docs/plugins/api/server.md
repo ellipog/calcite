@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Ergebnis: `str`. Der Name, wie `world`.
+
+## server_plugins
+
+Listet die aktivierten Plugins in Ladereihenfolge auf. Beim Laden erscheint eine neue Version erst, wenn sie übernimmt. Bei mehr als 1 MiB liefert der Aufruf `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Pro Zeile ein Paar `id version` ohne Build-Metadaten. Überspringe, was eine Zeile danach enthält, da spätere Versionen mehr ergänzen können. Leer, wenn kein Plugin aktiviert ist.

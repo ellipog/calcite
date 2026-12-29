@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
+| `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。需要 `messaging`。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
 | `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
+
+`calcite.plugins` 中的 `PluginList` 读取调用时的快照。`entries` 保留顺序，`enabled` 按 ID 精确匹配，插件不存在时 `version` 返回 `none`。在 `on_load` 中，通过 `plugin_id` 得到的自身 ID 还没有对应版本，重新加载时则对应旧版本。若替换失败，旧版本会继续运行。收到 `plugin_enabled` 或 `plugin_disabled` 后请重新读取。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` 只在兼容的插件存在时安排加载顺序。列表中的插件不一定提供服务。用 `plugin_services` 查看版本。需要调用服务时，再用 `service_lookup` 获取句柄。
 
 ## ID 与文本 {#ids-and-text}
 

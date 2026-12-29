@@ -6,11 +6,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
+import { live, onTheme } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
-type Message = { type: 'size'; w: number; h: number; dpr: number } | { type: 'point'; p: [number, number] | null } | { type: 'wake' } | { type: 'show'; on: boolean } | { type: 'pause'; on: boolean };
+type Message = { type: 'size'; w: number; h: number; dpr: number } | { type: 'point'; p: [number, number] | null } | { type: 'wake' } | { type: 'ink'; ink: number } | { type: 'show'; on: boolean } | { type: 'pause'; on: boolean };
 
 export function Flyover({ className, cps = 2000 }: { className?: string; cps?: number }) {
 	const [world, setWorld] = useState(0);
@@ -36,6 +37,7 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 			still: still() || !!(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData,
 			touch: matchMedia('(pointer: coarse)').matches,
 			seed: Math.floor(Math.random() * 1e9),
+			ink: live().ink32,
 		};
 		const shown = (n: number) => {
 			if (count.current) count.current.textContent = t(chunkTpl.current, { n: n.toLocaleString(intlRef.current) });
@@ -62,6 +64,7 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 				if (m.type === 'size') hero.resize(m.w, m.h, m.dpr);
 				else if (m.type === 'point') hero.point(m.p);
 				else if (m.type === 'wake') hero.wake();
+				else if (m.type === 'ink') hero.tint(m.ink);
 				else if (m.type === 'pause') hero.pause(m.on);
 				else hero.show(m.on);
 			};
@@ -135,11 +138,16 @@ export function Flyover({ className, cps = 2000 }: { className?: string; cps?: n
 		};
 		const leave = () => post({ type: 'point', p: null });
 		const down = () => post({ type: 'wake' });
+		const untheme = onTheme(() => {
+			o.ink = live().ink32;
+			post({ type: 'ink', ink: o.ink });
+		});
 		box.addEventListener('pointermove', move, { passive: true });
 		box.addEventListener('pointerleave', leave);
 		box.addEventListener('pointerdown', down, { passive: true });
 		return () => {
 			disposed = true;
+			untheme();
 			ro.disconnect();
 			io.disconnect();
 			clearTimeout(id);

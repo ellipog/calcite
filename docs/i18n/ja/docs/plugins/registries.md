@@ -34,8 +34,9 @@ pub struct LampItem {
 | アトリビュート | 登録するもの |
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
-| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
+| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
 | `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable`、`ignore_rider_moves`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`mob`（コンパウンドの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
+| `@fluid(id)` | フィールドとその既定値を定義のキーとする液体：`block`、`bucket`（`String`）、`tick_rate`、`spread`、`slope_distance`（`i32`）、`source_conversion`（`bool`）、`turns_lava`（`List<String>`）、`physics`（`String`: `none`、`water`、`lava`）、`fall_distance`（`f32`）、`translation_key`（`String`、クライアントが名前の翻訳に使うキー。既定はブロックのもの）。`REGISTRY_FLUID` の定義も同じキーを使います。 |
 
 ブロックの `resistance` や一部のステートでのレッドストーン信号など、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、石と同じ爆発耐性にし、点灯時に強さ 15 のレッドストーン信号を出すようにしたものです：
 
@@ -101,22 +102,65 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## 動物のバリエーションを選ぶ {#choosing-animal-variants}
+
+プラグインの読み込み後、エントリが有効なら `ctx.synced_entry_name("cat_variant", "black")` は `minecraft:black` を返します。検索には呼び出しに紐付いた同期対象のレジストリを使います。ディスクにファイルがあるだけではエントリは有効になりません。名前が見つからない場合や、対象外のレジストリを指定した場合は `not_found` になります。
+
+リージョン内または `whole_world` で `calcite.variants` を使うと、既存のネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに[登録済みのバリエーション](live-instance.md#animal-variants)を選択できます。`AnimalVariants.read` はエンティティの NBT 全体を読み取ります。`VariantEdit` は指定された `skin` と `sound` がその種に使えるかを確認してから、`world_write` で 1 件の変更をキューに入れます。カエルとゾンビオウムガイに指定できるのは見た目だけです。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+省略したフィールドは元の値を保ちます。呼び出しが成功した時点では、変更はキューに入った段階です。後のコールバックで動物を再び読み取り、結果を確認してください。同じ呼び出しの中でスポーンさせた動物は、まだ読み取りも変更もできず、`stale_handle` になります。その場合は `entity_spawn` の NBT で `variant` を指定してください。
+
 ## ゲームイベント {#game-events}
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
 
 範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
 
+## タグファイル {#tag-files}
+
+`calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`shown`（バニラのクライアントに代わりに表示するバニラのステート、例えば `minecraft:oak_slab[type=top]`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`support`（これも箱で、上に立つものやぶら下がるものが基準にする形、既定値は衝突判定の形）、`ignite` と `burn`（0 から 255、隣の火が燃え移る確率と燃え尽きる確率、既定値はテンプレートのもの）、`weak`、`strong`、`conductor`（レッドストーン信号）、`analog`（コンパレーターが読み取るかどうか、既定値はテンプレートのもの）、`loot_table`（ドロップするもの。既定値は、プラグインかワールドのデータパックにあれば自分の ID の `<namespace>:blocks/<path>`、なければテンプレートのもの。何も落とさないなら `minecraft:empty`）と `tool`（正しい道具でだけドロップするかどうか）、`push`（ピストンの作用：`push_pull`、`push`、`popped`、`immoveable`、`ignore_entity`）、`bounce`（落下をどれだけ跳ね返すか、0 から 1）、`replaceable`、`random_ticks`、`solid`（移動を妨げるかどうか。雨がそこで止まり、モブが列の一番上として数えます。既定値は `collision` があるかどうか）、`suffocates`（頭が中にあると窒息するかどうか）、`burns`（溶岩で火がつくかどうか）、`map_color`（地図での色の番号）（どれも既定値はテンプレートのもの）、`skylight`（空の光がそのまま通り抜けるかどうか）、`occludes`、`shape_occludes`、`occlusion`（覆う面を方向の順のビットで表したもの）（光や隣のブロックの隠し方で、既定値はテンプレートのもの）、`fluid`（中の液体）と `fluid_level`（水源は 0、1 から 7 は順に少なく、8 は落下中）、`air`、`fall_damage`（上に落ちたときに残る落下ダメージの割合、0 から 1）、`landing_particles`（落ちてきたものがほこりを立てるかどうか、既定値 true）、`friction`（滑りやすさ）、`passes_power`（`conductor` のとき、周りの信号を伝えるかどうか、既定値 true）、`wire`（レッドストーンダストがつながる面。ダストから見たこのブロックの方向（0 下、1 上、2 北、3 南、4 西、5 東）だけ 1 をシフトした値で、64 は 1 ブロック上か下のダスト）、`pathfindable`（モブの経路が通れるかどうか）、`picked`（ピックしたときのアイテム）、`absorbs`（当たるとそのまま消え、ほかに何も起きない投てき物の種類。例：`minecraft:egg`）、`no_flow`（上にある液体が流れない軸の `x` か `z`、または `no_flow` を借りるブロックまでの -1 から 1 の 3 つの歩数）、`plain_rail`（テンプレートがほかに何をしても、すべてのレールがすることだけをするレールかどうか）、`door`（モブ、ウィンドチャージ、はしごにとって `wooden` のドアか、`iron` のドアか、`trapdoor` か。これらは `open`、`half`、`facing`、`powered` を見て、`open` コールバックでプラグインに開けさせます）、`collision_for`（`player`、`item`、`minecart` で違う場合の衝突判定のコンパウンド）、`scaffold`（足場のように、上にいて降りようとしていないものにだけ衝突するかどうか。スニークすると降ります）、`counts_as`（ブロックエンティティの保存データの中で、代わりに数えるブロックステート（`{id, properties}`）のキー。滑りやすさ、硬さ、音、爆発耐性、何で掘れるか、落下の和らげ方、ボスが何を壊すか、エンチャントテーブルを強化するかに使います）、`turned`、`left_right`、`front_back`（構造物が回転や反転をするとき[ステートが何になるか](#blocks-that-turn)）、`own_shape`（プラグインが `live_block_boxes` で個々のブロックに独自の箱を与えるかどうか、既定値 false。`collision` が空なら、箱は輪郭だけになります）、`weathers`（銅のようにランダムに風化して変わる先のブロック）、`age`（風化の度合い、0 から 3）、`waxed`（ハニカムで変わる先のブロック）、`block_entity` と `has_block_entity`（ブロックエンティティのないステートでは false）、`container`（ホッパー、ドロッパー、クラフターがスタックを出し入れするかどうか。プラグインの live インスタンスが `container_read` に答えます）、`item`（このブロックのアイテム。ピックしたプレイヤーが受け取り、ハーフブロックを 2 段にします。既定値は、このブロックを `block` とする最初のカスタムアイテムで、なければアイテムはありません）、およびステート。 |
-| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（プラグインが使用を引き受けないときに設置するブロック。そのブロックの `template` の規則に従い、ハーフブロックは 2 段になり、階段は向きを変え、塀はつながり、ドアには上半分が付きます）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）、`use_duration`（1 回の使用が続くティック数、1 以上、既定値はコンポーネントのもの）、`crafting_remainder`（クラフト、醸造、燃料で 1 個ごとに残るアイテム）、`swings`（false なら、持っているプレイヤーの腕は動きません）、`breaks_blocks`（false なら、プレイヤーがメインハンドに持っていてもブロックを壊しません）、`callbacks`（`use_tick`、`finish`、`release`、`stacked_on`、`stacked_on_me`、`dispense` のリスト）。 |
+| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（プラグインが使用を引き受けないときに設置するブロック。そのブロックの `template` の規則に従い、ハーフブロックは 2 段になり、階段は向きを変え、塀はつながり、ドアには上半分が付きます）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）、`use_duration`（1 回の使用が続くティック数、1 以上、既定値はコンポーネントのもの）、`crafting_remainder`（クラフト、醸造、燃料で 1 個ごとに残るアイテム）、`can_fit_inside_container`（シュルカーボックスのようなコンテナアイテムに入れられるかどうか。そのブロックがシュルカー ボックスなら既定で false、それ以外は true）、`swings`（false なら、持っているプレイヤーの腕は動きません）、`breaks_blocks`（false なら、プレイヤーがメインハンドに持っていてもブロックを壊しません）、`callbacks`（`use_tick`、`finish`、`release`、`stacked_on`、`stacked_on_me`、`dispense` のリスト）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`、`predicate`（コマンドやパックのために付属するアイテム述語。`id` は `minecraft:data_component_predicate_type` での名前、`field` は渡された値と比べるコーデックのレコードのフィールド、`default` はこのコンポーネントのないスタックでのそのフィールドの値）。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
 | `REGISTRY_ENTITY_TYPE` | `mob`、[モブにするキー](entities.md#mobs)； `template`, カスタムの種類を知らないクライアントに表示するバニラの種類; `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`sync_velocity`（動きが変わるたびに送るかどうか、既定値 true）、`no_gravity`、`no_physics`（プラグインが動かすときブロックを通り抜けるかどうか）、`held`（`[x, y, z]`、乗っている相手がこのエンティティを支える位置を足元から測ったもの）、`saved`（乗っているものも含めてチャンクと一緒に保存するかどうか、既定値 true）、`solo_rider`（一人で乗っているプレイヤーが退出するとき、チャンクに残さずウマのように連れていくかどうか、既定値 true）、`attached`（絵画のようにブロックに掛かっているかどうか。ピストン、シュルカーなど、動かしたり押したりするものは、動かす代わりに `minecraft:generic_kill` で `hurt` を呼び出します。ブロックを壊さない爆発や、水中のものによる爆発は届きません。既定値 false）、`pickable`（矢などの飛び道具、釣り針、槍がボックスに当たり、ダメージを与えるときに `hurt` を呼び出すかどうか。既定値 false）、`ignore_rider_moves`（乗っているプレイヤーのクライアントが伝えてくるこのエンティティの位置を無視するかどうか。位置はプラグインが決め、動きは各クライアントが自分で計算する乗り物のためのものです。指定しないと、1 ブロックを超えてずれた位置はログに記録され、正しい位置が送り返されます。指定すると、サーバー側と違う位置は、放置によるキックの判定でプレイヤーが何かをしたとみなされるだけです。既定値 false）、`pick_item`（マウスの中ボタンでピックしたプレイヤーが受け取るアイテム）、`data`（独自の同期データスロット）。 |
-| `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
+| `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`translation_key`（クライアントが名前の翻訳に使うキー、既定値はブロックの `block.<namespace>.<path>`）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
@@ -126,6 +170,8 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
+
+プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
@@ -337,6 +383,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` は正のティック数です。`SoundSettings.push_sound_cooldown` の単位は秒です。接触ダメージには `DamageAmount` で固定値、一様分布、上下限を設けた正規分布、台形分布のいずれかを指定します。`location_based_effects` は各効果と任意の条件の JSON を保持します。パックの読み込み時にサーバーが内容とレジストリ参照を検証します。
 
+## ダメージタイプ {#damage-types}
+
+`calcite.damage_types` でデータパックを作成できます。`frost_file` が返す JSON を、戻り値のパス `data/bells/damage_type/frost.json` に保存します。サーバーがパックを読み込んだら、`live_entity_hurt` に `bells:frost` を渡せます。`message_id` は死亡メッセージの翻訳キーの末尾に付く文字列です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` は JSON を、`DamageType.live` は選択されたパックのファイルを読み込みます。どちらもレジストリを変更しません。`exhaustion` には `f32` で表せる有限の値を指定します。`DamageType.json` は `effects` と `death_message_type` がそれぞれ既定値の `hurt` と `default` なら、その項目を省略します。ダメージタイプのタグは別ファイルに記述します。
+
 ## クライアント {#clients}
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
@@ -421,6 +495,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
 
+API 1.107 以降、定形・不定形レシピの各マスには `"#minecraft:planks"` などのタグを単独で指定できます。リストとコンポーネントの判定には引き続きアイテム ID を使います。サーバーはレシピ表を作るときに、選択したパックを使ってタグを解決します。タグが存在しない場合や空の場合は、レシピ全体を除外してログに記録します。タグにはプラグインのアイテムも含められます。パックの再読み込みで候補が変わったり、除外されたレシピが復活したりします。
+
 Mod 入りクライアントとレシピを同期するプラグインは、レシピ一覧の準備ができたら `recipe_stream` を呼び出します。クライアントが通知したシリアライザー ID を渡すと、有効なレシピと互換性のあるプラグイン宣言がバニラの通信コーデックでエンコードされます。送信のタイミングとチャンネルはプラグインが決めます。 バニラのレシピホルダー形式には `recipe_holders_stream` を使います。
 
 クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
@@ -474,7 +550,7 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
-定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合には空でないアイテムの `RegistrySet` か、`RegistrySet.tag` で作ったアイテムタグを渡します。空気を指定すると `bad_argument` になります。API 1.107 より前のサーバーではタグも同様です。
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 
@@ -510,6 +586,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 `live` があれば、`JukeboxSong.live` と `Instrument.live` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `Instrument.read` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
+
+## ブロックのサウンドセット {#block-sound-sets}
+
+`BlockSoundSet` では、ブロックの破壊、歩行、設置、打撃、着地の音を個別に指定できます。いずれも省略可能で、`SoundEvent` を名前で参照するか、その場で定義します。`volume`（0.00001～10）と `pitch`（0.00001～2）の既定値はどちらも 1 です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+`live` 権限があると、`BlockSoundSet.live` は指定したキーに対して最も優先度の高いファイルを読みます。ファイルがなければ `not_found` を返します。手元の JSON には `BlockSoundSet.read` を使います。この例の出力はデータパックの `data/minecraft/block_sound_set/amethyst_block.json` に保存します。定義を編集しても実行中のワールドは変わりません。キーでファイルを取得するだけでは、ブロックの状態がどのセットを使用するかは分かりません。
 
 ## データパックの中 {#in-a-data-pack}
 
