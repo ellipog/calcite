@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
 | `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
 | `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
-| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent eller behörigheten inte är en giltig nod. |
+| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. |
 | `server_protocol` | Protokollversionen som servern talar. | |
 | `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
 | `random_u64` | 64 bitar från pluginens egen ström i den här regionen, den globala instansen eller det här chunksteget. Inte i nätomfånget. | |
@@ -120,7 +120,7 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
 | `server_worlds` | En `WorldInfo` för varje inläst värld: dess handtag, lägsta Y och höjd. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
-| `chunk_loaded` | Om en chunk är inläst, i vilken värld som helst. Finns även i region- och global-omfånget. [`terrain_request`](worlds-and-blocks.md) begär en som inte är det. Den kommer några tickar senare. | `stale_handle` för en värld som inte är inläst. |
+| `chunk_loaded` | Om en chunk är inläst, i vilken värld som helst. Finns även i region- och global-omfånget. [`terrain_request`](worlds-and-blocks.md) begär en som inte är det. Den kommer några tickar senare. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `stale_handle` för en värld som inte är inläst. |
 | `entity_world` | Världen en entitet är i. Finns även i regionomfånget. | `stale_handle` |
 | `entity_by_uuid` | En inläst entitet, eller en onlinespelares, efter dess UUID. Bara i serveromfånget. | `not_found` |
 | `player_has_played` | Om en spelare har varit på servern förut. Bara i serveromfånget. | |

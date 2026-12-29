@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Antall tick siden verdenen ble opprettet, altså spilltiden i vanilla. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `server_now_millis` | Millisekunder siden Unix-epoken. Tiden leses og registreres én gang ved starten av hver tick, så alle kall i samme tick får samme tid. Ikke tilgjengelig under verdensgenerering. | |
 | `server_players` | Én `PlayerInfo` for hver spiller som var pålogget ved starten av ticken, i fast rekkefølge. Ikke tilgjengelig under verdensgenerering. | `wrong_phase` når hosten mangler spilleroversikt, for eksempel ved innlasting. |
-| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, eller tillatelsen ikke er en gyldig node. |
+| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |
 | `server_game_version` | Minecraft-versjonen, for eksempel `26.4.1`. | |
 | `random_u64` | 64 bit fra pluginens egen strøm i denne regionen, i den globale instansen eller på dette trinnet av chunkgenereringen. Ikke tilgjengelig i nettverkskonteksten. | |
@@ -120,7 +120,7 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | Kall | Resultat | Mulige feil |
 | --- | --- | --- |
 | `server_worlds` | En `WorldInfo` for hver innlastede verden: handlet, laveste Y og høyden. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
-| `chunk_loaded` | Om en chunk er lastet inn, i en hvilken som helst verden. Finnes også i region- og global-konteksten. [`terrain_request`](worlds-and-blocks.md) ber om en som ikke er det. Den kommer noen ticker senere. | `stale_handle` for en verden som ikke er lastet inn. |
+| `chunk_loaded` | Om en chunk er lastet inn, i en hvilken som helst verden. Finnes også i region- og global-konteksten. [`terrain_request`](worlds-and-blocks.md) ber om en som ikke er det. Den kommer noen ticker senere. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `stale_handle` for en verden som ikke er lastet inn. |
 | `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
 | `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
 | `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |

@@ -63,7 +63,7 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `server_tick` | Anzahl der Ticks seit Erstellung der Welt. Das entspricht der Spielzeit in Vanilla. | `unsupported` auf Worker-Threads der Weltgenerierung. |
 | `server_now_millis` | Millisekunden seit Beginn der Unix-Epoche. Der Host liest und speichert den Wert einmal zu Beginn jedes Ticks, damit alle Aufrufer im selben Tick dieselbe Zeit erhalten. Bei der Weltgenerierung nicht verfügbar. | |
 | `server_players` | Je ein `PlayerInfo` für alle Spieler, die zu Beginn des Ticks online waren, in fester Reihenfolge. Bei der Weltgenerierung nicht verfügbar. | `wrong_phase`, wenn dem Host kein Spielerverzeichnis vorliegt, etwa beim Laden. |
-| `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden oder der Berechtigungsknoten ungültig ist. |
+| `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
 | `random_u64` | 64 Bit aus dem eigenen Zufallsdatenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Im Netzwerk-Scope nicht verfügbar. | |
@@ -120,7 +120,7 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | Aufruf | Rückgabewert oder Wirkung | Mögliche Fehler |
 | --- | --- | --- |
 | `server_worlds` | Ein `WorldInfo` pro geladener Welt mit Handle, niedrigster Y-Koordinate und Höhe. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
-| `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `stale_handle`, wenn die Welt nicht geladen ist. |
+| `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_world` | Die Welt, in der sich eine Entität befindet. Auch im regionalen Scope verfügbar. | `stale_handle` |
 | `entity_by_uuid` | Die geladene Entität oder die Entität eines angemeldeten Spielers zur angegebenen UUID. Nur im Server-Scope verfügbar. | `not_found` |
 | `player_has_played` | Ob ein Spieler schon einmal auf diesem Server war. Nur im Server-Scope verfügbar. | |
