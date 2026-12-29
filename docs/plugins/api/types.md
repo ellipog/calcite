@@ -996,7 +996,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
+| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,16 @@ What the player is about to do with the item.
 | --- | --- | --- |
 | `load` | 0 | Load a crossbow. |
 | `launch` | 1 | Fire a volley or launch a single projectile. |
+
+### FishingHookState
+
+What a fishing hook is doing.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `flying` | 0 | The hook is flying. |
+| `hooked` | 1 | The hook is attached to an entity. |
+| `bobbing` | 2 | The hook is bobbing. |
 
 ### LiveRaidStatus
 

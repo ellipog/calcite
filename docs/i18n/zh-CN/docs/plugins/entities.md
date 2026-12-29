@@ -47,6 +47,28 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 找不到实体时，它以 `stale_handle` 失败；实体位于其他区域时，以 `out_of_region` 失败。
 
+## 掉落物 {#dropped-items}
+
+在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。漏斗会忽略所有者和拾取延迟，生物会忽略所有者。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` 使用 `world_write` 将一次修改加入队列。省略的字段保留原值。`clear_owner` 和 `clear_thrower` 可清除 UUID。同一次调用中生成的物品还不能修改，请在生成时把这些字段写入 NBT。读取会获取实体的完整 NBT，修改会重新加载物品堆，因此请避免每刻执行这些操作。
+
+`health` 可将掉落物的剩余生命值设为 1 至 32767，不会改变物品的耐久度。
+
+`age` 的取值范围为 -32768 到 32767。达到 6000 刻时，掉落物会消失。`FROZEN_AGE` 可以暂停计龄。`pickup_delay` 的取值范围为 0 到 32767 刻。部分生物也会检查这段延迟。`NEVER_PICKUP` 会停止倒计时。这两个特殊值都会阻止物品堆合并。将相应的字段设为 0 可重新计算寿命或结束拾取延迟。实时实例可以通过 `live_set_age` 和 `live_set_pickup_delay` 立即修改计时。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。
@@ -62,6 +84,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 设置速度，单位为格每游戏刻。 | 某个轴的值不是有限值，或绝对值超过 10 时返回 `bad_argument`。`out_of_region`。 |
 | `entity_swing(entity, hand, kind, duration, to_self)` | 安排挥臂，不重置攻击强度。主手为 0，副手为 1。动作类型 0 表示无动作，1 表示挥击，2 表示刺击。时长以游戏刻为单位。设置 `to_self` 可让玩家本人也看到动作。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，调用仍会成功，但不会挥臂。挥臂无法提前结束，因此时长较长的挥臂会在其前半段遮住该实体的其他挥臂。 | 目标不是生物、手或动作类型未知，或时长为负数时返回 `bad_argument`。`out_of_region`。 |
+| `projectile_hit_entity(projectile, target, use_point, at)` | 请求让弹射物命中另一个实体。触发 `projectile_hit` 前，服务器会再次检查两个实体、所在区块、区域及保护规则。取消命中会让弹射物穿过目标。如果弹射物在飞行中本来就无法命中该目标，则不会发生任何事，例如目标是物品或标记实体、其主人不能伤害的玩家，或弹射物是卡在方块中的箭、已造成过伤害的三叉戟。指定的点仅决定落地游戏事件的位置，不会移动弹射物或推进飞行。 | 非弹射物、命中自身或坐标无效时返回 `bad_argument`。世界不同或指定点在区域外时返回 `out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | 将受击动画加入队列，不造成伤害或击退。每次调用指定一名观看者，或用 `none` 向所有追踪该实体的玩家显示。玩家不会追踪自己，因此要让受击玩家本人也看到，请启用 `to_self`。`yaw` 是攻击的来向，从正前方起顺时针计量，单位为度。它只会让受击玩家自己的视角倾斜，其他人在任何角度下看到的动画都相同。 | 实体不是生物或角度不是有限数值时返回 `bad_argument`。观看者已离开或已死亡时返回 `stale_handle`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |

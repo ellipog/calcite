@@ -47,6 +47,28 @@ Los eventos regionales, las tareas que siguen a un jugador y los comandos region
 
 Falla con `stale_handle` para una entidad que no encuentra y con `out_of_region` para una que está en otra región.
 
+## Objetos soltados {#dropped-items}
+
+Usa `calcite.dropped_items` con un `minecraft:item` en una región o con `whole_world`. Los dos UUID opcionales cumplen funciones distintas. `owner` limita la recogida a un jugador. `thrower` registra quién lanzó el objeto. `ready_for` solo comprueba el propietario y la espera. También influyen la vinculación de la pila, la protección, los eventos y el espacio del inventario. Las tolvas ignoran el propietario y la espera, y los mobs ignoran el propietario.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` pone en cola una única modificación con `world_write`. Los campos omitidos conservan su valor. `clear_owner` y `clear_thrower` quitan un UUID. Un objeto generado en la misma llamada todavía no se puede modificar, así que pon sus campos en el NBT al generarlo. La lectura obtiene todo el NBT de la entidad y un cambio vuelve a cargar la pila. Evita ambas operaciones en cada tick.
+
+`health` ajusta la salud restante del objeto caído de 1 a 32767. No cambia la durabilidad de la pila.
+
+`age` admite valores de -32768 a 32767. A los 6000 ticks el objeto desaparece. `FROZEN_AGE` detiene el envejecimiento. `pickup_delay` admite de 0 a 32767 ticks. Algunos mobs también comprueban esta espera. `NEVER_PICKUP` impide que la espera termine. Cualquiera de los dos valores especiales impide combinar las pilas. Pon el campo correspondiente a 0 para reiniciar la vida del objeto o terminar la espera. Una instancia en vivo puede cambiar los tiempos al instante con `live_set_age` y `live_set_pickup_delay`.
+
 ## Llamadas {#calls}
 
 Todas las llamadas que reciben una entidad también pueden fallar con `stale_handle` para una que ya no existe y con `bad_handle` para un handle que no es de una entidad. Las llamadas que cambian algo requieren `world_write`, y una entidad que genera una llamada se puede cambiar más adelante en esa misma llamada.
@@ -62,6 +84,7 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | `entity_teleport(entity, to)` | Teletransporta una entidad local. Si un jugador sale de la región, el traslado pasa por la barrera. | `bad_argument` para una posición fuera del mundo o un ángulo que no es finito. `bad_handle` o `stale_handle` para el mundo. `denied` en un manejador de `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Fija la velocidad, en bloques por tick. | `bad_argument` para un eje que no es finito o que pasa de 10 en cualquiera de los dos sentidos. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Programa el movimiento sin reiniciar la fuerza del ataque. Mano principal 0 y secundaria 1. Tipo 0 sin animación, 1 para un golpe y 2 para una estocada. Duración en ticks. Con `to_self` lo ve también el jugador. La llamada tiene éxito sin movimiento durante la primera mitad de uno anterior, o si el objeto en la mano del jugador no permite moverla. Un movimiento no se puede terminar antes, así que uno largo oculta los demás de la entidad durante la mitad de su duración. | `bad_argument` si la entidad no es un ser vivo, la mano o el tipo se desconocen o la duración es negativa. `out_of_region`. |
+| `projectile_hit_entity(projectile, target, use_point, at)` | Pide que un proyectil golpee a otra entidad. Antes de `projectile_hit`, el servidor vuelve a comprobar ambas entidades, sus chunks, la región y la protección. Al cancelar, el proyectil pasa de largo. No ocurre nada si el proyectil no podría golpear al objetivo en vuelo: un objeto o un marcador, un jugador al que su dueño no puede dañar, una flecha clavada en un bloque o un tridente que ya hizo su daño. El punto indicado fija el lugar del evento de juego de aterrizaje sin mover el proyectil ni hacer avanzar su vuelo. | `bad_argument` si no es un proyectil, si se golpea a sí mismo o si el punto no es válido. `out_of_region` para mundos distintos o un punto fuera de la región. |
 | `entity_damage(entity, amount, source, attacker)` | Daña según las reglas del servidor, como hace `/damage`. `source` es un tipo de daño y `attacker`, un mob de esta región, o el handle nulo si no hay ninguno. No se atribuye a ningún jugador, aunque un mob que un jugador hirió en los últimos 100 ticks sigue contando como muerte suya. | `bad_argument` para una cantidad negativa o que no es finita, un `source` que no es un tipo de daño, o un atacante que es un jugador o un animal domado con dueño. `out_of_region`. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Encola un impacto visible sin causar daño ni empujar a la entidad. Elige un destinatario por llamada o usa `none` para todos los jugadores que siguen a la entidad. Un jugador no se sigue a sí mismo, así que activa `to_self` para mostrárselo también al afectado. `yaw` indica de dónde viene el golpe, en grados en sentido horario desde el frente. Inclina la cámara del afectado, y los demás ven la misma animación con cualquier ángulo. | `bad_argument` si la entidad no es un ser vivo o el ángulo no es finito. `stale_handle` para un destinatario que se fue o está muerto. `out_of_region` si la entidad o el destinatario están fuera de la región. |
 | `entity_heal(entity, amount)` | Cura hasta la salud máxima. | `bad_argument` para una cantidad negativa o que no es finita. `out_of_region`. |

@@ -329,6 +329,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 以 `LiveEntity` 给出盒子中的实体（按 `LIVE_ENTITIES_*` 种类）或单个实体。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
+| `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
+| `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。此调用不会播放声音。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
@@ -339,7 +341,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
-| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 |
+| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 `LIVE_SLOT_ITEM` 读取或替换整个物品堆，包括其组件。物品展示框和大小火球只取一个物品。清空后，火球恢复为火焰弹，箭和三叉戟恢复默认的拾取物品。物品展示实体保留其他设置。这个槽位不会打开载具的物品栏。1.93 之前只支持掉落物和插件类型。其他实体返回 `bad_argument`，其他投掷物也是如此。飞行中的三叉戟保留投出时的忠诚和光效。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
@@ -394,6 +396,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
 | `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
 | `live_craft` | 合成格会产出什么。 |
+| `live_craft_preview` | 向 `calcite.crafting.preview(ctx, world, width, height, grid)` 传入按行排列的 live 物品堆，可获取 `recipe`、`result`、合成一次后的 `matrix` 和放不回原格的 `overflow`（每项带有其 `slot`）。不会移动物品或触发玩家事件。它模拟的是在玩家合成栏或工作台中的合成：合成器会弹出配方返还的所有物品，也从不制作标记为 `player_only` 的配方。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
 
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。另一个插件的 live 实例要访问它，定义还必须有 `container_shared: 1b`；没有这个键时，它的调用得到 `not_found` 且不会询问该实例，漏斗则照常工作。
@@ -469,6 +472,23 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
 
+### 方块效果 {#block-effects}
+
+`BlockCue` 通过 `live_level_event` 显示效果，不会改变世界。指定的 `BlockData` 可以与 `pos` 处的方块状态不同。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
+
 ### 地图上的标记 {#marks-on-maps}
 
 `live_map_mark` 用地图的 ID（即其物品堆的 `minecraft:map_id`）和插件自己的键在地图上放置标记。再次使用同一个键会更改该标记。它的外观是一个 `minecraft:map_decoration_type`，可以是原版的，也可以是插件[注册](registries.md#what-can-be-registered)的。它在距地图中心 63 像素以内时显示，函数会返回它是否显示。`data` 中的字节由插件自行决定，例如标记所代表的方块在哪里。对于插件注册的类型的标记，只有在插件为 `REGISTRY_MAP_DECORATION_TYPE` 调用过 `registry_remap` 之后，才会发送给装有该插件模组的客户端。
@@ -540,6 +560,7 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` 执行的命令也在调用之后运行，因此不能在同一次调用中读取其效果。
 
@@ -616,7 +637,7 @@ impl Notes {
 - **客户端能让插件记住的内容。** 负载可以提到任何位置、玩家或数字。限制为每个玩家保存的数量，并在 `player_leave` 时丢弃。
 - **旧句柄。** 位于另一个世界的实体有另一个句柄。对需要长久保留的内容保存 UUID，并用 `live_entity_by_uuid` 查找。
 - **`craft` 的应答取决于合成格以外的内容。** 服务器会保留每个应答。
-- **对插件自己代码的配方使用 `live_craft`。** live 调用不能在另一个 live 调用中进行，因此 `live_craft` 不会询问 `craft`，也找不到 `recipe_serializer` 带有 `crafting` 的配方。自己进行合成的插件也要尝试这些配方。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
+- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
 - **正式使用调试构建。** 见[限制](#limits)。
 
 ## 测试 {#testing}

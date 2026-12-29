@@ -996,7 +996,7 @@ Onde uma entidade tem uma pilha.
 | `head` | 5 | Sua cabeça. |
 | `body` | 6 | Seu corpo, como a armadura de um cavalo. |
 | `saddle` | 7 | Sua sela. |
-| `item` | 8 | A pilha que uma entidade de item é, ou o primeiro `item` no `data` de um dos tipos do plugin. |
+| `item` | 8 | Um item solto, o item de um mostrador ou de uma moldura, a pilha recolhida de uma flecha ou de um tridente, a de uma bola de fogo pequena ou grande ou o primeiro campo `item` de um tipo do plugin. Antes de 1.93, só o item solto e o tipo do plugin: os demais davam `bad_argument`. |
 
 ### LiveActKind
 
@@ -1063,6 +1063,16 @@ O que o jogador está prestes a fazer com o item.
 | --- | --- | --- |
 | `load` | 0 | Carregar uma besta. |
 | `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
+
+### FishingHookState
+
+O estado do anzol.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | O anzol está no ar. |
+| `hooked` | 1 | O anzol fisgou uma entidade. |
+| `bobbing` | 2 | O anzol está boiando. |
 
 ### LiveRaidStatus
 
