@@ -1064,6 +1064,18 @@ Qué va a hacer el jugador con el objeto.
 | `load` | 0 | Cargar una ballesta. |
 | `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
 
+### LiveRaidStatus
+
+En qué ha quedado la incursión de un asaltante.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | No participa en ninguna incursión. |
+| `ongoing` | 1 | Sigue en curso. |
+| `victory` | 2 | Ganaron los jugadores. |
+| `loss` | 3 | Ganaron los asaltantes. |
+| `stopped` | 4 | Se canceló. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -1878,9 +1890,9 @@ Participación de un asaltante en las incursiones de su mundo. 32 bytes, con ali
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | El identificador del mundo en el que se interpreta el ID de incursión. |
-| `raid` | `i32` | 8 | El ID de la incursión. Comprueba primero `member`, ya que cero también puede ser un ID. |
+| `raid` | `i32` | 8 | El ID de la incursión. Comprueba primero `raid_status`, ya que cero también puede ser un ID. |
 | `wave` | `i32` | 12 | La oleada a la que se unió el asaltante, o cero si no participa en una incursión. |
-| `member` | `u32` | 16 | 1 si la incursión aún cuenta a este asaltante entre sus miembros. |
+| `raid_status` | `u32` | 16 | Un `LiveRaidStatus`. Es `none` si ninguna incursión cuenta a este asaltante. |
 | `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
-| `active` | `u32` | 24 | 1 si su incursión está activa. |
+| `active` | `u32` | 24 | 1 si su incursión está en marcha. Sigue siendo 1 un rato después de terminar, y es 0 mientras el centro de la incursión no está cargado. |
 | `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |

@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 Wynik: [`layout:LiveRaider`](types.md#liveraider). Świat najeźdźcy i jego udział w najeździe.
 
-## live_raider_membership
+## live_raider_join
 
-Dołącza najeźdźcę do najazdu lub go z niego wycofuje. Zwraca false, jeśli żądany stan już obowiązuje. Nieznany najazd daje `not_found`, a reguła ochrony, inny najazd lub niespełnienie warunków daje `conflict`.
+Dodaje najeźdźcę do ostatniej fali najazdu, tak jak robi to gra przy rekrutacji. Nigdy nie zostaje on dowódcą fali. Zwraca false, jeśli najazd już go uwzględnia. Daje `not_found`, gdy nie ma takiego najazdu albo chunk najeźdźcy lub środka najazdu nie jest w pełni wczytany. Daje `conflict`, gdy odmówi reguła ochrony, najeźdźcę uwzględnia inny najazd, najazd się skończył, nie jest aktywny lub nie jest najbliższy w promieniu 96 bloków, reguła `raids` jest wyłączona, najeźdźca jest w innym świecie, nie może być rekrutowany lub jest bezczynny od ponad 2400 ticków albo właśnie używa go region.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
 | `world` | [`handle:world`](README.md#handles) | Świat, w którym znajdują się najeźdźca i najazd. |
-| `raid` | `i32` | Identyfikator najazdu, do którego ma dołączyć najeźdźca, lub najazdu, który ma opuścić. |
-| `join` | `bool` | Wartość true dołącza do najbliższego aktywnego najazdu w promieniu 96 bloków, jeśli nadal trwa. Wartość false pozwala odejść bez zmiany uprawnień do przyszłej rekrutacji. |
+| `raid` | `i32` | Identyfikator najazdu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_raider_leave
+
+Wycofuje najeźdźcę z najazdu, nie przypisując nikomu zasługi. Zwraca false, jeśli żaden najazd go nie uwzględniał. Daje `not_found`, gdy jego chunk nie jest w pełni wczytany, a `conflict`, gdy odmówi reguła ochrony na pozycji najeźdźcy lub w centrum najazdu albo właśnie używa go region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `may_rejoin` | `bool` | Czy można go ponownie zrekrutować. Przy wartości true pobliski najazd może go odzyskać w ciągu sekundy. Dotyczy to też najeźdźcy poza najazdem. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 結果: [`layout:LiveRaider`](types.md#liveraider). 襲撃者のワールドと参加状況。
 
-## live_raider_membership
+## live_raider_join
 
-襲撃に参加するか離脱します。すでに指定の状態なら false を返します。襲撃が見つからなければ `not_found`、保護ルールに阻まれた場合、別の襲撃に参加中の場合、参加条件を満たさない場合は `conflict` になります。
+ゲームが襲撃者を加えるときと同じように、襲撃の最後のウェーブに参加させます。ウェーブの隊長にはなりません。すでにその襲撃の参加者なら false を返します。襲撃が見つからない場合や、襲撃者または襲撃の中心のチャンクが完全に読み込まれていない場合は `not_found` になります。保護ルールが拒否した場合、別の襲撃に参加中の場合、襲撃が終了しているか、アクティブでないか、96 ブロック以内で最も近い襲撃でない場合、`raids` ルールが無効な場合、襲撃者が別のワールドにいるか、参加できない設定か、2,400 ティックを超えて待機している場合、リージョンが処理中の場合は `conflict` になります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 生存している襲撃者。 |
 | `world` | [`handle:world`](README.md#handles) | 襲撃者と襲撃の両方が属するワールド。 |
-| `raid` | `i32` | 参加先または離脱元の襲撃 ID。 |
-| `join` | `bool` | true なら 96 ブロック以内で最も近い、進行中のアクティブな襲撃に参加します。false なら今後の参加資格を変えずに離脱します。 |
+| `raid` | `i32` | 襲撃 ID。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_raider_leave
+
+襲撃者を襲撃から離脱させます。誰の功績にもなりません。どの襲撃にも参加していなければ false を返します。チャンクが完全に読み込まれていない場合は `not_found`、襲撃者の位置か襲撃の中心の保護ルールが拒否した場合や、リージョンが処理中の場合は `conflict` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生存している襲撃者。 |
+| `may_rejoin` | `bool` | 再び襲撃に参加できるかどうか。true の場合、近くの襲撃が 1 秒以内に再び参加させることがあります。襲撃に参加していない襲撃者にも適用されます。 |
 
 該当する場合は 1、そうでなければ 0 を返します。

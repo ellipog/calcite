@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 结果： [`layout:LiveRaider`](types.md#liveraider). 袭击者的世界和参与情况。
 
-## live_raider_membership
+## live_raider_join
 
-加入或退出袭击。已处于请求的状态时返回 false。找不到袭击时返回 `not_found`。保护规则、参与了另一场袭击或不符合加入条件时返回 `conflict`。
+将袭击者加入袭击的最后一波，与游戏自行招募时相同。它不会成为该波的队长。袭击已将其计入队伍时返回 false。找不到袭击，或袭击者或袭击中心所在区块未完全加载时返回 `not_found`。以下情况返回 `conflict`：保护规则拒绝；另一场袭击已将其计入队伍；袭击已结束、未处于活动状态或不是 96 格内最近的袭击；`raids` 规则已关闭；袭击者在其他世界、不允许加入袭击或已闲置超过 2400 刻；某个区域正在处理它。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
 | `world` | [`handle:world`](README.md#handles) | 该袭击者和袭击共同所在的世界。 |
-| `raid` | `i32` | 要加入的袭击或当前要退出的袭击的 ID。 |
-| `join` | `bool` | 传入 true 加入 96 格内最近且仍在进行的活动袭击。传入 false 退出，不改变今后加入袭击的资格。 |
+| `raid` | `i32` | 袭击 ID。 |
+
+是则返回 1，否则返回 0。
+
+## live_raider_leave
+
+让袭击者退出所属袭击，不计入任何人的功劳。没有袭击将其计入队伍时返回 false。所在区块未完全加载时返回 `not_found`。袭击者所在位置或袭击中心的保护规则拒绝，或某个区域正在处理它时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `may_rejoin` | `bool` | 今后是否可以再次加入袭击。传入 true 时，附近的袭击可能在一秒内重新招募它。对未参与袭击的袭击者同样有效。 |
 
 是则返回 1，否则返回 0。

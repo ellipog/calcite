@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 Ergebnis: [`layout:LiveRaider`](types.md#liveraider). Welt und Zugehörigkeit des Angreifers.
 
-## live_raider_membership
+## live_raider_join
 
-Lässt den Angreifer einem Überfall beitreten oder ihn verlassen. Gibt false zurück, wenn der gewünschte Zustand bereits besteht. Ein unbekannter Überfall ergibt `not_found`. Eine Schutzregel, ein anderer Überfall oder eine fehlende Voraussetzung ergibt `conflict`.
+Nimmt einen Angreifer in die letzte Welle eines Überfalls auf, wie es das Spiel beim Rekrutieren tut. Er führt die Welle nie an. Gibt false zurück, wenn der Überfall ihn bereits mitzählt. Ergibt `not_found`, wenn es den Überfall nicht gibt oder der Chunk des Angreifers oder des Zentrums nicht vollständig geladen ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, ein anderer Überfall den Angreifer mitzählt, der Überfall vorbei, nicht aktiv oder nicht der nächste im Umkreis von 96 Blöcken ist, die Spielregel `raids` aus ist, der Angreifer in einer anderen Welt ist, nicht rekrutiert werden darf oder seit über 2.400 Ticks untätig ist, oder eine Region ihn gerade bearbeitet.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
 | `world` | [`handle:world`](README.md#handles) | Die gemeinsame Welt von Angreifer und Überfall. |
-| `raid` | `i32` | ID des Überfalls zum Beitreten oder des aktuellen Überfalls zum Verlassen. |
-| `join` | `bool` | Mit true tritt der Angreifer dem nächsten aktiven Überfall im Umkreis von 96 Blöcken bei, solange er läuft. Mit false verlässt er ihn und kann später erneut rekrutiert werden. |
+| `raid` | `i32` | ID des Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_raider_leave
+
+Nimmt einen Angreifer aus seinem Überfall, ohne dass es jemandem angerechnet wird. Gibt false zurück, wenn kein Überfall ihn mitzählte. Ergibt `not_found`, wenn sein Chunk nicht vollständig geladen ist, und `conflict`, wenn eine Schutzregel beim Angreifer oder im Zentrum des Überfalls ablehnt oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `may_rejoin` | `bool` | Ob er wieder rekrutiert werden darf. Mit true kann ihn ein naher Überfall innerhalb einer Sekunde zurückholen. Gilt auch für einen Angreifer außerhalb eines Überfalls. |
 
 Gibt 1 für ja und 0 für nein zurück.

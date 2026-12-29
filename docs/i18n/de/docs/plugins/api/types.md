@@ -1064,6 +1064,18 @@ Was der Spieler mit dem Gegenstand vorhat.
 | `load` | 0 | Eine Armbrust laden. |
 | `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
 
+### LiveRaidStatus
+
+Wie es um den Überfall eines Angreifers steht.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `none` | 0 | In keinem Überfall. |
+| `ongoing` | 1 | Noch im Gange. |
+| `victory` | 2 | Die Spieler haben gewonnen. |
+| `loss` | 3 | Die Angreifer haben gewonnen. |
+| `stopped` | 4 | Abgebrochen. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
@@ -1878,9 +1890,9 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | Handle der Welt, in der die Überfall-ID gilt. |
-| `raid` | `i32` | 8 | ID des Überfalls. Erst `member` prüfen, da auch null eine gültige ID ist. |
+| `raid` | `i32` | 8 | ID des Überfalls. Erst `raid_status` prüfen, da auch null eine gültige ID ist. |
 | `wave` | `i32` | 12 | Die Welle, der sich der Angreifer angeschlossen hat, sonst null. |
-| `member` | `u32` | 16 | 1, wenn der Überfall diesen Angreifer noch mitzählt. |
+| `raid_status` | `u32` | 16 | Ein `LiveRaidStatus`. `none`, wenn kein Überfall diesen Angreifer mitzählt. |
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
-| `active` | `u32` | 24 | 1, wenn sein Überfall aktiv ist. |
+| `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |

@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 Resultado: [`layout:LiveRaider`](types.md#liveraider). El mundo y la participación del asaltante.
 
-## live_raider_membership
+## live_raider_join
 
-Une el asaltante a una incursión o lo retira. Devuelve false si ya está en el estado indicado. Una incursión desconocida da `not_found`. Una regla de protección, otra incursión o el incumplimiento de los requisitos dan `conflict`.
+Une a un asaltante a la última oleada de una incursión, como hace el juego al reclutar. Nunca pasa a dirigir la oleada. Devuelve false si la incursión ya lo cuenta. Da `not_found` si no existe la incursión o si el chunk del asaltante o el del centro no está cargado del todo. Da `conflict` si una regla de protección lo rechaza, si otra incursión cuenta al asaltante, si la incursión ha terminado, no está activa o no es la más cercana en un radio de 96 bloques, si la regla `raids` está desactivada, si el asaltante está en otro mundo, no admite el reclutamiento o lleva más de 2400 ticks inactivo, o si una región lo está usando.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Un asaltante vivo. |
 | `world` | [`handle:world`](README.md#handles) | El mundo al que pertenecen el asaltante y la incursión. |
-| `raid` | `i32` | El ID de la incursión a la que debe unirse o de la que debe salir. |
-| `join` | `bool` | Con true se une a la incursión activa más cercana en un radio de 96 bloques mientras esté en curso. Con false se retira sin cambiar los requisitos para futuros reclutamientos. |
+| `raid` | `i32` | El ID de la incursión. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_raider_leave
+
+Saca a un asaltante de su incursión sin atribuirle el mérito a nadie. Devuelve false si ninguna incursión lo contaba. Da `not_found` si su chunk no está cargado del todo, y `conflict` si una regla de protección en la posición del asaltante o en el centro de la incursión lo rechaza o si una región lo está usando.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un asaltante vivo. |
+| `may_rejoin` | `bool` | Si se le puede volver a reclutar. Con true, una incursión cercana puede recuperarlo en menos de un segundo. También se aplica a un asaltante que no está en una incursión. |
 
 Devuelve 1 si se cumple la condición y 0 si no.

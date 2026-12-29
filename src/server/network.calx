@@ -144,7 +144,7 @@ import plugin.abi_v1.{LIVE_CALL_ENTITY_DISMOUNT, LIVE_CALL_ENTITY_LOAD, LIVE_CAL
 import datafix.given.{Unfixed, fix_given}
 import plugin.live_stack.{live_accounter, put_sized_stack, put_stack, read_live_stack, read_sized_stacks}
 import plugin.live_storage.{read_storage_variant, read_storage_views}
-import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_SLOT_ITEM, LiveEntity, LivePlayer, LiveRaider}
+import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_RAID_STATUS_NONE, LIVE_RAID_STATUS_ONGOING, LIVE_SLOT_ITEM, LiveEntity, LivePlayer, LiveRaider}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
 import world.entities.{Bearing, CustomLeft, CustomTold, DispenserFronts, LiveSeen, LiveTouch, Watched}
 import world.synced_slots.{synced_slots}
@@ -192263,9 +192263,16 @@ impl HostV1 for LentServer {
         return status
     }
 
-    fn live_raider_membership(mut self, ctx: CtxToken, entity: AbiHandle, world: AbiHandle, raid: i32, join: bool) -> i32 {
+    fn live_raider_join(mut self, ctx: CtxToken, entity: AbiHandle, world: AbiHandle, raid: i32) -> i32 {
         var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_raider_membership(entity, world, raid, join)
+        let status = n.value.on_live_raider_join(entity, world, raid)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_raider_leave(mut self, ctx: CtxToken, entity: AbiHandle, may_rejoin: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_raider_leave(entity, may_rejoin)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -195250,11 +195257,17 @@ impl Network {
         if es.list.remote_entity(id) { return STATUS_CONFLICT }
         if es.list.live_place(id) == none { return STATUS_STALE_HANDLE }
         if not es.list.is_mob(id) { return STATUS_BAD_ARGUMENT }
-        let (raider, pending, current, wave, allowed) = es.list.read_mob(id, |m| (raider_kind(m.species), m.saved_raid != none, m.raid, m.wave, m.can_join_raid))
+        let (raider, pending, current, wave, allowed) = es.list.read_mob(id, |m| (raider_kind(m.species), m.saved_raid != none and m.saved_raid != m.raid, m.raid, m.wave, m.can_join_raid))
         if not raider { return STATUS_BAD_ARGUMENT }
+        // Read with a raid its level hasn't put it in. Data written to it names the one it's in.
         if pending { return STATUS_CONFLICT }
         let (member, leads, active) = self.world.dims[d].raids.membership(id, current, wave) else return STATUS_CONFLICT
-        out = LiveRaider { world: self.plugin_world_handle(d), raid: member ?? 0, wave: if member == none { 0 } else { wave }, member: if member == none { 0 } else { 1 }, leader: if leads { 1 } else { 0 }, active: if active { 1 } else { 0 }, can_join: if allowed { 1 } else { 0 } }
+        var status = LIVE_RAID_STATUS_NONE
+        if let raid = member {
+            let k = self.world.dims[d].raids.index_of(raid) else return STATUS_CONFLICT
+            status = LIVE_RAID_STATUS_ONGOING + u32.wrap(self.world.dims[d].raids.raids[k].status)
+        }
+        out = LiveRaider { world: self.plugin_world_handle(d), raid: member ?? 0, wave: if member == none { 0 } else { wave }, raid_status: status, leader: if leads { 1 } else { 0 }, active: if active { 1 } else { 0 }, can_join: if allowed { 1 } else { 0 } }
         return STATUS_OK
     }
 
@@ -195263,49 +195276,84 @@ impl Network {
         let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
         return self.live_raider_at(d, id, mut out)
     }
-
-    fn on_live_raider_membership(mut self, entity: AbiHandle, world: AbiHandle, raid: i32, join: bool) -> i32 {
+    fn on_live_raider_join(mut self, entity: AbiHandle, world: AbiHandle, raid: i32) -> i32 {
         let dim = self.live_world(world.raw) else return STATUS_STALE_HANDLE
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
         let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
         if d != dim { return STATUS_CONFLICT }
-        var member = LiveRaider {}
-        let status = self.live_raider_at(d, id, mut member)
+        var now = LiveRaider {}
+        let status = self.live_raider_at(d, id, mut now)
         if status != STATUS_OK { return status }
-        if member.member != 0 and member.raid != raid { return STATUS_CONFLICT }
         let k = self.world.dims[d].raids.index_of(raid) else return STATUS_NOT_FOUND
-        if (member.member != 0) == join { return 0 }
-        let (cx, cy, cz) = self.world.dims[d].raids.raids[k].center
-        if self.live_kept(d, id) or self.live_kept_at(d, f64(cx), f64(cy), f64(cz)) { return STATUS_CONFLICT }
+        if now.raid_status != LIVE_RAID_STATUS_NONE { return if now.raid == raid { 0 } else { STATUS_CONFLICT } }
+        let settled = self.live_raider_settled(d, id, some(k))
+        if settled != STATUS_OK { return settled }
+        let (cx, _, cz) = self.world.dims[d].raids.raids[k].center
+        if not self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 }) { return STATUS_NOT_FOUND }
         {
             let held = self.entities[d] else return STATUS_STALE_HANDLE
             let es = held.value else return STATUS_STALE_HANDLE
-            // A split turn can still have a join, death or change of leader to deliver.
-            if es.list.cut_open() or es.list.sender() != none or es.list.shown_by.contains(id) { return STATUS_CONFLICT }
-            let (x, _, z) = es.list.live_place(id) else return STATUS_STALE_HANDLE
-            if not self.levels[d].full(ChunkPos.containing(x, z)) { return STATUS_NOT_FOUND }
-            if join {
-                if not self.world.game_rules.flag("raids") or not es.list.may_join_raid(id) { return STATUS_CONFLICT }
-                if not self.levels[d].full(ChunkPos { x: cx >> 4, z: cz >> 4 }) { return STATUS_NOT_FOUND }
-                let at = es.list.read_mob(id, |m| m.block_position())
-                if self.world.dims[d].raids.nearby(at, 9216.0) != some(k) { return STATUS_CONFLICT }
-            }
+            if not self.world.game_rules.flag("raids") or not es.list.may_join_raid(id) { return STATUS_CONFLICT }
+            let at = es.list.read_mob(id, |m| m.block_position())
+            if self.world.dims[d].raids.nearby(at, 9216.0) != some(k) { return STATUS_CONFLICT }
         }
+        return self.live_raider_changed(d, id, some(k), true, true)
+    }
 
+    fn on_live_raider_leave(mut self, entity: AbiHandle, may_rejoin: bool) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        var now = LiveRaider {}
+        let status = self.live_raider_at(d, id, mut now)
+        if status != STATUS_OK { return status }
+        let k: usize? = if now.raid_status == LIVE_RAID_STATUS_NONE { none } else { self.world.dims[d].raids.index_of(now.raid) }
+        let settled = self.live_raider_settled(d, id, k)
+        if settled != STATUS_OK { return settled }
+        return self.live_raider_changed(d, id, k, false, may_rejoin)
+    }
+
+    // Whether the raider `id` can change now, and with it the raid at `k`: no guard at either,
+    // no split turn with a join, death or change of leader still to deliver, its chunk loaded.
+    fn live_raider_settled(mut self, d: usize, id: i32, k: usize?) -> i32 {
+        if self.live_kept(d, id) { return STATUS_CONFLICT }
+        if let at = k {
+            let (cx, cy, cz) = self.world.dims[d].raids.raids[at].center
+            if self.live_kept_at(d, f64(cx), f64(cy), f64(cz)) { return STATUS_CONFLICT }
+        }
+        let held = self.entities[d] else return STATUS_STALE_HANDLE
+        let es = held.value else return STATUS_STALE_HANDLE
+        if es.list.cut_open() or es.list.sender() != none or es.list.shown_by.contains(id) { return STATUS_CONFLICT }
+        let (x, _, z) = es.list.live_place(id) else return STATUS_STALE_HANDLE
+        return if self.levels[d].full(ChunkPos.containing(x, z)) { STATUS_OK } else { STATUS_NOT_FOUND }
+    }
+
+    // Puts the raider `id` in the raid at `k` or takes it out, 1 where that changed. `willing` is
+    // whether the game may recruit it later.
+    fn live_raider_changed(mut self, d: usize, id: i32, k: usize?, join: bool, willing: bool) -> i32 {
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(id) else {
             self.put_entities(d, es)
             return STATUS_CONFLICT
         }
         let health = mob.living.health()
-        if not mob.living.alive() or not self.world.dims[d].raids.raids[k].set_member(id, health, mob.patrol_leader, join) {
+        var took = mob.living.alive()
+        if let at = k {
+            took = took and self.world.dims[d].raids.raids[at].set_member(id, health, join)
+        }
+        if not took {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             return STATUS_CONFLICT
         }
+        mob.can_join_raid = willing
+        let at = k else {
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            return 0
+        }
         if join {
-            mob.join_raid(raid, self.world.dims[d].raids.raids[k].groups_spawned, false)
-            mob.raid_view = some(self.world.dims[d].raids.raids[k].view())
+            mob.join_raid(self.world.dims[d].raids.raids[at].id, self.world.dims[d].raids.raids[at].groups_spawned, false)
+            mob.raid_view = some(self.world.dims[d].raids.raids[at].view())
         } else {
             mob.raid = none
             mob.saved_raid = none
@@ -195318,11 +195366,11 @@ impl Network {
         self.world.dims[d].raids.dirty = true
         var sent = List<BossSent>()
         // The bar of a finished raid shows its result. A last departure can leave zero total health.
-        if self.world.dims[d].raids.raids[k].status == ONGOING {
-            if self.world.dims[d].raids.raids[k].total_health > 0.0f32 {
-                update_raid_bar_in(mut es, mut self.world.dims[d].raids.raids[k], mut sent)
+        if self.world.dims[d].raids.raids[at].status == ONGOING {
+            if self.world.dims[d].raids.raids[at].total_health > 0.0f32 {
+                update_raid_bar_in(mut es, mut self.world.dims[d].raids.raids[at], mut sent)
             } else {
-                self.world.dims[d].raids.raids[k].bar.set_progress(0.0f32, mut sent)
+                self.world.dims[d].raids.raids[at].bar.set_progress(0.0f32, mut sent)
             }
         }
         self.put_entities(d, es)

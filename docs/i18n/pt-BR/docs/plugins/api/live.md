@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 Resultado: [`layout:LiveRaider`](types.md#liveraider). O mundo do invasor e sua participação na invasão.
 
-## live_raider_membership
+## live_raider_join
 
-Faz o invasor entrar ou sair de uma invasão. Retorna false se ele já estiver no estado solicitado. Uma invasão desconhecida resulta em `not_found`. Uma proteção, outra invasão ou um requisito não atendido resulta em `conflict`.
+Coloca um invasor na última onda de uma invasão, como o jogo faz ao recrutar. Ele nunca se torna o líder da onda. Retorna false se a invasão já contar com ele. Resulta em `not_found` se a invasão não existir ou se o chunk do invasor ou do centro da invasão não estiver totalmente carregado. Resulta em `conflict` se uma regra de proteção recusar, se outra invasão contar com o invasor, se a invasão tiver acabado, não estiver ativa ou não for a mais próxima em um raio de 96 blocos, se a regra `raids` estiver desativada, se o invasor estiver em outro mundo, não puder ser recrutado ou estiver inativo há mais de 2.400 ticks, ou se uma região o estiver usando.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Um invasor vivo. |
 | `world` | [`handle:world`](README.md#handles) | O mundo ao qual pertencem o invasor e a invasão. |
-| `raid` | `i32` | O ID da invasão da qual o invasor deve participar ou sair. |
-| `join` | `bool` | Com true, entra na invasão ativa mais próxima em um raio de 96 blocos, se ela ainda estiver em andamento. Com false, sai sem mudar os requisitos para recrutamentos futuros. |
+| `raid` | `i32` | O ID da invasão. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_raider_leave
+
+Tira um invasor da invasão sem dar o crédito a ninguém. Retorna false se nenhuma invasão contava com ele. Resulta em `not_found` se o chunk dele não estiver totalmente carregado e em `conflict` se uma regra de proteção na posição do invasor ou no centro da invasão recusar ou se uma região o estiver usando.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um invasor vivo. |
+| `may_rejoin` | `bool` | Se ele pode ser recrutado de novo. Com true, uma invasão próxima pode pegá-lo de volta em até um segundo. Também vale para um invasor fora de uma invasão. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.

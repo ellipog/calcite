@@ -2557,23 +2557,41 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 Result: [`layout:LiveRaider`](types.md#liveraider). The raider's world and membership.
 
-## live_raider_membership
+## live_raider_join
 
-Joins or leaves a raid. Returns false if already in the requested state. An unknown raid gives `not_found`. A guard, a different raid or an ineligible raider gives `conflict`.
+Puts a raider in the last wave of a raid, as the game does when it recruits one. It never becomes the wave's leader. Returns false if the raid already counts it. Gives `not_found` if there is no such raid, or if the chunk of the raider or of the raid's center isn't fully loaded. Gives `conflict` if a guard refuses, another raid counts the raider, the raid is over, inactive or not the nearest within 96 blocks, the `raids` rule is off, the raider is in another world, may not be recruited or has been idle for over 2,400 ticks, or a region turn is using it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 472 | 1.84 | live | `live` | `live` | version-resilient |
 
 ```c
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | A living raider. |
 | `world` | [`handle:world`](README.md#handles) | The world of both the raider and the raid. |
-| `raid` | `i32` | The ID of the raid to join or the current raid to leave. |
-| `join` | `bool` | True to join the nearest active raid within 96 blocks while it is ongoing. False to leave without changing eligibility for later recruitment. |
+| `raid` | `i32` | The raid ID. |
+
+Returns 1 for yes and 0 for no.
+
+## live_raider_leave
+
+Takes a raider out of its raid, with credit to nobody. Returns false if no raid counted it. Gives `not_found` if its chunk isn't fully loaded, and `conflict` if a guard at the raider or the raid's center refuses or a region turn is using it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `may_rejoin` | `bool` | Whether it may be recruited again. With true, a raid close by can take it back within a second. Applies to a raider outside a raid too. |
 
 Returns 1 for yes and 0 for no.

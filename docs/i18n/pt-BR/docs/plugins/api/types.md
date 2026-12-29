@@ -1064,6 +1064,18 @@ O que o jogador está prestes a fazer com o item.
 | `load` | 0 | Carregar uma besta. |
 | `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
 
+### LiveRaidStatus
+
+A situação da invasão de um invasor.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Fora de uma invasão. |
+| `ongoing` | 1 | Ainda em andamento. |
+| `victory` | 2 | Os jogadores venceram. |
+| `loss` | 3 | Os invasores venceram. |
+| `stopped` | 4 | Cancelada. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -1878,9 +1890,9 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | O identificador do mundo no qual o ID da invasão é válido. |
-| `raid` | `i32` | 8 | O ID da invasão. Verifique `member` primeiro, pois zero também pode ser um ID. |
+| `raid` | `i32` | 8 | O ID da invasão. Verifique `raid_status` primeiro, pois zero também pode ser um ID. |
 | `wave` | `i32` | 12 | A onda à qual o invasor se juntou, ou zero fora de uma invasão. |
-| `member` | `u32` | 16 | 1 se a invasão ainda contar com esse invasor. |
+| `raid_status` | `u32` | 16 | Um `LiveRaidStatus`. É `none` se nenhuma invasão contar com esse invasor. |
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
-| `active` | `u32` | 24 | 1 se a invasão estiver ativa. |
+| `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |

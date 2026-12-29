@@ -3816,12 +3816,20 @@ int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
     return t->live_raider(t->host, ctx, entity, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join) {
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 472u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_membership) + sizeof(t->live_raider_membership) || t->live_raider_membership == NULL) {
+    if (t == NULL || t->fn_count <= 472u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_join) + sizeof(t->live_raider_join) || t->live_raider_join == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->live_raider_membership(t->host, ctx, entity, world, raid, join);
+    return t->live_raider_join(t->host, ctx, entity, world, raid);
+}
+
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 473u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_leave) + sizeof(t->live_raider_leave) || t->live_raider_leave == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider_leave(t->host, ctx, entity, may_rejoin);
 }
 
 #endif
