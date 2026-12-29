@@ -147,7 +147,7 @@ Onde um tipo de característica coloca uma característica:
 | `worldgen_random_next(bits)` | Os próximos `bits` bits aleatórios da característica, `BitRandomSource.next`. | `bad_argument` para um número de bits fora de 1 a 32. |
 | `worldgen_height(heightmap, x, z)` | Um acima do bloco mais alto que o mapa de altura conta na coluna, `getHeight`. | `bad_argument` para um mapa de altura que não existe. `out_of_region` além dos 3 por 3 chunks em volta do que está sendo decorado. |
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Os estados de uma caixa, um `u32` little-endian cada, por Y, depois Z, depois X. O maior `u32` onde a característica não pode escrever. | `bad_argument` para mais de 33 blocos por lado. |
-| `worldgen_blocks_write(blocks)` | Nada. Põe os estados como os minérios são postos: não muda mapas de altura nem vizinhos, e nenhuma entidade de bloco é criada. | Uma linha por bloco: X, Y, Z e o estado. `out_of_region` onde a característica não pode escrever. |
+| `worldgen_blocks_write(blocks)` | Nada. Põe os estados como os minérios são postos: não muda mapas de altura nem vizinhos, e nenhuma entidade de bloco é criada. | Uma linha por bloco: X, Y, Z e o estado. `bad_layout` se os bytes não forem um número inteiro de linhas de 16 bytes. `bad_argument` para uma linha com um estado de bloco desconhecido. `out_of_region` onde a característica não pode escrever. |
 
 `world_name` também funciona em uma chamada de worldgen, para o mundo em `StageInfo`. `block_info` e `block_shape`, de [Como é um bloco](worlds-and-blocks.md#what-a-block-is-like), também, mas não em `init` nem em `shutdown`, onde retornam `wrong_phase`.
 

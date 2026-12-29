@@ -147,7 +147,7 @@ Når en feature-type plasserer en feature:
 | `worldgen_random_next(bits)` | De neste `bits` bitene fra featurens tilfeldighetskilde, `BitRandomSource.next`. | `bad_argument` hvis antallet biter ikke er 1–32. |
 | `worldgen_height(heightmap, x, z)` | Én over den høyeste blokken høydekartet teller i kolonnen, `getHeight`. | `bad_argument` for et høydekart som ikke finnes. `out_of_region` utenfor de 3 × 3 chunkene rundt den som dekoreres. |
 | `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | Tilstandene i en boks, hver som en `u32` i little-endian, etter Y, så Z, så X. Den største `u32` der featuren ikke kan skrive. | `bad_argument` for mer enn 33 blokker per side. |
-| `worldgen_blocks_write(blocks)` | Ingenting. Setter tilstander slik malmer settes: høydekart og naboer endres ikke, og ingen blokkentitet opprettes. | Én rad per blokk: X, Y, Z og tilstanden. `out_of_region` der featuren ikke kan skrive. |
+| `worldgen_blocks_write(blocks)` | Ingenting. Setter tilstander slik malmer settes: høydekart og naboer endres ikke, og ingen blokkentitet opprettes. | Én rad per blokk: X, Y, Z og tilstanden. `bad_layout` hvis bytene ikke er et helt antall rader på 16 byte. `bad_argument` for en rad med en ukjent blokktilstand. `out_of_region` der featuren ikke kan skrive. |
 
 `world_name` virker også i et kall for verdensgenerering, for verdenen i `StageInfo`. Det gjør også `block_info` og `block_shape`, fra [Hvordan en blokk er](worlds-and-blocks.md#what-a-block-is-like), men ikke i `init` eller `shutdown`, der de gir `wrong_phase`.
 
