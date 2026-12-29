@@ -363,6 +363,27 @@ Die Handler für `tick_end` bilden einen eigenen Schritt, nachdem die Welten und
 
 Weder der Aufruf selbst noch nachfolgende Handler im selben Schritt können seine Änderungen schon lesen. `block_get` direkt nach `block_set` liefert also den alten Zustand. Erst nach dem Setzen steht fest, welchen Zustand `setBlock` tatsächlich hinterlässt. Sand fällt, wenn du ihn in der Luft platzierst, eine Fackel ohne Halt löst sich und ein Block kann sich durch seinen eigenen `onPlace`-Callback verändern. Da der Server die Blöcke erst nach erfolgreichem Abschluss setzt, bleibt die Welt auch dann unverändert, wenn der Aufruf mittendrin scheitert.
 
+## Prüfungs-Spawner und Tresore {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` und `Vault.read` lesen jeweils einen geladenen Block und seine gespeicherte Blockentität in der aktuellen Region oder auf dem Server mit `whole_world`. Der Block liefert `phase` und `ominous`. Die Momentaufnahmen enthalten nur diese Werte, Zeitangaben und Reichweiten. Spielerlisten und Belohnungen bleiben außen vor.
+
+`cooldown_ends_at`, `next_mob_spawns_at` und `state_updating_resumes_at` beim Tresor sind absolute Spielticks. Null bedeutet, dass kein Zeitpunkt gesetzt ist. Übergib für alle Fristen denselben Wert von `server_tick()` an `ticks_until`. Ist eine Frist abgelaufen, kommt null zurück. Aus dem Zeitpunkt allein lässt sich kein Spawn und keine Belohnung vorhersagen.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Beim Spawner beträgt `target_cooldown_length` standardmäßig 36.000 Ticks und `required_player_range` 14 Blöcke (1–128). Beim Tresor gelten für `activation_range` und `deactivation_range` standardmäßig 4 und 4,5 Blöcke. Verwende für `decode(state, bytes)` passende `BlockData` und den vollständigen gespeicherten Tag aus demselben Tick bis 1 MiB. Unterschiedliche Typen ergeben `bad_argument`, ungültige Zeiten oder Reichweiten `bad_layout`.
+
 ## Änderungen rückgängig machen {#restoring-changes}
 
 Seit API 1.5 kannst du mit `world_restore(world, plan)` zusammengehörige Änderungen rückgängig machen. So kannst du etwa eine zerstörte Truhe mitsamt den herausgefallenen und den bereits von Spielern aufgesammelten Gegenständen wiederherstellen. Der Server führt den Plan nur aus, wenn Blöcke, Gegenstände und Inventarplätze noch den erwarteten Zustand haben. Andernfalls meldet er einen Konflikt und ändert nichts.

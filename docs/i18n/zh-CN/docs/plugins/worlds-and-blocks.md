@@ -363,6 +363,27 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
 
+## 试炼刷怪笼和宝库 {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` 和 `Vault.read` 各自读取当前区域中已加载的方块及其保存的方块实体。在服务器上下文中读取需要 `whole_world`。`phase` 和 `ominous` 来自方块。快照只包含这两项、时间和范围，不会返回玩家列表或奖励。
+
+`cooldown_ends_at`、`next_mob_spawns_at` 和宝库的 `state_updating_resumes_at` 都是以游戏刻为单位的绝对时间。零表示未设置。计算各个截止时间时，请向 `ticks_until` 传入同一个 `server_tick()` 值。时间已过时返回零。仅凭时间无法预测生物生成或奖励发放。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+刷怪笼的 `target_cooldown_length` 默认为 36,000 游戏刻，`required_player_range` 默认为 14 格（1–128）。宝库的 `activation_range` 和 `deactivation_range` 分别默认为 4 格和 4.5 格。使用 `decode(state, bytes)` 时，传入同一游戏刻中相互匹配的 `BlockData` 和完整的存档标签，标签上限为 1 MiB。类型不匹配时返回 `bad_argument`，时间或范围无效时返回 `bad_layout`。
+
 ## 恢复更改 {#restoring-changes}
 
 API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改，例如被破坏的箱子、它散落的物品以及玩家从中捡起的物品。只有当方块、物品和槽位仍然是计划所预期的内容时，它才会更改它们。否则它会报告冲突，什么都不更改。

@@ -363,6 +363,27 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 そのため、呼び出し自身も、同じステップでその後に動くハンドラーも、その書き込みを読み取れません。`block_set` の直後の `block_get` は古いステートを返します。`setBlock` が残す結果は要求したステートと異なる場合があるため、ホストは書き込みを設定前に見せることができません。空中に設定した砂は落ち、下に何もない松明は外れ、ブロックの `onPlace` がブロックを変えることもあります。また、呼び出しが成功した後にだけブロックを設定するので、途中で失敗した呼び出しはワールドを元のままにします。
 
+## トライアルスポナーと宝物庫 {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` と `Vault.read` は、それぞれ現在のリージョンで読み込み済みのブロックと保存されたブロックエンティティを読み取ります。サーバーからは `whole_world` が必要です。`phase` と `ominous` はブロックから取得します。スナップショットに含まれるのはこの 2 つと時間、範囲だけです。プレイヤー一覧や報酬は返しません。
+
+`cooldown_ends_at`、`next_mob_spawns_at`、宝物庫の `state_updating_resumes_at` はゲーム開始から数えた絶対ティックです。0 は未設定です。各時刻の `ticks_until` に同じ `server_tick()` の値を渡してください。すでに過ぎた時刻には 0 を返します。時刻だけではスポーンや報酬の払い出しを予測できません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
+
 ## 変更の復元 {#restoring-changes}
 
 API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチェスト、そこからこぼれたアイテム、プレイヤーがその中から拾ったものなど、関連する一連の変更を元に戻します。ブロック、アイテム、スロットがプランの想定どおりのときだけ変更します。そうでなければ競合を報告し、何も変更しません。
