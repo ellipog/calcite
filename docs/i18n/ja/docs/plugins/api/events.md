@@ -127,6 +127,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | いいえ | 最初の相対フラグです。`to` の座標は常に絶対座標です。 |
 
 ## player_change_world
 
@@ -1700,7 +1701,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
-| 107 | 1.96 | region | はい | `core` |
+| 107 | 1.97 | region | はい | `core` |
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |

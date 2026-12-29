@@ -149,6 +149,30 @@ Tekstfelt godtar strenger eller tekstkomponenter. Ved oppdateringer kan uendrede
 
 `mode: team` godtar også `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) og de boolske NBT-byteverdiene `friendly_fire` og `see_friendly_invisibles` (`0b` eller `1b`). Standardverdiene er `always`, `always` og `0b` for begge flaggene. Innstillingene sendes bare til spilleren som ser objektet, og endrer ikke kollisjoner eller kamp på serveren.
 
+Med tillatelsen `virtual` kan du bruke `calcite.boss_bars` til å vise en bosslinje for utvalgte spillere. Angi tittelen med `BossBar.named` eller sett `title` til en tekstkomponent. Som standard er linjen full, rosa og uten inndelinger. Alle effektene er slått av.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Felter du utelater ved en oppdatering, beholder verdiene sine. `progress` må være et endelig tall fra og med 0 til og med 1. Når du angir `flags`, erstatter du `darken_screen`, `play_music` og `create_fog` samtidig. Bruk `some(BarFlags {})` for å slå av alle tre. `virtual_hide` skjuler linjen for én spiller, og `virtual_destroy` fjerner den for alle.
+
 Bygg en resultattavle med `calcite.scoreboards`. Bruk `Sidebar.plain` for enkle linjer eller `SidebarRows.Entries` for å angi poeng og tallformat for hver linje. Bruk `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` for å vise poeng ved spillernavnene.
 
 For å opprette et lag starter du med `var team = TeamView.named("Blue")` og setter `team.members = some(["Alex"])`. Send `VIRTUAL_KIND_SCOREBOARD` og `try team.spec()` til `virtual_create`. Vis laget til en spiller med `virtual_show`. For å skjule navneskiltene definerer du `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` og sender håndtaket og `try patch.spec()` til `virtual_update`. Hvis du utelater `members`, blir Alex værende på laget. Med `members: some(List<String>())` fjerner du alle medlemmene fra det virtuelle laget.

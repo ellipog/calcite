@@ -243,6 +243,23 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
 
+### Platzierte Banner {#placed-banners}
+
+`placed_banner_layers` liest die `BannerLayer` eines stehenden oder an der Wand hängenden Banners der Reihe nach. Bei einem einfarbigen Banner ist die Liste leer. `set_placed_banner_layers` erfordert `world_write` und ersetzt nur die Muster. Mit `[]` entfernst du sie. Name, Grundfarbe und Ausrichtung bleiben erhalten.
+
+Vor dem Einreihen von `block_entity_nbt_merge` prüft das SDK die gesamte nicht leere Liste mit dem Gegenstands-Codec, einschließlich benannter Muster aus Datenpaketen. Das Inventar bleibt unverändert. Das gesamte Banner muss weiterhin in das Leselimit von 1 MiB passen. In einem Regionsaufruf liest du bis zu dessen erfolgreichem Abschluss noch die alten Muster. Eine spätere Ersetzung kann deine Änderung überschreiben. Ein mit `block_set` gesetztes Banner lässt sich ab dem nächsten Aufruf bemalen. Ohne Blockentität an der Stelle erhältst du `not_found`, bei einer anderen Art `bad_argument`. Steht vor dem Schreiben dort ein anderes Banner, bekommt dieses die Muster.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blockdaten und Seiten {#block-data-and-faces}
 
 `BlockFace.relative` zählt Schritte im Blockraster und liefert bei einem Koordinatenüberlauf `none`. Nur die sechs Seiten eines Blocks haben eine Achse (`axis()`) und eine ID (`id()`). Dieses Beispiel füllt die Eichentreppe über einem Block mit Wasser. Form und Ausrichtung bleiben erhalten.
@@ -362,6 +379,27 @@ Der Server setzt die Blöcke am Ende des Schritts, der den Aufruf ausgelöst hat
 Die Handler für `tick_end` bilden einen eigenen Schritt, nachdem die Welten und Verbindungen ihren Tick abgeschlossen haben. Der Server übernimmt alle vorgemerkten Schreibzugriffe zusammen, sobald der globale Handler fertig ist.
 
 Weder der Aufruf selbst noch nachfolgende Handler im selben Schritt können seine Änderungen schon lesen. `block_get` direkt nach `block_set` liefert also den alten Zustand. Erst nach dem Setzen steht fest, welchen Zustand `setBlock` tatsächlich hinterlässt. Sand fällt, wenn du ihn in der Luft platzierst, eine Fackel ohne Halt löst sich und ein Block kann sich durch seinen eigenen `onPlace`-Callback verändern. Da der Server die Blöcke erst nach erfolgreichem Abschluss setzt, bleibt die Welt auch dann unverändert, wenn der Aufruf mittendrin scheitert.
+
+## Prüfungs-Spawner und Tresore {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` und `Vault.read` lesen jeweils einen geladenen Block und seine gespeicherte Blockentität in der aktuellen Region oder auf dem Server mit `whole_world`. Der Block liefert `phase` und `ominous`. Die Momentaufnahmen enthalten nur diese Werte, Zeitangaben und Reichweiten. Spielerlisten und Belohnungen bleiben außen vor.
+
+`cooldown_ends_at`, `next_mob_spawns_at` und `state_updating_resumes_at` beim Tresor sind absolute Spielticks. Null bedeutet, dass kein Zeitpunkt gesetzt ist. Übergib für alle Fristen denselben Wert von `server_tick()` an `ticks_until`. Ist eine Frist abgelaufen, kommt null zurück. Aus dem Zeitpunkt allein lässt sich kein Spawn und keine Belohnung vorhersagen.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Beim Spawner beträgt `target_cooldown_length` standardmäßig 36.000 Ticks und `required_player_range` 14 Blöcke (1–128). Beim Tresor gelten für `activation_range` und `deactivation_range` standardmäßig 4 und 4,5 Blöcke. Verwende für `decode(state, bytes)` passende `BlockData` und den vollständigen gespeicherten Tag aus demselben Tick bis 1 MiB. Unterschiedliche Typen ergeben `bad_argument`, ungültige Zeiten oder Reichweiten `bad_layout`.
 
 ## Änderungen rückgängig machen {#restoring-changes}
 

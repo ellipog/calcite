@@ -107,6 +107,30 @@ In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get
 
 The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
 
+## Tag files
+
+Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` and `TagFile.json` preserve the order and repeated references in one file. A missing namespace becomes `minecraft`. The server combines the packs in order, expands nested tags and keeps the first occurrence of each entry. Use `replace: true` to discard earlier layers. Read the current members with `live_tag`.
+
 ## What can be registered
 
 | Registry | Definition keys |
@@ -336,6 +360,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 `Items.Tag` takes a tag name without the leading `#`. The separate item tag `#minecraft:sulfur_cube_swallowable` controls which items a cube can swallow. Several archetypes can match the same item.
 
 `ExplosionSettings.fuse` is a positive number of ticks. `SoundSettings.push_sound_cooldown` is in seconds. Use `DamageAmount` for constant, uniform, clamped normal or trapezoidal contact damage. `location_based_effects` keeps the JSON for each effect and its optional condition. The server checks their contents and registry references when the pack loads.
+
+## Damage types
+
+Use `calcite.damage_types` to prepare a data pack. Save the JSON from `frost_file` at the returned path, `data/bells/damage_type/frost.json`. After the server loads the pack, pass `bells:frost` to `live_entity_hurt`. The `message_id` is the suffix of a death message translation key.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` takes JSON and `DamageType.live` reads the selected pack file. Neither changes the registry. `exhaustion` must fit a finite `f32`. `DamageType.json` omits `effects` and `death_message_type` when they have their defaults, `hurt` and `default`. Damage type tags belong in separate files.
 
 ## Clients
 

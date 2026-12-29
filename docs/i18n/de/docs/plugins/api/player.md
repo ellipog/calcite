@@ -1487,7 +1487,7 @@ Schickt einen Spieler über seine bestehende Verbindung auf einen anderen Server
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, server, live | `player_admin` | `core` | versionsunabhängig |
+| 484 | 1.97 | region, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

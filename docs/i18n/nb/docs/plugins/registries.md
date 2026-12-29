@@ -107,6 +107,30 @@ Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som he
 
 Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
 
+## Taggfiler {#tag-files}
+
+Bruk `calcite.tag_files` til å skrive en tagg i en datapakke. Lagre JSON-innholdet fra `tools_file` på filstien funksjonen returnerer, `data/garden/tags/item/tools.json`. Oppgi `TagEntry.id` uten `#` foran. Bruk `tag: true` for å ta med en annen tagg i samme register og `required: false` for å hoppe over en referanse som mangler.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` og `TagFile.json` bevarer rekkefølgen og gjentatte referanser i én fil. Uten navnerom brukes `minecraft`. Serveren kombinerer pakkene i rekkefølge, utvider nøstede tagger og beholder den første forekomsten av hver oppføring. Bruk `replace: true` for å fjerne bidragene fra tidligere pakker og `live_tag` for å lese de gjeldende medlemmene.
+
 ## Dette kan du registrere {#what-can-be-registered}
 
 | Register | Nøkler i definisjonen |
@@ -336,6 +360,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 `Items.Tag` tar navnet på en tagg uten `#` foran. Den separate gjenstandstaggen `#minecraft:sulfur_cube_swallowable` avgjør hvilke gjenstander kuben kan svelge. Flere arketyper kan gjelde for samme gjenstand.
 
 `ExplosionSettings.fuse` er et positivt antall ticks. `SoundSettings.push_sound_cooldown` angis i sekunder. Bruk `DamageAmount` for fast kontaktskade, jevn fordeling, avgrenset normalfordeling eller trapesfordeling. `location_based_effects` beholder JSON for hver effekt og det valgfrie vilkåret. Serveren kontrollerer innholdet og registerreferansene når pakken lastes.
+
+## Skadetyper {#damage-types}
+
+Bruk `calcite.damage_types` til å lage en datapakke. Lagre JSON-innholdet fra `frost_file` på filstien funksjonen returnerer, `data/bells/damage_type/frost.json`. Når serveren har lastet inn pakken, kan du sende `bells:frost` til `live_entity_hurt`. Feltet `message_id` er suffikset i oversettelsesnøkkelen for dødsmeldingen.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` leser JSON, og `DamageType.live` leser den valgte filen i datapakken. Ingen av dem endrer registeret. `exhaustion` må kunne uttrykkes som en endelig `f32`. `DamageType.json` utelater `effects` og `death_message_type` når de har standardverdiene `hurt` og `default`. Tagger for skadetyper hører hjemme i egne filer.
 
 ## Klienter {#clients}
 

@@ -243,6 +243,23 @@ Ved skriving angir du [`BlockUpdate`](api/types.md#blockupdate)-flagg som for `s
 | `block_entity_nbt_merge(world, pos, nbt)` | Fletter NBT-data inn i en blokkentitet som `/data merge block` og sender resultatet til klientene. | `out_of_region`. `not_found` når det ikke er noen blokkentitet der. `bad_layout` for byte som ikke er én NBT-tagg, og `bad_argument` for en tagg som ikke er en sammensetning. `denied` uten `console` for blokkene der vanilla bare lar operatører endre data: kommandoblokker, lesepulter, skilt, hengende skilt, spawnere og trial spawners. `budget_exceeded` ved mer enn 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Setter loot-tabellen og seed for en innlastet blokkbeholder i regionen før det trekkes loot, som `/data merge block`. Krever `world_write`. Sett kallet i kø etter `block_set` for å fylle en nyplassert beholder i samme kall. Null bruker den vanlige kilden til tilfeldige tall. | `bad_argument` ved ugyldig tabell-ID eller en blokk som ikke lagrer en loot-tabell. |
 
+### Plasserte bannere {#placed-banners}
+
+`placed_banner_layers` leser listen med `BannerLayer` i rekkefølge fra et banner på bakken eller veggen. Et banner uten mønster gir en tom liste. `set_placed_banner_layers` krever `world_write` og erstatter bare mønstrene. Send inn `[]` for å fjerne dem. Navn, grunnfarge og retning beholdes.
+
+Før SDK-et legger `block_entity_nbt_merge` i kø, sjekker det hele listen med gjenstandskodeken hvis listen har lag. Det gjelder også navngitte mønstre fra datapakker. Innholdet i inventaret endres ikke. Hele banneret må fortsatt få plass innenfor lesegrensen på 1 MiB. I et regionkall leser du fortsatt de gamle lagene til kallet er fullført uten feil. En senere utskifting kan overskrive din. Et banner som er plassert med `block_set`, kan males fra neste kall. Uten en blokkenhet der får du `not_found`, og med en av en annen type `bad_argument`. Hvis et annet banner tar plassen før skrivingen utføres, får det mønstrene.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blokkdata og sider {#block-data-and-faces}
 
 `BlockFace.relative` teller skritt i blokkrutenettet og gir `none` hvis en koordinat kommer utenfor gyldig område. Bare de seks sidene av blokken har en akse (`axis()`) og en ID (`id()`). Her fylles eiketrappen over en blokk med vann uten at den endrer form eller retning.
@@ -362,6 +379,27 @@ Blokkene endres når trinnet som gjorde kallet, avsluttes. Et trinn kan være en
 Håndtererne for `tick_end` utgjør et eget trinn etter at verdener og tilkoblinger er behandlet. Skrivinger i kø utføres samlet når den globale håndtereren er ferdig.
 
 Verken kallet selv eller senere håndterere i samme trinn kan dermed lese endringene. `block_get` rett etter `block_set` gir den gamle tilstanden. Hosten kan ikke vise endringen på forhånd fordi resultatet av `setBlock` kan avvike fra den forespurte tilstanden. Sand i løse luften faller, en fakkel uten støtte løsner, og blokkens `onPlace` kan endre den. Siden blokkene først endres når kallet lykkes, forblir verdenen uendret hvis kallet feiler underveis.
+
+## Trial spawners og hvelv {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` og `Vault.read` leser hver sin innlastede blokk og den lagrede blokkentiteten i gjeldende region, eller på serveren med `whole_world`. Blokken gir `phase` og `ominous`. Øyeblikksbildene inneholder bare disse verdiene, tidsangivelser og rekkevidder. Spillerlister og belønninger følger ikke med.
+
+`cooldown_ends_at`, `next_mob_spawns_at` og hvelvets `state_updating_resumes_at` er absolutte spilltikk. Null betyr at tidspunktet ikke er satt. Send samme verdi fra `server_tick()` til `ticks_until` for alle fristene. Når en frist har gått ut, blir resultatet null. Tidspunktet alene kan ikke forutsi når en mob dukker opp eller en belønning blir delt ut.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+For spawneren er standardverdiene for `target_cooldown_length` og `required_player_range` henholdsvis 36 000 tikk og 14 blokker (1–128). For hvelvet er `activation_range` og `deactivation_range` som standard 4 og 4,5 blokker. Bruk `decode(state, bytes)` med tilhørende `BlockData` og hele den lagrede taggen fra samme tikk, opptil 1 MiB. Ulike typer gir `bad_argument`. Ugyldige tidsangivelser eller rekkevidder gir `bad_layout`.
 
 ## Gjenopprette endringer {#restoring-changes}
 

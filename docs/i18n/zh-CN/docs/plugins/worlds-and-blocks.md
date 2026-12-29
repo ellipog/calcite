@@ -243,6 +243,23 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`。该位置没有方块实体时返回 `not_found`。字节不是单个 NBT 标签时返回 `bad_layout`，标签不是复合标签时返回 `bad_argument`。对于原版只允许管理员设置数据的方块（命令方块、讲台、告示牌、悬挂式告示牌、刷怪笼和试炼刷怪笼），没有 `console` 时返回 `denied`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
 
+### 已放置的旗帜 {#placed-banners}
+
+`placed_banner_layers` 按顺序读取立在地上或挂在墙上的旗帜的 `BannerLayer` 列表。没有图案的旗帜会返回空列表。`set_placed_banner_layers` 需要 `world_write` 权限，只替换图案。传入 `[]` 即可清除所有图案。名称、底色和朝向保持不变。
+
+如果列表非空，SDK 会在将 `block_entity_nbt_merge` 加入队列前使用物品编解码器检查整个列表，包括数据包中的命名图案。物品栏不会发生变化。修改后的旗帜数据总量不能超过 1 MiB 的读取上限。在区域调用成功结束前，同一次调用中读到的仍是原来的图层。后续替换可能覆盖这次修改。用 `block_set` 放置的旗帜要到下一次调用才能设置图案。该位置没有方块实体时返回 `not_found`，是其他类型的方块实体时返回 `bad_argument`。如果在写入前换成了另一面旗帜，图案会写到那面旗帜上。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## 方块数据和方块面 {#block-data-and-faces}
 
 `BlockFace.relative` 按方块网格计算步数，坐标溢出时返回 `none`。只有方块的六个面才有对应的轴（`axis()`）和编号（`id()`）。本例将指定方块上方的橡木楼梯变为含水状态，同时保留其形状和朝向。
@@ -362,6 +379,27 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 世界和连接处理完毕后，`tick_end` 的处理函数构成单独的步骤。全局处理函数结束后，排队的写入会一起生效。
 
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
+
+## 试炼刷怪笼和宝库 {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` 和 `Vault.read` 各自读取当前区域中已加载的方块及其保存的方块实体。在服务器上下文中读取需要 `whole_world`。`phase` 和 `ominous` 来自方块。快照只包含这两项、时间和范围，不会返回玩家列表或奖励。
+
+`cooldown_ends_at`、`next_mob_spawns_at` 和宝库的 `state_updating_resumes_at` 都是以游戏刻为单位的绝对时间。零表示未设置。计算各个截止时间时，请向 `ticks_until` 传入同一个 `server_tick()` 值。时间已过时返回零。仅凭时间无法预测生物生成或奖励发放。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+刷怪笼的 `target_cooldown_length` 默认为 36,000 游戏刻，`required_player_range` 默认为 14 格（1–128）。宝库的 `activation_range` 和 `deactivation_range` 分别默认为 4 格和 4.5 格。使用 `decode(state, bytes)` 时，传入同一游戏刻中相互匹配的 `BlockData` 和完整的存档标签，标签上限为 1 MiB。类型不匹配时返回 `bad_argument`，时间或范围无效时返回 `bad_layout`。
 
 ## 恢复更改 {#restoring-changes}
 

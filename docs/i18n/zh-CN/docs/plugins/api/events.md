@@ -127,6 +127,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | 否 | 初始的相对标志。`to` 中始终使用绝对坐标。 |
 
 ## player_change_world
 
@@ -1700,7 +1701,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 107 | 1.96 | region | 是 | `core` |
+| 107 | 1.97 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |

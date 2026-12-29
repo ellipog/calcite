@@ -243,6 +243,23 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
+### Estandartes colocados {#placed-banners}
+
+`placed_banner_layers` lê em ordem a lista de `BannerLayer` de um estandarte no chão ou na parede. Um estandarte sem padrões retorna uma lista vazia. `set_placed_banner_layers` requer `world_write` e substitui apenas os padrões. Passe `[]` para removê-los. O nome, a cor de fundo e a orientação permanecem iguais.
+
+Antes de colocar `block_entity_nbt_merge` na fila, o SDK verifica a lista inteira com o codec de itens se houver camadas, inclusive os padrões nomeados dos pacotes de dados. O inventário permanece intacto. O estandarte inteiro deve caber no limite de leitura de 1 MiB. Em uma chamada de região, as leituras ainda mostram as camadas anteriores até a chamada terminar com sucesso. Outra substituição pode sobrescrever a sua. Um estandarte colocado com `block_set` pode ser pintado a partir da próxima chamada. Sem uma entidade de bloco no lugar, você recebe `not_found`; com uma de outro tipo, `bad_argument`. Se outro estandarte ocupar o lugar antes da gravação, ele recebe os padrões.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Dados e faces dos blocos {#block-data-and-faces}
 
 `BlockFace.relative` conta passos na grade de blocos e retorna `none` se uma coordenada sair do intervalo permitido. Apenas as seis faces do bloco têm eixo (`axis()`) e identificador (`id()`). Este exemplo enche de água a escada de carvalho acima de um bloco sem mudar a forma nem a orientação dela.
@@ -362,6 +379,27 @@ Os blocos são definidos quando termina o passo que fez a chamada. Um passo é u
 Os handlers de `tick_end` formam um passo separado após o processamento dos mundos e das conexões. As escritas na fila são aplicadas juntas quando o handler global termina.
 
 Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas dela: `block_get` logo depois de `block_set` dá o estado antigo. O host não consegue mostrar uma escrita antes de defini-la, porque o que o `setBlock` deixa pode ser diferente do estado pedido. Areia definida no ar cai, uma tocha sem nada embaixo se solta, e o `onPlace` de um bloco pode mudá-lo. Definir os blocos só depois que a chamada dá certo também faz uma chamada que falha no meio deixar o mundo como estava.
+
+## Geradores do desafio e cofres {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` e `Vault.read` leem, cada um, um bloco carregado e a respectiva entidade de bloco salva na região atual ou no servidor com `whole_world`. O bloco fornece `phase` e `ominous`. Os dados retornados se limitam a esses dois valores, aos tempos e aos alcances. Não incluem listas de jogadores nem recompensas.
+
+`cooldown_ends_at`, `next_mob_spawns_at` e `state_updating_resumes_at` do cofre são tempos absolutos em ticks do jogo. Zero indica que o prazo está indefinido. Passe o mesmo valor de `server_tick()` para `ticks_until` em todos os prazos. Se o prazo já venceu, o resultado é zero. O prazo por si só não permite prever a geração de uma criatura nem a entrega de uma recompensa.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+No gerador, os valores padrão de `target_cooldown_length` e `required_player_range` são 36.000 ticks e 14 blocos (1–128). No cofre, `activation_range` e `deactivation_range` têm como padrão 4 e 4,5 blocos. Para `decode(state, bytes)`, use o `BlockData` correspondente e a tag salva completa do mesmo tick, de até 1 MiB. Tipos incompatíveis resultam em `bad_argument`. Tempos ou alcances inválidos resultam em `bad_layout`.
 
 ## Restaurar mudanças {#restoring-changes}
 

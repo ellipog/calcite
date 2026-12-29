@@ -1487,7 +1487,7 @@ Sends a player to another server of the network, on the connection they have. Th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | region, server, live | `player_admin` | `core` | version-resilient |
+| 484 | 1.97 | region, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

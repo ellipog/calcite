@@ -248,7 +248,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_move"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | ja | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | nei | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | nei | `player`, `from`, `to` |
 | `"player_respawn"` | nei | `player`, `world`*, `at`* |
 | `"player_death"` | nei | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
@@ -284,6 +284,8 @@ Hver håndterer for `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_
 I `net` legger `player_kick` forespørselen i kø. Hendelsen utløses når tilbakekallet er ferdig og forbindelsen er tilbake på plass. En håndterer for utkastelse kan avbryte den og kalle `player_transfer` for å sende spilleren til en annen server. Begge håndtererne avviser `player_kick`. Bare håndtereren for overføring avviser `player_transfer`.
 
 `"player_move"` utløses for hver bevegelsespakke som endrer spillerens posisjon eller synsretning, etter at serveren har godtatt bevegelsen og før `"player_move_block"`, som utelates ved avbrudd. `to_yaw` og `to_pitch` følger serverens verdier med horisontal vinkel fra −180 til 180 og vertikal vinkel fra −90 til 90. Hendelsen utløses ikke når spilleren rir, sover eller serveren venter på svar på en teleportering.
+
+Fra og med API 1.96 gir `"player_teleport"` de opprinnelige `TeleportRelative`-flaggene i `e.get<u32>("relatives")`. For eksempel betyr `TELEPORT_RELATIVE_X` at klienten legger en forskyvning til sin nåværende X-koordinat. `player_move_by` setter alle ni flaggene. En enderperle setter `yaw` og `pitch`. Netherportaler, endeportaler av typen `end_gateway` og chorusfrukt setter også de fire fartsflaggene. På vei inn i End settes de samme flaggene, unntatt `yaw`. På vei ut av End, ved `/tp` til en entitet og ved andre teleporteringer fra pluginer settes ingen. En `/tp` til en annen verden setter aldri posisjonsflaggene, og en med `facing` snur spilleren etter flyttingen. Les og skriv alltid `to` med absolutte koordinater. Hvis `to_world` etter siste behandler er en annen verden enn den forespurte, fjerner serveren de tre posisjonsflaggene fra pakken den sender. Alle behandlere ser fortsatt de opprinnelige flaggene.
 
 `"tab_complete"` utløses når en spiller ber om kommandoforslag. En håndterer kan legge til, fjerne eller endre rekkefølgen på `suggestions`. Eksisterende forslag beholder verktøytipsene sine. Nye forslag har ingen. Serveren sender de første 1 000, som alle erstatter samme del av kommandoen.
 

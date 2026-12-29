@@ -109,7 +109,7 @@ Define o diálogo que este plugin mostra na tela de pausa para jogadores que ent
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 485 | 1.96 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+| 485 | 1.97 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Mostra a um jogador um diálogo como os do vanilla, no lugar de qualquer um que 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 486 | 1.96 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+| 486 | 1.97 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

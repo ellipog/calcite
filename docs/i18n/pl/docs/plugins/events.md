@@ -248,7 +248,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_move"` | Tak | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | Tak | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | Nie | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | Tak | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | Tak | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | Nie | `player`, `from`, `to` |
 | `"player_respawn"` | Nie | `player`, `world`*, `at`* |
 | `"player_death"` | Nie | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
@@ -284,6 +284,8 @@ Serwer wywołuje `"player_transfer"`, zanim polecenie `/transfer` lub wywołanie
 Serwer wywołuje `"player_change_server"`, zanim wtyczka przeniesie gracza wywołaniem `player_change_server` na inny serwer [sieci](../guide/network.md). Po anulowaniu gracz pozostaje tutaj. Funkcja obsługi może zmienić `server`. Jeśli ID nie oznacza innego serwera sieci, zostaje poprzednia wartość. Zdarzenie nie zachodzi, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu. Jego funkcje obsługi nie mogą wywołać `player_change_server`, `player_transfer` ani `player_kick`.
 
 Serwer wywołuje `"player_move"` dla każdego pakietu ruchu, który zmienia pozycję gracza lub kierunek jego patrzenia. Robi to po zaakceptowaniu ruchu, a przed `"player_move_block"`. Jeśli anulujesz pierwsze zdarzenie, drugie nie wystąpi. Pola `to_yaw` i `to_pitch` zawierają kąty w postaci przechowywanej przez serwer. Kąt obrotu w poziomie mieści się w zakresie od -180 do 180, a kąt nachylenia od -90 do 90. Ruch podczas jazdy, snu lub oczekiwania na potwierdzenie teleportacji nie wywołuje tego zdarzenia.
+
+Od wersji API 1.96 w zdarzeniu `"player_teleport"` odczytasz początkowe flagi `TeleportRelative` za pomocą `e.get<u32>("relatives")`. Na przykład `TELEPORT_RELATIVE_X` oznacza, że klient dodaje przesunięcie do swojej bieżącej współrzędnej X. `player_move_by` ustawia wszystkie dziewięć flag. Perła endu ustawia `yaw` i `pitch`. Portale Netheru, bramy Endu i owoc refrenusu ustawiają też cztery flagi prędkości. Wejście do Endu ustawia te same flagi oprócz `yaw`. Wyjście z Endu, `/tp` do bytu i pozostałe teleportacje z wtyczek nie ustawiają żadnej. `/tp` do innego świata nigdy nie ustawia flag położenia, a z `facing` obraca gracza dopiero po przeniesieniu. Zawsze odczytuj i zapisuj `to` we współrzędnych bezwzględnych. Jeśli po zakończeniu obsługi zdarzenia `to_world` różni się od pierwotnego świata docelowego, serwer wyczyści trzy flagi położenia w wysyłanym pakiecie. Wszystkie procedury obsługi nadal widzą początkowe flagi.
 
 Serwer wywołuje `"tab_complete"`, gdy gracz prosi o podpowiedzi do polecenia. W funkcji obsługi możesz dodawać i usuwać elementy listy `suggestions` oraz zmieniać ich kolejność. Dotychczasowe podpowiedzi zachowują opisy wyświetlane po najechaniu kursorem, a nowe ich nie mają. Serwer wysyła pierwszych 1000 podpowiedzi. Każda zastępuje ten sam fragment polecenia.
 

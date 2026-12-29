@@ -243,6 +243,23 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
 
+### Ustawione sztandary {#placed-banners}
+
+`placed_banner_layers` odczytuje w kolejności listę warstw `BannerLayer` sztandaru stojącego na ziemi lub wiszącego na ścianie. Sztandar bez wzorów daje pustą listę. `set_placed_banner_layers` wymaga `world_write` i zastępuje tylko wzory. Przekaż `[]`, aby je usunąć. Nazwa, kolor tła i kierunek pozostają bez zmian.
+
+Zanim SDK zakolejkuje `block_entity_nbt_merge`, sprawdza całą niepustą listę za pomocą kodeka przedmiotów, w tym nazwane wzory z paczek danych. Ekwipunek nie ulega zmianie. Cały sztandar po zmianie musi się zmieścić w limicie odczytu wynoszącym 1 MiB. W wywołaniu regionu nadal odczytujesz stare warstwy, dopóki wywołanie nie zakończy się powodzeniem. Kolejna zamiana może nadpisać Twoje zmiany. Sztandar postawiony przez `block_set` można pomalować od następnego wywołania. Bez encji bloku w tym miejscu dostaniesz `not_found`, a przy encji innego rodzaju `bad_argument`. Jeśli przed zapisem stanie tam inny sztandar, to on dostanie wzory.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Dane i ściany bloku {#block-data-and-faces}
 
 `BlockFace.relative` odlicza kroki na siatce bloków i zwraca `none`, gdy współrzędna wykracza poza zakres. Tylko sześć ścian bloku ma oś (`axis()`) i identyfikator (`id()`). Ten przykład zalewa wodą dębowe schody nad blokiem, zachowując ich kształt i kierunek.
@@ -362,6 +379,27 @@ Serwer ustawia bloki na koniec kroku, w którym nastąpiło wywołanie. Osobnym 
 Funkcje obsługujące `tick_end` tworzą osobny krok po zakończeniu ticka światów i połączeń. Gdy globalna funkcja obsługi zakończy działanie, serwer stosuje razem wszystkie zapisy z tego kroku.
 
 Ani samo wywołanie, ani kolejne funkcje obsługi w tym samym kroku nie widzą jeszcze zgłoszonych w nim zmian. Funkcja `block_get` wywołana tuż po `block_set` zwraca stary stan. Host nie może wcześniej pokazać wyniku zapisu, bo stan po wykonaniu `setBlock` może się różnić od żądanego. Piasek umieszczony w powietrzu spadnie, pochodnia bez podpory odpadnie, a blok może zmienić swój stan we własnej funkcji `onPlace`. Ponieważ serwer ustawia bloki dopiero po pomyślnym zakończeniu wywołania, świat pozostaje bez zmian nawet wtedy, gdy wywołanie zawiedzie w połowie.
+
+## Próbne przywoływacze i skarbce {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` i `Vault.read` odczytują wczytany blok i jego zapisaną jednostkę bloku w bieżącym regionie lub na serwerze z uprawnieniem `whole_world`. Blok określa `phase` i `ominous`. Migawki zawierają tylko te wartości, czasy i zasięgi. Nie zawierają list graczy ani nagród.
+
+`cooldown_ends_at`, `next_mob_spawns_at` i `state_updating_resumes_at` skarbca to bezwzględne wartości czasu gry w tickach. Zero oznacza brak terminu. Przekaż tę samą wartość `server_tick()` do `ticks_until` dla każdego terminu. Po upływie terminu funkcja zwraca zero. Sam termin nie pozwala przewidzieć pojawienia się moba ani wydania nagrody.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Domyślna wartość `target_cooldown_length` przywoływacza to 36 000 ticków, a `required_player_range` to 14 bloków (1–128). Dla skarbca wartości `activation_range` i `deactivation_range` wynoszą domyślnie 4 i 4,5 bloku. Do `decode(state, bytes)` przekaż pasujące do siebie `BlockData` i pełny zapisany tag z tego samego ticka, do 1 MiB. Niezgodność typów daje `bad_argument`, a nieprawidłowe czasy lub zasięgi dają `bad_layout`.
 
 ## Cofanie zmian {#restoring-changes}
 

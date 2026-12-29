@@ -149,6 +149,30 @@ Im Modus `mode: sidebar` kannst du auch bis zu 15 `entries` anstelle von `lines`
 
 Im Modus `mode: team` kannst du außerdem `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) und die beiden Wahrheitswerte `friendly_fire` und `see_friendly_invisibles` als NBT-Bytes (`0b` oder `1b`) angeben. Die ersten beiden Einstellungen haben die Standardwerte `always` und `always`, beide Wahrheitswerte den Standardwert `0b`. Nur der jeweilige Spieler erhält diese Einstellungen. Sie wirken sich weder auf Kollisionen noch auf Kämpfe auf dem Server aus.
 
+Mit der Berechtigung `virtual` kannst du über `calcite.boss_bars` ausgewählten Spielern eine Bossleiste anzeigen. Gib den Titel mit `BossBar.named` an oder setze `title` auf eine Textkomponente. Standardmäßig ist die Leiste voll, rosa und ohne Unterteilungen. Alle Effekte sind aus.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Bei einer Aktualisierung bleiben ausgelassene Felder erhalten. `progress` muss eine endliche Zahl zwischen 0 und 1 einschließlich sein. Mit `flags` ersetzt du `darken_screen`, `play_music` und `create_fog` zusammen. `some(BarFlags {})` schaltet alle drei aus. Mit `virtual_hide` blendest du die Leiste für einen Spieler aus, mit `virtual_destroy` entfernst du sie für alle.
+
 Mit `calcite.scoreboards` kannst du eine Anzeigetafel erstellen. Verwende `Sidebar.plain` für einfache Zeilen oder `SidebarRows.Entries` für einzelne Punktestände und Zahlenformate. Für Punktestände neben den Spielernamen verwende `ScoreView` mit `ScoreSlot.PlayerList` oder `ScoreSlot.BelowName`.
 
 Für ein Team beginnst du mit `var team = TeamView.named("Blue")` und setzt `team.members = some(["Alex"])`. Übergib `VIRTUAL_KIND_SCOREBOARD` und `try team.spec()` an `virtual_create`. Zeige das Team einem Spieler mit `virtual_show`. Um die Namensschilder auszublenden, definiere `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` und übergib das Handle und `try patch.spec()` an `virtual_update`. Lässt du `members` weg, bleibt Alex im Team. Mit `members: some(List<String>())` entfernst du alle Mitglieder aus dem virtuellen Team.

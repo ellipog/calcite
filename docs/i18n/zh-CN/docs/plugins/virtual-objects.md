@@ -149,6 +149,30 @@ form.checkbox("gift", "Wrap it")
 
 `mode: team` 也接受 `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`），以及 NBT 字节布尔值 `friendly_fire` 和 `see_friendly_invisibles`（`0b` 或 `1b`）。两项规则默认为 `always`，两个标志默认为 `0b`。这些设置只发送给观看者，不改变服务器上的碰撞或战斗规则。
 
+获得 `virtual` 权限后，可以用 `calcite.boss_bars` 向指定玩家显示 Boss 栏。用 `BossBar.named` 指定标题，或将 `title` 设为文本组件。默认的 Boss 栏为粉色，进度全满，没有分段，所有效果均已关闭。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+更新时，省略的字段会保留原值。`progress` 必须是 0 到 1 之间的有限数，包含两端。指定 `flags` 会同时替换 `darken_screen`、`play_music` 和 `create_fog`。要关闭全部三种效果，请使用 `some(BarFlags {})`。`virtual_hide` 对一名玩家隐藏 Boss 栏，`virtual_destroy` 则为所有玩家移除该 Boss 栏。
+
 使用 `calcite.scoreboards` 构建记分板。显示简单文本行时使用 `Sidebar.plain`，需要逐行指定分数和数字格式时使用 `SidebarRows.Entries`。要在玩家名称旁显示分数，请在 `ScoreView` 中选择 `ScoreSlot.PlayerList` 或 `ScoreSlot.BelowName`。
 
 创建队伍时，先用 `var team = TeamView.named("Blue")` 定义队伍，再用 `team.members = some(["Alex"])` 设置成员。将 `VIRTUAL_KIND_SCOREBOARD` 和 `try team.spec()` 传给 `virtual_create`。使用 `virtual_show` 向玩家显示队伍。要隐藏名称标签，请定义 `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }`，然后将句柄和 `try patch.spec()` 传给 `virtual_update`。省略 `members` 时，Alex 会留在队伍中。设置 `members: some(List<String>())` 会移除虚拟队伍的所有成员。
