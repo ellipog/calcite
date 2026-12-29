@@ -12000,6 +12000,8 @@ pub struct Network {
     // Per-queue-run `(f, i) -> plan_index` cache so repeated calls to the same function line in
     // one queue run share one `self.plans` slot; cleared beside `self.plans.clear()`.
     fn_run_plans: OpenHashMap<u64, usize> = OpenHashMap<u64, usize>()
+    /// Count of `/scoreboard players` commands entering the no-feedback fake-player fast path.
+    pub scoreboard_fast_hits: u64 = 0
     source_lists: List<List<Source>> = List<List<Source>>()
     sums: List<(bool, i32)> = List<(bool, i32)>()
     // The world's functions, read at the first tick, and their IDs and tags, by their places in
@@ -142243,12 +142245,28 @@ impl Network {
             },
             ScoreboardAction.ListHolders(target) => return try self.list_holders(source, target),
             ScoreboardAction.Get(target, name) => {
+                if not self.needs_success(source, false) {
+                    if let Holder.Named(h_name) = target {
+                        if h_name.starts_with("#") {
+                            self.scoreboard_fast_hits += 1
+                            _ = try self.objective_flags_arg(name)
+                            let v = self.world.scoreboard.score_value(h_name, name) else fail Failure.alone(Component.translatable("commands.scoreboard.players.get.null", [Component.literal(name), Component.literal(h_name)]))
+                            return v
+                        }
+                    }
+                }
                 let who = try self.holders_of(source, target, false)
                 let h = who[0].copy()
+                let need_feedback = self.needs_success(source, false)
+                if not need_feedback {
+                    _ = try self.objective_flags_arg(name)
+                    let v = self.world.scoreboard.score_value(h.name, name) else fail Failure.alone(Component.translatable("commands.scoreboard.players.get.null", [Component.literal(name), h.feedback.copy()]))
+                    return v
+                }
                 let o = try self.objective_arg(name)
-                let s = self.world.scoreboard.score(h.name.copy(), o.name.copy()) else fail Failure.alone(Component.translatable("commands.scoreboard.players.get.null", [Component.literal(o.name.copy()), h.feedback.copy()]))
-                self.success(source, Component.translatable_args(String("commands.scoreboard.players.get.success"), [Argument.Text(h.feedback.copy()), Argument.Number(Tag.Int(s.value)), Argument.Text(objective_shown(o.copy()))]), false)
-                return s.value
+                let v = self.world.scoreboard.score_value(h.name, o.name) else fail Failure.alone(Component.translatable("commands.scoreboard.players.get.null", [Component.literal(o.name.copy()), h.feedback.copy()]))
+                self.success(source, Component.translatable_args(String("commands.scoreboard.players.get.success"), [Argument.Text(h.feedback.copy()), Argument.Number(Tag.Int(v)), Argument.Text(objective_shown(o.copy()))]), false)
+                return v
             },
             ScoreboardAction.Change(word, targets, name, value) => return try self.change_scores(source, word, targets, name, value),
             ScoreboardAction.Reset(targets, name) => return try self.reset_scores(source, targets, name),
@@ -142376,21 +142394,40 @@ impl Network {
     // given a score that isn't 0, as `CommandResponseTracker` counts them, so setting several to 0
     // tells of 0. It gives the scores summed, as an int wraps.
     fn change_scores(mut self, source: Source, word: String, targets: Holder, name: String, value: i32) -> i32 ! Failure {
+        let need_feedback = self.needs_success(source, true)
+        let mode = if word == "set" { 0 } else if word == "add" { 1 } else { 2 }
+        if not need_feedback {
+            if let Holder.Named(h_name) = targets {
+                if h_name.starts_with("#") {
+                    self.scoreboard_fast_hits += 1
+                    _ = try self.writable_objective_flags(name)
+                    let (after, change) = self.world.scoreboard.change_value(h_name, name, mode, value, none, false)
+                    self.tell_scoreboard_one(change)
+                    return after
+                }
+            }
+        }
         let who = try self.holders_of(source, targets, true)
-        let o = try self.writable_objective(name)
+        let auto_update = try self.writable_objective_flags(name)
+        if not need_feedback {
+            var total: i32 = 0
+            for h in who {
+                let shown = if auto_update { shown_of(h.copy()) } else { none }
+                let (after, change) = self.world.scoreboard.change_value(h.name, name, mode, value, shown, auto_update)
+                self.tell_scoreboard_one(change)
+                total = total.wrapping_add(after)
+            }
+            return total
+        }
         var found = List<(Component, i32)>()
         for h in who {
-            let fresh = self.world.scoreboard.touch(h.name.copy(), o.name.copy())
-            let before = match self.world.scoreboard.score(h.name.copy(), o.name.copy()) {
-                some(s) => s.value,
-                none => 0,
-            }
-            let after = if word == "set" { value } else if word == "add" { before.wrapping_add(value) } else { before.wrapping_sub(value) }
-            let (changes, _) = self.world.scoreboard.set_value(h.name.copy(), o.name.copy(), after, shown_of(h.copy()), fresh)
-            self.tell_scoreboard(changes)
+            let shown = if auto_update { shown_of(h.copy()) } else { none }
+            let (after, change) = self.world.scoreboard.change_value(h.name, name, mode, value, shown, auto_update)
+            self.tell_scoreboard_one(change)
             found.push((h.feedback.copy(), after))
         }
-        let shown = objective_shown(o.copy())
+        let o = try self.objective_arg(name)
+        let shown = objective_shown(o)
         if word == "set" {
             let (one, count, total) = tracked(found, false)
             let message = match one {
@@ -142524,29 +142561,85 @@ impl Network {
     // vanilla's does, `command.failed`. Then the source told of the holder's score, or how many;
     // it gives the holders' scores summed, as an int wraps.
     fn operate_scores(mut self, source: Source, targets: Holder, to_name: String, op: String, sources: Holder, from_name: String) -> i32 ! Failure {
+        let need_feedback = self.needs_success(source, true)
+        if not need_feedback {
+            if let Holder.Named(t_name) = targets {
+                if t_name.starts_with("#") {
+                    if let Holder.Named(s_name) = sources {
+                        if s_name.starts_with("#") {
+                            self.scoreboard_fast_hits += 1
+                            _ = try self.writable_objective_flags(to_name)
+                            let (from_ro, _) = try self.objective_flags_arg(from_name)
+                            let fresh = self.world.scoreboard.touch(t_name, to_name)
+                            let from_fresh = self.world.scoreboard.touch(s_name, from_name)
+                            let a = self.world.scoreboard.score_value_raw(t_name, to_name)
+                            let b = self.world.scoreboard.score_value_raw(s_name, from_name)
+                            if op == "><" {
+                                let (ch, _) = self.world.scoreboard.set_value_in_place(t_name, to_name, b, none, fresh, false)
+                                self.tell_scoreboard_one(ch)
+                                if from_ro {
+                                    var failed = Component.translatable("command.failed", [])
+                                    failed.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal("Cannot modify read-only score"))))
+                                    fail Failure.alone(failed)
+                                }
+                                let (more, _) = self.world.scoreboard.set_value_in_place(s_name, from_name, a, none, from_fresh, false)
+                                self.tell_scoreboard_one(more)
+                                return self.world.scoreboard.score_value_raw(t_name, to_name)
+                            }
+                            if (op == "/=" or op == "%=") and b == 0 {
+                                fail Failure.alone(Component.translatable("arguments.operation.div0", []))
+                            }
+                            let result = if op == "=" {
+                                b
+                            } else if op == "+=" {
+                                a.wrapping_add(b)
+                            } else if op == "-=" {
+                                a.wrapping_sub(b)
+                            } else if op == "*=" {
+                                a.wrapping_mul(b)
+                            } else if op == "/=" {
+                                if a == i32.MIN and b == -1 { a } else { a.floor_div(b) }
+                            } else if op == "%=" {
+                                if b == -1 { 0 } else { a.floor_mod(b) }
+                            } else if op == "<" {
+                                if a < b { a } else { b }
+                            } else {
+                                if a > b { a } else { b }
+                            }
+                            let (ch, _) = self.world.scoreboard.set_value_in_place(t_name, to_name, result, none, fresh, false)
+                            self.tell_scoreboard_one(ch)
+                            return result
+                        }
+                    }
+                }
+            }
+        }
         let who = try self.holders_of(source, targets, true)
-        let to = try self.writable_objective(to_name)
+        let to_auto = try self.writable_objective_flags(to_name)
         let froms = try self.holders_of(source, sources, true)
-        let from = try self.objective_arg(from_name)
+        let (from_ro, from_auto) = try self.objective_flags_arg(from_name)
         var found = List<(Component, i32)>()
+        var total: i32 = 0
         for h in who {
-            var fresh = self.world.scoreboard.touch(h.name.copy(), to.name.copy())
+            var fresh = self.world.scoreboard.touch(h.name, to_name)
             for f in froms {
                 // A new `ScoreAccess` of the source's score each time, as vanilla makes one.
-                let from_fresh = self.world.scoreboard.touch(f.name.copy(), from.name.copy())
-                let a = self.score_of(h.name.copy(), to.name.copy())
-                let b = self.score_of(f.name.copy(), from.name.copy())
+                let from_fresh = self.world.scoreboard.touch(f.name, from_name)
+                let a = self.world.scoreboard.score_value_raw(h.name, to_name)
+                let b = self.world.scoreboard.score_value_raw(f.name, from_name)
                 if op == "><" {
-                    let (changes, sent) = self.world.scoreboard.set_value(h.name.copy(), to.name.copy(), b, shown_of(h.copy()), fresh)
-                    self.tell_scoreboard(changes)
+                    let h_shown = if to_auto { shown_of(h.copy()) } else { none }
+                    let (ch, sent) = self.world.scoreboard.set_value_in_place(h.name, to_name, b, h_shown, fresh, to_auto)
+                    self.tell_scoreboard_one(ch)
                     fresh = fresh and not sent
-                    if read_only(from.criteria.copy()) {
+                    if from_ro {
                         var failed = Component.translatable("command.failed", [])
                         failed.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal("Cannot modify read-only score"))))
                         fail Failure.alone(failed)
                     }
-                    let (more, _) = self.world.scoreboard.set_value(f.name.copy(), from.name.copy(), a, shown_of(f.copy()), from_fresh)
-                    self.tell_scoreboard(more)
+                    let f_shown = if from_auto { shown_of(f.copy()) } else { none }
+                    let (more, _) = self.world.scoreboard.set_value_in_place(f.name, from_name, a, f_shown, from_fresh, from_auto)
+                    self.tell_scoreboard_one(more)
                     continue
                 }
                 if (op == "/=" or op == "%=") and b == 0 {
@@ -142569,28 +142662,30 @@ impl Network {
                 } else {
                     if a > b { a } else { b }
                 }
-                let (changes, sent) = self.world.scoreboard.set_value(h.name.copy(), to.name.copy(), result, shown_of(h.copy()), fresh)
-                self.tell_scoreboard(changes)
+                let h_shown = if to_auto { shown_of(h.copy()) } else { none }
+                let (ch, sent) = self.world.scoreboard.set_value_in_place(h.name, to_name, result, h_shown, fresh, to_auto)
+                self.tell_scoreboard_one(ch)
                 fresh = fresh and not sent
             }
-            found.push((h.feedback.copy(), self.score_of(h.name.copy(), to.name.copy())))
+            let after = self.world.scoreboard.score_value_raw(h.name, to_name)
+            if need_feedback {
+                found.push((h.feedback.copy(), after))
+            } else {
+                total = total.wrapping_add(after)
+            }
         }
-        let (one, count, total) = tracked(found, true)
-        let shown = objective_shown(to.copy())
+        if not need_feedback {
+            return total
+        }
+        let (one, count, tracked_total) = tracked(found, true)
+        let to = try self.objective_arg(to_name)
+        let shown = objective_shown(to)
         let message = match one {
-            some(f) => Component.translatable_args(String("commands.scoreboard.players.operation.success.single"), [Argument.Text(shown), Argument.Text(f), Argument.Number(Tag.Int(total))]),
+            some(f) => Component.translatable_args(String("commands.scoreboard.players.operation.success.single"), [Argument.Text(shown), Argument.Text(f), Argument.Number(Tag.Int(tracked_total))]),
             none => Component.translatable_args(String("commands.scoreboard.players.operation.success.multiple"), [Argument.Text(shown), Argument.Number(Tag.Int(count))]),
         }
         self.success(source, message, true)
-        return total
-    }
-
-    // The holder's score of the objective, 0 where there's none.
-    fn score_of(self, holder: String, objective: String) -> i32 {
-        return match self.world.scoreboard.score(holder, objective) {
-            some(s) => s.value,
-            none => 0,
-        }
+        return tracked_total
     }
 
     // A number format as a command gives it, as its codec writes it (CAL-165): `fixed`'s text
@@ -142630,6 +142725,28 @@ impl Network {
             fail Failure.alone(Component.translatable("arguments.objective.readonly", [Component.literal(o.name.copy())]))
         }
         return o
+    }
+
+    // Like `objective_arg`, returning `(read_only, auto_update)` without cloning `Objective`.
+    fn objective_flags_arg(self, name: String) -> (bool, bool) ! Failure {
+        let flags = self.world.scoreboard.objective_flags(name) else fail Failure.alone(Component.translatable("arguments.objective.notFound", [Component.literal(name)]))
+        return flags
+    }
+
+    // Like `writable_objective`, returning `auto_update` without cloning `Objective`.
+    fn writable_objective_flags(self, name: String) -> bool ! Failure {
+        let (ro, auto_update) = try self.objective_flags_arg(name)
+        if ro {
+            fail Failure.alone(Component.translatable("arguments.objective.readonly", [Component.literal(name)]))
+        }
+        return auto_update
+    }
+
+    // Broadcast a single optional scoreboard change without allocating a `List<Change>` when none.
+    fn tell_scoreboard_one(mut self, change: own Change?) {
+        if let c = change {
+            self.tell_scoreboard([c])
+        }
     }
 
     // `ScoreHolderArgument.getNames` of `h` (CAL-165): a selector's entities, or
