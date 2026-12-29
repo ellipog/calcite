@@ -1179,6 +1179,16 @@ Lo que hace el anzuelo.
 | `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
 | `bobbing` | 2 | El anzuelo está flotando. |
 
+### FishingHookProgress
+
+Un cambio mientras el anzuelo flota en el agua. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Un pez comienza a acercarse al anzuelo. |
+| `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
+| `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

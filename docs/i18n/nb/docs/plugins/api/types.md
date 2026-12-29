@@ -1179,6 +1179,16 @@ Hva fiskekroken gjør.
 | `hooked` | 1 | Kroken har festet seg i en entitet. |
 | `bobbing` | 2 | Kroken flyter i vannet. |
 
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

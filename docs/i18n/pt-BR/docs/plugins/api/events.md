@@ -303,6 +303,8 @@ Um jogador está prestes a recolher uma entidade de item.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade de item. |
 | `item` | `item` | não | Sua pilha de itens. |
+| `remaining` | `i32` | não | Quantos itens ficariam no chão com o inventário que o jogador tinha antes da execução dos manipuladores. Desde a versão 1.108. |
+| `show_pickup` | `bool` | sim | Indica se os jogadores que acompanham o item recebem a animação de coleta quando a pilha inteira é recolhida. Começa em true. Os clientes tocam o som de coleta junto com ela. Desde a versão 1.108. |
 
 ## item_consumed
 
@@ -1802,6 +1804,22 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `amplifier` | `i32` | não | O nível do efeito menos um. |
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
+
+## fishing_hook_progress
+
+Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
+| `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
 
 ## entity_change_block
 

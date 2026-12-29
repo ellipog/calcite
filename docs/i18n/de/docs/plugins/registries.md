@@ -171,6 +171,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
 
+Die Schadenstypen der Plugins folgen auf die der ausgewählten Pakete. Ein Paket kann `frost:chill` in `data/minecraft/tags/damage_type/is_freezing.json` aufnehmen. Ab dem ersten Treffer gelten das Tag und die registrierte Definition. Ein Paket und ein Plugin können nicht denselben Typ definieren.
+
 Ein Block, dessen Definition `container` hat, ist für die Live-Instanz eines anderen Plugins nur erreichbar, wenn die Definition auch `container_shared: 1b` hat; ohne diesen Schlüssel ergeben jene Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt, während Trichter, Spender und Werker ihn weiterhin erreichen.
 
 Ein Block, dessen Definition `storage: 1b` hat, lässt die Instanzen anderer Plugins über `live_storage_read` und `live_storage_move` auf seinen Ressourcenspeicher zugreifen, mit einem `StorageKind`: Gegenstand, Flüssigkeit oder Energie. Seine Instanz beantwortet `storage_read` und `storage_move`. Bei Arten, die sie nicht unterstützt, antwortet sie nichts. Ohne `storage` ergeben solche Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt. Die slotbasierte Schnittstelle `container` bleibt davon getrennt, für Trichter und Inventare. Ein Plugin auf der aufrufenden Seite kann die typisierten Speicher in [`calcite.transfer`](live-instance.md#containers-and-stacks) verwenden.
@@ -493,6 +495,8 @@ Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl be
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.
 
+Ab API 1.107 kann ein Feld in geformten und ungeformten Rezepten ein Tag wie `"#minecraft:planks"` enthalten. Verwende es allein. Listen und Komponentenprüfungen erwarten weiterhin Gegenstands-IDs. Beim Aufbau der Rezepttabelle löst der Server Tags anhand der ausgewählten Pakete auf. Fehlt ein Tag oder ist es leer, überspringt der Server das ganze Rezept und vermerkt das im Protokoll. Ein Tag kann auch Gegenstände von Plugins enthalten. Nach erneutem Laden der Pakete kann sich die Auswahl ändern oder das Rezept wieder verfügbar sein.
+
 Ein Plugin, das Rezepte mit Clients mit Mods abgleicht, kann `recipe_stream` aufrufen, sobald die Rezepttabelle bereit ist. Übergib die IDs der Serializer, die der Client gemeldet hat. Die Funktion kodiert die aktiven Rezepte samt passender Plugin-Deklarationen mit den Netzwerk-Codecs von Vanilla. Wann und auf welchem Kanal die Bytes gesendet werden, entscheidet das Plugin. Verwende `recipe_holders_stream` für Nutzdaten mit den Rezepteinträgen von Vanilla.
 
 Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register`, nachdem du den Crafting-Serializer registriert hast. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten. Gib ihre Beispiele deshalb über diese API an.
@@ -546,7 +550,7 @@ impl Part for Recipes {
 
 Jeder Typ beginnt mit `minecraft:`. Bei Handwerksrezepten beschränkt `"player_only": true` die Herstellung auf Spieler. Werker überspringen diese Rezepte. Soll das Ergebnis vom jeweiligen Spieler abhängen, prüfe dies in [`"craft_item"`](events.md#blocks-items-and-inventories). Außerhalb des Handwerksfelds sind nur Vanilla-Gegenstände als Zutaten zulässig. Ein eigener Gegenstand kann das Ergebnis sein, wenn er bereits registriert ist und eine `base` besitzt.
 
-Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für einen Wert in `key` bei geformten Rezepten oder einen Eintrag in `ingredients`. Rufe `.json()` auf `GridIngredient.Item("flint")` oder `GridIngredient.Choices(set)` auf. Als Menge dient ein nicht leeres `RegistrySet` mit einzeln angegebenen Gegenständen. Luft und Tags führen zu `bad_argument`. Beim Einlesen der Registrierung sind keine Gegenstands-Tags verfügbar.
+Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für einen Wert in `key` bei geformten Rezepten oder einen Eintrag in `ingredients`. Rufe `.json()` auf `GridIngredient.Item("flint")` oder `GridIngredient.Choices(set)` auf. Als Menge dient ein nicht leeres `RegistrySet` mit Gegenständen oder ein Gegenstands-Tag aus `RegistrySet.tag`. Luft führt zu `bad_argument`. Auf einem Server vor API 1.107 gilt das auch für ein Tag.
 
 Mit `Json` aus `std.json` verlangt `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` ein Buch mit dem Namen Notes. Weitere Prüfungen sind `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` und `PotionDurationScale`. Gib jede höchstens einmal an. Der wirksame Wert jeder genannten Komponente muss übereinstimmen, einschließlich der Standardwerte. Zusätzliche Komponenten sind erlaubt. `recipe_register` prüft das vollständige Rezept.
 

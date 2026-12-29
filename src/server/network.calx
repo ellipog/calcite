@@ -101,6 +101,7 @@ import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MEN
 import plugin.abi_v1.{LOOT_ACTION_RESUME, LOOT_ACTION_ROLL}
 import plugin.abi_v1.{EVENT_ENTITY_LAND, EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK}
+import plugin.abi_v1.{EVENT_FISHING_HOOK_PROGRESS, FISHING_HOOK_PROGRESS_BITE, FISHING_HOOK_PROGRESS_LURED, FISHING_HOOK_PROGRESS_MISSED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_ARRIVING, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_RESPAWNED}
@@ -595,11 +596,12 @@ import world.anvil.{ANVIL_LIMIT, anvil_work}
 import world.analog_output.{analog_output, book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component, with_item}
 import world.enchanting.{upgrade}
-import world.menu.{can_pick_up, lay_slot, menu_of, set_slot, slot_rules, may_change}
+import world.menu.{lay_slot, menu_of, set_slot, slot_rules, may_change}
 import world.menu.{CLONE, PICKUP_ALL, BookPlaced, bundle_marked, bundle_pick, bundle_unmarked, cut_names, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count, offer_used}
 import world.grindstone.{grind_experience, grind_result, ground_span}
 import world.enchanting.{Enchanting}
 import world.menu.{smith_result}
+import world.menu.{can_pick_up, pickup_remaining}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_item_enabled}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
@@ -15397,6 +15399,8 @@ pub struct Network {
     // `CrafterBlock.RECIPE_CACHE`, the crafters' recipes by grid, which their menus look in and
     // the levels are lent while their block ticks run (CAL-1201).
     registered_recipes: Shared<List<(Identifier, List<u8>)>>? = none
+    // What the log last said is left out of them.
+    recipes_left_out: List<String> = List<String>()
     // What plugins changed of them since, till the next `/reload` (CAL-2835).
     live_recipes: LiveRecipes = LiveRecipes()
     crafter_recipes: RecipeCache = RecipeCache {}
@@ -15776,6 +15780,9 @@ pub struct Network {
     agent_names: List<String> = List<String>()
     // The thread with the clients of the agents' players, once one has joined (CAL-3710).
     agent_players: AgentPlayers? = none
+    // The agents' calls of `leave_game` that aren't answered yet, the connections their players had
+    // then, and what their clients said to them.
+    agent_leaves: List<(u64, List<Conn>, AgentAnswer?)> = []
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -18888,6 +18895,7 @@ impl Network {
         let r = self.world.registries.copy() else return none
         var lines = List<Entry>()
         let recipes = self.build_recipes(r.value, mut lines)
+        self.recipes_left_out = recipes.value.left_out.copy()
         for e in lines { self.logs.push(e.copy()) }
         self.world.recipes = some(recipes.copy())
         // The incoming plugin host binds the rebuilt table after the swap.
@@ -18919,8 +18927,16 @@ impl Network {
             return
         }
         if let r = self.world.registries.copy() {
+            // The start logged what the packs' own recipes gave. What it couldn't know is what's
+            // left out of plugins' recipes, so that's said once their table is made, and again
+            // only when it changes: an empty server lets the table go and makes it anew.
             var ignored = List<Entry>()
-            self.world.recipes = some(self.build_recipes(r.value, mut ignored))
+            let recipes = self.build_recipes(r.value, mut ignored)
+            if recipes.value.left_out != self.recipes_left_out {
+                for why in recipes.value.left_out { self.logs.push(Entry.warn(why.copy())) }
+                self.recipes_left_out = recipes.value.left_out.copy()
+            }
+            self.world.recipes = some(recipes)
             self.bind_plugin_recipes()
         }
     }
@@ -24881,6 +24897,8 @@ impl Network {
         }
         // Agents' calls that had no time left are run at the loop's next turn (CAL-3676).
         if not self.agent_jobs.is_empty() or not self.agent_runs.is_empty() { return false }
+        // A tick sees the player out before its agent hears that it left (CAL-3881).
+        if not self.agent_leaves.is_empty() { return false }
         // What a command asked of the updater is handed on at the loop's next turn.
         if not self.hot.update_asked.is_empty() or not self.hot.upgrade_asked.is_empty() { return false }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
@@ -65946,47 +65964,8 @@ impl Network {
             if not ints_hold(field_of(bounds, "full"), full) or not ints_hold(field_of(bounds, "empty"), empty) or not ints_hold(field_of(bounds, "occupied"), occupied) {
                 continue
             }
-            let wanted = match field_of(conditions.value, "items") {
-                Tag.List(l) => l.copy(),
-                _ => List<Tag>(),
-            }
-            if wanted.len() == 1 {
-                if changed == none or not item_holds(shared.value, wanted[0], changed, mut missing) {
-                    continue
-                }
-            } else if not wanted.is_empty() {
-                var left = wanted.copy()
-                for s in con.player.inventory.items {
-                    if left.is_empty() {
-                        break
-                    }
-                    if s != none {
-                        var still = List<Tag>()
-                        for p in left {
-                            if not item_may_hold(p, s) or not item_holds(shared.value, p, s, mut missing) {
-                                still.push(p.copy())
-                            }
-                        }
-                        left = still
-                    }
-                }
-                for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
-                    if left.is_empty() {
-                        break
-                    }
-                    if con.player.inventory.equipment[e] != none {
-                        var still = List<Tag>()
-                        for p in left {
-                            if not item_may_hold(p, con.player.inventory.equipment[e]) or not item_holds(shared.value, p, con.player.inventory.equipment[e], mut missing) {
-                                still.push(p.copy())
-                            }
-                        }
-                        left = still
-                    }
-                }
-                if not left.is_empty() {
-                    continue
-                }
+            if not Network.inventory_items_hold(shared.value, conditions.value, changed, con.player.inventory, mut missing) {
+                continue
             }
             if not self.player_holds(con, conditions.value) {
                 continue
@@ -65998,6 +65977,43 @@ impl Network {
         }
         self.award_all(mut con, matched)
         return not matched.is_empty()
+    }
+
+    // A single predicate tests only the changed stack. For several, keep the indices still
+    // needed, so each occupied slot can use the same predicates without copying their NBT.
+    fn inventory_items_hold(loot: Loot, conditions: Tag, changed: Tag?, inv: Inventory, missing: mut List<String>) -> bool {
+        let Tag.Compound(m) = conditions else return true
+        let Tag.List(wanted) = m.find("items") else return true
+        if wanted.len() == 1 {
+            return changed != none and item_holds(loot, wanted[0], changed, mut missing)
+        }
+        var left = List<usize>()
+        left.reserve(wanted.len())
+        for i in 0..wanted.len() { left.push(i) }
+        for stack in inv.items {
+            if left.is_empty() { return true }
+            Network.match_inventory_slot(loot, wanted, mut left, stack, mut missing)
+        }
+        for e in [2usize, 3usize, 4usize, 5usize, 1usize, 6usize, 7usize] {
+            if left.is_empty() { return true }
+            Network.match_inventory_slot(loot, wanted, mut left, inv.equipment[e], mut missing)
+        }
+        return left.is_empty()
+    }
+
+    fn match_inventory_slot(loot: Loot, wanted: List<Tag>, left: mut List<usize>, stack: Tag?, missing: mut List<String>) {
+        if stack == none { return }
+        // One stack can meet several predicates. Keep the rest in order so later slots
+        // report unsupported predicates in the same order too.
+        var kept = 0usize
+        for i in 0..left.len() {
+            let at = left[i]
+            if not item_may_hold(wanted[at], stack) or not item_holds(loot, wanted[at], stack, mut missing) {
+                left[kept] = at
+                kept += 1
+            }
+        }
+        left.truncate(kept)
     }
 
     // `CriteriaTriggers.CONSUME_ITEM.trigger` for the player, who used up `stack` (CAL-164).
@@ -80155,6 +80171,7 @@ impl Network {
             es.list.watches_liquids = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_ENTER_LIQUID)
             es.list.watches_hook_states = self.dry == none and self.plugins_listen(EVENT_FISHING_HOOK_STATE)
             es.list.asks_clouds = self.dry == none and self.plugins_listen(EVENT_CLOUD_APPLY)
+            es.list.watches_hook_progress = self.dry == none and self.plugins_listen(EVENT_FISHING_HOOK_PROGRESS)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             es.list.asks_targets = self.dry == none and self.plugins_listen(EVENT_MOB_TARGET)
             es.list.asks_fishing = self.dry == none and self.plugins_listen(EVENT_PLAYER_FISH)
@@ -83023,7 +83040,7 @@ impl Network {
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
             Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Hurts(_) | Shown.Burns(_) | Shown.Targets | Shown.Follows(_) | Shown.Bites | Shown.Acts | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
-            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.HookState(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
+            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.HookState(_, _) | Shown.HookProgress(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
             Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
             Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.Jumped(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
             Shown.Fell(_) | Shown.Plate(_) | Shown.Tripwire(_) | Shown.Dripleaf(_) | Shown.Rail(_) | Shown.Pressed(_) | Shown.Door(_) | Shown.Shrieked(_) | Shown.SensorStep(_) | Shown.Hopper(_) | Shown.EggFall(_) | Shown.EggStep(_) | Shown.BrittleIce(_) | Shown.BrittleStep(_) | Shown.Snow(_) | Shown.Bubbles(_) | Shown.Honey(_) | Shown.Melted(_) | Shown.Doused(_) | Shown.Emptied(_) | Shown.Trampled(_) | Shown.PassedFall(_) | Shown.ChangedBlock | Shown.Waypoint(_) | Shown.Walls(_) | Shown.Air(_) | Shown.EquipLocated => return self.show_touch(es, d, id, what),
@@ -83081,7 +83098,7 @@ impl Network {
             Shown.FireballShot(shown) => return self.shown_fireball_shot(es, d, shown),
             Shown.HitAsk(target, pos) => return self.shown_hit_ask(es, d, id, target, pos),
             Shown.LiquidEntry(pos, lava) => return self.shown_liquid_entry(es, d, id, pos, lava),
-            Shown.HookState(before, after) => return self.shown_hook_state(es, d, id, before, after),
+            Shown.HookState(_, _) | Shown.HookProgress(_, _) => return self.shown_hook(es, d, id, what),
             Shown.Struck(struck) => return self.shown_struck(es, d, id, struck),
             Shown.Splashed(splash) => return self.shown_splashed(es, d, splash),
             Shown.Pearled(landed) => return self.shown_pearled(es, d, id, landed),
@@ -84120,17 +84137,38 @@ impl Network {
         return self.take_entities(d)
     }
 
-    // The hook is still in its old state. As for projectile hits, keep writes
-    // until its turn is over. Only the hook's chunk is lent to this event.
-    fn shown_hook_state(mut self, es: own LevelEntities, d: usize, id: i32, before: i32, after: i32) -> LevelEntities {
+    // A state change is still pending. Progress while bobbing has already
+    // happened. In both cases lend only the hook's chunk and keep writes
+    // until its turn is over.
+    fn shown_hook(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         let (px, _, pz) = es.list.place(id) else return es
         let (x, z) = (mth_floor(px), mth_floor(pz))
         let sent = es.list.mail_sent() ?? 0
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("hook"), Tag.Long(i64.wrap(mob_handle(id))))
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
-        fields.insert(String("before"), Tag.Int(before))
-        fields.insert(String("after"), Tag.Int(after))
+        let event = match what {
+            Shown.HookState(before, after) => {
+                fields.insert(String("before"), Tag.Int(before))
+                fields.insert(String("after"), Tag.Int(after))
+                EVENT_FISHING_HOOK_STATE
+            },
+            Shown.HookProgress(approach, nibble) => {
+                // A plugin that refused the bite had the fish let go.
+                if nibble > 0 and not es.list.is_bitten(id) { return es }
+                let (phase, ticks) = if nibble > 0 {
+                    (FISHING_HOOK_PROGRESS_BITE, nibble)
+                } else if approach > 0 {
+                    (FISHING_HOOK_PROGRESS_LURED, approach)
+                } else {
+                    (FISHING_HOOK_PROGRESS_MISSED, 0)
+                }
+                fields.insert(String("phase"), Tag.Int(i32.wrap(phase)))
+                fields.insert(String("ticks"), Tag.Int(ticks))
+                EVENT_FISHING_HOOK_PROGRESS
+            },
+            _ => return es,
+        }
         if let owner = es.list.shot_by(id) {
             if let slot = self.slot_of_uuid(d, owner) {
                 fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(self.connections[slot]!.value!))))
@@ -84138,7 +84176,7 @@ impl Network {
         }
         self.put_entities(d, es)
         let queued = self.levels[d].queue.len()
-        _ = self.located_region_event(d, EVENT_FISHING_HOOK_STATE, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        _ = self.located_region_event(d, event, fields, x, z, none, 0, [(x >> 4, z >> 4)])
         self.keep_orders(d, queued, sent)
         return self.take_entities(d)
     }
@@ -126783,6 +126821,7 @@ impl Network {
             } else if mobs.contains(id) {
                 self.touch_mob(mut con, id)
             } else if not orbs.contains(id) and not self.entities[d]!.value!.list.is_mob(id) {
+                var show_pickup = true
                 if self.plugins_listen(EVENT_ITEM_PICKUP) {
                     let teleport = con.player.teleport_id
                     let allowed = self.allow_item_pickup(mut con, id, mut pickup_writes)
@@ -126791,9 +126830,10 @@ impl Network {
                         orbs.clear()
                         break
                     }
-                    if not allowed { continue }
+                    let show = allowed else continue
+                    show_pickup = show
                 }
-                self.touch_item(mut con, id)
+                self.touch_item(mut con, id, show_pickup)
             }
         }
         if not orbs.is_empty() {
@@ -127946,20 +127986,24 @@ impl Network {
 
     // The item stays in the world during the call. A handler can inspect its entity and
     // change the player's inventory, so let the normal pickup try the current slots.
-    fn allow_item_pickup(mut self, con: mut Connection, id: i32, queued: mut bool) -> bool {
+    // Only an allowed contact returns a choice of whether to show the pickup.
+    fn allow_item_pickup(mut self, con: mut Connection, id: i32, queued: mut bool) -> bool? {
         let d = con.player.dim
-        let offered = self.offered_item(d, id) else return false
-        if not may_touch_item(con, offered) or not self.items_ready() { return false }
-        if not can_pick_up(con.player.inventory, offered.stack, self.items!, clicker(con)) { return false }
+        let offered = self.offered_item(d, id) else return none
+        if not may_touch_item(con, offered) or not self.items_ready() { return none }
+        let remaining = pickup_remaining(con.player.inventory, offered.stack, self.items!, clicker(con)) else return none
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
         fields.insert(String("item"), offered.stack.copy())
+        fields.insert(String("remaining"), Tag.Int(remaining))
+        fields.insert(String("show_pickup"), Tag.Byte(1))
         let outcome = self.client_player_event(mut con, EVENT_ITEM_PICKUP, fields)
         if self.levels[d].queue.waiting() { queued = true }
-        if outcome.cancelled or con.player.dim != d { return false }
-        let now = self.offered_item(d, id) else return false
-        return now.body.uuid == offered.body.uuid and now.stack.java_equals(offered.stack) and
-            (now.body.x, now.body.y, now.body.z) == (offered.body.x, offered.body.y, offered.body.z)
+        if outcome.cancelled or con.player.dim != d { return none }
+        let now = self.offered_item(d, id) else return none
+        if now.body.uuid != offered.body.uuid or not now.stack.java_equals(offered.stack) or
+            (now.body.x, now.body.y, now.body.z) != (offered.body.x, offered.body.y, offered.body.z) { return none }
+        return some(outcome.field("show_pickup") != some(Tag.Byte(0)))
     }
 
     // `ItemEntity.playerTouch`: an item that may be picked up, and is for them if it's for
@@ -127968,7 +128012,7 @@ impl Network {
     // and it goes; then `ITEM_PICKED_UP` and its thrower's `THROWN_ITEM_PICKED_UP_BY_PLAYER`
     // (CAL-164). Where only some fit, the item keeps the rest, which isn't sent, and that's all
     // (CAL-1109).
-    fn touch_item(mut self, con: mut Connection, id: i32) {
+    fn touch_item(mut self, con: mut Connection, id: i32, show_pickup: bool) {
         let d = con.player.dim
         if not self.items_ready() {
             return
@@ -128037,7 +128081,7 @@ impl Network {
             }
         }
         let pid = con.player.entity_id
-        if es.trackers.contains(id) {
+        if show_pickup and es.trackers.contains(id) {
             let seen = es.trackers[id].seen_by.copy()
             self.send_to_seen_with(seen, encode_play(ClientboundTakeItemEntity { item_id: id, collector_id: pid, amount: org }), mut con)
         }
@@ -157614,6 +157658,7 @@ impl Network {
         // The packs' are read again, so what plugins changed since the last time is forgotten.
         self.live_recipes = LiveRecipes()
         let recipes = self.build_recipes(registries.value, mut lines)
+        self.recipes_left_out = recipes.value.left_out.copy()
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -201272,7 +201317,7 @@ fn durability_int(outcome: EventOutcome, name: str, value: i32) -> i32 {
 fn defers_writes(event: u32) -> bool {
     // A dye, ink sac or honeycomb can still be spent after the sign's commands.
     if event == EVENT_PLAYER_SIGN_COMMAND { return true }
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
+    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_FISHING_HOOK_PROGRESS or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
 }
 
 // The command block `state` at x, y, z of the level `d` as a command's source: at its middle, turned the
@@ -206567,6 +206612,7 @@ impl Network {
         self.agents_waker = none
         if let players = mut self.agent_players { players.stop() }
         self.agent_players = none
+        self.agent_leaves = []
     }
 
     // --- AI agents (CAL-3518) ---
@@ -206608,7 +206654,41 @@ impl Network {
             if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
         self.answer_agents()
-        while let (number, a) = self.agent_played() { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        while let (number, a) = self.agent_played() {
+            if let at = self.agent_leaves.position(|l| l.0 == number) { self.agent_leaves[at].2 = some(a.copy()) } else { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        }
+        self.answer_leaves()
+    }
+
+    // Answers each `leave_game` once the player is out of the game. Its client closes its own end of
+    // the connection first, and an agent that joined again before the server saw that was told that its
+    // player is in the game already (CAL-3881). It's the tick that sees a player out, so `calcite.calx`
+    // calls this after each as well.
+    pub fn answer_leaves(mut self) {
+        if self.agent_leaves.is_empty() { return }
+        var left: List<(u64, List<Conn>, AgentAnswer?)> = []
+        let leaves = self.agent_leaves.copy()
+        for (number, conns, said) in leaves {
+            if let a = said {
+                if not conns.any(|c| self.owns(c)) {
+                    self.tell_agents(ToManagement.Answered(number, a.copy()))
+                    continue
+                }
+            }
+            left.push((number, conns.copy(), said.copy()))
+        }
+        self.agent_leaves = left
+    }
+
+    // The connections the agent `name`'s player has, each till a tick has seen it out.
+    fn agent_connections(self, name: String) -> List<Conn> {
+        var all: List<Conn> = []
+        for held in self.connections {
+            let kept = held else continue
+            let c = kept.value else continue
+            if c.agent == some(name.copy()) { all.push(c.conn) }
+        }
+        return all
     }
 
     fn agent_played(mut self) -> (u64, AgentAnswer)? {
@@ -206628,8 +206708,10 @@ impl Network {
     // One of the tools of an agent's player (CAL-3710), or none where its client answers it.
     fn agent_plays(mut self, call: AgentCall) -> AgentAnswer? {
         if call.tool != "join_game" {
+            let conns = if call.tool == "leave_game" { self.agent_connections(call.agent) } else { [] }
             if let players = mut self.agent_players {
                 players.ask(call)
+                if call.tool == "leave_game" { self.agent_leaves.push((call.number, conns, none)) }
                 return none
             }
             return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))

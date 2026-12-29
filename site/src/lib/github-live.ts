@@ -3,7 +3,7 @@
 // after a restart so does what GitHub's API says was missed. All of it is in this process's memory.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { countNumbers, readCounted, readPull, readRun, type Counted, type GithubNumbers, type Pull, type Run } from './github';
+import { countNumbers, pullsWith, readCounted, readPull, readRun, type Counted, type GithubNumbers, type ModelPulls, type Pull, type Run } from './github';
 
 const LIST_URL = 'https://raw.githubusercontent.com/ellipog/calcite/media/charts/other/github-stats/events.json';
 const API = 'https://api.github.com/repos/ellipog/calcite';
@@ -81,6 +81,13 @@ export async function githubNumbers(): Promise<{ numbers: GithubNumbers; version
 	const l = live();
 	await readList(l);
 	return l.list && { numbers: countNumbers(merged(l.list, l.seen.values()), seconds()), version: version(l) };
+}
+
+/** The newest pull requests made with a model, or null when there's no list to look in. */
+export async function githubPulls(model: string, limit: number): Promise<ModelPulls | null> {
+	const l = live();
+	await readList(l);
+	return l.list && pullsWith(merged(l.list, l.seen.values()).pulls, model, limit, seconds());
 }
 
 function version(l: Live): string {

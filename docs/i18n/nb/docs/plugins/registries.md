@@ -171,6 +171,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
 
+Skadetypene fra programtillegg kommer etter typene fra de valgte pakkene. En pakke kan ta med `frost:chill` i `data/minecraft/tags/damage_type/is_freezing.json`. Kamp bruker taggen og den registrerte definisjonen fra første treff. En pakke og et programtillegg kan ikke definere samme type.
+
 En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
 
 En blokk der definisjonen har `storage: 1b`, lar instansene til andre plugins nå ressurslageret med `live_storage_read` og `live_storage_move` og en `StorageKind`: gjenstand, væske eller energi. Instansen dens svarer på `storage_read` og `storage_move`, og svarer ingenting for typer den ikke støtter. Uten `storage` gir slike kall `not_found`, og blokkens instans blir ikke spurt. Det plassbaserte `container`-grensesnittet er fortsatt eget, for hoppere og inventarer. En plugin på kallersiden kan bruke de typede lagrene i [`calcite.transfer`](live-instance.md#containers-and-stacks).
@@ -493,6 +495,8 @@ På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte o
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
 
+Fra og med API 1.107 kan et felt i en oppskrift med eller uten mønster ta en tagg som `"#minecraft:planks"`. Bruk den alene. Lister og komponentsjekker krever fortsatt gjenstands-ID-er. Når serveren bygger oppskriftstabellen, slår den opp taggene i de valgte pakkene. Hvis en tagg mangler eller er tom, hopper den over hele oppskriften og skriver det i loggen. En tagg kan også inneholde gjenstander fra pluginer. En ny innlasting av pakkene kan endre valgene eller hente tilbake en utelatt oppskrift.
+
 En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending. Bruk `recipe_holders_stream` for vanillas oppskriftsholdere.
 
 Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
@@ -546,7 +550,7 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
-Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som inneholder minst én eksplisitt angitt gjenstand. Luft og tagger gir `bad_argument`. Oppskriftsleseren har ikke tilgang til gjenstandstagger under registreringen.
+Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som ikke er tomt, eller en gjenstandstagg fra `RegistrySet.tag`. Luft gir `bad_argument`. Det gjør også en tagg på en server før API 1.107.
 
 Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
 

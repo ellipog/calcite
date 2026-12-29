@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Auch einige Mobs beachten diese Wartezeit. Mit `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
 
+## Flächenwirkungswolken {#area-effect-clouds}
+
+Mit `CloudState.read` liest du eine vorhandene `minecraft:area_effect_cloud` in einer Region oder mit `whole_world`. Der Aufruf liest die vollständigen NBT-Daten der Entität. Die UUID des Besitzers ist hier schreibgeschützt. Die gespeicherten Effekte enthalten die Dauer vor der Skalierung. `custom_color` gibt nur eine ausdrücklich gesetzte Farbe an.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` zählt die Ticks nach der Wartezeit. `-1` hebt die zeitliche Begrenzung auf. Eine Änderung setzt das Alter nicht zurück. Der Radius muss endlich sein und zwischen 0 und 32 liegen. Wartezeit und Zeit bis zur erneuten Anwendung dürfen nicht negativ sein. Verwende nur integrierte Tränke und Effekte. Eine schrumpfende Wolke mit einem Radius unter `0.5` verschwindet beim nächsten aktiven Tick.
+
+`put_custom` überspringt vorhandene Typen. `replace: true` ersetzt den ersten Treffer. `remove_custom` entfernt alle Treffer. `CloudEdit.apply` stellt eine einzige Zusammenführung mit `world_write` in die Warteschlange. Ausgelassene Felder bleiben unverändert. `custom_effects` ersetzt die ganze Liste. Fasse Änderungen vor dem Anwenden zusammen. Eine leere Liste löscht alle eigenen Effekte. Prüfe das Ergebnis in einem späteren Rückruf.
+
+Bei `CloudEdit` behält `none` den bisherigen Wert von `base` oder `custom_color` bei. Beide lassen sich so nicht entfernen. Bearbeiten zwei Plugins dieselbe Ausgangsliste der Effekte, können beide Aufrufe erfolgreich sein. Die zweite Liste ersetzt die erste.
+
 ## Dorfklatsch {#villager-gossip}
 
 Lies die Daten eines Dorfbewohners oder Zombiedorfbewohners in einer Region oder mit `whole_world`. Eine Live-Instanz kann `VillagerGossip.live(ctx, entity)` nutzen. Beide Aufrufe lesen das vollständige NBT-Compound der Entität einmal. Behalte das Ergebnis, um mehrere UUIDs nachzuschlagen.
@@ -505,6 +530,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine eigenen KI-Ziele oder sein Brain laufen weiter und können Weg oder Angriffsziel danach ändern. Soll er dabei bleiben, gib die Anweisung erneut. Pro Art zählt die letzte Anweisung. Ersetzt oder umhüllt ein [`"mob_ai"`-Provider](providers.md#mob-ai) den Typ, haben Anweisungen aus seinem `act` Vorrang vor gleichartigen Anweisungen von hier.
 
 Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
+
+## Ausrüstung von Kreaturen {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` erfasst die gespeicherte Ausrüstung einer Kreatur und die Grundchancen, mit denen sie diese fallen lässt. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Die Entitätsdaten dürfen höchstens 1 MiB groß sein. Für Spieler, Rüstungsständer und Schaufensterpuppen gibt es diese Würfe nicht. `occupied()` listet die belegten Plätze in Spielreihenfolge auf, zuerst die Hände, dann die Rüstung von den Füßen bis zum Kopf, Körperpanzer und Sattel. `item(ctx, slot)` liefert eine unabhängige Kopie des Gegenstands oder `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Bei einer Grundchance von `0` entfällt der normale Ausrüstungswurf. Bis einschließlich `1` muss die Tötung einem Spieler zugerechnet werden und der Gegenstand kann Schaden nehmen. Über `1` entfällt diese Bedingung und der vorhandene Schaden bleibt erhalten. Verzauberungen, der Fluch des Verschwindens und die Beuteregeln der Kreatur können das Ergebnis weiterhin beeinflussen. Die Chance entscheidet auch, ob eine Kreatur ihren bisherigen Gegenstand fallen lässt, wenn sie einen besseren aufhebt. Bei `0` wird der alte Gegenstand zerstört.
+
+Verwende endliche, nicht negative Werte. `set_drop_chance(slot)` stellt den Standardwert `0.085` wieder her. Pro Platz gilt die letzte Änderung. `apply(ctx)` reiht mit `world_write` eine einzige Zusammenführung ein, die ausschließlich die geänderten Chancen enthält. Lies das Ergebnis in einem späteren Rückruf aus. Eine Live-Instanz verwendet `MobEquipment.live(ctx, mob)` und `apply_live(ctx)` für eine sofortige Änderung.
+
+Beide Aufrufe lesen die Kreatur erneut aus. Haben sich Gegenstand, Anzahl oder Komponenten in einem bearbeiteten Platz geändert, schlägt die gesamte Änderung mit `STATUS_CONFLICT` fehl. In einer Region kann sich die Ausrüstung zwischen dieser Prüfung und der eingereihten Zusammenführung noch ändern.
 
 ## Rüstungsständer {#armor-stands}
 

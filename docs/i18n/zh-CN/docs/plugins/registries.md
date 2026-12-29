@@ -171,6 +171,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
 
+插件的伤害类型排在所选数据包的伤害类型之后。数据包可在 `data/minecraft/tags/damage_type/is_freezing.json` 中加入 `frost:chill`。从第一次命中起，战斗就会使用该标签和已注册的定义。数据包和插件不能同时定义同一种伤害类型。
+
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
 定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
@@ -493,6 +495,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
 
+从 API 1.107 起，有序或无序合成配方的一个槽位可以单独使用 `"#minecraft:planks"` 这样的标签。列表和组件检查仍然使用物品 ID。服务器构建配方表时，会根据所选数据包解析标签。如果标签缺失或为空，服务器会跳过整条配方，并写入日志。标签也可以包含插件的物品。重新加载数据包可能改变可选物品，也可能让已跳过的配方重新生效。
+
 为模组客户端同步配方的插件可以在配方表就绪后调用 `recipe_stream`，并传入客户端声明支持的序列化器 ID。该调用使用原版网络编解码器编码当前启用的配方，包括兼容的插件声明。发送时机和通道由插件决定。 使用原版配方持有者格式时，调用 `recipe_holders_stream`。
 
 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:example 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
@@ -546,7 +550,7 @@ impl Part for Recipes {
 
 每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
 
-使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为直接列出物品的非空 `RegistrySet`。注册时配方读取器无法访问物品标签，因此空气和标签都会返回 `bad_argument`。
+使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为非空的物品 `RegistrySet`，或由 `RegistrySet.tag` 得到的物品标签。空气会返回 `bad_argument`。在 API 1.107 之前的服务器上，标签也会如此。
 
 使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
 

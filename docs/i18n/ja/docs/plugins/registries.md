@@ -171,6 +171,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
+プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
+
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
@@ -493,6 +495,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
 
+API 1.107 以降、定形・不定形レシピの各マスには `"#minecraft:planks"` などのタグを単独で指定できます。リストとコンポーネントの判定には引き続きアイテム ID を使います。サーバーはレシピ表を作るときに、選択したパックを使ってタグを解決します。タグが存在しない場合や空の場合は、レシピ全体を除外してログに記録します。タグにはプラグインのアイテムも含められます。パックの再読み込みで候補が変わったり、除外されたレシピが復活したりします。
+
 Mod 入りクライアントとレシピを同期するプラグインは、レシピ一覧の準備ができたら `recipe_stream` を呼び出します。クライアントが通知したシリアライザー ID を渡すと、有効なレシピと互換性のあるプラグイン宣言がバニラの通信コーデックでエンコードされます。送信のタイミングとチャンネルはプラグインが決めます。 バニラのレシピホルダー形式には `recipe_holders_stream` を使います。
 
 クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
@@ -546,7 +550,7 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
-定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合には空でないアイテムの `RegistrySet` か、`RegistrySet.tag` で作ったアイテムタグを渡します。空気を指定すると `bad_argument` になります。API 1.107 より前のサーバーではタグも同様です。
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 

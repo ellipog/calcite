@@ -173,6 +173,26 @@ Otros módulos ayudan con el resto:
 | `calcite.item_instances` | Objetos únicos. Cada uno recibe un número de serie y una revisión en componentes privados y un registro guardado, y se rechaza la copia de una revisión antigua. Llámalo solo desde la instancia global. La cabecera del módulo explica cómo entregar un objeto de forma segura. |
 | `calcite.item_models` | Para una herramienta de compilación: crea las definiciones de objetos, los modelos, las texturas y los archivos de equipamiento de un paquete de recursos (`ModelPack`), que van en la carpeta del plugin antes de empaquetarlo. |
 
+### Comprobar las imágenes antes de crear el paquete {#check-image-files-before-packing}
+
+`TextureAsset.new` asocia un ID con su PNG. `identifier()` devuelve el ID, `texture_path()` la clave del recurso y `file()` la ruta relativa a la raíz del plugin. `TextureAsset.from_file` deduce el ID habitual. Una segunda clave explícita indica dónde busca ya la imagen el cliente. No cambia esa ubicación.
+
+Una ruta explícita debe indicar un PNG en `textures/`, por ejemplo `smith:textures/entity/ash.png`. Usa `none` como animación para las apariencias de animales y el equipo que se lleva puesto. Los metadatos de animación se aplican a los sprites de un atlas, como las texturas de bloques y objetos.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` enumera cada imagen una vez, empezando por las de los adultos. `EquipmentLayers.textures()` conserva el orden de dibujo. Dos partes del cuerpo pueden usar el mismo ID con archivos distintos. `missing_textures` enumera una vez cada archivo que falta en este espacio de nombres. Con `include_external` en `true` incluye también otros espacios. Solo comprueba los archivos añadidos a esta compilación.
+
 ### Conjuntos de equipamiento y estadísticas {#equipment-sets-and-stats}
 
 `calcite.equipment` lee lo que lleva puesto un jugador en un manejador de `"player_equipment_changed"`. `set_count(e, pieces)` cuenta cuántas piezas de un conjunto lleva, y `Bonuses` reúne hasta ocho efectos y los envía con [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` suma un número propio del plugin, como la probabilidad de crítico, de todo lo que lleva puesto el jugador. El plugin decide qué hace con él.
@@ -415,6 +435,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` rellena primero las pilas que coincidan y después las ranuras vacías. Se aplica el menor valor entre `max_stack_size` del objeto y el límite opcional por ranura (de 1 a 99, por defecto 99). `remove` retira los objetos que coincidan en el orden indicado. Ambas operaciones usan la cantidad solicitada, ignoran la cantidad de la muestra y devuelven cuánto movieron. Deben coincidir los datos privados, las cantidades anidadas y los encantamientos inactivos. `stack(slot)` lee el resultado previsto.
 
 El plan no cambia el inventario. Si nada ha cambiado, `transaction()` devuelve `none`. En caso contrario, construye la solicitud y envíala con `player_item_transaction` para el mismo jugador. Solo se cotejan con la instantánea las ranuras modificadas. Cada instantánea admite hasta 262144 bytes. La solicitud completa sigue sujeta al límite anterior.
+
+### Comprobar un intercambio {#checking-a-trade}
+
+Consulta el plan actual con `stock`. Para tres pilas coincidentes de 5, 2 y 5 esmeraldas, `slots` enumera los números de ranura y las cantidades en el orden elegido. Con una muestra de cinco, `exact` incluye los números de la primera y la tercera ranura. `units` vale 12.
+
+El intercambio cuesta siete esmeraldas y una manzana. `quote` simula hasta 36 cobros en orden antes de intentar colocar hasta 36 recompensas. Cada par indica su cantidad. El cero omite esa entrada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` indica cuánto falta para cada cobro, en orden, y omite las recompensas. `StorageQuote.Overflow` indica cuánto sobra de cada recompensa, en orden. Ambos conservan los ceros. `StorageQuote.Fits` incluye los cambios previos y contiene `none` si no hay cambios netos.
+
+La consulta deja el plan intacto y no reserva nada. Llama a `build` para comprobar el tamaño de la solicitud. Envíala para el mismo jugador y comprueba después `player_item_sequence`. El intercambio aún puede fallar si ha cambiado una ranura o una recompensa está vinculada a otra persona.
 
 ## Menús sobre cualquier cosa {#menus-over-anything}
 

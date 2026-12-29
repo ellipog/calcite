@@ -173,6 +173,26 @@ Andra moduler hjälper till med resten:
 | `calcite.item_instances` | Föremål som det bara finns ett av. Varje föremål får ett serienummer och en revision i privata komponenter och en sparad post, och en kopia med en gammal revision nekas. Anropa den bara från den globala instansen. Modulens filhuvud förklarar hur du levererar ett föremål säkert. |
 | `calcite.item_models` | För ett byggverktyg: skapar föremålsdefinitionerna, modellerna, texturerna och utrustningsfilerna i ett resurspaket (`ModelPack`), som läggs i pluginens mapp innan den paketeras. |
 
+### Kontrollera bilderna före paketering {#check-image-files-before-packing}
+
+`TextureAsset.new` kopplar ett ID till en PNG-fil. `identifier()` ger ID:t, `texture_path()` ger resursnyckeln och `file()` ger sökvägen från tilläggets rot. `TextureAsset.from_file` härleder ID:t för en vanlig sökväg. En andra nyckel anger var klienten redan letar efter bilden. Den ändrar inte sökvägen i klienten.
+
+En uttrycklig sökväg måste ange en PNG-fil under `textures/`, till exempel `smith:textures/entity/ash.png`. Ange `none` för animering av djurs utseenden och utrustning som bärs. Animeringsdata gäller bilder i en texturatlas, till exempel block- och föremålstexturer.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` listar varje bild en gång, med vuxna djur först. `EquipmentLayers.textures()` följer ritordningen. Två kroppsdelar kan använda samma ID med olika filer. `missing_textures` listar varje fil som saknas i den här namnrymden en gång. Sätt `include_external` till `true` för att ta med andra namnrymder. Kontrollen omfattar bara filer som lagts till i det här bygget.
+
 ### Utrustningsset och egenskaper {#equipment-sets-and-stats}
 
 `calcite.equipment` läser vad en spelare har på sig i en `"player_equipment_changed"`-hanterare. `set_count(e, pieces)` räknar hur många delar av ett set spelaren har på sig, och `Bonuses` samlar upp till åtta effekter och skickar dem med [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` summerar ett eget tal för pluginen, som chans till kritisk träff, över det som spelaren har på sig. Pluginen bestämmer vad det gör.
@@ -415,6 +435,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` fyller först på matchande staplar och använder sedan tomma platser. Det lägsta värdet av föremålets `max_stack_size` och den valfria gränsen per plats (1 till 99, normalt 99) gäller. `remove` tar matchande föremål i angiven ordning. Båda använder det begärda antalet, bortser från antalet i provet och returnerar antalet som flyttades. Privata data, antal i inneslutna staplar och inaktiva förtrollningar måste stämma. `stack(slot)` läser det planerade resultatet.
 
 Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` värdet `none`. Bygg annars begäran och skicka den med `player_item_transaction` för samma spelare. Bara ändrade platser jämförs med ögonblicksbilden. Varje ögonblicksbild får vara högst 262144 byte. Gränsen ovan gäller fortfarande hela begäran.
+
+### Kontrollera ett byte {#checking-a-trade}
+
+Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med fem i exempelstapeln innehåller `exact` numren på den första och tredje platsen. `units` är 12.
+
+Bytet kostar sju smaragder och ett äpple. `quote` provar upp till 36 kostnader i ordning innan den försöker placera upp till 36 belöningar. Varje par anger antalet. Noll hoppar över raden.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` anger hur mycket som saknas för varje kostnad i ordning och hoppar över belöningarna. `StorageQuote.Overflow` anger hur mycket som inte fick plats i samma ordning som belöningarna. Båda behåller nollorna. `StorageQuote.Fits` inkluderar tidigare ändringar och innehåller `none` om ingen nettoändring återstår.
+
+Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
 
 ## Menyer över vad som helst {#menus-over-anything}
 
