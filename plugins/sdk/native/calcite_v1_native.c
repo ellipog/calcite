@@ -3792,4 +3792,20 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
     return t->game_event_info(t->host, ctx, event, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 469u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_list) + sizeof(t->permission_list) || t->permission_list == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_list(t->host, ctx, in_namespaces, after_ptr, after_len, limit, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 470u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_minecart_explode) + sizeof(t->live_minecart_explode) || t->live_minecart_explode == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_minecart_explode(t->host, ctx, cart, igniter, speed);
+}
+
 #endif

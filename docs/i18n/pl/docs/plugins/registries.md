@@ -87,6 +87,20 @@ Argument `properties` to złożony tag NBT. Zawiera `properties` z listą warto�
 
 Funkcja `id_resolve` wyszukuje po nazwie zarówno wpisy dodane przez wtyczki, jak i standardowe wpisy gry.
 
+`calcite.registry_sets.RegistrySet` przechowuje wpisy jednego rejestru w kolejności dodawania. Dla duplikatu `add` i `add_entry` zwracają false. `names` daje kopię listy nazw, a `entries` wyszukuje je dla bieżącego wywołania.
+
+Używaj `from_nbt` i `to_nbt` do predykatów, które przyjmują nazwę, listę nazw lub tag taki jak `#minecraft:logs`. Tag pozostaje tagiem. `contains` sprawdza aktualne paczki przez `id_in_tag`. Sprawdzenie może się nie udać podczas ładowania lub dla nieznanego tagu. Dla tagu `names` zwraca `none`, a `entries` zwraca `unsupported`. `entries` daje `not_found`, jeśli przeładowanie usunęło jedną z nazw. `contains` nadal działa dla pozostałych. W [instancji live](live-instance.md) `live_tag` podaje zawartość tagu. W wywołaniu `"feature"` można sprawdzać tylko tagi bloków, a nieistniejący tag jest pusty.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## Zdarzenia gry {#game-events}
 
 W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")`, aby uzyskać uchwyt zdarzenia kroku. Przekaż go do `ctx.game_event_info`, aby odczytać zasięg (`range`) 16 bloków i częstotliwość (`frequency`) 1. Odczyt nie wymaga dodatkowych uprawnień. Wtyczka z instancją live może wysłać zdarzenie przez `live_game_event`.

@@ -459,6 +459,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_light`、`live_biome` | ある位置の明るさとバイオーム。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 近くのプレイヤーへの音、パーティクル、レベルイベント、ひび。 |
 | `live_game_event`、`live_explode` | スカルクセンサーに知らせる、爆発を起こす。 |
+| `live_minecart_explode` | TNT 付きトロッコを爆発させます。ダメージは `igniter` に帰属し、`none` の場合はトロッコに点火した者に帰属します。`speed` は 1 ティックあたりのブロック数で、`-1.0` を渡すとトロッコ自身の水平速度を使います。`tnt_explodes` が無効なら false を返し、点火済みのトロッコだけを削除します。ダメージのハンドラーは実行できますが、入れ子の `explosion` イベントは発生しません。 |
 | `live_loot` | ルートテーブルを引きます。 |
 | `live_portal_exit` | ネザーポータルの行き先。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |

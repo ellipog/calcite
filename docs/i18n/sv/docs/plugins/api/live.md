@@ -2518,3 +2518,23 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
 
 Returnerar 0 vid framgång.
+
+## live_minecart_explode
+
+Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort. Ger `conflict` om en skyddsregel nekar, vagnen redan exploderar, en annan region äger den under den här ticken eller vagnens egen rörelse eller styrka inte är ändlig. Ger `not_found` i en chunk som inte är helt inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvvagn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Vem skadan tillskrivs, eller 0 för den som tände stubinen. Kan vara nollhandtaget. |
+| `speed` | `f64` | Hastigheten i block per tick. Högre hastighet ger en kraftigare explosion, upp till 5. Ange -1 för vagnens egen horisontella hastighet. Ett annat negativt värde, eller ett som inte är ändligt, ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.

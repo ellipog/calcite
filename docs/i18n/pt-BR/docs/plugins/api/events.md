@@ -1595,3 +1595,17 @@ Disparado antes de cada comando do lado clicado de uma placa com comandos habili
 | `pos` | `block_pos` | não | A posição do bloco da placa. |
 | `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
 | `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |
+
+## player_natural_spawning
+
+Chamado no máximo uma vez por tick para cada jogador que não seja espectador, antes da geração natural e somente quando algum tipo de criatura está abaixo do seu limite. Um jogador que está se desconectando não é consultado e conta com o raio padrão. Cancelar exclui a contribuição desse jogador naquele tick. Outro jogador ainda pode permitir o mesmo chunk.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, inclusive no modo criativo. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do jogador. |
+| `radius` | `i32` | sim | O raio em chunks, inicialmente 8. Aceita inteiros de 0 a 8. Zero não contribui com nenhum chunk. Um grupo só pode começar em um chunk válido cuja distância horizontal até o centro em blocos seja menor que 16 vezes o raio. |

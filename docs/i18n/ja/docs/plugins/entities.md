@@ -108,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 `events` と `world_write` が必要です。リージョンの端の近くでは範囲がリージョンの外に出ることがあり、その場合 `entities_in_box` は `out_of_region` で失敗します。
 
+## 表示エンティティとインタラクション {#displays-and-interactions}
+
+`calcite.displays` は保存対象のエンティティを編集します。変更はそのエンティティを追跡する全員に反映されます。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。生成と編集には `world_write` が必要で、ステップの終了時に反映されます。特定のプレイヤーだけに見せる場合は仮想オブジェクトを使います。
+
+`DisplayState.read` は変換、明るさ、表示内容を返します。表示エンティティの幅と高さは描画を省略するかどうかの判定に使われます。インタラクションでは当たり判定の大きさが変わります。`Interaction.read` では最後の攻撃と使用の記録があれば、それぞれのプレイヤーの UUID とゲーム内のティックも取得できます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+`DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。`clear_brightness` を使うとこの設定を解除し、ワールドの明るさに戻せます。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
+
+`ItemEdit` を使うには `DisplayEdit.spawn` に `DisplayKind.Item(some(stack))` を渡します。後からスタックを保持したまま `item_display` を変更できます。アイテムのコンポーネントをマージしてもスタック全体を確実に置き換えることはできません。ブロックを表示するには解決済みの `BlockData` を渡します。
+
 ## モブへの命令 {#mob-orders}
 
 プラグインは、モブの AI を置き換えなくても行動を指示できます。`mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target`、`mob_attack` は、イベント、タスク、コマンドから、リージョン内のどのモブにも使えます。`providers` ケイパビリティと 1.45 以降のホストが必要です。次のプラグインは、ほかのプレイヤーを攻撃したプレイヤーにアイアンゴーレムを向かわせます：

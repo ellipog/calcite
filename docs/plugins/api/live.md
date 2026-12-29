@@ -2518,3 +2518,23 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
 
 Returns 0 on success.
+
+## live_minecart_explode
+
+Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already going off, another region owns it this tick, or its own motion or power isn't finite. Gives `not_found` in a chunk that isn't fully loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | A TNT minecart. |
+| `igniter` | [`handle:entity`](README.md#handles) | Who gets the credit for the damage, or 0 for whoever lit the cart. May be the null handle. |
+| `speed` | `f64` | The speed in blocks per tick. More speed gives a stronger blast, up to 5. Pass -1 for the cart's own horizontal speed. Another negative value, or one that isn't finite, gives `bad_argument`. |
+
+Returns 1 for yes and 0 for no.

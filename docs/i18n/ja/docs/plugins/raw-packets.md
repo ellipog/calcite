@@ -186,6 +186,28 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 | `bad_handle` | `connection` が接続のハンドルでない。 |
 | `budget_exceeded` | 呼び出しのキューに入った変更が 8 MiB を超える。 |
 
+### 地図に描画する {#drawing-on-a-map}
+
+`calcite.maps` で指定した接続に長方形のピクセル領域を送信できます。送信には `raw_packets` とプロトコル 779 が必要です。装飾や保存済みの地図データは変わりません。次のサーバー更新で上書きされることがあります。`filled_map(id)` は既存の ID を使うアイテムを作り、`map_id(ctx, item)` はその ID を読み取ります。縮尺とロック状態はライブインスタンスの `live_map` で取得します。
+
+表示ごとに別の `Canvas` を使います。`Canvas.new()` は透明な状態で始まります。`Canvas.new(base)` には行順に並べた 16,384 バイトを渡します。`put` と `fill` に `none` を渡すと背景が見えます。バイト値 0–3 は透明色で、248–255 は無効です。`draw` は入力全体を検証してから座標 0–127 に切り詰めます。`packed` はブロックの `map_color` と 0–3 の明るさを組み合わせます。`Palette.from_rgb` にはバイト値 4–247 の順に 244 色を渡します。`nearest` は最大 244 色を調べ、アルファ値が 128 未満なら 0 を返します。
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` は表示全体を返します。背景がある場合も、最初にこれを送信してください。`changes()` は変更箇所の間のピクセルも含む 1 つの長方形を返します。キャンバスは保存済みの地図のピクセルを知らないため、背景がなければその部分は透明になります。その長方形の必要な送信をすべてキューに入れたら `acknowledge(patch)` を呼び出します。`changes()` の後に変わったピクセルは未送信のまま残ります。
+
+キャンバスがメモリに残るのは、ライブインスタンスか Wasm プラグインの `Global` の中だけです。通常のネイティブプラグインのメモリは呼び出しのたびに消去されます。その場合はキャンバスを作り直して `snapshot()` を送信してください。
+
 ## カスタムペイロードのチャンネル {#custom-payload-channels}
 
 `channel_register(channel, states)` は読み込み時にチャンネルを登録し、`states` が指定するプロトコル状態で開きます。状態ごとに 1 ビットで、`1u32 << PROTOCOL_STATE_LOGIN`、`PROTOCOL_STATE_CONFIGURATION`、`PROTOCOL_STATE_PLAY` です。Calcite は、コンフィグレーションとプレイで開いているチャンネルを、各クライアントがそれらの状態に入るときに `minecraft:register` で通知し、各クライアントが通知したチャンネルを保持します（最大 256 個、それぞれ最大 128 バイト）。
