@@ -511,6 +511,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 `JukeboxSong.live` and `Instrument.live` read the highest-priority selected pack's file with `live`. A missing file returns `not_found`. Use `JukeboxSong.read` or `Instrument.read` for JSON you already have. On an `ItemEdit`, `set_song` takes a song key and `song_of` reads the effective key. `InstrumentRef.set` and `InstrumentRef.read` also support an inline `Instrument<Tag>`. Build the item to check its references.
 
+## Block sound sets
+
+A `BlockSoundSet` can specify separate sounds for breaking, stepping, placing, hitting and landing. Each is optional and accepts a named or inline `SoundEvent`. Both `volume` (0.00001 to 10) and `pitch` (0.00001 to 2) default to 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+With `live`, `BlockSoundSet.live` reads the highest-priority file for a key. A missing file returns `not_found`. Use `BlockSoundSet.read` for JSON you already have. Save this example’s output as `data/minecraft/block_sound_set/amethyst_block.json` in a data pack. Editing the definition leaves the running world unchanged. Looking up a file by key does not tell you which set a block state uses.
+
 ## In a data pack
 
 The files in a plugin's `data/`, and in any other data pack, can name the plugin's blocks, items, components, fluids and entity types by their IDs, in recipes, tags, loot tables, advancements, enchantments and block transformers.

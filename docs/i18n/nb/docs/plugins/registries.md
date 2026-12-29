@@ -511,6 +511,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 Med `live` leser `JukeboxSong.live` og `Instrument.live` filen fra den valgte pakken med høyest prioritet som inneholder den. Hvis filen mangler, får du `not_found`. Bruk `JukeboxSong.read` eller `Instrument.read` for JSON du allerede har. På en `ItemEdit` angir `set_song` nøkkelen til sangen, og `song_of` leser nøkkelen som gjelder. `InstrumentRef.set` og `InstrumentRef.read` støtter også et `Instrument<Tag>` definert direkte i gjenstanden. Referansene sjekkes når du bygger gjenstanden.
 
+## Lydsett for blokker {#block-sound-sets}
+
+Et `BlockSoundSet` kan angi egne lyder for å knuse, trå på, plassere, slå på og lande på en blokk. Hver lyd er valgfri og kan være en `SoundEvent` som angis med navn eller defineres direkte. Både `volume` (0,00001 til 10) og `pitch` (0,00001 til 2) har standardverdien 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Med `live` leser `BlockSoundSet.live` filen med høyest prioritet for en nøkkel. Hvis filen mangler, returneres `not_found`. Bruk `BlockSoundSet.read` for JSON du allerede har. Lagre resultatet fra eksemplet som `data/minecraft/block_sound_set/amethyst_block.json` i en datapakke. Redigeringen av definisjonen endrer ikke verdenen som kjører. Et oppslag med filnøkkelen viser ikke hvilket lydsett en blokktilstand bruker.
+
 ## I en datapack {#in-a-data-pack}
 
 Filene i `data/` til en plugin, og i alle andre datapacks, kan bruke ID-ene til pluginens blokker, items, komponenter, væsker og entitetstyper i oppskrifter, tagger, loot tables, advancements, enchantments og blokktransformatorer.

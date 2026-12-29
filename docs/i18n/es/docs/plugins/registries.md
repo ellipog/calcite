@@ -511,6 +511,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 Con `live`, `JukeboxSong.live` y `Instrument.live` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. Si falta, devuelven `not_found`. Usa `JukeboxSong.read` o `Instrument.read` si ya tienes el JSON. En un `ItemEdit`, `set_song` acepta la clave de una canción y `song_of` lee la clave efectiva. `InstrumentRef.set` e `InstrumentRef.read` también admiten un `Instrument<Tag>` definido en el objeto. Las referencias se comprueban al construir el objeto.
 
+## Conjuntos de sonidos de bloques {#block-sound-sets}
+
+Un `BlockSoundSet` permite usar distintos sonidos al romper, pisar, colocar o golpear un bloque y al aterrizar sobre él. Cada sonido es opcional y admite un `SoundEvent` por nombre o definido en línea. Tanto `volume` (de 0,00001 a 10) como `pitch` (de 0,00001 a 2) valen 1 por defecto.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Con `live`, `BlockSoundSet.live` lee el archivo de mayor prioridad para una clave. Si falta, devuelve `not_found`. Usa `BlockSoundSet.read` para el JSON que ya tengas. Guarda el resultado de este ejemplo como `data/minecraft/block_sound_set/amethyst_block.json` en un paquete de datos. Editar la definición no cambia el mundo en ejecución. La consulta por clave no indica qué conjunto usa un estado de bloque.
+
 ## En un paquete de datos {#in-a-data-pack}
 
 Los archivos del `data/` de un plugin, y los de cualquier otro paquete de datos, pueden nombrar por su ID los bloques, objetos, componentes, fluidos y tipos de entidad del plugin, en recetas, etiquetas, tablas de botín, avances, encantamientos y transformadores de bloques.

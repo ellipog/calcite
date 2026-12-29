@@ -511,6 +511,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 具备 `live` 权限时，`JukeboxSong.live` 和 `Instrument.live` 会在包含该文件的已选数据包中，读取优先级最高的那个包里的文件。如果文件不存在，则返回 `not_found`。已有 JSON 可以用 `JukeboxSong.read` 或 `Instrument.read` 读取。在 `ItemEdit` 上，`set_song` 接受曲目键，`song_of` 读取实际生效的键。`InstrumentRef.set` 和 `InstrumentRef.read` 还支持直接在物品中定义的 `Instrument<Tag>`。构建物品时会检查引用。
 
+## 方块音效集 {#block-sound-sets}
+
+`BlockSoundSet` 可分别指定破坏方块、在方块上行走、放置方块、敲击方块和落在方块上时的音效。每个音效均可省略，也可以按名称引用或内联定义 `SoundEvent`。`volume`（0.00001 到 10）与 `pitch`（0.00001 到 2）的默认值均为 1。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+拥有 `live` 权限时，`BlockSoundSet.live` 会读取指定键对应的最高优先级文件。如果文件不存在，则返回 `not_found`。已有的 JSON 可以用 `BlockSoundSet.read` 读取。请将此示例的输出保存到数据包中的 `data/minecraft/block_sound_set/amethyst_block.json`。编辑定义不会改变运行中的世界。按键查找文件无法确定某个方块状态使用的音效集。
+
 ## 在数据包中 {#in-a-data-pack}
 
 插件的 `data/` 以及其他任何数据包中的文件，都可以在配方、标签、战利品表、进度、魔咒和方块变换器中，用 ID 引用插件的方块、物品、组件、流体和实体类型。

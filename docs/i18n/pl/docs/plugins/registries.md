@@ -511,6 +511,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 Z uprawnieniem `live` funkcje `JukeboxSong.live` i `Instrument.live` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Gdy pliku brakuje, zwracają `not_found`. Do odczytu gotowego JSON użyj `JukeboxSong.read` lub `Instrument.read`. Dla `ItemEdit` funkcja `set_song` przyjmuje klucz utworu, a `song_of` odczytuje obowiązujący klucz. `InstrumentRef.set` i `InstrumentRef.read` obsługują też `Instrument<Tag>` zdefiniowany bezpośrednio w przedmiocie. Odwołania są sprawdzane podczas tworzenia przedmiotu.
 
+## Zestawy dźwięków bloków {#block-sound-sets}
+
+`BlockSoundSet` pozwala osobno określić dźwięki niszczenia, stąpania, stawiania, uderzania i lądowania na bloku. Każdy dźwięk jest opcjonalny. Możesz podać nazwę zdarzenia `SoundEvent` lub zdefiniować je bezpośrednio. Wartością domyślną zarówno `volume` (od 0,00001 do 10), jak i `pitch` (od 0,00001 do 2) jest 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Z uprawnieniem `live` metoda `BlockSoundSet.live` odczytuje plik o najwyższym priorytecie dla danego klucza. Jeśli pliku brakuje, zwraca `not_found`. Do odczytu gotowego JSON użyj `BlockSoundSet.read`. Zapisz wynik przykładu w paczce danych jako `data/minecraft/block_sound_set/amethyst_block.json`. Edycja definicji nie zmienia działającego świata. Wyszukanie pliku po kluczu nie wskazuje, którego zestawu używa dany stan bloku.
+
 ## W paczce danych {#in-a-data-pack}
 
 Pliki w katalogu `data/` wtyczki oraz w każdej innej paczce danych mogą odwoływać się do bloków, przedmiotów, komponentów, płynów i typów bytów wtyczki za pomocą ich identyfikatorów. Możesz ich używać w recepturach, tagach, tabelach łupów, postępach, zaklęciach i przekształceniach bloków.

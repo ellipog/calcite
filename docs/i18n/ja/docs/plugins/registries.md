@@ -511,6 +511,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 `live` があれば、`JukeboxSong.live` と `Instrument.live` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `Instrument.read` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
 
+## ブロックのサウンドセット {#block-sound-sets}
+
+`BlockSoundSet` では、ブロックの破壊、歩行、設置、打撃、着地の音を個別に指定できます。いずれも省略可能で、`SoundEvent` を名前で参照するか、その場で定義します。`volume`（0.00001～10）と `pitch`（0.00001～2）の既定値はどちらも 1 です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+`live` 権限があると、`BlockSoundSet.live` は指定したキーに対して最も優先度の高いファイルを読みます。ファイルがなければ `not_found` を返します。手元の JSON には `BlockSoundSet.read` を使います。この例の出力はデータパックの `data/minecraft/block_sound_set/amethyst_block.json` に保存します。定義を編集しても実行中のワールドは変わりません。キーでファイルを取得するだけでは、ブロックの状態がどのセットを使用するかは分かりません。
+
 ## データパックの中 {#in-a-data-pack}
 
 プラグインの `data/` やほかのデータパックのファイルは、レシピ、タグ、ルートテーブル、進捗、エンチャント、ブロック変換で、プラグインのブロック、アイテム、コンポーネント、液体、エンティティの種類を ID で指定できます。
