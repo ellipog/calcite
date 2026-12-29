@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Med `BlockData.parse` fyller servern i standardvärdena. `matches` kontrollerar bara egenskaperna som står i mönstret. `merge` tillämpar bara dessa egenskaper och kräver ett mönster som lästs in från text för samma blocktyp. `text(true)` utelämnar standardvärden du inte angav. Ett block som lästs från världen, ändrats, slagits ihop eller transformerats är inte längre ett mönster: det matchar bara exakt sitt eget tillstånd, och `merge` nekar det. `transform` använder `blocks_transform` på ett enda tillstånd. Bara `place` ändrar världen och kräver `world_write` precis som `block_set`.
 
+## Beacon {#beacons}
+
+`Beacon.read` tar en ögonblicksbild i den aktuella regionen eller på servern med `whole_world`. Menyn och betalningen förblir orörda. `tier` är pyramidens senast uppmätta nivå, från 0 till 4. En nyinläst beacon börjar på noll. Om strålen blockeras kan den tidigare nivån stå kvar. `primary` och `secondary` innehåller de valda `BeaconPower`-värdena även om pyramiden sedan dess har blivit mindre. En saknad blockentitet ger `not_found` och en annan typ ger `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` visar vilka effekter en puls skulle ge. Funktionen anger varken om strålen har fri väg eller vem som fick en effekt. Nivå noll eller en saknad primäreffekt ger en tom lista. Det andra valet räknas bara på nivå fyra. Om primäreffekten väljs igen höjs `amplifier` från 0 till 1. En annan sekundäreffekt följer efter primäreffekten. Varje effekt varar i `ticks` speltick. `Beacon.decode(bytes)` läser en sparad sammansatt NBT-tagg av typen `minecraft:beacon` på högst 1 MiB. Saknade eller okända krafter ger `none`. Om `Levels` saknas används noll. En ogiltig nivå ger `bad_layout`.
+
 ## Hur ett block är {#what-a-block-is-like}
 
 De här säger hur ett blocktillstånd är var det än placeras, för vanillas block och plugins egna. De kom med API 1.39, behöver varken värld eller kapabilitet och fungerar i varje scope när plugins har laddats. Bara ett lagringsanrop, `init` och `shutdown` hos en världsgenereringsleverantör och hanterarna för [åtgärdsposthändelserna](events.md#blocks-items-and-inventories) får `wrong_phase`.
