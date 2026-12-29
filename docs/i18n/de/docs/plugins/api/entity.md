@@ -440,13 +440,14 @@ Bei erfolgreichem Aufruf wird eine Trefferanimation vorgemerkt. Die Entität erl
 | 466 | 1.79 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Die Entität, die getroffen erscheinen soll. |
-| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. |
+| `entity` | [`handle:entity`](README.md#handles) | Der Spieler, Mob oder Rüstungsständer, der getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. Er wirkt nur auf die Kamera des betroffenen Spielers. |
 | `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+| `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
 
 Gibt bei Erfolg 0 zurück.

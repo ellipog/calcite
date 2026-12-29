@@ -336,7 +336,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
-| `live_entity_hurt_animation` | Zeigt den Treffer sofort und ohne Schaden an. Wie bei `entity_hurt_animation` einen Empfänger wählen oder mit `none` alle Spieler erreichen, die die Entität verfolgen. Nur ein ausdrücklich ausgewählter Spieler sieht seinen eigenen Treffer. |
+| `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
 | `live_entity_stack`, `live_entity_stack_set` | Lesen oder ändern über `LIVE_SLOT_*`, was die Entität hält, trägt oder selbst als Stapel darstellt. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Bestimmen, was Clients über die Entität erfahren. Dazu gehören synchronisierte Werte, Daten beim ersten Sichtkontakt, ein eigenes Spawn-Paket der Mod und synchronisierte Werte für fremde Entitäten. |

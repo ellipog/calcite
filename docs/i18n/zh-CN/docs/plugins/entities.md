@@ -63,7 +63,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_set_velocity(entity, velocity)` | 设置速度，单位为格每游戏刻。 | 某个轴的值不是有限值，或绝对值超过 10 时返回 `bad_argument`。`out_of_region`。 |
 | `entity_swing(entity, hand, kind, duration, to_self)` | 安排挥臂，不重置攻击强度。主手为 0，副手为 1。动作类型 0 表示无动作，1 表示挥击，2 表示刺击。时长以游戏刻为单位。设置 `to_self` 可让玩家本人也看到动作。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，调用仍会成功，但不会挥臂。挥臂无法提前结束，因此时长较长的挥臂会在其前半段遮住该实体的其他挥臂。 | 目标不是生物、手或动作类型未知，或时长为负数时返回 `bad_argument`。`out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
-| `entity_hurt_animation(entity, yaw, viewer)` | 将受击动画加入队列，不造成伤害或击退。`yaw` 从正前方起顺时针计量，单位为度。每次调用指定一名观看者，或用 `none` 向所有追踪者显示。只有明确指定玩家自己时，该玩家的视角才会倾斜。 | 角度不是有限数值时返回 `bad_argument`。实体或观看者在区域外时返回 `out_of_region`。 |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | 将受击动画加入队列，不造成伤害或击退。每次调用指定一名观看者，或用 `none` 向所有追踪该实体的玩家显示。玩家不会追踪自己，因此要让受击玩家本人也看到，请启用 `to_self`。`yaw` 是攻击的来向，从正前方起顺时针计量，单位为度。它只会让受击玩家自己的视角倾斜，其他人在任何角度下看到的动画都相同。 | 实体不是生物或角度不是有限数值时返回 `bad_argument`。观看者已离开或已死亡时返回 `stale_handle`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |

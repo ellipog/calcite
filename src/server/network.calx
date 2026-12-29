@@ -21978,6 +21978,15 @@ impl Network {
         return (self.locating.len(), self.locate_reads.len())
     }
 
+    /// A hurt animation of the player `id` as it's delivered to the player `watcher` alone, whose body
+    /// was another one when the plugin asked where `respawned`.
+    pub fn hurt_animation_for_test(mut self, id: i32, watcher: i32, respawned: bool) -> i32 {
+        let slot = self.slot_of_entity(watcher)!
+        let (d, body) = (self.connections[slot]!.value!.player.dim, self.connections[slot]!.value!.player.plugin_entity)
+        let viewer = plugin_player(self.connections[slot]!.value!)
+        return self.plugin_hurt_animation(d, id, 0.0f32, viewer, if respawned { body + 1 } else { body })
+    }
+
     /// `player_sent_chunks` and `player_chunk_sent` of the chunk at `x`, `z` for the player on the
     /// connection of the entity `id`, whom the call knows in the level `d`.
     pub fn sent_chunks_for_test(mut self, id: i32, d: usize, x: i32, z: i32, out: mut List<u8>) -> (i32, bool) {
@@ -48662,10 +48671,11 @@ impl Network {
                     _ = self.swing_hand(mut con, hand, kind, duration, to_self)
                     self.put_conn(slot, con)
                 },
-                EntityAction.HurtAnimation(yaw, viewer, watching) => {
+                EntityAction.HurtAnimation(yaw, viewer, watching, to_self) => {
                     if self.connections[slot]!.value!.player.removed { return }
                     let id = self.connections[slot]!.value!.player.entity_id
                     _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching)
+                    if to_self { self.plugin_hurt_self(slot, yaw, viewer) }
                 },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
                 _ => {},
@@ -48707,7 +48717,7 @@ impl Network {
         let altered: i32? = match order.action {
             EntityAction.Modify(MobOrder.Navigate(_, _, _, _)) | EntityAction.Modify(MobOrder.Stop) | EntityAction.Modify(MobOrder.LookAt(_, _, _)) => none,
             EntityAction.Modify(MobOrder.Target(_)) | EntityAction.Modify(MobOrder.Goals) => none,
-            EntityAction.HurtAnimation(_, _, _) => none,
+            EntityAction.HurtAnimation(_, _, _, _) => none,
             EntityAction.Modify(MobOrder.Attack(hit)) => some(hit),
             _ => some(id),
         }
@@ -48752,7 +48762,7 @@ impl Network {
                 self.show_outside_tick(d)
             },
             EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
-            EntityAction.HurtAnimation(yaw, viewer, watching) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
+            EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
@@ -48799,6 +48809,15 @@ impl Network {
         self.send(mut con, packet, State.Play)
         self.put_conn(slot, con)
         return STATUS_OK
+    }
+
+    // The hit player's own camera tilted too, once where they're also the call's viewer.
+    fn plugin_hurt_self(mut self, slot: usize, yaw: f32, viewer: u64) {
+        if viewer != 0 and self.plugin_slot(viewer) == some(slot) { return }
+        var con = self.take_conn(slot) else return
+        let me = con.player.entity_id
+        self.send(mut con, ClientboundHurtAnimation { entity_id: me, yaw: yaw + 90.0f32 }, State.Play)
+        self.put_conn(slot, con)
     }
 
     // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,
@@ -192093,9 +192112,9 @@ impl HostV1 for LentServer {
         return status
     }
 
-    fn live_entity_hurt_animation(mut self, ctx: CtxToken, entity: AbiHandle, yaw: f32, viewer: AbiHandle) -> i32 {
+    fn live_entity_hurt_animation(mut self, ctx: CtxToken, entity: AbiHandle, yaw: f32, viewer: AbiHandle, to_self: bool) -> i32 {
         var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_hurt_animation(entity, yaw, viewer)
+        let status = n.value.on_live_entity_hurt_animation(entity, yaw, viewer, to_self)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -196125,18 +196144,27 @@ impl Network {
         return STATUS_OK
     }
 
-    fn on_live_entity_hurt_animation(mut self, entity: AbiHandle, yaw: f32, viewer: AbiHandle) -> i32 {
-        if not yaw.is_finite() { return STATUS_BAD_ARGUMENT }
-        if not viewer.is_null() and not viewer.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+    fn on_live_entity_hurt_animation(mut self, entity: AbiHandle, yaw: f32, viewer: AbiHandle, to_self: bool) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        var hurt: usize? = none
         let (d, id) = match found {
             LiveFound.Player(slot) => {
                 if self.connections[slot]!.value!.player.removed { return STATUS_STALE_HANDLE }
+                if to_self { hurt = some(slot) }
                 self.live_player_at(slot)
             },
-            LiveFound.Mob(ed, eid) => (ed, eid),
+            LiveFound.Mob(ed, eid) => {
+                if not self.entities[ed]!.value!.list.is_mob(eid) and not self.entities[ed]!.value!.list.is_stand(eid) { return STATUS_BAD_ARGUMENT }
+                (ed, eid)
+            },
         }
-        return self.plugin_hurt_animation(d, id, yaw, viewer.raw)
+        if not yaw.is_finite() { return STATUS_BAD_ARGUMENT }
+        if not viewer.is_null() and not viewer.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        let status = self.plugin_hurt_animation(d, id, yaw, viewer.raw)
+        if status == STATUS_OK {
+            if let slot = hurt { self.plugin_hurt_self(slot, yaw, viewer.raw) }
+        }
+        return status
     }
 
     fn on_live_entity_event(mut self, entity: AbiHandle, event: u32) -> i32 {

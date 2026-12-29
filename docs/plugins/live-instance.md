@@ -336,7 +336,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
-| `live_entity_hurt_animation` | Shows the hit immediately without damage. As with `entity_hurt_animation`, choose one viewer or use `none` for everyone tracking the entity. Only a named viewer can see their own hit. |
+| `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |

@@ -3,11 +3,13 @@
 module test.plugin_hurt_animation
 
 import plugin.abi_v1.{
-    AbiHandle, CAP_LIVE, CAP_WORLD_WRITE, CtxToken, EntitySnapshot, FEATURES_ALL, FN_ENTITY_HURT_ANIMATION, FN_LIVE_ENTITY_HURT_ANIMATION,
+    AbiHandle, BlockBox, CAP_LIVE, CAP_WORLD_WRITE, CtxToken, EntitySnapshot, FEATURES_ALL, FN_ENTITY_HURT_ANIMATION, FN_LIVE_ENTITY_HURT_ANIMATION,
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, Invocation, PlayerInfo, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY,
     STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, check_call,
 }
-import plugin.host.{Bindings, EntityAction, HostBox, OnlinePlayer, collect_effects}
+import plugin.host.{
+    Bindings, EntityAction, EntityNbtRead, EventEntity, HostBox, LentRegionEntities, OnlinePlayer, collect_effects, mob_handle,
+}
 import server.regions.{Owners}
 import protocol.play.{ClientboundHurtAnimation, ServerboundMovePlayerPos}
 import protocol.state.{State}
@@ -20,6 +22,28 @@ import test.support.hostile.{Rig, chunks_received, packet, stopped}
 import test.support.live_probe.{joined, lines, probe, step}
 import test.support.plugin_fixture.{
     build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+// One mob, in the region that calls, while the viewer is in another.
+struct Mobs {
+    world: u64
+}
+
+impl LentRegionEntities for Mobs {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
+        return self.anywhere(raw)
+    }
+
+    fn anywhere(self, raw: u64) -> EventEntity? {
+        if raw != mob_handle(1) { return none }
+        return some(EventEntity { world: self.world, region: 2, snapshot: EntitySnapshot { entity: raw, flags: 64 } })
+    }
+
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead {
+        return EntityNbtRead.Missing
+    }
+
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {}
 }
 
 // A private order must follow neither a recycled connection slot nor a respawned player.
@@ -35,13 +59,19 @@ fn orders(scope: u32, keep: bool) {
     b.whole = scope == SCOPE_SERVER
     b.region = 2
     b.region_world = world
+    b.region_entities = some(Mobs { world: world })
     var host = HostBox.new(String("flinch"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
     let state = host.attach(b)
     let ctx = host.begin(scope, false, [])
     var calls = host.wasm_host()
     let old = AbiHandle.make(HANDLE_PLAYER, 1, 6)
-    assert(calls.entity_hurt_animation(ctx, body, 0.0f32, old) == STATUS_STALE_HANDLE)
-    let status = calls.entity_hurt_animation(ctx, body, 20.0f32, player)
+    // The entity is looked at before the viewer, and this one is in another region.
+    let former = calls.entity_hurt_animation(ctx, body, 0.0f32, old, false)
+    assert(former == (if scope == SCOPE_SERVER { STATUS_STALE_HANDLE } else { STATUS_OUT_OF_REGION }))
+    if scope == SCOPE_REGION {
+        assert(calls.entity_hurt_animation(ctx, AbiHandle { raw: mob_handle(1) }, 0.0f32, player, false) == STATUS_OUT_OF_REGION)
+    }
+    let status = calls.entity_hurt_animation(ctx, body, 20.0f32, player, false)
     assert(status == (if scope == SCOPE_SERVER { STATUS_OK } else { STATUS_OUT_OF_REGION }))
     let effects = collect_effects(state, keep)
     host.end()
@@ -51,8 +81,8 @@ fn orders(scope: u32, keep: bool) {
     }
     assert(effects.entity_orders.len() == 1)
     let order = effects.entity_orders[0].copy()
-    let EntityAction.HurtAnimation(yaw, viewer, watching) = order.action else panic("missing animation")
-    assert(order.target == body.raw and viewer == player.raw and watching == body.raw and yaw == 20.0f32)
+    let EntityAction.HurtAnimation(yaw, viewer, watching, to_self) = order.action else panic("missing animation")
+    assert(order.target == body.raw and viewer == player.raw and watching == body.raw and yaw == 20.0f32 and not to_self)
 }
 
 fn permissions() {
@@ -73,7 +103,7 @@ fn permissions() {
 }
 
 const ORDINARY: str = #"
-import calcite.{BlockBox, Entity, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE}
+import calcite.{BlockBox, Entity, Player, REGISTRY_ENTITY_TYPE, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_STALE_HANDLE, Vec3}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text}
 
@@ -88,21 +118,41 @@ pub fn show(ctx: RegionCtx, src: Source, what: String) -> Text ! Text {
     let me = ctx.player_entity(player)!
     let other = ctx.player_by_name(String("Alex"))!
     match what {
-        "all" => ctx.entity_hurt_animation(me, -25.0f32, none)!,
-        "one" => ctx.entity_hurt_animation(me, 42.0f32, some(other))!,
-        "self" => ctx.entity_hurt_animation(me, -90.0f32, some(player))!,
+        "all" => ctx.entity_hurt_animation(me, -25.0f32, none, false)!,
+        "one" => ctx.entity_hurt_animation(me, 42.0f32, some(other), false)!,
+        "self" => ctx.entity_hurt_animation(me, -90.0f32, some(player), false)!,
         "pig" => {
             let area = BlockBox { min_x: 6, min_y: -60, min_z: 6, max_x: 7, max_y: -57, max_z: 7 }
             let nearby = ctx.entities_in_box(ctx.world_by_name(String("minecraft:overworld"))!, area)!
             if nearby.len() != 1 { fail Text.plain("expected one pig") }
-            ctx.entity_hurt_animation(Entity { raw: nearby[0].entity }, 0.0f32, some(other))!
+            ctx.entity_hurt_animation(Entity { raw: nearby[0].entity }, 0.0f32, some(other), true)!
+        },
+        "both" => ctx.entity_hurt_animation(me, 10.0f32, none, true)!,
+        "pair" => ctx.entity_hurt_animation(me, 20.0f32, some(other), true)!,
+        "once" => ctx.entity_hurt_animation(me, 30.0f32, some(player), true)!,
+        "fresh" => {
+            let world = ctx.world_by_name(String("minecraft:overworld"))!
+            let at = Vec3 { x: 5.5, y: -60.0, z: 5.5 }
+            let cow = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "cow")!, at, [])!
+            ctx.entity_hurt_animation(cow, 40.0f32, none, true)!
+            let sign = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "marker")!, at, [])!
+            let err(e) = ctx.entity_hurt_animation(sign, f32.NAN, none, false) else fail Text.plain("accepted a marker")
+            if e.code != STATUS_BAD_ARGUMENT { fail Text.plain(String(e.name())) }
+            return Text.plain("shown {cow.raw}")
+        },
+        "dead" => {
+            let sam = ctx.player_by_name(String("Sam"))!
+            let err(e) = ctx.entity_hurt_animation(me, 0.0f32, some(sam), true) else fail Text.plain("accepted a dead viewer")
+            if e.code != STATUS_STALE_HANDLE { fail Text.plain(String(e.name())) }
         },
         "invalid" => {
+            let err(gone) = ctx.entity_hurt_animation(Entity { raw: me.raw + 1 }, f32.NAN, none, false) else fail Text.plain("accepted a stale entity")
+            if gone.code != STATUS_STALE_HANDLE { fail Text.plain(String(gone.name())) }
             for yaw in [f32.NAN, f32.INFINITY, -f32.INFINITY] {
-                let err(e) = ctx.entity_hurt_animation(me, yaw, none) else fail Text.plain("accepted yaw")
+                let err(e) = ctx.entity_hurt_animation(me, yaw, none, false) else fail Text.plain("accepted yaw")
                 if e.code != STATUS_BAD_ARGUMENT { fail Text.plain(String(e.name())) }
             }
-            let err(wrong) = ctx.entity_hurt_animation(me, 0.0f32, some(Player { raw: me.raw })) else fail Text.plain("accepted entity")
+            let err(wrong) = ctx.entity_hurt_animation(me, 0.0f32, some(Player { raw: me.raw }), false) else fail Text.plain("accepted entity")
             if wrong.code != STATUS_BAD_HANDLE { fail Text.plain(String(wrong.name())) }
         },
         _ => fail Text.plain("unknown"),
@@ -115,6 +165,8 @@ const LIVE: str = #"
 struct Probe {
     viewer: u64 = 0
     pig: u64 = 0
+    sam: u64 = 0
+    body: u64 = 0
 }
 
 fn register(_ctx: GlobalCtx) ! AbiError {}
@@ -130,11 +182,11 @@ impl Probe {
         if n == 0 {
             self.viewer = player.raw
         } else if n == 1 {
-            try ctx.live_entity_hurt_animation(me, 14.0f32, some(Player { raw: self.viewer }))
+            try ctx.live_entity_hurt_animation(me, 14.0f32, some(Player { raw: self.viewer }), false)
         } else if n == 2 {
-            try ctx.live_entity_hurt_animation(me, 0.0f32, none)
+            try ctx.live_entity_hurt_animation(me, 0.0f32, none, false)
         } else if n == 3 {
-            try ctx.live_entity_hurt_animation(me, 33.0f32, some(player))
+            try ctx.live_entity_hurt_animation(me, 33.0f32, some(player), false)
         } else if n == 4 {
             let at = Location { x: 6.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }
             let pig = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), at, nbt("\{NoAI:1b,Silent:1b,NoGravity:1b\}"))
@@ -143,14 +195,31 @@ impl Probe {
         } else if n == 5 {
             let pig = Entity { raw: self.pig }
             let before = try ctx.live_entity(pig)
-            try ctx.live_entity_hurt_animation(pig, -45.0f32, none)
+            try ctx.live_entity_hurt_animation(pig, -45.0f32, none, false)
             let after = try ctx.live_entity(pig)
             if before.health != after.health or before.vx != after.vx or before.vy != after.vy or before.vz != after.vz { say(ctx, "the pig changed") }
         } else if n == 6 {
             let pig = Entity { raw: self.pig }
             try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
-            if let err(e) = ctx.live_entity_hurt_animation(pig, 0.0f32, none) { say(ctx, String(e.name())) }
-            if let err(e) = ctx.live_entity_hurt_animation(me, f32.INFINITY, none) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.live_entity_hurt_animation(pig, 0.0f32, none, false) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.live_entity_hurt_animation(pig, f32.NAN, none, false) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.live_entity_hurt_animation(me, f32.INFINITY, none, false) { say(ctx, String(e.name())) }
+            let at = Location { x: 6.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }
+            let boat = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "oak_boat"), at, [])
+            if let err(e) = ctx.live_entity_hurt_animation(boat, 0.0f32, none, false) { say(ctx, String(e.name())) }
+            try ctx.live_entity_remove(boat, LIVE_REMOVE_DISCARD)
+        } else if n == 7 {
+            try ctx.live_entity_hurt_animation(me, 50.0f32, none, true)
+        } else if n == 8 {
+            try ctx.live_entity_hurt_animation(me, 60.0f32, some(Player { raw: self.viewer }), true)
+        } else if n == 9 {
+            try ctx.live_entity_hurt_animation(me, 70.0f32, some(player), true)
+        } else if n == 10 {
+            self.sam = player.raw
+            self.body = me.raw
+        } else if n == 11 {
+            if let err(e) = ctx.live_entity_hurt_animation(Entity { raw: self.body }, 0.0f32, none, true) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.live_entity_hurt_animation(me, 0.0f32, some(Player { raw: self.sam }), true) { say(ctx, String(e.name())) }
         }
     }
 }
@@ -177,7 +246,8 @@ fn seen(rig: mut Rig, viewers: List<usize>, id: i32, yaw: f32, included: List<us
     }
 }
 
-fn scene(rig: mut Rig) {
+// `direct` also asks the server itself, which no recording holds.
+fn scene(rig: mut Rig, direct: bool) {
     rig.console("gamerule spawn_mobs false")
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
@@ -203,6 +273,9 @@ fn scene(rig: mut Rig) {
         ("one", me, 132.0f32, [alex]),
         ("self", me, 0.0f32, [steve]),
         ("pig", pig, 90.0f32, [alex]),
+        ("both", me, 100.0f32, viewers.copy()),
+        ("pair", me, 110.0f32, [steve, alex]),
+        ("once", me, 120.0f32, [steve]),
         ("invalid", me, 0.0f32, []),
     ]
     for (what, target, yaw, to) in ordinary {
@@ -216,6 +289,9 @@ fn scene(rig: mut Rig) {
         (2, me, 90.0f32, [alex, sam]),
         (3, me, 123.0f32, [steve]),
         (5, pig, 45.0f32, viewers.copy()),
+        (7, me, 140.0f32, viewers.copy()),
+        (8, me, 150.0f32, [steve, alex]),
+        (9, me, 160.0f32, [steve]),
     ]
     for (n, target, yaw, to) in live {
         watch(mut rig, viewers)
@@ -225,7 +301,29 @@ fn scene(rig: mut Rig) {
     }
     watch(mut rig, viewers)
     let refused = step(mut rig, steve, 6)
-    assert(refused == ["stale_handle", "bad_argument"], "refused: {refused}")
+    assert(refused == ["stale_handle", "stale_handle", "bad_argument", "bad_argument"], "refused: {refused}")
+    seen(mut rig, viewers, me, 0.0f32, [])
+    // A mob the same call spawned is there for its trackers when its animation goes out.
+    watch(mut rig, viewers)
+    let fresh = typed(mut rig, steve, "flinch:show fresh")
+    let cow = u64.parse(fresh.split("shown ")[1].trim()) ?? panic("fresh: {fresh}")
+    seen(mut rig, viewers, i32.wrap(AbiHandle { raw: cow }.index()), 130.0f32, viewers)
+    // A private animation that finds its viewer in another body isn't theirs.
+    let sam_id = rig.clients[sam].id
+    let deliveries: List<(bool, i32, usize)> = if direct { [(false, STATUS_OK, sam), (true, STATUS_STALE_HANDLE, 99)] } else { [] }
+    for (respawned, status, to) in deliveries {
+        watch(mut rig, viewers)
+        assert(rig.server.hurt_animation_for_test(me, sam_id, respawned) == status, "respawned {respawned}")
+        seen(mut rig, viewers, me, 90.0f32, [to])
+    }
+    assert(step(mut rig, sam, 10).is_empty())
+    rig.console("kill Sam")
+    rig.tick_n(25)
+    watch(mut rig, viewers)
+    let dead = typed(mut rig, steve, "flinch:show dead")
+    assert(dead.contains("shown"), "dead: {dead}")
+    let gone = step(mut rig, steve, 11)
+    assert(gone == ["stale_handle", "stale_handle"], "dead: {gone}")
     seen(mut rig, viewers, me, 0.0f32, [])
     rig.console("tp Alex 1024 -60 3")
     rig.accept_pending(alex)
@@ -241,10 +339,21 @@ pub fn main() {
         let (start, _) = recorded_with_data(dir.copy(), ["probe", "flinch"], join(dir.copy(), "world"), exists("{dir}/plugins/flinch.wasm"))
         var rig = start
         rig.server.server_started()
-        scene(mut rig)
+        scene(mut rig, false)
         stopped(mut rig)
         _ = rig.server.take_logs()
         write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_ANIMATION_SPLIT") {
+        // The same with each owner's entities in turns of their own.
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["probe", "flinch"], join(dir.copy(), "world-split"), exists("{dir}/plugins/flinch.wasm"))
+        var rig = start
+        rig.server.split_entities_for_test()
+        rig.server.server_started()
+        scene(mut rig, true)
+        stopped(mut rig)
         return
     }
     if let dir = variable("CALCITE_ANIMATION_REPLAY") {
@@ -270,6 +379,7 @@ pub fn main() {
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child_on("plugin_hurt_animation", "CALCITE_ANIMATION_RECORD", dir.copy(), 1, true)
+        run_child_on("plugin_hurt_animation", "CALCITE_ANIMATION_SPLIT", dir.copy(), 4, true)
         for workers in [1usize, 4usize] {
             run_child_on("plugin_hurt_animation", "CALCITE_ANIMATION_REPLAY", dir.copy(), workers, true)
         }

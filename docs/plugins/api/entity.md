@@ -440,13 +440,14 @@ Queues a hurt animation if the call succeeds. The entity takes no damage or knoc
 | 466 | 1.79 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity to show as hurt. |
-| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
 | `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
 
 Returns 0 on success.

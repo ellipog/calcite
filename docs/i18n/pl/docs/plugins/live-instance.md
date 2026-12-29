@@ -336,7 +336,7 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
 | `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
-| `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Jak w `entity_hurt_animation`, wskaż jednego odbiorcę albo użyj `none` dla wszystkich śledzących byt. Gracz zobaczy własne trafienie tylko wtedy, gdy wskażesz go jako odbiorcę. |
+| `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
 | `live_entity_stack`, `live_entity_stack_set` | Dostęp do stosu, który byt trzyma, nosi lub sam reprezentuje. Slot wskazuje `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Przekazywanie klientom synchronizowanych wartości, danych potrzebnych, gdy byt staje się widoczny, własnego pakietu moda tworzącego byt oraz synchronizowanych wartości dla bytów spoza wtyczki. |

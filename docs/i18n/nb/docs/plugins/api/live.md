@@ -2507,13 +2507,14 @@ Viser treffanimasjonen med en gang. Mottakere og retning angis som for `entity_h
 | 467 | 1.79 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | Entiteten som skal se ut som om den blir truffet. |
-| `yaw` | `f32` | Retningen treffet kommer fra, i grader med klokken fra rett fram. Verdien må være endelig. |
+| `entity` | [`handle:entity`](README.md#handles) | Spilleren, moben eller rustningsstativet som skal se ut som om det blir truffet. |
+| `yaw` | `f32` | Retningen treffet kommer fra, i grader med klokken fra rett fram. Verdien må være endelig. Bare kameraet til spilleren som treffes, bruker den. |
 | `viewer` | [`handle:player`](README.md#handles) | Én mottaker, også spilleren som treffes. Uten mottaker vises treffet for alle som følger entiteten, unntatt spilleren som treffes. Nullhandlet er tillatt. |
+| `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
 
 Returnerer 0 når kallet lykkes.

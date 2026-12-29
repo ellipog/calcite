@@ -440,13 +440,14 @@ int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, ui
 | 466 | 1.79 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的实体。 |
-| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。 |
+| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的玩家、生物或盔甲架。 |
+| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。只影响受击玩家自己的视角。 |
 | `viewer` | [`handle:player`](README.md#handles) | 指定一名观看者，可以是玩家自己。省略时，除实体本身外，所有追踪该实体的玩家都能看到。 可以是空句柄。 |
+| `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
 
 成功时返回 0。

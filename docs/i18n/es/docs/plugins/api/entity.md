@@ -440,13 +440,14 @@ Si la llamada tiene éxito, encola una animación de impacto sin causar daño ni
 | 466 | 1.79 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | La entidad que parecerá recibir el golpe. |
-| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. |
+| `entity` | [`handle:entity`](README.md#handles) | El jugador, mob o soporte para armaduras que parecerá recibir el golpe. |
+| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. Solo la usa la cámara del jugador afectado. |
 | `viewer` | [`handle:player`](README.md#handles) | Un destinatario, que puede ser el propio jugador afectado. Si se omite, lo ven todos los jugadores que siguen a la entidad salvo el afectado. Puede ser un identificador nulo. |
+| `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
 
 Devuelve 0 si la operación se completa correctamente.
