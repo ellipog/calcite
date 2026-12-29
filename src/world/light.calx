@@ -25,7 +25,6 @@ const BAIL_NEED_NEXT: i32 = 3
 const BAIL_NEED_TOUCH: i32 = 4
 const BAIL_NEED_BYTES: i32 = 5
 const BAIL_SLOW: i32 = 6
-const BAIL_GROW_CROSS: i32 = 7
 const BAIL_GROW_OUT: i32 = 8
 
 struct GridDecreaseCtx {
@@ -509,13 +508,17 @@ unsafe fn light_decrease_grid_sky_noting(g: mut GridDecreaseCtx) {
     unsafe { light_decrease_grid(mut g, true, true) }
 }
 
-struct DialSlotSet {
+// Flat pooled `[u64; 64]` bitboard frontier set for `dial && vanilla_fast` 3D wave propagation.
+// Each active slot owns 64 contiguous `u64`s (512B, 4 words per Y-slice) and a 16-bit `y_mask`
+// so sparse sections touch and clear only their active Y-slices with zero per-slot heap allocs.
+struct BitFrontierSet {
     active: List<u32> = List<u32>()
     slot_bid: List<u32> = List<u32>()
-    bufs: List<List<u32>> = List<List<u32>>()
+    y_masks: List<u16> = List<u16>()
+    words: List<u64> = List<u64>()
 }
 
-impl DialSlotSet {
+impl BitFrontierSet {
     fn ensure_slot_bid(mut self, n: usize) {
         while self.slot_bid.len() < n {
             self.slot_bid.push(NO_SLOT)
@@ -523,21 +526,6 @@ impl DialSlotSet {
     }
 
     @inline
-    fn push(mut self, slot: usize, entry_u32: u32) {
-        var bid = unsafe { self.slot_bid.as_ptr().read_at(slot) }
-        if bid == NO_SLOT {
-            bid = u32.wrap(self.active.len())
-            unsafe { self.slot_bid.as_mut_ptr().write_at(slot, bid) }
-            self.active.push(u32.wrap(slot))
-            if usize(bid) >= self.bufs.len() {
-                var b = List<u32>()
-                b.reserve(64usize)
-                self.bufs.push(b)
-            }
-        }
-        self.bufs[usize(bid)].push(entry_u32)
-    }
-
     fn ensure_bucket(mut self, slot: usize) -> (usize, bool) {
         let existing = unsafe { self.slot_bid.as_ptr().read_at(slot) }
         if existing != NO_SLOT {
@@ -546,12 +534,31 @@ impl DialSlotSet {
         let bid = self.active.len()
         unsafe { self.slot_bid.as_mut_ptr().write_at(slot, u32.wrap(bid)) }
         self.active.push(u32.wrap(slot))
-        if bid >= self.bufs.len() {
-            var b = List<u32>()
-            b.reserve(64usize)
-            self.bufs.push(b)
+        if bid >= self.y_masks.len() {
+            self.y_masks.push(0u16)
+            let need = (bid + 1usize) << 6
+            if self.words.capacity() < need {
+                self.words.reserve(need.max(self.words.capacity() * 2usize))
+            }
+            unsafe {
+                let prev = self.words.len()
+                self.words.set_len(need)
+                _ = memset(self.words.as_mut_ptr().add(prev).cast<u8>(), 0, (need - prev) << 3)
+            }
         }
         return (bid, true)
+    }
+
+    @inline
+    fn set_bit(mut self, slot: usize, idx: i32) {
+        let (bid, _) = self.ensure_bucket(slot)
+        unsafe {
+            let wp = self.words.as_mut_ptr()
+            let w = (bid << 6) | usize.wrap(idx >> 6)
+            wp.write_at(w, wp.read_at(w) | (1u64 << u64.wrap(idx & 63)))
+            let yp = self.y_masks.as_mut_ptr()
+            yp.write_at(bid, yp.read_at(bid) | u16.wrap(1u32 << u32.wrap(idx >> 8)))
+        }
     }
 
     fn clear_active(mut self) {
@@ -562,471 +569,360 @@ impl DialSlotSet {
         unsafe {
             let sb = self.slot_bid.as_mut_ptr()
             let ap = self.active.as_ptr()
+            let yp = self.y_masks.as_mut_ptr()
+            let wp = self.words.as_mut_ptr()
             for k in 0..n {
                 sb.write_at(usize(ap.read_at(k)), NO_SLOT)
-                self.bufs[k].clear()
+                var ym = u32(yp.read_at(k))
+                if ym != 0u32 {
+                    let base = k << 6
+                    while ym != 0u32 {
+                        let y = usize.wrap(ym.trailing_zeros())
+                        ym &= ym - 1u32
+                        let w = base + (y << 2)
+                        wp.write_at(w, 0u64)
+                        wp.write_at(w + 1usize, 0u64)
+                        wp.write_at(w + 2usize, 0u64)
+                        wp.write_at(w + 3usize, 0u64)
+                    }
+                    yp.write_at(k, 0u16)
+                }
             }
         }
         self.active.clear()
     }
 }
 
-struct DialSlotCtx {
-    src_buf: usize
-    src_head: usize
-    src_len: usize
-    dst_buf: usize
-    dst_len: usize
-    dst_cap: usize
-    cross_slots: usize
-    cross_entries: usize
-    cross_len: usize
-    cross_cap: usize
-    slot: usize
-    gp_addr: usize
-    bp_addr: usize
-    one: usize
-    dirty_ok: bool
-    slot_m_acc: u32
-    fixed_level: i32
-    sky: bool
-    count: i32
-    grid_ptrs: usize
-    grid_dirty_at: usize
-    bytes_at: usize
-    bytes_epoch: u32
-    reads: u32
-    bytes_of: usize
-    bytes_ptrs: usize
-    next_at: usize
-    next_slots: usize
-    edge_p: usize
-    section_at: usize
-    lowest_section: i32
-    marks: usize
-    de_p: usize
-    face_p: usize
-    po_p: usize
-    occ_empty_p: usize
-    occ_from_p: usize
-    po_stride: usize
-    bail_reason: i32
-    bail_slot: usize
+// Exact 27-bit `Storage.marks` contribution for a 256-voxel Y-slice (or OR of `y = 1..14`).
+@inline
+fn bitboard_slice_marks(w0: u64, w1: u64, w2: u64, w3: u64, my: u32) -> u32 {
+    if (w0 | w1 | w2 | w3) == 0u64 {
+        return 0u32
+    }
+    var m = 0u32
+    let z0 = w0 & 0xFFFFu64
+    if z0 != 0u64 {
+        var mx = 512u32
+        if (z0 & 1u64) != 0u64 { mx |= 1u32 }
+        if (z0 & 32768u64) != 0u64 { mx |= 262144u32 }
+        m |= mx * (3u32 * my)
+    }
+    let z15 = w3 >> 48
+    if z15 != 0u64 {
+        var mx = 512u32
+        if (z15 & 1u64) != 0u64 { mx |= 1u32 }
+        if (z15 & 32768u64) != 0u64 { mx |= 262144u32 }
+        m |= mx * (6u32 * my)
+    }
+    let zmid = (w0 >> 16) | w1 | w2 | (w3 & 0x0000FFFFFFFFFFFFu64)
+    if zmid != 0u64 {
+        var mx = 512u32
+        if (zmid & 0x0001000100010001u64) != 0u64 { mx |= 1u32 }
+        if (zmid & 0x8000800080008000u64) != 0u64 { mx |= 262144u32 }
+        m |= mx * (2u32 * my)
+    }
+    return m
 }
 
-// Per-slot flat u32 Dial spread kernel (`dial == true`, vanilla `damp <= 1`, no fallback states).
-// Processes all queued entries for a single active slot at a fixed level `L`:
-// zero slot switching, zero ring-buffer masking, half queue bandwidth (u32), 100% L1D-hot 4KB grid,
-// and zero queue pushes at `L == 2` (`comptime_push == false`).
+// Writes `reach` (0x00 | reach) into 8-byte lanes of `gp64` for every set bit in `hit`.
 @inline
-unsafe fn light_spread_dial_slot(g: mut DialSlotCtx, comptime_noting: bool, comptime_push: bool) {
+unsafe fn wave_write_u64(gp64: *u64, w8: usize, hit: u64, reach64: u64, bm64_p: *const u64) {
     unsafe {
-        let src_buf = g.src_buf.to_ptr<u32>()
-        var src_head = g.src_head
-        let src_len = g.src_len
-        let dst_buf = g.dst_buf.to_ptr<u32>()
-        var dst_len = g.dst_len
-        let dst_cap = g.dst_cap
-        let cross_slots = g.cross_slots.to_ptr<u32>()
-        let cross_entries = g.cross_entries.to_ptr<u32>()
-        var cross_len = g.cross_len
-        let cross_cap = g.cross_cap
-        let slot = g.slot
-        let gp_addr = g.gp_addr
-        let gp = gp_addr.to_ptr<u8>()
-        let gp0 = (gp_addr - 256usize).to_ptr<u8>()
-        let bp_addr = g.bp_addr
-        let one = g.one
-        let dirty_ok = g.dirty_ok
-        var slot_m_acc = g.slot_m_acc
-        let fixed_level = g.fixed_level
-        let level_u8 = u8.wrap(fixed_level)
-        let reach = fixed_level - 1
-        let reach_u8 = u8.wrap(reach)
-        let reach_u32 = u32.wrap(reach)
-        let s_reach = 16 + reach
-        let sky = g.sky
-        var count = g.count
-        let grid_ptrs = g.grid_ptrs.to_ptr<usize>()
-        let grid_dirty_at = g.grid_dirty_at.to_ptr<u32>()
-        let bytes_at = g.bytes_at.to_ptr<u32>()
-        let bytes_epoch = g.bytes_epoch
-        let reads = g.reads
-        let bytes_of = g.bytes_of.to_ptr<u32>()
-        let bytes_ptrs = g.bytes_ptrs.to_ptr<usize>()
-        let next_at = g.next_at.to_ptr<u32>()
-        let next_slots = g.next_slots.to_ptr<u32>()
-        let edge_p = g.edge_p.to_ptr<u16>()
-        let section_at = g.section_at.to_ptr<i64>()
-        let lowest_section = g.lowest_section
-        let marks = g.marks.to_ptr<u32>()
-        let de_p = g.de_p.to_ptr<u8>()
-        let face_p = g.face_p.to_ptr<u8>()
-        let po_p = g.po_p.to_ptr<u8>()
-        let occ_empty_p = g.occ_empty_p.to_ptr<u8>()
-        let occ_from_p = g.occ_from_p.to_ptr<u8>()
-        let po_stride = g.po_stride
-        let po_pow2 = po_stride == 64usize
-        let s6 = slot * 6usize
-        let ld_p = LIGHT_DELTAS.as_ptr()
-        let cd_p = CROSS_DELTAS.as_ptr()
-        var bail_reason = BAIL_DONE
-        var bail_slot = 0usize
-
-        while src_head < src_len {
-            if comptime_push and dst_len + 7usize > dst_cap {
-                bail_reason = BAIL_GROW
-                break
-            }
-            let u = src_buf.read_at(src_head)
-            let index = i32.wrap((u >> 12) & 4095u32)
-            let iu = usize.wrap(index)
-            let cur = gp.read_at(iu)
-            if (u & 2048u32) != 0u32 {
-                let had = i32(cur & 15u8)
-                if had < fixed_level {
-                    if unlikely(not dirty_ok) {
-                        bail_reason = BAIL_NEED_TOUCH
-                        bail_slot = slot
-                        break
-                    }
-                    gp.write_at(iu, (cur & 0xF0u8) | level_u8)
-                    if comptime_noting {
-                        slot_m_acc |= around_mask_of(index)
-                    }
-                } else if had != fixed_level {
-                    src_head += 1usize
-                    count += 1
-                    continue
-                }
-            } else if (cur & 15u8) != level_u8 {
-                src_head += 1usize
-                count += 1
-                continue
-            }
-            let ways = i32.wrap((u >> 4) & 63u32)
-            let from_empty = (u & 1024u32) != 0u32 or cur < 16u8
-            let en = u32(edge_p.read_at(iu))
-            let edges = i32.wrap(en & 63u32)
-            let cross = ways & edges
-
-            if cross == 0 {
-                let ip = iu + 256usize
-                let c0 = i32(gp0.read_at(ip - 256usize))
-                let c1 = i32(gp0.read_at(ip + 256usize))
-                let c2 = i32(gp0.read_at(ip - 16usize))
-                let c3 = i32(gp0.read_at(ip + 16usize))
-                let c4 = i32(gp0.read_at(ip - 1usize))
-                let c5 = i32(gp0.read_at(ip + 1usize))
-                let fast_e = ways & (
-                    (((c0 - reach) >> 31) & 1) |
-                    (((c1 - reach) >> 31) & 2) |
-                    (((c2 - reach) >> 31) & 4) |
-                    (((c3 - reach) >> 31) & 8) |
-                    (((c4 - reach) >> 31) & 16) |
-                    (((c5 - reach) >> 31) & 32)
-                )
-                let fast_s = if ((c0 | c1 | c2 | c3 | c4 | c5) & 16) == 0 {
-                    0
-                } else {
-                    ways & (
-                        ((((c0 - s_reach) & (15 - c0)) >> 31) & 1) |
-                        ((((c1 - s_reach) & (15 - c1)) >> 31) & 2) |
-                        ((((c2 - s_reach) & (15 - c2)) >> 31) & 4) |
-                        ((((c3 - s_reach) & (15 - c3)) >> 31) & 8) |
-                        ((((c4 - s_reach) & (15 - c4)) >> 31) & 16) |
-                        ((((c5 - s_reach) & (15 - c5)) >> 31) & 32)
-                    )
-                }
-                var todo = u32.wrap(fast_e | fast_s)
-                if todo == 0u32 {
-                    src_head += 1usize
-                    count += 1
-                    continue
-                }
-                if unlikely(not dirty_ok) {
-                    if from_empty and fast_e != 0 {
-                        bail_reason = BAIL_NEED_TOUCH
-                        bail_slot = slot
-                        break
-                    }
-                }
-                if from_empty and fast_s == 0 {
-                    let b0 = todo & 1u32
-                    let b1 = (todo >> 1) & 1u32
-                    let b2 = (todo >> 2) & 1u32
-                    let b3 = (todo >> 3) & 1u32
-                    let b4 = (todo >> 4) & 1u32
-                    let b5 = (todo >> 5) & 1u32
-                    let m0 = -i32.wrap(b0)
-                    let m1 = -i32.wrap(b1)
-                    let m2 = -i32.wrap(b2)
-                    let m3 = -i32.wrap(b3)
-                    let m4 = -i32.wrap(b4)
-                    let m5 = -i32.wrap(b5)
-                    gp0.write_at(ip - 256usize, u8.wrap(c0 ^ ((c0 ^ reach) & m0)))
-                    gp0.write_at(ip + 256usize, u8.wrap(c1 ^ ((c1 ^ reach) & m1)))
-                    gp0.write_at(ip - 16usize, u8.wrap(c2 ^ ((c2 ^ reach) & m2)))
-                    gp0.write_at(ip + 16usize, u8.wrap(c3 ^ ((c3 ^ reach) & m3)))
-                    gp0.write_at(ip - 1usize, u8.wrap(c4 ^ ((c4 ^ reach) & m4)))
-                    gp0.write_at(ip + 1usize, u8.wrap(c5 ^ ((c5 ^ reach) & m5)))
-                    if comptime_noting {
-                        if (todo & (en >> 8)) == 0u32 {
-                            slot_m_acc |= 8192u32
-                        } else {
-                            let x = index & 15
-                            let z = (index >> 4) & 15
-                            let y = index >> 8
-                            let mx = 512u32 | (u32.wrap((x - 1) >> 31) & 1u32) | (u32.wrap((14 - x) >> 31) & 262144u32)
-                            let my = 8u32 | (u32.wrap((y - 1) >> 31) & 1u32) | (u32.wrap((14 - y) >> 31) & 64u32)
-                            let mz = 2u32 | (u32.wrap((z - 1) >> 31) & 1u32) | (u32.wrap((14 - z) >> 31) & 4u32)
-                            let y_m = ((8u32 | (u32.wrap((y - 2) >> 31) & 1u32)) & u32.wrap(m0)) |
-                                ((8u32 | (u32.wrap((13 - y) >> 31) & 64u32)) & u32.wrap(m1))
-                            let z_m = ((2u32 | (u32.wrap((z - 2) >> 31) & 1u32)) & u32.wrap(m2)) |
-                                ((2u32 | (u32.wrap((13 - z) >> 31) & 4u32)) & u32.wrap(m3))
-                            let x_m = ((512u32 | (u32.wrap((x - 2) >> 31) & 1u32)) & u32.wrap(m4)) |
-                                ((512u32 | (u32.wrap((13 - x) >> 31) & 262144u32)) & u32.wrap(m5))
-                            slot_m_acc |= (mx * mz) * y_m | (mx * my) * z_m | (my * mz) * x_m
-                        }
-                    }
-                    if comptime_push {
-                        let s01 = b0 + b1
-                        let s23 = b2 + b3
-                        let s45 = b4 + b5
-                        let p1 = usize(b0)
-                        let p2 = usize(s01)
-                        let p3 = usize(s01 + b2)
-                        let p4 = usize(s01 + s23)
-                        let p5 = usize(s01 + s23 + b4)
-                        let p6 = usize(s01 + s23 + s45)
-                        let u_base = (u32.wrap(index) << 12) | 1024u32 | reach_u32
-                        dst_buf.write_at(dst_len, u_base.wrapping_add(0xFFF003D0u32))
-                        dst_buf.write_at(dst_len + p1, u_base.wrapping_add(0x001003E0u32))
-                        dst_buf.write_at(dst_len + p2, u_base.wrapping_add(0xFFFF0370u32))
-                        dst_buf.write_at(dst_len + p3, u_base.wrapping_add(0x000103B0u32))
-                        dst_buf.write_at(dst_len + p4, u_base.wrapping_add(0xFFFFF1F0u32))
-                        dst_buf.write_at(dst_len + p5, u_base.wrapping_add(0x000012F0u32))
-                        dst_len += p6
-                    }
-                    src_head += 1usize
-                    count += 1
-                    continue
-                }
-                var fi_row = 0usize
-                var from_occ_empty = 0u32
-                if not from_empty {
-                    let fb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(iu)) } else { one }
-                    from_occ_empty = u32(occ_from_p.read_at(fb))
-                    if fast_s != 0 and (de_p.read_at(fb) & 16u8) == 0u8 {
-                        let fi = usize(face_p.read_at(fb))
-                        fi_row = if po_pow2 { fi << 6 } else { fi * po_stride }
-                    }
-                }
-                let eff_e = u32.wrap(fast_e) & ~from_occ_empty
-                todo = eff_e | u32.wrap(fast_s)
-                if todo == 0u32 {
-                    src_head += 1usize
-                    count += 1
-                    continue
-                }
-                var need_touch = false
-                let fs_u = u32.wrap(fast_s)
-                while todo != 0u32 {
-                    let dir = usize.wrap(todo.trailing_zeros())
-                    let dbit = 1u32 << u32.wrap(dir)
-                    todo &= todo - 1u32
-                    let ti_i = index + ld_p.read_at(dir)
-                    let ti = usize.wrap(ti_i)
-                    let shaped = (fs_u & dbit) != 0u32
-                    if shaped {
-                        let tb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(ti)) } else { one }
-                        let occ = if fi_row == 0usize { u32(occ_empty_p.read_at(tb)) } else { u32(po_p.read_at(fi_row + usize(face_p.read_at(tb)))) }
-                        if (occ & dbit) != 0u32 { continue }
-                    }
-                    if unlikely(not dirty_ok) {
-                        need_touch = true
-                        break
-                    }
-                    gp.write_at(ti, if shaped { 0x10u8 | reach_u8 } else { reach_u8 })
-                    if comptime_noting {
-                        slot_m_acc |= around_mask_of(ti_i)
-                    }
-                    if comptime_push {
-                        let inc = ((1008u32 & ~(1u32 << u32.wrap((i32.wrap(dir) ^ 1) + 4))) | (if shaped { 0u32 } else { 1024u32 })) | reach_u32
-                        dst_buf.write_at(dst_len, (u32.wrap(ti_i) << 12) | inc)
-                        dst_len += 1usize
-                    }
-                }
-                if unlikely(need_touch) {
-                    bail_reason = BAIL_NEED_TOUCH
-                    bail_slot = slot
-                    break
-                }
-                src_head += 1usize
-                count += 1
-                continue
-            }
-
-            // Crossing border voxel (`cross != 0`).
-            if comptime_push and cross_len + 6usize > cross_cap {
-                bail_reason = BAIL_GROW_CROSS
-                break
-            }
-            if unlikely(next_at.read_at(slot) != reads) {
-                bail_reason = BAIL_NEED_NEXT
-                bail_slot = slot
-                break
-            }
-            if sky and (edges & 1) != 0 and (edges & 60) != 0 and next_slots.read_at(s6) == 0xFFFFFFFFu32 and i32.wrap((section_at.read_at(slot) << 44) >> 44) > lowest_section {
-                bail_reason = BAIL_SLOW
-                bail_slot = slot
-                break
-            }
-            var f_is_empty = from_empty
-            var fi_row = 0usize
-            var from_occ_empty = 0u32
-            if not from_empty {
-                let fb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(iu)) } else { one }
-                if (de_p.read_at(fb) & 16u8) != 0u8 {
-                    f_is_empty = true
-                } else {
-                    from_occ_empty = u32(occ_from_p.read_at(fb))
-                    let fi = usize(face_p.read_at(fb))
-                    fi_row = if po_pow2 { fi << 6 } else { fi * po_stride }
-                }
-            }
-            var c_ts_arr: [usize; 6] = [0usize; 6]
-            var c_gp_arr: [usize; 6] = [0usize; 6]
-            var c_ti_arr: [i32; 6] = [0; 6]
-            let c_ts = c_ts_arr.as_mut_ptr()
-            let c_gp = c_gp_arr.as_mut_ptr()
-            let c_ti = c_ti_arr.as_mut_ptr()
-            var w_mask = 0u32
-            var w_shaped = 0u32
-            var chk = u32.wrap(ways)
-            while chk != 0u32 {
-                let dir = usize.wrap(chk.trailing_zeros())
-                let dbit = 1u32 << u32.wrap(dir)
-                chk &= chk - 1u32
-                let is_cross = (u32.wrap(cross) & dbit) != 0u32
-                var ts = slot
-                var tgp_addr = gp_addr
-                var ti_i = 0
-                if is_cross {
-                    let found = next_slots.read_at(s6 + dir)
-                    if found == 0xFFFFFFFFu32 { continue }
-                    ts = usize(found)
-                    tgp_addr = grid_ptrs.read_at(ts)
-                    if unlikely(tgp_addr == 0usize) {
-                        bail_reason = BAIL_NEED_GRID
-                        bail_slot = ts
-                        break
-                    }
-                    ti_i = index + cd_p.read_at(dir)
-                } else {
-                    ti_i = index + ld_p.read_at(dir)
-                }
-                let tc = tgp_addr.to_ptr<u8>().read_at(usize.wrap(ti_i))
-                if tc >= 0x20u8 or (tc & 15u8) >= reach_u8 { continue }
-                if tc < 0x10u8 {
-                    if not f_is_empty and (from_occ_empty & dbit) != 0u32 { continue }
-                } else {
-                    var tb = 0usize
-                    if is_cross {
-                        if unlikely(bytes_at.read_at(ts) != bytes_epoch) {
-                            bail_reason = BAIL_NEED_BYTES
-                            bail_slot = ts
-                            break
-                        }
-                        let tof = bytes_of.read_at(ts)
-                        tb = if tof >= 1073741824u32 {
-                            usize(tof - 1073741824u32)
-                        } else {
-                            usize(bytes_ptrs.read_at(usize(tof)).to_ptr<u8>().read_at(usize.wrap(ti_i)))
-                        }
-                    } else {
-                        tb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(usize.wrap(ti_i))) } else { one }
-                    }
-                    let ti_f = usize(face_p.read_at(tb))
-                    if (u32(po_p.read_at(fi_row + ti_f)) & dbit) != 0u32 { continue }
-                    w_shaped |= dbit
-                }
-                if is_cross {
-                    if unlikely(grid_dirty_at.read_at(ts) != reads) {
-                        bail_reason = BAIL_NEED_TOUCH
-                        bail_slot = ts
-                        break
-                    }
-                } else if unlikely(not dirty_ok) {
-                    bail_reason = BAIL_NEED_TOUCH
-                    bail_slot = slot
-                    break
-                }
-                c_ts.write_at(dir, ts)
-                c_gp.write_at(dir, tgp_addr)
-                c_ti.write_at(dir, ti_i)
-                w_mask |= dbit
-            }
-            if bail_reason != BAIL_DONE { break }
-            if w_mask != 0u32 {
-                var todo = w_mask
-                while todo != 0u32 {
-                    let dir = usize.wrap(todo.trailing_zeros())
-                    let dbit = 1u32 << u32.wrap(dir)
-                    todo &= todo - 1u32
-                    let shaped = (w_shaped & dbit) != 0u32
-                    let ts = c_ts.read_at(dir)
-                    let tgp = c_gp.read_at(dir).to_ptr<u8>()
-                    let ti_i = c_ti.read_at(dir)
-                    tgp.write_at(usize.wrap(ti_i), if shaped { 0x10u8 | reach_u8 } else { reach_u8 })
-                    if comptime_noting {
-                        if ts != slot {
-                            marks.write_at(ts, marks.read_at(ts) | around_mask_of(ti_i))
-                        } else {
-                            slot_m_acc |= around_mask_of(ti_i)
-                        }
-                    }
-                    if comptime_push {
-                        let inc = ((1008u32 & ~(1u32 << u32.wrap((i32.wrap(dir) ^ 1) + 4))) | (if shaped { 0u32 } else { 1024u32 })) | reach_u32
-                        let packed = (u32.wrap(ti_i) << 12) | inc
-                        if ts != slot {
-                            cross_slots.write_at(cross_len, u32.wrap(ts))
-                            cross_entries.write_at(cross_len, packed)
-                            cross_len += 1usize
-                        } else {
-                            dst_buf.write_at(dst_len, packed)
-                            dst_len += 1usize
-                        }
-                    }
-                }
-            }
-            src_head += 1usize
-            count += 1
+        var rem = hit
+        while rem != 0u64 {
+            let j = usize.wrap(rem.trailing_zeros() >> 3)
+            let sh = u64(j << 3)
+            let b = usize.wrap((rem >> sh) & 255u64)
+            rem &= ~(255u64 << sh)
+            let mask = bm64_p.read_at(b)
+            let cur = gp64.read_at(w8 + j)
+            gp64.write_at(w8 + j, (cur & ~mask) | (reach64 & mask))
         }
-        g.src_head = src_head
-        g.dst_len = dst_len
-        g.cross_len = cross_len
-        g.slot_m_acc = slot_m_acc
-        g.count = count
-        g.bail_reason = bail_reason
-        g.bail_slot = bail_slot
     }
 }
 
-unsafe fn light_spread_dial_slot_plain_push(g: mut DialSlotCtx) {
-    unsafe { light_spread_dial_slot(mut g, false, true) }
+struct WaveInteriorCtx {
+    f_p: usize
+    ym: u32
+    gp_addr: usize
+    dst_w_p: usize
+    dst_ym: u32
+    bm64_p: usize
+    reach: i32
+    has_shaped: bool
+    bp_addr: usize
+    one: usize
+    occ_empty_p: usize
+    slot_hi: i64
+    wrote_any: bool
+    marks_out: u32
+    face_flags: u32
+    lit_count: i32
 }
 
-unsafe fn light_spread_dial_slot_noting_push(g: mut DialSlotCtx) {
-    unsafe { light_spread_dial_slot(mut g, true, true) }
+// Hybrid u64[64] bitboard + AVX2 u8x32 interior wave step for one section at fixed level `L`.
+// All bits in `f_p` are empty-shape all-6-dir sources at level `L`.
+// Expands 64 voxels at a time with ~12 ALU ops + 2 AVX2 compares and writes only hit lanes.
+@inline
+unsafe fn wave_expand_interior(g: mut WaveInteriorCtx, shaped_out: mut List<i64>, comptime_noting: bool, comptime_push: bool) {
+    unsafe {
+        let f_p = g.f_p.to_ptr<u64>()
+        let ym = g.ym
+        let gp = g.gp_addr.to_ptr<u8>()
+        let gp64 = gp.cast<u64>()
+        let dst_w = g.dst_w_p.to_ptr<u64>()
+        var dst_ym = g.dst_ym
+        let bm64_p = g.bm64_p.to_ptr<u64>()
+        let reach = g.reach
+        let reach_u8 = u8.wrap(reach)
+        let reach64 = u64(reach_u8) * 0x0101010101010101u64
+        let v_reach = u8x32.splat(reach_u8)
+        let has_shaped = g.has_shaped
+        let v15 = u8x32.splat(15u8)
+        let v_s_reach = u8x32.splat(u8.wrap(16 + reach))
+        let bp_addr = g.bp_addr
+        let one = g.one
+        let occ_empty_p = g.occ_empty_p.to_ptr<u8>()
+        let slot_hi = g.slot_hi
+        let shaped_entry_lo = 1008i64 | i64(reach)
+
+        var wrote_any = false
+        var lit_count = 0
+        var y0_0 = 0u64
+        var y0_1 = 0u64
+        var y0_2 = 0u64
+        var y0_3 = 0u64
+        var mid0 = 0u64
+        var mid1 = 0u64
+        var mid2 = 0u64
+        var mid3 = 0u64
+        var y15_0 = 0u64
+        var y15_1 = 0u64
+        var y15_2 = 0u64
+        var y15_3 = 0u64
+        var any_z0 = 0u64
+        var any_z15 = 0u64
+        var any_x = 0u64
+
+        let not_x0: u64 = 0xFFFEFFFEFFFEFFFEu64
+        let not_x15: u64 = 0x7FFF7FFF7FFF7FFFu64
+        var active_y = (ym | (ym << 1) | (ym >> 1)) & 0xFFFFu32
+        while active_y != 0u32 {
+            let y = usize.wrap(active_y.trailing_zeros())
+            active_y &= active_y - 1u32
+            let ybit = 1u32 << u32.wrap(y)
+            let yb = y << 2
+
+            var f0 = 0u64
+            var f1 = 0u64
+            var f2 = 0u64
+            var f3 = 0u64
+            if (ym & ybit) != 0u32 {
+                f0 = f_p.read_at(yb)
+                f1 = f_p.read_at(yb + 1usize)
+                f2 = f_p.read_at(yb + 2usize)
+                f3 = f_p.read_at(yb + 3usize)
+                any_z0 |= f0
+                any_z15 |= f3
+                any_x |= f0 | f1 | f2 | f3
+            }
+            var dn0 = 0u64
+            var dn1 = 0u64
+            var dn2 = 0u64
+            var dn3 = 0u64
+            if y > 0usize and (ym & (ybit >> 1)) != 0u32 {
+                let db = yb - 4usize
+                dn0 = f_p.read_at(db)
+                dn1 = f_p.read_at(db + 1usize)
+                dn2 = f_p.read_at(db + 2usize)
+                dn3 = f_p.read_at(db + 3usize)
+            }
+            var up0 = 0u64
+            var up1 = 0u64
+            var up2 = 0u64
+            var up3 = 0u64
+            if y < 15usize and (ym & (ybit << 1)) != 0u32 {
+                let ub = yb + 4usize
+                up0 = f_p.read_at(ub)
+                up1 = f_p.read_at(ub + 1usize)
+                up2 = f_p.read_at(ub + 2usize)
+                up3 = f_p.read_at(ub + 3usize)
+            }
+
+            let e0 = (f0 << 1) & not_x0
+            let w0 = (f0 >> 1) & not_x15
+            let s0 = f0 << 16
+            let n0 = (f0 >> 16) | (f1 << 48)
+            let c0 = dn0 | up0 | e0 | w0 | s0 | n0
+
+            let e1 = (f1 << 1) & not_x0
+            let w1 = (f1 >> 1) & not_x15
+            let s1 = (f1 << 16) | (f0 >> 48)
+            let n1 = (f1 >> 16) | (f2 << 48)
+            let c1 = dn1 | up1 | e1 | w1 | s1 | n1
+
+            let e2 = (f2 << 1) & not_x0
+            let w2 = (f2 >> 1) & not_x15
+            let s2 = (f2 << 16) | (f1 >> 48)
+            let n2 = (f2 >> 16) | (f3 << 48)
+            let c2 = dn2 | up2 | e2 | w2 | s2 | n2
+
+            let e3 = (f3 << 1) & not_x0
+            let w3 = (f3 >> 1) & not_x15
+            let s3 = (f3 << 16) | (f2 >> 48)
+            let n3 = f3 >> 16
+            let c3 = dn3 | up3 | e3 | w3 | s3 | n3
+
+            var h0 = 0u64
+            var h1 = 0u64
+            var h2 = 0u64
+            var h3 = 0u64
+            let y_off = y << 8
+            let y_w8 = y << 5
+
+            for q in 0..4usize {
+                let cand = if q == 0usize { c0 } else if q == 1usize { c1 } else if q == 2usize { c2 } else { c3 }
+                if cand == 0u64 {
+                    continue
+                }
+                let off = y_off + (q << 6)
+                let g_lo = u8x32.load(gp.add(off))
+                let g_hi = u8x32.load(gp.add(off + 32usize))
+                let open_e = u64(g_lo.lt(v_reach).movemask()) | (u64(g_hi.lt(v_reach).movemask()) << 32)
+                let hit_e = cand & open_e
+                var hq = hit_e
+                if hit_e != 0u64 {
+                    wave_write_u64(gp64, y_w8 + (q << 3), hit_e, reach64, bm64_p)
+                    wrote_any = true
+                    lit_count += hit_e.count_ones()
+                    if comptime_push {
+                        let dw_i = yb + q
+                        dst_w.write_at(dw_i, dst_w.read_at(dw_i) | hit_e)
+                        dst_ym |= ybit
+                    }
+                }
+                if has_shaped {
+                    let open_s = u64((g_lo.gt(v15) & g_lo.lt(v_s_reach)).movemask()) |
+                        (u64((g_hi.gt(v15) & g_hi.lt(v_s_reach)).movemask()) << 32)
+                    var hit_s = cand & open_s
+                    if hit_s != 0u64 {
+                        let up_q = if q == 0usize { up0 } else if q == 1usize { up1 } else if q == 2usize { up2 } else { up3 }
+                        let dn_q = if q == 0usize { dn0 } else if q == 1usize { dn1 } else if q == 2usize { dn2 } else { dn3 }
+                        let mn_q = if q == 0usize { n0 } else if q == 1usize { n1 } else if q == 2usize { n2 } else { n3 }
+                        let ms_q = if q == 0usize { s0 } else if q == 1usize { s1 } else if q == 2usize { s2 } else { s3 }
+                        let mw_q = if q == 0usize { w0 } else if q == 1usize { w1 } else if q == 2usize { w2 } else { w3 }
+                        let me_q = if q == 0usize { e0 } else if q == 1usize { e1 } else if q == 2usize { e2 } else { e3 }
+                        while hit_s != 0u64 {
+                            let b = usize.wrap(hit_s.trailing_zeros())
+                            hit_s &= hit_s - 1u64
+                            let ti = off + b
+                            let tb = if bp_addr != 0usize { usize(bp_addr.to_ptr<u8>().read_at(ti)) } else { one }
+                            let unocc = (~u32(occ_empty_p.read_at(tb))) & 63u32
+                            let bu = u64(b)
+                            let unoccluded = ((unocc & 1u32) != 0u32 and ((up_q >> bu) & 1u64) != 0u64) or
+                                ((unocc & 2u32) != 0u32 and ((dn_q >> bu) & 1u64) != 0u64) or
+                                ((unocc & 4u32) != 0u32 and ((mn_q >> bu) & 1u64) != 0u64) or
+                                ((unocc & 8u32) != 0u32 and ((ms_q >> bu) & 1u64) != 0u64) or
+                                ((unocc & 16u32) != 0u32 and ((mw_q >> bu) & 1u64) != 0u64) or
+                                ((unocc & 32u32) != 0u32 and ((me_q >> bu) & 1u64) != 0u64)
+                            if unoccluded {
+                                gp.write_at(ti, 0x10u8 | reach_u8)
+                                wrote_any = true
+                                lit_count += 1
+                                hq |= 1u64 << bu
+                                if comptime_push {
+                                    shaped_out.push(slot_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                                }
+                            }
+                        }
+                    }
+                }
+                if comptime_noting {
+                    if q == 0usize { h0 = hq } else if q == 1usize { h1 = hq } else if q == 2usize { h2 = hq } else { h3 = hq }
+                }
+            }
+            if comptime_noting and (h0 | h1 | h2 | h3) != 0u64 {
+                if y == 0usize {
+                    y0_0 = h0
+                    y0_1 = h1
+                    y0_2 = h2
+                    y0_3 = h3
+                } else if y == 15usize {
+                    y15_0 = h0
+                    y15_1 = h1
+                    y15_2 = h2
+                    y15_3 = h3
+                } else {
+                    mid0 |= h0
+                    mid1 |= h1
+                    mid2 |= h2
+                    mid3 |= h3
+                }
+            }
+        }
+        var face_flags = 0u32
+        if (ym & 1u32) != 0u32 { face_flags |= 1u32 }
+        if (ym & 32768u32) != 0u32 { face_flags |= 2u32 }
+        if (any_z0 & 0xFFFFu64) != 0u64 { face_flags |= 4u32 }
+        if (any_z15 >> 48) != 0u64 { face_flags |= 8u32 }
+        if (any_x & 0x0001000100010001u64) != 0u64 { face_flags |= 16u32 }
+        if (any_x & 0x8000800080008000u64) != 0u64 { face_flags |= 32u32 }
+        g.dst_ym = dst_ym
+        g.wrote_any = wrote_any
+        g.face_flags = face_flags
+        g.lit_count = lit_count
+        if comptime_noting {
+            g.marks_out = bitboard_slice_marks(y0_0, y0_1, y0_2, y0_3, 9u32) |
+                bitboard_slice_marks(mid0, mid1, mid2, mid3, 8u32) |
+                bitboard_slice_marks(y15_0, y15_1, y15_2, y15_3, 72u32)
+        }
+    }
 }
 
-unsafe fn light_spread_dial_slot_plain_leaf(g: mut DialSlotCtx) {
-    unsafe { light_spread_dial_slot(mut g, false, false) }
+unsafe fn wave_expand_interior_plain_push(g: mut WaveInteriorCtx, shaped_out: mut List<i64>) {
+    unsafe { wave_expand_interior(mut g, mut shaped_out, false, true) }
 }
 
-unsafe fn light_spread_dial_slot_noting_leaf(g: mut DialSlotCtx) {
-    unsafe { light_spread_dial_slot(mut g, true, false) }
+unsafe fn wave_expand_interior_noting_push(g: mut WaveInteriorCtx, shaped_out: mut List<i64>) {
+    unsafe { wave_expand_interior(mut g, mut shaped_out, true, true) }
+}
+
+unsafe fn wave_expand_interior_plain_leaf(g: mut WaveInteriorCtx, shaped_out: mut List<i64>) {
+    unsafe { wave_expand_interior(mut g, mut shaped_out, false, false) }
+}
+
+unsafe fn wave_expand_interior_noting_leaf(g: mut WaveInteriorCtx, shaped_out: mut List<i64>) {
+    unsafe { wave_expand_interior(mut g, mut shaped_out, true, false) }
+}
+
+// Computes the 6-bit face presence mask of `f_p` for RO uniform slots that skip interior expansion.
+unsafe fn wave_face_flags_only(f_p: *const u64, ym: u32) -> u32 {
+    unsafe {
+        var face_flags = 0u32
+        if (ym & 1u32) != 0u32 { face_flags |= 1u32 }
+        if (ym & 32768u32) != 0u32 { face_flags |= 2u32 }
+        var any_z0 = 0u64
+        var any_z15 = 0u64
+        var any_x = 0u64
+        var rem = ym
+        while rem != 0u32 {
+            let y = usize.wrap(rem.trailing_zeros())
+            rem &= rem - 1u32
+            let yb = y << 2
+            let f0 = f_p.read_at(yb)
+            let f1 = f_p.read_at(yb + 1usize)
+            let f2 = f_p.read_at(yb + 2usize)
+            let f3 = f_p.read_at(yb + 3usize)
+            any_z0 |= f0
+            any_z15 |= f3
+            any_x |= f0 | f1 | f2 | f3
+        }
+        if (any_z0 & 0xFFFFu64) != 0u64 { face_flags |= 4u32 }
+        if (any_z15 >> 48) != 0u64 { face_flags |= 8u32 }
+        if (any_x & 0x0001000100010001u64) != 0u64 { face_flags |= 16u32 }
+        if (any_x & 0x8000800080008000u64) != 0u64 { face_flags |= 32u32 }
+        return face_flags
+    }
 }
 
 @inline
@@ -4826,10 +4722,10 @@ struct Engine {
     dial: bool = false
     dial_buckets: List<RingQueue> = List<RingQueue>()
     dial_mask: u16 = 0u16
-    // Per-slot flat u32 rotating buckets used during `dial && vanilla_fast` spread.
-    dial_sets: List<DialSlotSet> = List<DialSlotSet>()
-    dial_cross_slots: List<u32> = List<u32>()
-    dial_cross_entries: List<u32> = List<u32>()
+    // Bitboard wave frontiers and shaped/partial side-lists used during `dial && vanilla_fast` spread.
+    wave_sets: List<BitFrontierSet> = List<BitFrontierSet>()
+    wave_special: List<List<i64>> = List<List<i64>>()
+    byte_mask64: List<u64> = List<u64>()
     // Per-slot binding into `Light.bytes_cache` for the current `cache.epoch`.
     bytes_at: List<u32> = List<u32>()
     bytes_of: List<u32> = List<u32>()
@@ -4848,6 +4744,7 @@ struct Engine {
     grid_dirty_at: List<u32> = List<u32>()
     grid_has_emit: List<u8> = List<u8>()
     grid_slot_lit: List<u8> = List<u8>()
+    grid_has_shaped: List<u8> = List<u8>()
     grid_active: List<u32> = List<u32>()
     grid_dirty: List<u32> = List<u32>()
     ro_opaque0: List<u8> = List<u8>()
@@ -5038,6 +4935,7 @@ impl Engine {
             self.grid_active_pos.push(NO_SLOT)
             self.grid_has_emit.push(0u8)
             self.grid_slot_lit.push(0u8)
+            self.grid_has_shaped.push(0u8)
         }
         if self.edge_bits.is_empty() {
             for i in 0..4096 {
@@ -5052,6 +4950,18 @@ impl Engine {
                     }
                 }
                 self.edge_bits.push(u16.wrap(e | (near << 8)))
+            }
+        }
+        if self.byte_mask64.is_empty() {
+            self.byte_mask64.reserve(256usize)
+            for m in 0..256u64 {
+                var v = 0u64
+                for b in 0..8u64 {
+                    if ((m >> b) & 1u64) != 0u64 {
+                        v |= 0xFFu64 << (b << 3)
+                    }
+                }
+                self.byte_mask64.push(v)
             }
         }
         return n_lay
@@ -5136,6 +5046,9 @@ impl Engine {
             let iu = usize.wrap(index)
             gp.write_at(iu, (gp.read_at(iu) & 15u8) | tag)
         }
+        if tag == 0x10u8 {
+            self.grid_has_shaped[slot] = 1u8
+        }
         if not self.sky and states.data.value.byte_emit[usize(byte)] != 0u8 {
             self.grid_has_emit[slot] = 1u8
             self.grid_slot_lit[slot] = if self.storage.light_on(section) { 1u8 } else { 0u8 }
@@ -5213,6 +5126,7 @@ impl Engine {
                     self.ro_opaque0 = [0x80u8; 4608]
                 }
                 self.grid_buf_idx[slot] = GRID_RO_OPAQUE0
+                self.grid_has_shaped[slot] = 0u8
                 unsafe { self.grid_ptrs.as_mut_ptr().add(slot).write(self.ro_opaque0.as_ptr().add(256usize).addr()) }
                 if track_emit {
                     let has_em = if emit_acc != 0u8 { 1u8 } else { 0u8 }
@@ -5229,6 +5143,7 @@ impl Engine {
                     unsafe { _ = memset(self.ro_sky15.as_mut_ptr().add(256usize), 0x0F, 4096usize) }
                 }
                 self.grid_buf_idx[slot] = GRID_RO_SKY15
+                self.grid_has_shaped[slot] = 0u8
                 unsafe { self.grid_ptrs.as_mut_ptr().add(slot).write(self.ro_sky15.as_ptr().add(256usize).addr()) }
                 if track_emit {
                     let has_em = if emit_acc != 0u8 { 1u8 } else { 0u8 }
@@ -5241,6 +5156,7 @@ impl Engine {
             }
         }
         let buf_idx = self.alloc_grid_buf()
+        var has_shaped = 0u8
         unsafe {
             let gp = self.grid_bufs[buf_idx].as_mut_ptr().add(256usize)
             let tag_p = states.data.value.byte_tag.as_ptr()
@@ -5248,6 +5164,9 @@ impl Engine {
             if of >= ONE_BYTE {
                 let b_one = usize(of - ONE_BYTE)
                 let tag = tag_p.add(b_one).read()
+                if tag == 0x10u8 {
+                    has_shaped = 1u8
+                }
                 if track_emit {
                     emit_acc = emit_p.add(b_one).read()
                 }
@@ -5271,6 +5190,7 @@ impl Engine {
                 let v80 = u8x32.splat(0x80u8)
                 let v10 = u8x32.splat(0x10u8)
                 let z32 = i8x32.zero()
+                var sh_acc = u8x32.zero()
                 if lp_addr == 0usize {
                     let vlv = u8x32.splat(u8.wrap(fill))
                     for i in 0..128usize {
@@ -5278,7 +5198,9 @@ impl Engine {
                         let b = u8x32.load(bp.add(off))
                         let m128 = b.bitcast<i8x32>().lt(z32).bitcast<u8x32>()
                         let m16 = b.lt(v16).bitcast<u8x32>()
-                        let tag = (m128 & v80) | (~(m128 | m16) & v10)
+                        let sh = ~(m128 | m16)
+                        sh_acc = sh_acc | sh
+                        let tag = (m128 & v80) | (sh & v10)
                         (tag | vlv).store(gp.add(off))
                     }
                 } else {
@@ -5287,7 +5209,9 @@ impl Engine {
                         let b = u8x32.load(bp.add(off))
                         let m128 = b.bitcast<i8x32>().lt(z32).bitcast<u8x32>()
                         let m16 = b.lt(v16).bitcast<u8x32>()
-                        let tag = (m128 & v80) | (~(m128 | m16) & v10)
+                        let sh = ~(m128 | m16)
+                        sh_acc = sh_acc | sh
+                        let tag = (m128 & v80) | (sh & v10)
                         tag.store(gp.add(off))
                     }
                     let lp32 = lp_addr.to_ptr<u32>()
@@ -5299,6 +5223,9 @@ impl Engine {
                         x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0Fu64
                         gp64.write_at(i, gp64.read_at(i) | x)
                     }
+                }
+                if sh_acc.ne(u8x32.zero()).any() {
+                    has_shaped = 1u8
                 }
                 if track_emit {
                     for i in 0..4096usize {
@@ -5312,6 +5239,7 @@ impl Engine {
             self.grid_ptrs.as_mut_ptr().add(slot).write(gp.addr())
         }
         self.grid_buf_idx[slot] = u32.wrap(buf_idx)
+        self.grid_has_shaped[slot] = has_shaped
         if track_emit {
             let has_em = if emit_acc != 0u8 { 1u8 } else { 0u8 }
             self.grid_has_emit[slot] = has_em
@@ -5409,15 +5337,15 @@ impl Engine {
         self.grid_dirty_at = List<u32>()
         self.grid_has_emit = List<u8>()
         self.grid_slot_lit = List<u8>()
+        self.grid_has_shaped = List<u8>()
         self.grid_active = List<u32>()
         self.grid_dirty = List<u32>()
         self.ro_opaque0 = List<u8>()
         self.ro_sky15 = List<u8>()
         self.lit_dirty = false
         self.storage.slot_inval = List<u32>()
-        self.dial_sets = List<DialSlotSet>()
-        self.dial_cross_slots = List<u32>()
-        self.dial_cross_entries = List<u32>()
+        self.wave_sets = List<BitFrontierSet>()
+        self.wave_special = List<List<i64>>()
         self.storage.drain_hot()
         self.storage.hot_ring = List<u32>()
         self.storage.in_hot = List<u8>()
@@ -6320,26 +6248,29 @@ impl Engine {
     }
 
     fn spread_dial_flat<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, n_lay: usize) -> i32 {
-        while self.dial_sets.len() < 2usize {
-            self.dial_sets.push(DialSlotSet {})
+        while self.wave_sets.len() < 2usize {
+            self.wave_sets.push(BitFrontierSet {})
         }
-        self.dial_sets[0usize].ensure_slot_bid(n_lay)
-        self.dial_sets[1usize].ensure_slot_bid(n_lay)
-        if self.dial_cross_slots.capacity() < 256usize {
-            self.dial_cross_slots.reserve(256usize)
-            self.dial_cross_entries.reserve(256usize)
+        while self.wave_special.len() < 2usize {
+            self.wave_special.push(List<i64>())
         }
+        self.wave_sets[0usize].ensure_slot_bid(n_lay)
+        self.wave_sets[1usize].ensure_slot_bid(n_lay)
         let sky = self.sky
         let noting = self.storage.noting
-        let de_p = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
-        let face_p = unsafe { states.data.value.byte_face.as_ptr().addr() }
-        let po_p = unsafe { states.data.value.pair_occludes.as_ptr().addr() }
-        let occ_empty_p = unsafe { states.data.value.byte_occ_empty.as_ptr().addr() }
-        let occ_from_p = unsafe { states.data.value.byte_occ_from.as_ptr().addr() }
+        let de_addr = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
+        let face_addr = unsafe { states.data.value.byte_face.as_ptr().addr() }
+        let po_addr = unsafe { states.data.value.pair_occludes.as_ptr().addr() }
+        let occ_empty_addr = unsafe { states.data.value.byte_occ_empty.as_ptr().addr() }
+        let occ_from_addr = unsafe { states.data.value.byte_occ_from.as_ptr().addr() }
         let po_stride = states.data.value.face_stride
+        let po_pow2 = po_stride == 64usize
+        let bm64_addr = unsafe { self.byte_mask64.as_ptr().addr() }
         var count = 0
         var c_idx = 0usize
         var n_idx = 1usize
+        var slow_buf = List<i32>()
+
         while self.dial_mask != 0u16 {
             let fixed_level = 16 - self.dial_mask.leading_zeros()
             let active_b = usize.wrap(fixed_level - 1)
@@ -6369,241 +6300,606 @@ impl Engine {
                 self.dial_mask &= ~1u16
                 continue
             }
-            // Step 1: drain legacy dial_buckets[active_b] (initial seeds or BAIL_SLOW output) into curr.
-            if not self.dial_buckets[active_b].is_empty() {
-                unsafe {
-                    let q_buf = self.dial_buckets[active_b].buf.as_ptr()
-                    var q_head = self.dial_buckets[active_b].head
-                    let q_tail = self.dial_buckets[active_b].tail
-                    let q_mask = self.dial_buckets[active_b].mask
-                    while q_head != q_tail {
-                        let e = q_buf.add(q_head & q_mask).read()
-                        q_head += 1usize
-                        let slot = usize.wrap(u64.wrap(e) >> 24)
-                        self.dial_sets[c_idx].push(slot, u32.wrap(e) & 0xFFFFFFu32)
-                    }
-                    self.dial_buckets[active_b].head = q_head
-                }
-                self.dial_buckets[active_b].reset_if_empty()
-            }
             let use_push = fixed_level > 2
-            self.dial_cross_slots.clear()
-            self.dial_cross_entries.clear()
-            let n_active = self.dial_sets[c_idx].active.len()
-            for k in 0..n_active {
-                let slot = usize(self.dial_sets[c_idx].active[k])
-                let src_len = self.dial_sets[c_idx].bufs[k].len()
-                if src_len == 0usize {
-                    continue
-                }
-                var dst_bid = 0usize
-                var dst_was_new = false
-                var dst_buf_addr = 0usize
-                var dst_len = 0usize
-                var dst_cap = 0usize
-                if use_push {
-                    let (bid, was_new) = self.dial_sets[n_idx].ensure_bucket(slot)
-                    dst_bid = bid
-                    dst_was_new = was_new
-                    let cur_len = self.dial_sets[n_idx].bufs[dst_bid].len()
-                    if self.dial_sets[n_idx].bufs[dst_bid].capacity() < cur_len + 64usize {
-                        self.dial_sets[n_idx].bufs[dst_bid].reserve(cur_len + 64usize)
-                    }
-                    dst_buf_addr = unsafe { self.dial_sets[n_idx].bufs[dst_bid].as_mut_ptr().addr() }
-                    dst_len = cur_len
-                    dst_cap = self.dial_sets[n_idx].bufs[dst_bid].capacity()
-                }
-                var src_head = 0usize
-                while src_head < src_len {
+            let reach = fixed_level - 1
+            let level_u8 = u8.wrap(fixed_level)
+            let reach_u8 = u8.wrap(reach)
+            let s_reach_u8 = u8.wrap(16 + reach)
+            let reach64 = u64(reach_u8) * 0x0101010101010101u64
+            let v_reach = u8x32.splat(reach_u8)
+            let v15 = u8x32.splat(15u8)
+            let v_s_reach = u8x32.splat(s_reach_u8)
+            let shaped_entry_lo = 1008i64 | i64(reach)
+
+            // Phase A: ingest initial seeds from `dial_buckets[active_b]` into `wave_sets[c_idx]` or `wave_special[c_idx]`.
+            if not self.dial_buckets[active_b].is_empty() {
+                var q_head = self.dial_buckets[active_b].head
+                let q_tail = self.dial_buckets[active_b].tail
+                let q_mask = self.dial_buckets[active_b].mask
+                while q_head != q_tail {
+                    let e = unsafe { self.dial_buckets[active_b].buf.as_ptr().read_at(q_head & q_mask) }
+                    q_head += 1usize
+                    let slot = usize.wrap(u64.wrap(e) >> 24)
+                    let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
                     if self.grid_ptrs[slot] == 0usize {
                         self.ensure_grid(states, chunks, mut cache, slot)
                     }
+                    let iu = usize.wrap(index)
+                    var cur = unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(iu) }
+                    if (e & FROM_EMISSION) != 0 {
+                        let had = i32(cur & 15u8)
+                        if had < fixed_level {
+                            self.touch_grid_slot(slot)
+                            cur = (cur & 0xF0u8) | level_u8
+                            unsafe { self.grid_ptrs[slot].to_ptr<u8>().write_at(iu, cur) }
+                            if noting {
+                                self.storage.marks[slot] |= around_mask_of(index)
+                            }
+                        } else if had != fixed_level {
+                            count += 1
+                            continue
+                        }
+                    } else if (cur & 15u8) != level_u8 {
+                        count += 1
+                        continue
+                    }
+                    count += 1
+                    let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
+                    let from_empty = (e & FROM_EMPTY_SHAPE) != 0 or cur < 16u8
+                    if from_empty {
+                        let full_ok = ways == 63 or (ways == 61 and index < 3840 and (unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(iu + 256usize) } & 15u8) >= reach_u8)
+                        if full_ok {
+                            self.wave_sets[c_idx].set_bit(slot, index)
+                            continue
+                        }
+                    }
+                    self.wave_special[c_idx].push(e & ~FROM_EMISSION)
+                }
+                self.dial_buckets[active_b].head = q_head
+                self.dial_buckets[active_b].reset_if_empty()
+            }
+
+            // Phase B: expand all active empty-shape bitboard slots at level `fixed_level`.
+            let n_active = self.wave_sets[c_idx].active.len()
+            for k in 0..n_active {
+                let slot = usize(self.wave_sets[c_idx].active[k])
+                var ym = u32(self.wave_sets[c_idx].y_masks[k])
+                if ym == 0u32 {
+                    continue
+                }
+                if self.grid_ptrs[slot] == 0usize {
+                    self.ensure_grid(states, chunks, mut cache, slot)
+                }
+                let f_base = k << 6
+
+                // Rare sky `empty_below` border check on `y == 0`.
+                if sky and (ym & 1u32) != 0u32 {
+                    if self.next_at[slot] != self.reads {
+                        self.find_next_slots(slot)
+                    }
+                    if self.next_slots[slot * 6usize] == NO_SLOT and y_of(self.storage.section_at[slot]) > self.storage.lowest {
+                        let m0 = unsafe { self.wave_sets[c_idx].words.as_ptr().read_at(f_base) } & 0x800180018001FFFFu64
+                        let m1 = unsafe { self.wave_sets[c_idx].words.as_ptr().read_at(f_base + 1usize) } & 0x8001800180018001u64
+                        let m2 = unsafe { self.wave_sets[c_idx].words.as_ptr().read_at(f_base + 2usize) } & 0x8001800180018001u64
+                        let m3 = unsafe { self.wave_sets[c_idx].words.as_ptr().read_at(f_base + 3usize) } & 0xFFFF800180018001u64
+                        if (m0 | m1 | m2 | m3) != 0u64 {
+                            slow_buf.clear()
+                            unsafe {
+                                let wp = self.wave_sets[c_idx].words.as_mut_ptr()
+                                wp.write_at(f_base, wp.read_at(f_base) & ~m0)
+                                wp.write_at(f_base + 1usize, wp.read_at(f_base + 1usize) & ~m1)
+                                wp.write_at(f_base + 2usize, wp.read_at(f_base + 2usize) & ~m2)
+                                wp.write_at(f_base + 3usize, wp.read_at(f_base + 3usize) & ~m3)
+                                if (wp.read_at(f_base) | wp.read_at(f_base + 1usize) | wp.read_at(f_base + 2usize) | wp.read_at(f_base + 3usize)) == 0u64 {
+                                    ym &= ~1u32
+                                    self.wave_sets[c_idx].y_masks[k] = u16.wrap(ym)
+                                }
+                            }
+                            for q in 0..4usize {
+                                var bits = if q == 0usize { m0 } else if q == 1usize { m1 } else if q == 2usize { m2 } else { m3 }
+                                let q_off = i32.wrap(q << 6)
+                                while bits != 0u64 {
+                                    let b = bits.trailing_zeros()
+                                    bits &= bits - 1u64
+                                    slow_buf.push(q_off + b)
+                                }
+                            }
+                            self.flush_and_drop_grids()
+                            let slow_e = 1008i64 | FROM_EMPTY_SHAPE | i64(fixed_level)
+                            for si in 0..slow_buf.len() {
+                                count += 1
+                                self.spread_one_dial_slow(states, chunks, mut cache, slot, slow_buf[si], fixed_level, slow_e)
+                            }
+                            if ym == 0u32 {
+                                continue
+                            }
+                            self.ensure_grid(states, chunks, mut cache, slot)
+                        }
+                    }
+                }
+
+                // Step B1: Interior 3D bitboard + AVX2 expansion inside `slot`.
+                var face_flags = 0u32
+                if self.grid_buf_idx[slot] >= GRID_RO_SKY15 {
+                    face_flags = unsafe { wave_face_flags_only(self.wave_sets[c_idx].words.as_ptr().add(f_base), ym) }
+                } else {
+                    let has_shaped = self.grid_has_shaped[slot] != 0u8
+                    var bp_addr = 0usize
+                    var one = 0usize
+                    if has_shaped {
+                        if self.bytes_at[slot] != cache.epoch {
+                            self.read_bytes(states, chunks, mut cache, slot)
+                        }
+                        let of = self.bytes_of[slot]
+                        if of >= ONE_BYTE {
+                            one = usize(of - ONE_BYTE)
+                        } else {
+                            bp_addr = cache.bytes_ptrs[usize(of)]
+                        }
+                    }
+                    var dst_bid = 0usize
+                    var dst_was_new = false
+                    var dst_w_addr = 0usize
+                    var dst_ym = 0u32
+                    if use_push {
+                        let (bid, was_new) = self.wave_sets[n_idx].ensure_bucket(slot)
+                        dst_bid = bid
+                        dst_was_new = was_new
+                        dst_w_addr = unsafe { self.wave_sets[n_idx].words.as_mut_ptr().add(dst_bid << 6).addr() }
+                        dst_ym = u32(self.wave_sets[n_idx].y_masks[dst_bid])
+                    }
+                    var g = WaveInteriorCtx {
+                        f_p: unsafe { self.wave_sets[c_idx].words.as_ptr().add(f_base).addr() },
+                        ym: ym,
+                        gp_addr: self.grid_ptrs[slot],
+                        dst_w_p: dst_w_addr,
+                        dst_ym: dst_ym,
+                        bm64_p: bm64_addr,
+                        reach: reach,
+                        has_shaped: has_shaped,
+                        bp_addr: bp_addr,
+                        one: one,
+                        occ_empty_p: occ_empty_addr,
+                        slot_hi: i64.wrap(slot) << 24,
+                        wrote_any: false,
+                        marks_out: 0u32,
+                        face_flags: 0u32,
+                        lit_count: 0,
+                    }
+                    unsafe {
+                        if use_push {
+                            if noting {
+                                wave_expand_interior_noting_push(mut g, mut self.wave_special[n_idx])
+                            } else {
+                                wave_expand_interior_plain_push(mut g, mut self.wave_special[n_idx])
+                            }
+                        } else if noting {
+                            wave_expand_interior_noting_leaf(mut g, mut self.wave_special[n_idx])
+                        } else {
+                            wave_expand_interior_plain_leaf(mut g, mut self.wave_special[n_idx])
+                        }
+                    }
+                    face_flags = g.face_flags
+                    count += g.lit_count
+                    if g.wrote_any {
+                        if self.grid_dirty_at[slot] != self.reads {
+                            self.touch_grid_slot(slot)
+                        }
+                        if noting and g.marks_out != 0u32 {
+                            self.storage.marks[slot] |= g.marks_out
+                        }
+                    }
+                    if use_push {
+                        self.wave_sets[n_idx].y_masks[dst_bid] = u16.wrap(g.dst_ym)
+                        if dst_was_new and g.dst_ym == 0u32 {
+                            _ = self.wave_sets[n_idx].active.pop()
+                            self.wave_sets[n_idx].slot_bid[slot] = NO_SLOT
+                        }
+                    }
+                }
+
+                // Step B2: Direct 6-face cross-section bitboard transfer.
+                if face_flags == 0u32 {
+                    continue
+                }
+                if self.next_at[slot] != self.reads {
+                    self.find_next_slots(slot)
+                }
+                let s6 = slot * 6usize
+                var ff = face_flags
+                while ff != 0u32 {
+                    let dir = usize.wrap(ff.trailing_zeros())
+                    ff &= ff - 1u32
+                    let found = self.next_slots[s6 + dir]
+                    if found == NO_SLOT {
+                        continue
+                    }
+                    let ts = usize(found)
+                    if self.grid_ptrs[ts] == 0usize {
+                        self.ensure_grid(states, chunks, mut cache, ts)
+                    }
+                    if self.grid_buf_idx[ts] >= GRID_RO_SKY15 {
+                        continue
+                    }
+                    let ts_has_shaped = self.grid_has_shaped[ts] != 0u8
+                    var ts_bp_addr = 0usize
+                    var ts_one = 0usize
+                    if ts_has_shaped {
+                        if self.bytes_at[ts] != cache.epoch {
+                            self.read_bytes(states, chunks, mut cache, ts)
+                        }
+                        let tof = self.bytes_of[ts]
+                        if tof >= ONE_BYTE {
+                            ts_one = usize(tof - ONE_BYTE)
+                        } else {
+                            ts_bp_addr = cache.bytes_ptrs[usize(tof)]
+                        }
+                    }
+                    let f_addr = unsafe { self.wave_sets[c_idx].words.as_ptr().add(f_base).addr() }
+                    let tgp_addr = self.grid_ptrs[ts]
+                    let ts_hi = i64.wrap(ts) << 24
+                    let dbit_u8 = u8.wrap(1u32 << u32.wrap(dir))
+                    var ts_wrote = false
+                    var ts_marks = 0u32
+
+                    if dir <= 1usize {
+                        // -Y (dir=0: y=0 -> y=15) or +Y (dir=1: y=15 -> y=0)
+                        let src_yb = if dir == 0usize { 0usize } else { 60usize }
+                        let dst_y = if dir == 0usize { 15usize } else { 0usize }
+                        let dst_yb = dst_y << 2
+                        let dst_off0 = dst_y << 8
+                        let dst_w80 = dst_y << 5
+                        let dst_ybit = u16.wrap(1u32 << u32.wrap(dst_y))
+                        var h0 = 0u64
+                        var h1 = 0u64
+                        var h2 = 0u64
+                        var h3 = 0u64
+                        var e0 = 0u64
+                        var e1 = 0u64
+                        var e2 = 0u64
+                        var e3 = 0u64
+                        unsafe {
+                            let f_p = f_addr.to_ptr<u64>()
+                            let tgp = tgp_addr.to_ptr<u8>()
+                            let tgp64 = tgp.cast<u64>()
+                            let bm64_p = bm64_addr.to_ptr<u64>()
+                            let occ_empty_p = occ_empty_addr.to_ptr<u8>()
+                            for q in 0..4usize {
+                                let cand = f_p.read_at(src_yb + q)
+                                if cand == 0u64 {
+                                    continue
+                                }
+                                let off = dst_off0 + (q << 6)
+                                let g_lo = u8x32.load(tgp.add(off))
+                                let g_hi = u8x32.load(tgp.add(off + 32usize))
+                                let open_e = u64(g_lo.lt(v_reach).movemask()) | (u64(g_hi.lt(v_reach).movemask()) << 32)
+                                let hit_e = cand & open_e
+                                var hq = hit_e
+                                if hit_e != 0u64 {
+                                    wave_write_u64(tgp64, dst_w80 + (q << 3), hit_e, reach64, bm64_p)
+                                    ts_wrote = true
+                                    count += hit_e.count_ones()
+                                    if q == 0usize { e0 = hit_e } else if q == 1usize { e1 = hit_e } else if q == 2usize { e2 = hit_e } else { e3 = hit_e }
+                                }
+                                if ts_has_shaped {
+                                    let open_s = u64((g_lo.gt(v15) & g_lo.lt(v_s_reach)).movemask()) |
+                                        (u64((g_hi.gt(v15) & g_hi.lt(v_s_reach)).movemask()) << 32)
+                                    var hit_s = cand & open_s
+                                    while hit_s != 0u64 {
+                                        let b = usize.wrap(hit_s.trailing_zeros())
+                                        hit_s &= hit_s - 1u64
+                                        let ti = off + b
+                                        let tb = if ts_bp_addr != 0usize { usize(ts_bp_addr.to_ptr<u8>().read_at(ti)) } else { ts_one }
+                                        if (occ_empty_p.read_at(tb) & dbit_u8) == 0u8 {
+                                            tgp.write_at(ti, 0x10u8 | reach_u8)
+                                            ts_wrote = true
+                                            count += 1
+                                            hq |= 1u64 << u64(b)
+                                            if use_push {
+                                                self.wave_special[n_idx].push(ts_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                                            }
+                                        }
+                                    }
+                                }
+                                if noting {
+                                    if q == 0usize { h0 = hq } else if q == 1usize { h1 = hq } else if q == 2usize { h2 = hq } else { h3 = hq }
+                                }
+                            }
+                        }
+                        if use_push and (e0 | e1 | e2 | e3) != 0u64 {
+                            let (tbid, _) = self.wave_sets[n_idx].ensure_bucket(ts)
+                            unsafe {
+                                let tw = self.wave_sets[n_idx].words.as_mut_ptr().add((tbid << 6) + dst_yb)
+                                if e0 != 0u64 { tw.write_at(0usize, tw.read_at(0usize) | e0) }
+                                if e1 != 0u64 { tw.write_at(1usize, tw.read_at(1usize) | e1) }
+                                if e2 != 0u64 { tw.write_at(2usize, tw.read_at(2usize) | e2) }
+                                if e3 != 0u64 { tw.write_at(3usize, tw.read_at(3usize) | e3) }
+                                self.wave_sets[n_idx].y_masks[tbid] |= dst_ybit
+                            }
+                        }
+                        if noting and (h0 | h1 | h2 | h3) != 0u64 {
+                            ts_marks = bitboard_slice_marks(h0, h1, h2, h3, if dir == 0usize { 72u32 } else { 9u32 })
+                        }
+                    } else if dir <= 3usize {
+                        // -Z (dir=2: z=0 -> z=15) or +Z (dir=3: z=15 -> z=0)
+                        let is_north = dir == 2usize
+                        let mz = if is_north { 6u32 } else { 3u32 }
+                        var tbid = NO_SLOT
+                        var rem_y = ym
+                        while rem_y != 0u32 {
+                            let y = usize.wrap(rem_y.trailing_zeros())
+                            rem_y &= rem_y - 1u32
+                            var row = unsafe {
+                                let f_p = f_addr.to_ptr<u64>()
+                                if is_north { f_p.read_at(y << 2) & 0xFFFFu64 } else { f_p.read_at((y << 2) + 3usize) >> 48 }
+                            }
+                            if row == 0u64 {
+                                continue
+                            }
+                            let base = (y << 8) + (if is_north { 240usize } else { 0usize })
+                            var e_row = 0u64
+                            var h_row = 0u64
+                            unsafe {
+                                let tgp = tgp_addr.to_ptr<u8>()
+                                let occ_empty_p = occ_empty_addr.to_ptr<u8>()
+                                while row != 0u64 {
+                                    let x = usize.wrap(row.trailing_zeros())
+                                    row &= row - 1u64
+                                    let ti = base + x
+                                    let tc = tgp.read_at(ti)
+                                    if tc < reach_u8 {
+                                        tgp.write_at(ti, reach_u8)
+                                        ts_wrote = true
+                                        count += 1
+                                        e_row |= 1u64 << u64(x)
+                                        h_row |= 1u64 << u64(x)
+                                    } else if ts_has_shaped and tc >= 16u8 and tc < s_reach_u8 {
+                                        let tb = if ts_bp_addr != 0usize { usize(ts_bp_addr.to_ptr<u8>().read_at(ti)) } else { ts_one }
+                                        if (occ_empty_p.read_at(tb) & dbit_u8) == 0u8 {
+                                            tgp.write_at(ti, 0x10u8 | reach_u8)
+                                            ts_wrote = true
+                                            count += 1
+                                            h_row |= 1u64 << u64(x)
+                                            if use_push {
+                                                self.wave_special[n_idx].push(ts_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if use_push and e_row != 0u64 {
+                                if tbid == NO_SLOT {
+                                    let (b_id, _) = self.wave_sets[n_idx].ensure_bucket(ts)
+                                    tbid = u32.wrap(b_id)
+                                }
+                                let bi = usize(tbid)
+                                unsafe {
+                                    let tw = self.wave_sets[n_idx].words.as_mut_ptr()
+                                    if is_north {
+                                        let wi = (bi << 6) + (y << 2) + 3usize
+                                        tw.write_at(wi, tw.read_at(wi) | (e_row << 48))
+                                    } else {
+                                        let wi = (bi << 6) + (y << 2)
+                                        tw.write_at(wi, tw.read_at(wi) | e_row)
+                                    }
+                                    self.wave_sets[n_idx].y_masks[bi] |= u16.wrap(1u32 << u32.wrap(y))
+                                }
+                            }
+                            if noting and h_row != 0u64 {
+                                let my = if y == 0usize { 9u32 } else if y == 15usize { 72u32 } else { 8u32 }
+                                var mx = 512u32
+                                if (h_row & 1u64) != 0u64 { mx |= 1u32 }
+                                if (h_row & 32768u64) != 0u64 { mx |= 262144u32 }
+                                ts_marks |= mx * (mz * my)
+                            }
+                        }
+                    } else {
+                        // -X (dir=4: x=0 -> x=15) or +X (dir=5: x=15 -> x=0)
+                        let is_west = dir == 4usize
+                        let x_mask = if is_west { 0x0001000100010001u64 } else { 0x8000800080008000u64 }
+                        var tbid = NO_SLOT
+                        var rem_y = ym
+                        while rem_y != 0u32 {
+                            let y = usize.wrap(rem_y.trailing_zeros())
+                            rem_y &= rem_y - 1u32
+                            let yb = y << 2
+                            let y_off = y << 8
+                            for q in 0..4usize {
+                                var bits = unsafe { f_addr.to_ptr<u64>().read_at(yb + q) } & x_mask
+                                if bits == 0u64 {
+                                    continue
+                                }
+                                let q_off = y_off + (q << 6)
+                                var e_bits = 0u64
+                                unsafe {
+                                    let tgp = tgp_addr.to_ptr<u8>()
+                                    let occ_empty_p = occ_empty_addr.to_ptr<u8>()
+                                    while bits != 0u64 {
+                                        let b = usize.wrap(bits.trailing_zeros())
+                                        bits &= bits - 1u64
+                                        let tb_bit = if is_west { b + 15usize } else { b - 15usize }
+                                        let ti = q_off + tb_bit
+                                        let tc = tgp.read_at(ti)
+                                        if tc < reach_u8 {
+                                            tgp.write_at(ti, reach_u8)
+                                            ts_wrote = true
+                                            count += 1
+                                            e_bits |= 1u64 << u64(tb_bit)
+                                            if noting {
+                                                ts_marks |= around_mask_of(i32.wrap(ti))
+                                            }
+                                        } else if ts_has_shaped and tc >= 16u8 and tc < s_reach_u8 {
+                                            let tb = if ts_bp_addr != 0usize { usize(ts_bp_addr.to_ptr<u8>().read_at(ti)) } else { ts_one }
+                                            if (occ_empty_p.read_at(tb) & dbit_u8) == 0u8 {
+                                                tgp.write_at(ti, 0x10u8 | reach_u8)
+                                                ts_wrote = true
+                                                count += 1
+                                                if noting {
+                                                    ts_marks |= around_mask_of(i32.wrap(ti))
+                                                }
+                                                if use_push {
+                                                    self.wave_special[n_idx].push(ts_hi | (i64.wrap(ti) << 12) | shaped_entry_lo)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if use_push and e_bits != 0u64 {
+                                    if tbid == NO_SLOT {
+                                        let (b_id, _) = self.wave_sets[n_idx].ensure_bucket(ts)
+                                        tbid = u32.wrap(b_id)
+                                    }
+                                    let bi = usize(tbid)
+                                    unsafe {
+                                        let tw = self.wave_sets[n_idx].words.as_mut_ptr()
+                                        let wi = (bi << 6) + yb + q
+                                        tw.write_at(wi, tw.read_at(wi) | e_bits)
+                                        self.wave_sets[n_idx].y_masks[bi] |= u16.wrap(1u32 << u32.wrap(y))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if ts_wrote {
+                        if self.grid_dirty_at[ts] != self.reads {
+                            self.touch_grid_slot(ts)
+                        }
+                        if noting and ts_marks != 0u32 {
+                            self.storage.marks[ts] |= ts_marks
+                        }
+                    }
+                }
+            }
+
+            // Phase C: process shaped sources and partial-`ways` initial seeds.
+            let n_spec = self.wave_special[c_idx].len()
+            for si in 0..n_spec {
+                let e = self.wave_special[c_idx][si]
+                let slot = usize.wrap(u64.wrap(e) >> 24)
+                let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
+                let iu = usize.wrap(index)
+                let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
+                if self.grid_ptrs[slot] == 0usize {
+                    self.ensure_grid(states, chunks, mut cache, slot)
+                }
+                let cur = unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(iu) }
+                if (cur & 15u8) != level_u8 {
+                    continue
+                }
+                let from_empty = (e & FROM_EMPTY_SHAPE) != 0 or cur < 16u8
+                let edges = i32(self.edge_bits[iu] & 63u16)
+                let cross = ways & edges
+                if cross != 0 and self.next_at[slot] != self.reads {
+                    self.find_next_slots(slot)
+                }
+                let s6 = slot * 6usize
+                if sky and (edges & 1) != 0 and (edges & 60) != 0 {
+                    if self.next_at[slot] != self.reads {
+                        self.find_next_slots(slot)
+                    }
+                    if self.next_slots[s6] == NO_SLOT and y_of(self.storage.section_at[slot]) > self.storage.lowest {
+                        self.flush_and_drop_grids()
+                        count += 1
+                        self.spread_one_dial_slow(states, chunks, mut cache, slot, index, fixed_level, e & 4095)
+                        continue
+                    }
+                }
+                var f_is_empty = from_empty
+                var fi_row = 0usize
+                var from_occ_empty = 0u32
+                if not from_empty {
                     if self.bytes_at[slot] != cache.epoch {
                         self.read_bytes(states, chunks, mut cache, slot)
                     }
                     let of = self.bytes_of[slot]
-                    var bp_addr = 0usize
-                    var one = 0usize
-                    if of >= ONE_BYTE {
-                        one = usize(of - ONE_BYTE)
+                    let fb = if of >= ONE_BYTE {
+                        usize(of - ONE_BYTE)
                     } else {
-                        bp_addr = cache.bytes_ptrs[usize(of)]
+                        unsafe { usize(cache.bytes_ptrs[usize(of)].to_ptr<u8>().read_at(iu)) }
                     }
-                    var g = DialSlotCtx {
-                        src_buf: unsafe { self.dial_sets[c_idx].bufs[k].as_ptr().addr() },
-                        src_head: src_head,
-                        src_len: src_len,
-                        dst_buf: dst_buf_addr,
-                        dst_len: dst_len,
-                        dst_cap: dst_cap,
-                        cross_slots: unsafe { self.dial_cross_slots.as_mut_ptr().addr() },
-                        cross_entries: unsafe { self.dial_cross_entries.as_mut_ptr().addr() },
-                        cross_len: self.dial_cross_slots.len(),
-                        cross_cap: self.dial_cross_slots.capacity().min(self.dial_cross_entries.capacity()),
-                        slot: slot,
-                        gp_addr: self.grid_ptrs[slot],
-                        bp_addr: bp_addr,
-                        one: one,
-                        dirty_ok: self.grid_dirty_at[slot] == self.reads,
-                        slot_m_acc: 0u32,
-                        fixed_level: fixed_level,
-                        sky: sky,
-                        count: count,
-                        grid_ptrs: unsafe { self.grid_ptrs.as_ptr().addr() },
-                        grid_dirty_at: unsafe { self.grid_dirty_at.as_ptr().addr() },
-                        bytes_at: unsafe { self.bytes_at.as_ptr().addr() },
-                        bytes_epoch: cache.epoch,
-                        reads: self.reads,
-                        bytes_of: unsafe { self.bytes_of.as_ptr().addr() },
-                        bytes_ptrs: unsafe { cache.bytes_ptrs.as_ptr().addr() },
-                        next_at: unsafe { self.next_at.as_ptr().addr() },
-                        next_slots: unsafe { self.next_slots.as_ptr().addr() },
-                        edge_p: unsafe { self.edge_bits.as_ptr().addr() },
-                        section_at: unsafe { self.storage.section_at.as_ptr().addr() },
-                        lowest_section: self.storage.lowest,
-                        marks: unsafe { self.storage.marks.as_mut_ptr().addr() },
-                        de_p: de_p,
-                        face_p: face_p,
-                        po_p: po_p,
-                        occ_empty_p: occ_empty_p,
-                        occ_from_p: occ_from_p,
-                        po_stride: po_stride,
-                        bail_reason: BAIL_DONE,
-                        bail_slot: 0usize,
-                    }
-                    loop {
-                        unsafe {
-                            if use_push {
-                                if noting {
-                                    light_spread_dial_slot_noting_push(mut g)
-                                } else {
-                                    light_spread_dial_slot_plain_push(mut g)
-                                }
-                            } else if noting {
-                                light_spread_dial_slot_noting_leaf(mut g)
-                            } else {
-                                light_spread_dial_slot_plain_leaf(mut g)
-                            }
-                        }
-                        let br = g.bail_reason
-                        if br == BAIL_DONE {
-                            break
-                        }
-                        if br == BAIL_NEED_GRID {
-                            self.ensure_grid(states, chunks, mut cache, g.bail_slot)
-                            if self.bytes_at[slot] != cache.epoch {
-                                self.read_bytes(states, chunks, mut cache, slot)
-                            }
-                            let of_now = self.bytes_of[slot]
-                            if of_now >= ONE_BYTE {
-                                g.bp_addr = 0usize
-                                g.one = usize(of_now - ONE_BYTE)
-                            } else {
-                                g.bp_addr = cache.bytes_ptrs[usize(of_now)]
-                                g.one = 0usize
-                            }
-                            g.bytes_ptrs = unsafe { cache.bytes_ptrs.as_ptr().addr() }
-                            continue
-                        }
-                        if br == BAIL_NEED_TOUCH {
-                            let bs = g.bail_slot
-                            self.touch_grid_slot(bs)
-                            if bs == slot {
-                                g.gp_addr = self.grid_ptrs[slot]
-                                g.dirty_ok = true
-                            }
-                            continue
-                        }
-                        if br == BAIL_NEED_NEXT {
-                            self.find_next_slots(g.bail_slot)
-                            continue
-                        }
-                        if br == BAIL_NEED_BYTES {
-                            self.read_bytes(states, chunks, mut cache, g.bail_slot)
-                            if self.bytes_at[slot] != cache.epoch {
-                                self.read_bytes(states, chunks, mut cache, slot)
-                            }
-                            let of_now = self.bytes_of[slot]
-                            if of_now >= ONE_BYTE {
-                                g.bp_addr = 0usize
-                                g.one = usize(of_now - ONE_BYTE)
-                            } else {
-                                g.bp_addr = cache.bytes_ptrs[usize(of_now)]
-                                g.one = 0usize
-                            }
-                            g.bytes_ptrs = unsafe { cache.bytes_ptrs.as_ptr().addr() }
-                            continue
-                        }
-                        if br == BAIL_GROW {
-                            unsafe { self.dial_sets[n_idx].bufs[dst_bid].set_len(g.dst_len) }
-                            self.dial_sets[n_idx].bufs[dst_bid].reserve(g.dst_cap.max(g.dst_len + 64usize))
-                            g.dst_buf = unsafe { self.dial_sets[n_idx].bufs[dst_bid].as_mut_ptr().addr() }
-                            g.dst_cap = self.dial_sets[n_idx].bufs[dst_bid].capacity()
-                            continue
-                        }
-                        if br == BAIL_GROW_CROSS {
-                            unsafe {
-                                self.dial_cross_slots.set_len(g.cross_len)
-                                self.dial_cross_entries.set_len(g.cross_len)
-                            }
-                            let add = g.cross_cap.max(g.cross_len + 64usize)
-                            self.dial_cross_slots.reserve(add)
-                            self.dial_cross_entries.reserve(add)
-                            g.cross_slots = unsafe { self.dial_cross_slots.as_mut_ptr().addr() }
-                            g.cross_entries = unsafe { self.dial_cross_entries.as_mut_ptr().addr() }
-                            g.cross_cap = self.dial_cross_slots.capacity().min(self.dial_cross_entries.capacity())
-                            continue
-                        }
-                        // BAIL_SLOW (sky empty_below != 0): flush marks + grids, run 1 entry on slow path.
-                        break
-                    }
-                    if noting and g.slot_m_acc != 0u32 {
-                        self.storage.marks[slot] |= g.slot_m_acc
-                    }
-                    count = g.count
-                    src_head = g.src_head
-                    dst_buf_addr = g.dst_buf
-                    dst_len = g.dst_len
-                    dst_cap = g.dst_cap
                     unsafe {
-                        self.dial_cross_slots.set_len(g.cross_len)
-                        self.dial_cross_entries.set_len(g.cross_len)
-                    }
-                    if g.bail_reason == BAIL_SLOW and src_head < src_len {
-                        self.flush_and_drop_grids()
-                        let u = self.dial_sets[c_idx].bufs[k][src_head]
-                        src_head += 1usize
-                        count += 1
-                        let idx_slow = i32.wrap((u >> 12) & 4095u32)
-                        let entry_slow = i64(u & 4080u32) | i64(fixed_level)
-                        self.spread_one_dial_slow(states, chunks, mut cache, slot, idx_slow, fixed_level, entry_slow)
+                        if (de_addr.to_ptr<u8>().read_at(fb) & 16u8) != 0u8 {
+                            f_is_empty = true
+                        } else {
+                            from_occ_empty = u32(occ_from_addr.to_ptr<u8>().read_at(fb))
+                            let fi = usize(face_addr.to_ptr<u8>().read_at(fb))
+                            fi_row = if po_pow2 { fi << 6 } else { fi * po_stride }
+                        }
                     }
                 }
-                if use_push {
-                    unsafe { self.dial_sets[n_idx].bufs[dst_bid].set_len(dst_len) }
-                    if dst_was_new and dst_len == 0usize {
-                        _ = self.dial_sets[n_idx].active.pop()
-                        self.dial_sets[n_idx].slot_bid[slot] = NO_SLOT
+                var chk = u32.wrap(ways)
+                while chk != 0u32 {
+                    let dir = usize.wrap(chk.trailing_zeros())
+                    let dbit = 1u32 << u32.wrap(dir)
+                    chk &= chk - 1u32
+                    let is_cross = (u32.wrap(cross) & dbit) != 0u32
+                    var ts = slot
+                    var ti_i = 0
+                    if is_cross {
+                        let found = self.next_slots[s6 + dir]
+                        if found == NO_SLOT {
+                            continue
+                        }
+                        ts = usize(found)
+                        if self.grid_ptrs[ts] == 0usize {
+                            self.ensure_grid(states, chunks, mut cache, ts)
+                        }
+                        ti_i = index + CROSS_DELTAS[dir]
+                    } else {
+                        ti_i = index + LIGHT_DELTAS[dir]
+                    }
+                    let ti = usize.wrap(ti_i)
+                    let tc = unsafe { self.grid_ptrs[ts].to_ptr<u8>().read_at(ti) }
+                    if tc >= 0x20u8 or (tc & 15u8) >= reach_u8 {
+                        continue
+                    }
+                    var shaped = false
+                    if tc < 0x10u8 {
+                        if not f_is_empty and (from_occ_empty & dbit) != 0u32 {
+                            continue
+                        }
+                    } else {
+                        shaped = true
+                        if self.bytes_at[ts] != cache.epoch {
+                            self.read_bytes(states, chunks, mut cache, ts)
+                        }
+                        let tof = self.bytes_of[ts]
+                        let tb = if tof >= ONE_BYTE {
+                            usize(tof - ONE_BYTE)
+                        } else {
+                            unsafe { usize(cache.bytes_ptrs[usize(tof)].to_ptr<u8>().read_at(ti)) }
+                        }
+                        let occ = unsafe {
+                            if fi_row == 0usize { u32(occ_empty_addr.to_ptr<u8>().read_at(tb)) } else { u32(po_addr.to_ptr<u8>().read_at(fi_row + usize(face_addr.to_ptr<u8>().read_at(tb)))) }
+                        }
+                        if (occ & dbit) != 0u32 {
+                            continue
+                        }
+                    }
+                    if self.grid_dirty_at[ts] != self.reads {
+                        self.touch_grid_slot(ts)
+                    }
+                    unsafe { self.grid_ptrs[ts].to_ptr<u8>().write_at(ti, if shaped { 0x10u8 | reach_u8 } else { reach_u8 }) }
+                    count += 1
+                    if noting {
+                        self.storage.marks[ts] |= around_mask_of(ti_i)
+                    }
+                    if use_push {
+                        if shaped {
+                            self.wave_special[n_idx].push((i64.wrap(ts) << 24) | (i64(ti_i) << 12) | shaped_entry_lo)
+                        } else {
+                            self.wave_sets[n_idx].set_bit(ts, ti_i)
+                        }
                     }
                 }
             }
-            // Step 3: scatter cross-section pushes into next level's per-slot buckets.
-            if use_push and not self.dial_cross_slots.is_empty() {
-                let nc = self.dial_cross_slots.len()
-                unsafe {
-                    let cs = self.dial_cross_slots.as_ptr()
-                    let ce = self.dial_cross_entries.as_ptr()
-                    for i in 0..nc {
-                        self.dial_sets[n_idx].push(usize(cs.read_at(i)), ce.read_at(i))
-                    }
-                }
-                self.dial_cross_slots.clear()
-                self.dial_cross_entries.clear()
-            }
-            // Step 4: clear current level, activate next level if populated, swap curr <-> next.
-            self.dial_sets[c_idx].clear_active()
+
+            // Phase D: clear current level, activate next level if populated, swap curr <-> next.
+            self.wave_sets[c_idx].clear_active()
+            self.wave_special[c_idx].clear()
             self.dial_mask &= ~u16.wrap(1u32 << active_b)
-            if use_push and not self.dial_sets[n_idx].active.is_empty() {
+            if use_push and (not self.wave_sets[n_idx].active.is_empty() or not self.wave_special[n_idx].is_empty()) {
                 self.dial_mask |= u16.wrap(1u32 << (active_b - 1usize))
             }
             let tmp = c_idx
