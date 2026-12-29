@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `particle` | `bytes` | A partícula como composto NBT binário sem nome: seu `type` e suas opções, como `/particle` as lê. |
+| `particle` | `bytes` | A partícula como composto NBT binário sem nome: seu `type` e suas opções, como `/particle` as lê. A partir da API 1.97, o `destination` de uma vibração também pode ser uma entidade. Um servidor mais antigo o recusa com `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | A dispersão ao longo de cada eixo. |
 | `speed` | `f32` | A velocidade das partículas. |
@@ -2650,3 +2650,61 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | A mão que segura a vara, 0 para a principal ou 1 para a secundária. |
 
 Retorna a quantidade. O custo em pontos de durabilidade.
+
+## live_craft_preview
+
+Simula uma fabricação na ordem das receitas sem alterar inventários. Retorna `not_found` se não houver resultado ou `pending` se uma receita anterior ainda aguardar a resposta do plugin responsável. Não executa callbacks. É uma fabricação na grade de um jogador ou em uma bancada de trabalho, não em um fabricador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo cujos mapas a receita de um mapa lê. |
+| `width` | `u32` | A largura da grade, de 1 a 16. |
+| `height` | `u32` | Sua altura, de 1 a 16. |
+| `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
+
+Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.
+
+## live_item_info
+
+Lê o que os componentes padrão de um item não dizem, seja de vanilla ou de um plugin: o bloco que ele coloca e se cabe em itens contêineres. Uma caixa de shulker não cabe, nem um item de plugin cuja definição diga isso com `can_fit_inside_container` ou cujo bloco tenha uma caixa de shulker como `template`. `item_crafting_remainder` dá o que ele deixa na fabricação. Retorna `bad_argument` para o ar, `not_found` para um item desconhecido ou desativado e `unsupported` enquanto o servidor não estiver pronto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `item` | `u32` | O ID em execução do item. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome: `block` (Long), o handle `registry_entry` do bloco que ele coloca, ausente se não colocar nenhum, e `can_fit_inside_container` (Byte, 0 ou 1), se cabe em uma caixa de shulker ou uma trouxa. Versões futuras podem adicionar chaves.
+
+## live_fluid_info
+
+Lê como é um fluido: a água, a lava ou o de um plugin. Com `world`, como ele corre naquele mundo. A lava é mais rápida e vai mais longe onde a dimensão tem lava rápida, como o Nether, e as regras do jogo dizem se duas fontes de água ou de lava formam uma terceira. Com 0, como no Overworld com as regras padrão. O fluido de um plugin é igual em todos os mundos. Dá `bad_argument` para `minecraft:empty`, `not_found` para um fluido desconhecido ou aposentado, `stale_handle` para um mundo que não está carregado e `unsupported` enquanto o servidor não está pronto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo em que ele corre, ou 0 para os padrões. Pode ser um identificador nulo. |
+| `fluid` | `u32` | O ID de execução do fluido. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome: `translation_key` (String), a chave que o cliente traduz para o nome dele; `block` e `bucket` (Long), os handles `registry_entry` do bloco e do balde dele, ausentes quando não há; `tick_rate` (Int), os ticks entre os passos; `spread` (Int), quantos blocos ele corre em terreno plano; `slope_distance` (Int), até onde ele procura uma descida; `source_conversion` (Byte, 0 ou 1), se duas fontes formam uma terceira; `physics` (String), `none`, `water` ou `lava`; e `fall_distance` (Float), a parte de uma queda que resta depois de cada movimento nele. Versões posteriores podem acrescentar chaves e tipos de `physics`.

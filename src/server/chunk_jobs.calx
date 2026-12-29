@@ -45,7 +45,7 @@ module server.chunk_jobs
 import datafix.chunk.{ChunkContext as FixContext, upgrade_chunk}
 import datafix.fixes.{Upgrade as Fixed}
 import gpu.service.{Card, CardUse, Ticket, start_card}
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, CompoundScan, Tag, read_payload}
 import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
@@ -62,6 +62,7 @@ import server.unstored.{GoneBack, Unstored}
 import std.net.{Net, Waker}
 import std.fs.{make_dir_all, separator, write}
 import std.panic.{Panic, isolate, isolate_owned}
+import std.text.mutf8.{decode}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.zstd
@@ -2072,6 +2073,39 @@ pub struct Scanned {
     pub lines: List<Entry> = List<Entry>()
 }
 
+// The fields `collected` can use, without building a tag for each section.
+// Scan the whole compound, including the fields after the last start. A key may occur
+// again with a different type, and a later read can still fail. Where the scan doesn't
+// accept what `read_root_cut` reads, leave the answer and the error to that reader.
+fn starts_root(bytes: List<u8>, in_level: bool = false) -> Tag? {
+    let ok(opened) = CompoundScan.open_file(bytes, 9223372036854775807) else return none
+    var scan = opened
+    var root = JavaHashMap<String, Tag>()
+    var accounter = Accounter.unlimited()
+    loop {
+        let ok(next) = scan.next(bytes) else return none
+        let (from, to) = next else break
+        let ok(key) = decode(bytes, from, to) else return none
+        let kind = bytes[from - 3]
+        if in_level {
+            if key != "Status" and key != "Structures" { continue }
+        } else if key == "Level" and kind == 10 {
+            // Older chunks put the sections inside Level. Its type and name make a
+            // file header, and the outer scan already checked the full nesting depth.
+            let level = starts_root(bytes[(from - 3)..scan.position()], true) else return none
+            root.insert(key, level)
+            continue
+        } else if key != "DataVersion" and key != "status" and key != "Status" and key != "Level" and key != "structures" {
+            continue
+        }
+        var field_end = to
+        let ok(value) = read_payload(kind, bytes, mut field_end, mut accounter) else return none
+        if field_end != scan.position() { return none }
+        root.insert(key, value)
+    }
+    return some(Tag.Compound(root))
+}
+
 // What `SerializableChunkData.scanStructures`'s `CollectFields` collects of a chunk's root:
 // `DataVersion` (int), `Level.Structures.Starts` (compound), `Level.Status` (string),
 // `structures.starts` (compound), `status` (string), and `Status` (string).
@@ -2110,6 +2144,48 @@ fn collected(root: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
         out.insert("structures", Tag.Compound(s))
     }
     return out
+}
+
+@test
+fn saved_start_fields() {
+    let pos = ChunkPos { x: 3, z: 5 }
+    let saved = late_root(pos, "minecraft:light")
+    var bytes = List<u8>()
+    saved.write_unnamed(mut bytes)
+    let Tag.Compound(full) = saved else panic("missing test root")
+    let Tag.Compound(scan) = starts_root(bytes)! else panic("missing scanned root")
+    assert(full.contains("sections") and not scan.contains("sections"))
+    assert(Tag.Compound(collected(scan)).java_equals(Tag.Compound(collected(full))))
+
+    var old = JavaHashMap<String, Tag>()
+    old.insert("Status", Tag.Str(String("full")))
+    old.insert("Sections", Tag.List([Tag.Int(1)]))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert("Village", Tag.Compound(JavaHashMap<String, Tag>()))
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("Starts", Tag.Compound(starts))
+    old.insert("Structures", Tag.Compound(structures))
+    var wrapped = JavaHashMap<String, Tag>()
+    wrapped.insert("Level", Tag.Compound(old))
+    var legacy = List<u8>()
+    Tag.Compound(wrapped.copy()).write_unnamed(mut legacy)
+    let Tag.Compound(parent) = starts_root(legacy)! else panic("missing old root")
+    let Tag.Compound(level) = compound_at(parent, "Level") else panic("missing Level")
+    assert(level.len() == 2 and not level.contains("Sections"))
+    let Tag.Compound(found) = compound_at(level, "Structures") else panic("missing Structures")
+    let Tag.Compound(kept) = compound_at(found, "Starts") else panic("missing Starts")
+    assert(kept.contains("Village"))
+    assert(Tag.Compound(collected(parent)).java_equals(Tag.Compound(collected(wrapped))))
+
+    // A second status, with an overlong s in modified UTF-8, replaces the string with a byte.
+    _ = bytes.pop()
+    for b in [1u8, 0, 7, 0xC1, 0xB3, 116, 97, 116, 117, 115, 1, 0] { bytes.push(b) }
+    let Tag.Compound(again) = starts_root(bytes)! else panic("missing duplicate")
+    assert(full.contains("status") and not collected(again).contains("status"))
+    // An unfinished, unrelated byte array after all the fields still invalidates the scan.
+    _ = bytes.pop()
+    for b in [7u8, 0, 1, 120, 0, 0, 0, 2, 1] { bytes.push(b) }
+    assert(starts_root(bytes) == none)
 }
 
 // The string at `key` of `m`, copied, none where it isn't there or isn't a string.
@@ -5287,7 +5363,19 @@ impl IoState {
                 _ => none,
             }
         }
-        return try self.storage.read(pos, mut logged)
+        if not self.storage.is_anvil() { return try self.storage.read(pos, mut logged) }
+        let stored = match self.storage.read_chunk(pos, mut logged) {
+            ChunkRead.Absent => return none,
+            ChunkRead.Failed(e) => fail e,
+            ChunkRead.Stored(chunk) => chunk,
+        }
+        var bytes = List<u8>()
+        let (found, cut) = try unpack_cut_into(pos, stored, mut logged, mut bytes)
+        if not found { return none }
+        if cut == none {
+            if let root = starts_root(bytes) { return some(root) }
+        }
+        return some(try read_root_cut(bytes, cut))
     }
 
     // What's saved of the chunk at `pos`'s starts, read here for the server's thread or a worker's
@@ -12938,10 +13026,12 @@ pub struct ChunkJobs {
     saves: Receiver<Work>
     to_saves: Sender<Work>
     savers: usize = 0
-    // How many of them a full save under way started, `full_save`.
+    // How many of them a full save under way started, `full_save`, or a registry reload for its fence.
     full_savers: usize = 0
     // How many the last full save started, which stays after it.
     full_started: usize = 0
+    // Whether savers were sent a `Work.Retire` that one of them may not have taken yet (CAL-3807).
+    savers_ending: bool = false
     save_tables: SaverTableSource? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
@@ -13041,6 +13131,14 @@ impl ChunkJobs {
         let resume = Receiver<(Shared<ChunkContext>, Sender<bool>)>()
         let release = resume.sender()
         let io = self.storage == none
+        // A saver takes its fence after every `Work.Retire` sent before it. With none left to take one, the
+        // last of those ended could still wait for its own, and take a save after the reload with the old
+        // context. So one more is started, which ends again after the reload (CAL-3807).
+        if io and self.savers == 0 and self.savers_ending {
+            let source = self.ensure_save_tables()
+            self.add_saver(source)
+            self.full_savers += 1
+        }
         let gen = if self.drains() { self.to_gen.copy() } else { none }
         var workers = if io { self.started + self.savers + 1 } else { 0usize }
         var generator: GenFenceCancel? = none
@@ -13084,6 +13182,9 @@ impl ChunkJobs {
                 self.gen = some(Shared(setup.value.registry_tables(t.value)))
             }
         }
+        // Every saver there is took the fence, so those ended before it are gone.
+        self.savers_ending = false
+        self.full_save_done()
         return true
     }
 
@@ -13847,6 +13948,7 @@ impl ChunkJobs {
         if spare == 0 { return }
         self.to_asks.send(Ask.Retire(0, spare))
         self.savers -= spare
+        self.savers_ending = true
         self.notify_gen_saver_count()
     }
 
@@ -14116,6 +14218,7 @@ impl ChunkJobs {
         self.started -= readers
         self.savers -= savers
         self.full_savers = 0
+        if savers > 0 { self.savers_ending = true }
         // A generator's thread not started is told how many there are as it starts.
         if savers > 0 and gen_started {
             self.notify_gen_saver_count()
@@ -17114,6 +17217,11 @@ pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker:
     while step_io(mut io, mut io_asks, false) {}
     assert(flushed.next() == some(true), "the saves weren't written")
     assert(io.pending_stored(on_disk) == none, "the full save is still held")
+    let scanned = io.scan_starts(on_disk)
+    assert(scanned.stored and not scanned.failed and scanned.lines.is_empty(), "couldn't scan the saved start")
+    let fields = scanned.fields else panic("the saved start had no fields")
+    let Tag.Compound(expected) = late_root(on_disk, "minecraft:light") else panic("missing test root")
+    assert(Tag.Compound(fields.copy()).java_equals(Tag.Compound(collected(expected))), "the saved start changed on scan")
 
     // From here what's held waits for the rescue journal, so stays held.
     io.writes.gate(0)

@@ -420,7 +420,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_entity
 
-Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer, mudar de mundo ou desconectar invalida o identificador. As outras chamadas de entidade também o aceitam, exceto `entity_remove` e `entity_nbt_merge`, que retornam `denied` para um jogador.
+Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer, mudar de mundo ou desconectar invalida o identificador. As outras chamadas de entidade também o aceitam, exceto `entity_remove`, `entity_nbt_merge` e `entity_nbt_remove`, que retornam `denied` para um jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1459,5 +1459,43 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | `ticks` | `i32` | Duração em ticks, de 1 a 1200, ou 0 para encerrar o giro atual. |
 | `damage` | `f32` | Dano base finito e não negativo, antes da recarga e de outros modificadores. |
 | `item` | `bytes` | Uma pilha NBT como arma separada ou uma sequência vazia de bytes para atacar sem arma. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_teleport_request
+
+Pede o teletransporte do jogador assim que os chunks do destino estiverem prontos. Exige uma inscrição em `player_teleport_result`. A solicitação espera a barreira mesmo dentro da mesma região. Retorna `wrong_phase` fora da própria chamada ou sem inscrição e `budget_exceeded` com 8 viagens em espera para este jogador ou 256 no servidor, somando todos os plugins.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+| `to` | [`layout:Location`](types.md#location) | O destino absoluto. |
+
+Resultado: `i64`. Um número positivo de solicitação. Ainda não confirma a chegada.
+
+## player_reconfigure
+
+Solicita uma nova configuração para um jogador em jogo. Também requer `modded_clients`. Na próxima barreira do tick, vale a primeira solicitação para cada jogador. Após sincronizar os registros, apenas a tarefa selecionada deste plugin é executada. Use `config_task_finish` no callback de rede da tarefa para retomar o jogo ou recusar o cliente. O sucesso indica que a solicitação entrou na fila. Retorna `conflict` para um jogador ocupado, `unsupported` para um cliente traduzido ou via gateway e durante uma gravação, `denied` para a tarefa de outro plugin e `wrong_phase` para um jogador morto ou já em configuração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `task` | [`handle:config_task`](README.md#handles) | Uma tarefa de configuração registrada por este plugin. |
 
 Retorna 0 se a operação for bem-sucedida.

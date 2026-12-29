@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。 |
+| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。API 1.97 以降、振動の `destination` にはエンティティも指定できます。古いサーバーは `bad_argument` で拒否します。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
 | `speed` | `f32` | パーティクルの速さ。 |
@@ -2650,3 +2650,61 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | 釣竿を持っている手。メインハンドが 0、オフハンドが 1 です。 |
 
 件数を返します。 消費する耐久値のポイント数。
+
+## live_craft_preview
+
+インベントリを変更せず、レシピの順に 1 回分のクラフト結果を調べます。結果がない場合は `not_found`、先に調べたレシピが所有プラグインの回答待ちなら `pending` を返します。コールバックは実行しません。クラフターではなく、プレイヤーのクラフト欄や作業台でのクラフトです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。地図のレシピはこのワールドの地図を読みます。 |
+| `width` | `u32` | グリッドの幅。1 から 16。 |
+| `height` | `u32` | 高さ。1 から 16。 |
+| `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
+
+結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。
+
+## live_item_info
+
+アイテムの既定のコンポーネントが示さない情報を、バニラのアイテムでもプラグインのアイテムでも読みます。設置するブロックと、コンテナアイテムに入るかどうかです。シュルカーボックスは入りません。プラグインのアイテムも、定義の `can_fit_inside_container` でそう指定した場合や、ブロックの `template` がシュルカーボックスの場合は入りません。クラフトの後に残るアイテムは `item_crafting_remainder` で分かります。空気には `bad_argument`、不明または廃止されたアイテムには `not_found`、サーバーの準備ができていない間は `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `u32` | アイテムの実行時 ID。 |
+
+結果: `bytes`. 名前のないバイナリ NBT のコンパウンド。`block`（Long）は設置するブロックの `registry_entry` ハンドルで、設置しないアイテムにはありません。`can_fit_inside_container`（Byte、0 か 1）は、シュルカーボックスやバンドルに入るかどうかです。後のバージョンでキーが増えることがあります。
+
+## live_fluid_info
+
+液体の性質を読みます。水、溶岩、プラグインの液体に使えます。`world` を渡すと、そのワールドでの流れ方を返します。ネザーのように溶岩が速く流れるディメンションでは、溶岩はより速く、より遠くまで流れます。2 つの水源や溶岩源が 3 つ目を作るかどうかはゲームルールで決まります。0 を渡すと、オーバーワールドでルールが既定値の場合の値を返します。プラグインの液体はどのワールドでも同じです。`minecraft:empty` には `bad_argument`、不明または廃止された液体には `not_found`、読み込まれていないワールドには `stale_handle`、サーバーの準備ができていない間は `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 液体が流れるワールド。0 なら既定値です。 ヌルハンドルを指定できます。 |
+| `fluid` | `u32` | 液体の実行時 ID。 |
+
+結果: `bytes`. 名前のないバイナリ NBT のコンパウンド。`translation_key`（String）はクライアントが名前の翻訳に使うキー、`block` と `bucket`（Long）はブロックとバケツのアイテムの `registry_entry` ハンドルで、なければ省かれます。`tick_rate`（Int）は 1 段ごとのティック数、`spread`（Int）は平地で流れるブロック数、`slope_distance`（Int）は下り口を探す距離、`source_conversion`（Byte、0 か 1）は 2 つの水源が 3 つ目を作るかどうか、`physics`（String）は `none`、`water`、`lava` のいずれか、`fall_distance`（Float）は中で動くたびに残る落下距離の割合です。後のバージョンでキーや `physics` の種類が増えることがあります。
