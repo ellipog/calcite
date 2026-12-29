@@ -987,46 +987,18 @@ impl Streams {
                     w.refuse("Can't find id for '' in registry {registry}")
                 }
             },
-            Stream.Holder(registry, direct) => {
-                match value {
-                    Tag.Str(name) => {
-                        match network_id_str(r, registry, name) {
-                            some(id) => w.varint(id + 1),
-                            none => w.refuse("Can't find id for '{name}' in registry {registry}"),
-                        }
-                    },
-                    _ => {
-                        w.varint(0)
-                        self.write(direct, value, hint, r, mut w)
-                    },
-                }
-            },
+            Stream.Holder(registry, direct) => self.write_holder(registry, direct, value, hint, r, mut w),
             Stream.HolderSet(registry) => write_holder_set(registry, value, r, mut w),
             Stream.ListOf(of, max) => self.write_list_of(of, max, value, hint, r, mut w),
             Stream.Compact(of) => self.write_compact(of, value, hint, r, mut w),
             Stream.Fixed(of, n) => self.write_fixed(of, n, value, hint, r, mut w),
             Stream.Set(of) => self.write_set(of, value, hint, r, mut w),
             Stream.Properties(of) => self.write_list_of(of, 16, value, hint, r, mut w),
-            Stream.Optional(of) => {
-                w.bool(true)
-                self.write(of, value, hint, r, mut w)
-            },
+            Stream.Optional(of) => self.write_optional(of, value, hint, r, mut w),
             Stream.Record(fields) => self.write_record(fields, value, hint, r, mut w),
-            Stream.Inline(parts) => {
-                for part in parts {
-                    self.write(part, value, hint, r, mut w)
-                }
-            },
+            Stream.Inline(parts) => self.write_inline(parts, value, hint, r, mut w),
             Stream.Map(key, of, _) => self.write_map(key, of, value, hint, r, mut w),
-            Stream.Either(left, right, side) => {
-                let first = match side {
-                    Side.Profile => (hint == Json.Null or member_of(hint, PARTIAL_KEY) == Json.Null) and has_field(value, "id") and has_field(value, "name"),
-                    Side.Text => is_text(value),
-                    Side.Number => not is_text(value),
-                }
-                w.bool(first)
-                self.write(if first { left } else { right }, value, hint, r, mut w)
-            },
+            Stream.Either(left, right, side) => self.write_either(left, right, side, value, hint, r, mut w),
             Stream.Dispatch(key, name, kinds) => self.write_dispatch(key, name, kinds, value, hint, r, mut w),
             Stream.Typed(kind) => self.write_typed(kind, value, r, mut w),
             Stream.Slots(of) => self.write_slots(of, value, hint, r, mut w),
@@ -1041,6 +1013,42 @@ impl Streams {
             },
             Stream.Partial => write_partial(value, hint, r, mut w),
         }
+    }
+
+    fn write_holder(self, registry: String, direct: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        match value {
+            Tag.Str(name) => {
+                match network_id_str(r, registry, name) {
+                    some(id) => w.varint(id + 1),
+                    none => w.refuse("Can't find id for '{name}' in registry {registry}"),
+                }
+            },
+            _ => {
+                w.varint(0)
+                self.write(direct, value, hint, r, mut w)
+            },
+        }
+    }
+
+    fn write_optional(self, of: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        w.bool(true)
+        self.write(of, value, hint, r, mut w)
+    }
+
+    fn write_inline(self, parts: List<usize>, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        for part in parts {
+            self.write(part, value, hint, r, mut w)
+        }
+    }
+
+    fn write_either(self, left: usize, right: usize, side: Side, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        let first = match side {
+            Side.Profile => (hint == Json.Null or member_of(hint, PARTIAL_KEY) == Json.Null) and has_field(value, "id") and has_field(value, "name"),
+            Side.Text => is_text(value),
+            Side.Number => not is_text(value),
+        }
+        w.bool(first)
+        self.write(if first { left } else { right }, value, hint, r, mut w)
     }
 
     fn write_list_of(self, of: usize, max: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
@@ -1225,45 +1233,59 @@ impl Streams {
 
     fn write_slots(self, of: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
         let Tag.List(items) = value else {
-            var n: usize = 0
+            var n: i64 = 0
             if let Json.Array(given) = hint {
                 for each in given {
                     if let Json.Number(text) = member_of(each, SLOTS_KEY) {
-                        let more = usize.wrap(i64.parse(text) ?? 0)
+                        let more = i64.parse(text) ?? 0
                         if more > n { n = more }
                     }
                 }
             }
-            w.count_at_most(n, 256)
-            for _ in 0..n { w.bool(false) }
+            if n < 0 or n > 256 {
+                w.refuse("{n} elements exceeded max size of: 256")
+                return
+            }
+            let count = usize.wrap(n)
+            w.count_at_most(count, 256)
+            for _ in 0..count { w.bool(false) }
             return
         }
-        var n: usize = 0
+        var n: i64 = 0
         for each in items {
-            if let Tag.Compound(em) = each {
-                let slot = usize.wrap(if let sv = em.find("slot") { sv.int_value() ?? 0 } else { 0 })
-                if slot + 1 > n {
-                    n = slot + 1
-                }
-            } else if n < 1 {
-                n = 1
+            let slot: i64 = if let Tag.Compound(em) = each {
+                i64(if let sv = em.find("slot") { sv.int_value() ?? 0 } else { 0 })
+            } else {
+                0
+            }
+            if slot < 0 or slot >= 256 {
+                w.refuse("slot {slot} outside of range [0:255]")
+                return
+            }
+            if slot + 1 > n {
+                n = slot + 1
             }
         }
         // The slots it came with, past the last filled one.
         if let Json.Array(given) = hint {
             for each in given {
                 if let Json.Number(text) = member_of(each, SLOTS_KEY) {
-                    let more = usize.wrap(i64.parse(text) ?? 0)
+                    let more = i64.parse(text) ?? 0
                     if more > n {
                         n = more
                     }
                 }
             }
         }
-        w.count_at_most(n, 256)
+        if n > 256 {
+            w.count_at_most(usize.wrap(n), 256)
+            return
+        }
+        let count = usize.wrap(n)
+        w.count_at_most(count, 256)
         var slot_idx = List<i32>()
-        slot_idx.reserve(n)
-        for _ in 0..n {
+        slot_idx.reserve(count)
+        for _ in 0..count {
             slot_idx.push(-1)
         }
         for i in 0..items.len() {
@@ -1272,12 +1294,12 @@ impl Streams {
             } else {
                 0usize
             }
-            if slot < n {
+            if slot < count {
                 slot_idx[slot] = i32.wrap(i)
             }
         }
         let no_hint = hint == Json.Null
-        for slot in 0..n {
+        for slot in 0..count {
             let idx = slot_idx[slot]
             if idx >= 0 {
                 let ui = usize.wrap(idx)
@@ -3048,6 +3070,9 @@ fn open_hash_order(members: List<Member>, expected: usize) -> List<Member> {
     if want > 65536 {
         want = 65536
     }
+    if want < members.len() {
+        want = members.len()
+    }
     // `HashCommon.arraySize(expected, 0.75)`: a power of two at least `expected / 0.75`, and 2.
     let need = (want * 4 + 2) / 3
     var size: usize = 2
@@ -3313,7 +3338,7 @@ fn fast_builtin_index(r: Registries, registry: String) -> usize? {
         "minecraft:game_event" | "game_event" => (0usize, "game_event"),
         _ => return none,
     }
-    if idx < r.builtin.len() and r.builtin[idx].name.path == path {
+    if idx < r.builtin.len() and r.builtin[idx].name.namespace == "minecraft" and r.builtin[idx].name.path == path {
         return some(idx)
     }
     return none

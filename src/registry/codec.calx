@@ -1182,18 +1182,16 @@ impl Codecs {
         }
     }
 
-    fn read_either(self, first: usize, second: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
-        let skipped = if let d = self.defs {
-            self.fast_mismatch(d.value.all, first, value, 0)
-        } else {
-            self.fast_mismatch(self.all, first, value, 0)
+    fn is_fast_mismatch(self, at: usize, value: Json) -> bool {
+        if let d = self.defs {
+            return self.fast_mismatch(d.value.all, at, value, 0)
         }
-        if skipped {
-            let b = self.read(second, value, r, mut refs)
-            if b.is_ok() or b.threw() or b.has_value() {
-                return b
-            }
-            return either(self.read(first, value, r, mut refs), b)
+        return self.fast_mismatch(self.all, at, value, 0)
+    }
+
+    fn read_either(self, first: usize, second: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        if self.is_fast_mismatch(first, value) {
+            return self.read_either_skipped(first, second, value, r, mut refs)
         }
         let a = self.read(first, value, r, mut refs)
         if a.is_ok() or a.threw() {
@@ -1202,20 +1200,20 @@ impl Codecs {
         return either(a, self.read(second, value, r, mut refs))
     }
 
+    fn read_either_skipped(self, first: usize, second: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let b = self.read(second, value, r, mut refs)
+        if b.is_ok() or b.threw() or b.has_value() {
+            return b
+        }
+        return either(self.read(first, value, r, mut refs), b)
+    }
+
     fn read_compact(self, of: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
         if self.empty_array(value) {
-            let list = compact(self.read_items(Many { of: of }, List<Json>(), r, mut refs))
-            if list.is_ok() or list.threw() {
-                return list
-            }
-            return either(list, self.read(of, value, r, mut refs))
+            return self.read_compact_list(of, List<Json>(), value, r, mut refs)
         }
         if let Json.Array(items) = value {
-            let list = compact(self.read_items(Many { of: of }, items, r, mut refs))
-            if list.is_ok() or list.threw() {
-                return list
-            }
-            return either(list, self.read(of, value, r, mut refs))
+            return self.read_compact_list(of, items, value, r, mut refs)
         }
         // Not a list: try single element before formatting `self.not_list(value)`.
         let single = self.read(of, value, r, mut refs)
@@ -1225,40 +1223,28 @@ impl Codecs {
         return either(Read.bad(self.not_list(value)), single)
     }
 
+    fn read_compact_list(self, of: usize, items: List<Json>, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let list = compact(self.read_items(Many { of: of }, items, r, mut refs))
+        if list.is_ok() or list.threw() {
+            return list
+        }
+        return either(list, self.read(of, value, r, mut refs))
+    }
+
     // A tag, then a compact list of entries, as `Codec.either` tries them.
     fn read_holder_set(self, h: HolderCodec, value: Json, r: Registries, refs: mut Refs) -> Read {
-        var tag_err: String? = none
         if let Json.Str(s) = value {
             if s.starts_with("#") {
-                match Identifier.parse(s[1..]) {
-                    ok(id) => return self.read_tag(h, id, r, mut refs),
-                    err(e) => tag_err = some("Not a valid resource location: {s[1..]} {e}"),
+                if let ok(id) = Identifier.parse(s[1..]) {
+                    return self.read_tag(h, id, r, mut refs)
                 }
-            } else {
-                tag_err = some(String("Not a tag id"))
             }
         }
         if self.empty_array(value) {
-            let list = compact(self.read_holders(h, List<Json>(), r, mut refs))
-            if list.is_ok() or list.threw() {
-                return list
-            }
-            let tag = Read.bad(tag_err ?? self.not_string(value))
-            if h.list_only {
-                return either(tag, list)
-            }
-            return either(tag, either(list, self.read_holder(h, value, r, mut refs)))
+            return self.read_holder_set_list(h, List<Json>(), value, r, mut refs)
         }
         if let Json.Array(items) = value {
-            let list = compact(self.read_holders(h, items, r, mut refs))
-            if list.is_ok() or list.threw() {
-                return list
-            }
-            let tag = Read.bad(tag_err ?? self.not_string(value))
-            if h.list_only {
-                return either(tag, list)
-            }
-            return either(tag, either(list, self.read_holder(h, value, r, mut refs)))
+            return self.read_holder_set_list(h, items, value, r, mut refs)
         }
         // Not a `#tag` and not an array: try single holder before formatting `not_string`/`not_list`.
         if not h.list_only {
@@ -1266,11 +1252,33 @@ impl Codecs {
             if single.is_ok() or single.threw() or single.has_value() {
                 return single
             }
-            let tag = Read.bad(tag_err ?? self.not_string(value))
-            return either(tag, either(Read.bad(self.not_list(value)), single))
+            return either(self.holder_set_tag_err(value), either(Read.bad(self.not_list(value)), single))
         }
-        let tag = Read.bad(tag_err ?? self.not_string(value))
-        return either(tag, Read.bad(self.not_list(value)))
+        return either(self.holder_set_tag_err(value), Read.bad(self.not_list(value)))
+    }
+
+    fn holder_set_tag_err(self, value: Json) -> Read {
+        if let Json.Str(s) = value {
+            if s.starts_with("#") {
+                if let err(e) = Identifier.parse(s[1..]) {
+                    return Read.bad("Not a valid resource location: {s[1..]} {e}")
+                }
+            }
+            return Read.bad(String("Not a tag id"))
+        }
+        return Read.bad(self.not_string(value))
+    }
+
+    fn read_holder_set_list(self, h: HolderCodec, items: List<Json>, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let list = compact(self.read_holders(h, items, r, mut refs))
+        if list.is_ok() or list.threw() {
+            return list
+        }
+        let tag = self.holder_set_tag_err(value)
+        if h.list_only {
+            return either(tag, list)
+        }
+        return either(tag, either(list, self.read_holder(h, value, r, mut refs)))
     }
 
     // The tag `id` of a holder set's registry.
@@ -1458,7 +1466,7 @@ impl Codecs {
     fn matcher_miss_single(self, of: usize, members: List<Member>) -> bool {
         if let d = self.defs {
             if let Codec.Record(fields) = d.value.all[of] {
-                if fields.len() == 1 {
+                if fields.len() == 1 and not fields[0].stack {
                     if let Need.Required = fields[0].need {
                         return given(members, fields[0].name) == none
                     }
@@ -1467,7 +1475,7 @@ impl Codecs {
             return false
         }
         if let Codec.Record(fields) = self.all[of] {
-            if fields.len() == 1 {
+            if fields.len() == 1 and not fields[0].stack {
                 if let Need.Required = fields[0].need {
                     return given(members, fields[0].name) == none
                 }
@@ -1997,28 +2005,8 @@ impl Codecs {
             Codec.Compact(of) => return self.hash_compact_tag(list, of, value, r),
             Codec.Holder(h) => return self.hash_holder(h, value, r),
             Codec.Holders(h) => return self.hash_holders_tag(h, value, r),
-            Codec.Dispatched(d) => {
-                let Tag.Compound(m) = value else return hash_tag(value)
-                var entries = List<(u32, u32)>()
-                entries.reserve(m.len())
-                for (k, v) in m {
-                    let picked = self.dispatched_first(at, d, k) ?? d.keyed
-                    entries.push((hash_string(k), match picked {
-                        some(of) => self.hash_in(list, of, v, r),
-                        none => hash_tag(v),
-                    }))
-                }
-                return hash_map(entries)
-            },
-            Codec.MapOf(mo) => {
-                let Tag.Compound(m) = value else return hash_tag(value)
-                var entries = List<(u32, u32)>()
-                entries.reserve(m.len())
-                for (k, v) in m {
-                    entries.push((hash_string(k), self.hash_in(list, mo.value, v, r)))
-                }
-                return hash_map(entries)
-            },
+            Codec.Dispatched(d) => return self.hash_dispatched(list, at, d, value, r),
+            Codec.MapOf(mo) => return self.hash_map_of(list, mo, value, r),
             Codec.Then(t) => return self.hash_in(list, t.of, value, r),
             Codec.NamedCustom(_, _, of) => return self.hash_in(list, of, value, r),
             Codec.Promote(of, _) => return self.hash_in(list, of, value, r),
@@ -2032,6 +2020,30 @@ impl Codecs {
             },
             _ => return hash_tag(value),
         }
+    }
+
+    fn hash_dispatched(self, list: List<Codec>, at: usize, d: Dispatched, value: Tag, r: Registries) -> u32 {
+        let Tag.Compound(m) = value else return hash_tag(value)
+        var entries = List<(u32, u32)>()
+        entries.reserve(m.len())
+        for (k, v) in m {
+            let picked = self.dispatched_first(at, d, k) ?? d.keyed
+            entries.push((hash_string(k), match picked {
+                some(of) => self.hash_in(list, of, v, r),
+                none => hash_tag(v),
+            }))
+        }
+        return hash_map(entries)
+    }
+
+    fn hash_map_of(self, list: List<Codec>, mo: MapOf, value: Tag, r: Registries) -> u32 {
+        let Tag.Compound(m) = value else return hash_tag(value)
+        var entries = List<(u32, u32)>()
+        entries.reserve(m.len())
+        for (k, v) in m {
+            entries.push((hash_string(k), self.hash_in(list, mo.value, v, r)))
+        }
+        return hash_map(entries)
     }
 
     fn hash_list_tag(self, of: usize, value: Tag, r: Registries) -> u32 {
@@ -2333,7 +2345,10 @@ impl Codecs {
 
     // Fast structural check before falling back to full `to_typed_json` + `read`:
     // returns 1 if guaranteed to read, -1 if guaranteed to fail, 0 if uncertain.
-    fn reads_fast(self, list: List<Codec>, at: usize, value: Tag) -> i8 {
+    fn reads_fast(self, list: List<Codec>, at: usize, value: Tag, depth: i32) -> i8 {
+        if depth > 16 {
+            return 0i8
+        }
         match list[at] {
             Codec.Str => {
                 return match value {
@@ -2361,7 +2376,9 @@ impl Codecs {
                     return 0i8
                 }
                 return match value {
-                    Tag.Byte(_) | Tag.Short(_) | Tag.Int(_) | Tag.Long(_) | Tag.Float(_) | Tag.Double(_) => 1i8,
+                    Tag.Byte(_) | Tag.Short(_) | Tag.Int(_) | Tag.Long(_) => 1i8,
+                    Tag.Float(v) => if v.is_finite() { 1i8 } else { 0i8 },
+                    Tag.Double(v) => if v.is_finite() { 1i8 } else { 0i8 },
                     _ => -1i8,
                 }
             },
@@ -2399,10 +2416,14 @@ impl Codecs {
                     return 0i8
                 }
                 return match value {
-                    Tag.Float(v) => {
-                        if not range.checked {
+                    Tag.Float(raw) => {
+                        if not raw.is_finite() {
+                            0i8
+                        } else if not range.checked {
                             1i8
                         } else {
+                            // `to_typed_json` + `Tag.float` normalizes `-0.0` to `+0.0`.
+                            let v = if raw == 0.0f32 { 0.0f32 } else { raw }
                             let low = v.total_cmp(range.min)
                             let fine_low = if range.above { low == Ordering.Greater } else { low != Ordering.Less }
                             if fine_low and v.total_cmp(range.max) != Ordering.Greater { 1i8 } else { -1i8 }
@@ -2417,13 +2438,19 @@ impl Codecs {
                     return 0i8
                 }
                 return match value {
-                    Tag.Double(v) => {
-                        if not range.checked {
-                            1i8
-                        } else if v.total_cmp(range.min) != Ordering.Less and v.total_cmp(range.max) != Ordering.Greater {
+                    Tag.Double(raw) => {
+                        if not raw.is_finite() {
+                            0i8
+                        } else if not range.checked {
                             1i8
                         } else {
-                            -1i8
+                            // `to_typed_json` + `Tag.double` normalizes `-0.0` to `+0.0`.
+                            let v = if raw == 0.0 { 0.0 } else { raw }
+                            if v.total_cmp(range.min) != Ordering.Less and v.total_cmp(range.max) != Ordering.Greater {
+                                1i8
+                            } else {
+                                -1i8
+                            }
                         }
                     },
                     Tag.Byte(_) | Tag.Short(_) | Tag.Int(_) | Tag.Long(_) | Tag.Float(_) => 0i8,
@@ -2443,23 +2470,23 @@ impl Codecs {
                 }
             },
             Codec.Then(t) => {
-                if self.reads_fast(list, t.of, value) == -1i8 {
+                if self.reads_fast(list, t.of, value, depth + 1) == -1i8 {
                     return -1i8
                 }
                 return 0i8
             },
             Codec.Promote(of, _) => {
-                if self.reads_fast(list, of, value) == -1i8 {
+                if self.reads_fast(list, of, value, depth + 1) == -1i8 {
                     return -1i8
                 }
                 return 0i8
             },
             Codec.Either(first, second) => {
-                let a = self.reads_fast(list, first, value)
+                let a = self.reads_fast(list, first, value, depth + 1)
                 if a == 1i8 {
                     return 1i8
                 }
-                let b = self.reads_fast(list, second, value)
+                let b = self.reads_fast(list, second, value, depth + 1)
                 if a == -1i8 and b == -1i8 {
                     return -1i8
                 }
@@ -2473,7 +2500,7 @@ impl Codecs {
                             return -1i8
                         }
                         let inline = h.inline else return -1i8
-                        return self.reads_fast(list, inline, value)
+                        return self.reads_fast(list, inline, value, depth + 1)
                     },
                 }
             },
@@ -2483,7 +2510,7 @@ impl Codecs {
 
     // Whether the codec at `at` reads `value`, NBT, back in full.
     fn reads_check(self, list: List<Codec>, at: usize, value: Tag, r: Registries) -> bool {
-        let fast = self.reads_fast(list, at, value)
+        let fast = self.reads_fast(list, at, value, 0)
         if fast != 0i8 {
             return fast > 0i8
         }
@@ -2552,34 +2579,12 @@ impl Codecs {
                 return
             },
             Codec.Dispatched(d) => {
-                if let Tag.Compound(m) = value {
-                    w.begin_object()
-                    for (k, v) in m {
-                        if is_hidden(k, v) {
-                            continue
-                        }
-                        let picked = self.dispatched_first(at, d, k) ?? d.keyed
-                        w.name(k)
-                        match picked {
-                            some(of) => self.write_json_in(list, of, v, r, mut w),
-                            none => w.tree(v.to_json()),
-                        }
-                    }
-                    w.end_object()
+                if self.write_dispatched(list, at, d, value, r, mut w) {
                     return
                 }
             },
             Codec.MapOf(mo) => {
-                if let Tag.Compound(m) = value {
-                    w.begin_object()
-                    for (k, v) in m {
-                        if is_hidden(k, v) {
-                            continue
-                        }
-                        w.name(k)
-                        self.write_json_in(list, mo.value, v, r, mut w)
-                    }
-                    w.end_object()
+                if self.write_map_of(list, mo, value, r, mut w) {
                     return
                 }
             },
@@ -2610,6 +2615,38 @@ impl Codecs {
             _ => {},
         }
         w.tree(value.to_json())
+    }
+
+    fn write_dispatched(self, list: List<Codec>, at: usize, d: Dispatched, value: Tag, r: Registries, w: mut JsonWriter) -> bool {
+        let Tag.Compound(m) = value else return false
+        w.begin_object()
+        for (k, v) in m {
+            if is_hidden(k, v) {
+                continue
+            }
+            let picked = self.dispatched_first(at, d, k) ?? d.keyed
+            w.name(k)
+            match picked {
+                some(of) => self.write_json_in(list, of, v, r, mut w),
+                none => w.tree(v.to_json()),
+            }
+        }
+        w.end_object()
+        return true
+    }
+
+    fn write_map_of(self, list: List<Codec>, mo: MapOf, value: Tag, r: Registries, w: mut JsonWriter) -> bool {
+        let Tag.Compound(m) = value else return false
+        w.begin_object()
+        for (k, v) in m {
+            if is_hidden(k, v) {
+                continue
+            }
+            w.name(k)
+            self.write_json_in(list, mo.value, v, r, mut w)
+        }
+        w.end_object()
+        return true
     }
 
     fn write_list_tag(self, list: List<Codec>, of: usize, value: Tag, r: Registries, w: mut JsonWriter) -> bool {
