@@ -2754,7 +2754,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_weapon
 
-Läser attackens föremålsstapel vid live-anropet, inklusive ändringar från tidigare live-anrop.
+Läser attackens föremålsstapel vid live-anropet, inklusive ändringar från tidigare live-anrop. Anropet ger `conflict` om en annan tråd har hand om entiteten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -65,7 +65,7 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 }
 ```
 
-Flechas comuns e espectrais guardam a arma separadamente do item que pode ser coletado. `saved_launcher()` identifica o arco ou a besta pelo ID salvo e preserva os demais IDs como `SavedLauncher.Other(id)`. Um comando pode definir essa pilha e os impactos podem desgastar a arma até quebrá-la. Só o ID não revela como a flecha foi disparada. O tridente usa a própria pilha. Foguetes de artifício não têm espaço para arma.
+Flechas comuns e espectrais guardam a arma separadamente do item que pode ser coletado. `saved_launcher()` identifica o arco ou a besta pelo ID salvo e preserva os demais IDs como `SavedLauncher.Other(id)`. Um comando pode definir essa pilha e os impactos podem desgastar a arma até quebrá-la. Só o ID não revela como a flecha foi disparada. Tridentes, bolas de neve e bolas de gelo usam a própria pilha. O SDK preserva uma origem desconhecida como `WeaponSource.Other(name)`. Foguetes de artifício não têm espaço para arma.
 
 ## Itens soltos {#dropped-items}
 
@@ -115,7 +115,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
-| `entity_weapon(entity)` | Lê a origem atual e a pilha opcional. | `out_of_region`, `bad_argument` para outros tipos, `unsupported` ou `wrong_phase` se a chamada não tiver acesso à visão, `budget_exceeded` acima de 1 MiB. |
+| `entity_weapon(entity)` | Lê a origem atual e a pilha opcional. | `out_of_region`, `bad_argument` para outros tipos, `unsupported` ou `wrong_phase` se a chamada não tiver acesso à visão, `budget_exceeded` acima de 1 MiB. A chamada retorna `conflict` se outra thread estiver responsável pela entidade. |
 | `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. `stale_handle` para um mundo que não está carregado. |
 | `entity_filter(spec)` | O filtro para o que `spec` pede, um composto NBT com `types`, `type_tag` e `category`, todos opcionais. O mesmo `spec` sempre dá o mesmo filtro. [`@entity_filter`](events.md#entity-filters) a chama. | `bad_argument` para uma chave ou categoria desconhecida ou um valor do tipo errado. `bad_layout` para bytes que não são um composto NBT. `budget_exceeded` acima de 64 filtros em um plugin. `not_found` depois do carregamento para um filtro que o plugin nunca criou. |
 | `entity_matches(entity, filter)` | Se uma entidade, jogador ou não, passa em um filtro. | `bad_handle` ou `stale_handle` para um filtro que não é do plugin. `out_of_region`. |

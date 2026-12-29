@@ -200,7 +200,7 @@ The calls that change them run in the global instance on any loaded world, need 
 
 API 1.108 adds `world_void_damage(world)` for reads and `world_set_void_damage(world, enabled, amount, offset)` for writes. Only the global or whole-world instance with `world_write` can change it. The change applies at the tick barrier and lasts until unload.
 
-In a new world, living entities take 4 damage below 64 blocks under the build floor. An armor stand still dies on a positive hit. Use a finite offset and a finite amount of at least zero. Turning damage off leaves the other values in place. The rule does not change how items or projectiles disappear.
+The damage line is the minimum build height plus `offset`. A negative value puts the line below the floor. The default is `-64`. Living entities take 4 damage by default when strictly below the line. An armor stand still dies on a positive hit. Use a finite offset and a finite amount of at least zero. Turning damage off leaves the other values in place. The rule does not change how items or projectiles disappear.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

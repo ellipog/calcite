@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
 | `enabled` | `bool` | Si se aplica el daño del vacío. |
 | `amount` | `f32` | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
-| `offset` | `f64` | Altura relativa al límite inferior de construcción. Solo hay daño por debajo de esa altura. |
+| `offset` | `f64` | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
 
 Devuelve 0 si la operación se completa correctamente.

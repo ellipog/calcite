@@ -2754,7 +2754,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_weapon
 
-Liest den Angriffsstapel zum Zeitpunkt des Live-Aufrufs einschließlich früherer Live-Änderungen.
+Liest den Angriffsstapel zum Zeitpunkt des Live-Aufrufs einschließlich früherer Live-Änderungen. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -2754,7 +2754,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_weapon
 
-Leser angrepsstabelen idet live-kallet skjer, med endringer fra tidligere live-kall.
+Leser angrepsstabelen idet live-kallet skjer, med endringer fra tidligere live-kall. Kallet gir `conflict` hvis en annen tråd har ansvaret for enheten.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

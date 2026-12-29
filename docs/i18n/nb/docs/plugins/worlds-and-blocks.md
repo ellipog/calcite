@@ -200,7 +200,7 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 
 Fra API 1.108 kan du lese regelen med `world_void_damage(world)` og endre den med `world_set_void_damage(world, enabled, amount, offset)`. Bare den globale instansen eller instansen for hele verdenen med `world_write` kan endre regelen. Endringen gjelder fra tickgrensen til verdenen lastes ut.
 
-I en ny verden tar levende skapninger 4 i skade når de faller mer enn 64 blokker under nedre byggegrense. Et treff som gjør skade, ødelegger fortsatt et rustningsstativ. Bruk endelige verdier og en skade på minst null. Slår du av skaden, blir de andre verdiene stående. Regelen endrer ikke når gjenstander eller prosjektiler forsvinner.
+Skadeterskelen er laveste byggehøyde pluss `offset`. En negativ verdi legger terskelen under byggegrensen. Standardverdien er `-64`. Levende skapninger tar som standard 4 i skade når de er under terskelen. Et treff som gjør skade, ødelegger fortsatt et rustningsstativ. Bruk endelige verdier og en skade på minst null. Slår du av skaden, blir de andre verdiene stående. Regelen endrer ikke når gjenstander eller prosjektiler forsvinner.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

@@ -494,7 +494,7 @@ Returnerar 0 vid framgång.
 
 ## entity_weapon
 
-Läser föremålsstapeln för den aktuella attacken. Andra entitetstyper ger `bad_argument`. En begränsad vy kan ge `unsupported` eller `wrong_phase`. Svar över 1 MiB ger `budget_exceeded`.
+Läser föremålsstapeln för den aktuella attacken. Andra entitetstyper ger `bad_argument`. En begränsad vy kan ge `unsupported` eller `wrong_phase`. Svar över 1 MiB ger `budget_exceeded`. Anropet ger `conflict` om en annan tråd har hand om entiteten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,4 +508,4 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | En entitet i regionen eller, med `whole_world`, valfri inläst entitet. |
 
-Resultat: `bytes`. En namnlös sammansatt NBT-tagg med strängen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow` eller `trident`) och den valfria stapeln `item`. `AttackWeapon.read` kontrollerar stapeln.
+Resultat: `bytes`. En namnlös sammansatt NBT-tagg med strängen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) och den valfria stapeln `item`. `AttackWeapon.read` kontrollerar stapeln.

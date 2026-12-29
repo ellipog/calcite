@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
 | `enabled` | `bool` | 是否造成虚空伤害。 |
 | `amount` | `f32` | 应用常规伤害规则之前的单次伤害。设为零时跳过攻击。 |
-| `offset` | `f64` | 相对于世界最低建筑高度的偏移量。只有低于该高度才会受伤。 |
+| `offset` | `f64` | 相对于世界最低建筑高度的偏移量。负值表示伤害阈值位于最低建筑高度下方。默认值为 -64。只有低于阈值才会受伤。 |
 
 成功时返回 0。

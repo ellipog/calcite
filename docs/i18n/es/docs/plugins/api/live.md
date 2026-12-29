@@ -2754,7 +2754,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_entity_weapon
 
-Lee la pila del ataque en el momento de la llamada en vivo. Incluye los cambios en vivo anteriores.
+Lee la pila del ataque en el momento de la llamada en vivo. Incluye los cambios en vivo anteriores. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

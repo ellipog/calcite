@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
 | `enabled` | `bool` | 奈落でダメージを与えるかどうか。 |
 | `amount` | `f32` | 通常のダメージ計算を行う前の 1 回分のダメージ。0 なら攻撃を省きます。 |
-| `offset` | `f64` | 建築できる最低高度からの差。この高さを下回るとダメージを受けます。 |
+| `offset` | `f64` | 建築できる最低高度からの差です。負の値でその高度より下に境界を設定します。既定値は -64 です。境界を下回ったときだけダメージを受けます。 |
 
 成功時は 0 を返します。

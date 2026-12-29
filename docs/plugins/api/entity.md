@@ -494,7 +494,7 @@ Returns 0 on success.
 
 ## entity_weapon
 
-Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`.
+Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. Returns `conflict` if another worker owns the entity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,4 +508,4 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | An entity in this region or a loaded entity with `whole_world`. |
 
-Result: `bytes`. An unnamed NBT compound with a `source` string (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow` or `trident`) and an optional `item` stack. `AttackWeapon.read` checks the stack.
+Result: `bytes`. An unnamed NBT compound with a `source` string (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` or `ice_ball`) and an optional `item` stack. `AttackWeapon.read` checks the stack.

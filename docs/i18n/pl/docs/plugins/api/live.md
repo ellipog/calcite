@@ -2754,7 +2754,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_weapon
 
-Odczytuje stos używany do ataku w chwili wywołania na żywo, z uwzględnieniem wcześniejszych zmian na żywo.
+Odczytuje stos używany do ataku w chwili wywołania na żywo, z uwzględnieniem wcześniejszych zmian na żywo. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

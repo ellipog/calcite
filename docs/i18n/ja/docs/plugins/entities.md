@@ -65,7 +65,7 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 }
 ```
 
-矢と光の矢は発射に使う武器と拾えるアイテムを別々に保持します。`saved_launcher()` は保存された ID で弓とクロスボウを識別し、その他の ID は `SavedLauncher.Other(id)` として保持します。コマンドでスタックを指定でき、命中で武器が壊れることもあります。ID だけでは実際の発射方法はわかりません。トライデントは自身のスタックを使います。ロケット花火には武器スロットがありません。
+矢と光の矢は発射に使う武器と拾えるアイテムを別々に保持します。`saved_launcher()` は保存された ID で弓とクロスボウを識別し、その他の ID は `SavedLauncher.Other(id)` として保持します。コマンドでスタックを指定でき、命中で武器が壊れることもあります。ID だけでは実際の発射方法はわかりません。トライデント、雪玉、氷玉はそれぞれ自身のスタックを使います。SDK は未知の取得元を `WeaponSource.Other(name)` として保持します。ロケット花火には武器スロットがありません。
 
 ## ドロップしたアイテム {#dropped-items}
 
@@ -115,7 +115,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
-| `entity_weapon(entity)` | 現在の取得元と任意のスタックを読み取ります。 | `out_of_region`、対象外の種類は `bad_argument`、参照できないときは `unsupported` または `wrong_phase`、1 MiB を超えると `budget_exceeded`。 |
+| `entity_weapon(entity)` | 現在の取得元と任意のスタックを読み取ります。 | `out_of_region`、対象外の種類は `bad_argument`、参照できないときは `unsupported` または `wrong_phase`、1 MiB を超えると `budget_exceeded`。別のスレッドがそのエンティティを処理中の場合は `conflict` を返します。 |
 | `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。読み込まれていないワールドは `stale_handle`。 |
 | `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
 | `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |

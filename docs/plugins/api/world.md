@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
 | `enabled` | `bool` | Whether to apply void damage. |
 | `amount` | `f32` | Damage per hit before ordinary damage rules. Zero skips the hit. |
-| `offset` | `f64` | Height relative to the world's minimum build height. The hit applies strictly below this point. |
+| `offset` | `f64` | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
 
 Returns 0 on success.

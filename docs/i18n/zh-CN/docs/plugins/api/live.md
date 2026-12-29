@@ -2754,7 +2754,7 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 
 ## live_entity_weapon
 
-读取实时调用时攻击使用的物品堆栈，包含之前的实时更改。
+读取实时调用时攻击使用的物品堆栈，包含之前的实时更改。若该实体由其他线程处理，则返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

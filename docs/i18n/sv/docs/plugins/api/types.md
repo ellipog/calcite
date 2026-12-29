@@ -1944,6 +1944,6 @@ Skada från tomrummet för levande varelser i en inläst värld. 16 byte, juster
 
 | Fält | Typ | Förskjutning | Betydelse |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Skadan gäller bara under den här höjden. |
+| `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
 | `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
 | `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |

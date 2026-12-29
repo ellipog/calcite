@@ -1944,6 +1944,6 @@ Dano do vazio a seres vivos em um mundo carregado. 16 bytes, com alinhamento de 
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Só há dano abaixo dessa altura. |
+| `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
 | `amount` | `f32` | 8 | Dano por golpe antes das regras normais. Zero evita o golpe. |
 | `enabled` | `u32` | 12 | 1 com a regra ativa, 0 com ela desativada. |

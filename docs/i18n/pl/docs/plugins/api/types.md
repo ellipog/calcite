@@ -1944,6 +1944,6 @@ Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyr�
 
 | Pole | Typ | Przesunięcie | Znaczenie |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Obrażenia pojawiają się tylko poniżej tego poziomu. |
+| `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
 | `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
 | `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |

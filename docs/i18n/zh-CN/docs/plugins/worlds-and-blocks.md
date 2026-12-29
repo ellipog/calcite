@@ -200,7 +200,7 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 
 从 API 1.108 开始，可通过 `world_void_damage(world)` 读取规则，并通过 `world_set_void_damage(world, enabled, amount, offset)` 修改。只有持有 `world_write` 的全局实例或全世界实例才能修改。更改在刻边界生效，直到世界卸载。
 
-在新世界中，生物落到最低建筑高度以下超过 64 格时会受到 4 点伤害。正伤害仍会摧毁盔甲架。偏移量和伤害必须为有限值，伤害不能为负数。关闭伤害时会保留其他值。该规则不影响物品或投射物的消失时机。
+伤害阈值等于世界最低建筑高度加上 `offset`。负值表示阈值位于最低建筑高度下方，默认值为 `-64`。生物低于该阈值时，默认受到 4 点伤害。正伤害仍会摧毁盔甲架。偏移量和伤害必须为有限值，伤害不能为负数。关闭伤害时会保留其他值。该规则不影响物品或投射物的消失时机。
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

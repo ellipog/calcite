@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
 | `enabled` | `bool` | Om tomrummet ska orsaka skada. |
 | `amount` | `f32` | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
-| `offset` | `f64` | Höjd i förhållande till den nedre bygggränsen. Skadan gäller bara under den här höjden. |
+| `offset` | `f64` | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
 
 Returnerar 0 vid framgång.

@@ -200,7 +200,7 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 
 Na API 1.108, use `world_void_damage(world)` para ler e `world_set_void_damage(world, enabled, amount, offset)` para alterar a regra. Só a instância global ou a do mundo inteiro com `world_write` pode alterá-la. A mudança vale da barreira do tick até o mundo ser descarregado.
 
-Em um mundo novo, seres vivos sofrem 4 de dano ao cair mais de 64 blocos abaixo do limite inferior de construção. Um golpe positivo ainda destrói o suporte de armaduras. Use valores finitos e dano maior ou igual a zero. Desativar o dano mantém os outros valores. A regra não altera quando itens ou projéteis desaparecem.
+O limiar de dano é a altura mínima de construção somada a `offset`. Um valor negativo coloca o limiar abaixo dessa altura. O valor padrão é `-64`. Por padrão, os seres vivos sofrem 4 pontos de dano quando estão abaixo do limiar. Um golpe positivo ainda destrói o suporte de armaduras. Use valores finitos e dano maior ou igual a zero. Desativar o dano mantém os outros valores. A regra não altera quando itens ou projéteis desaparecem.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

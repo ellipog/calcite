@@ -200,7 +200,7 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 
 Od wersji API 1.108 regułę odczytasz przez `world_void_damage(world)`, a zmienisz przez `world_set_void_damage(world, enabled, amount, offset)`. Zmiana wymaga `world_write` w instancji globalnej lub obejmującej cały świat. Obowiązuje od granicy ticka do wyładowania świata.
 
-W nowym świecie żywe istoty otrzymują 4 punkty obrażeń, gdy spadną ponad 64 bloki poniżej dolnej granicy budowania. Dodatnie obrażenia nadal niszczą stojak na zbroję. Podaj skończone wartości i nieujemne obrażenia. Wyłączenie obrażeń zachowuje pozostałe wartości. Zasada nie zmienia momentu znikania przedmiotów i pocisków.
+Próg obrażeń to minimalna wysokość budowania powiększona o `offset`. Wartość ujemna ustawia próg poniżej tej wysokości. Wartość domyślna to `-64`. Żywe istoty poniżej progu otrzymują domyślnie 4 punkty obrażeń. Dodatnie obrażenia nadal niszczą stojak na zbroję. Podaj skończone wartości i nieujemne obrażenia. Wyłączenie obrażeń zachowuje pozostałe wartości. Zasada nie zmienia momentu znikania przedmiotów i pocisków.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

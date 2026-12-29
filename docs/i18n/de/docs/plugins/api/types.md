@@ -1944,6 +1944,6 @@ Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgeri
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze der Welt. Nur darunter tritt der Schaden ein. |
+| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
 | `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
 | `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |

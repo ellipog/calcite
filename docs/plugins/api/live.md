@@ -2754,7 +2754,7 @@ Returns 0 on success.
 
 ## live_entity_weapon
 
-Reads the current attack stack at the time of the live call, including earlier live changes.
+Reads the current attack stack at the time of the live call, including earlier live changes. Returns `conflict` if another worker owns the entity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

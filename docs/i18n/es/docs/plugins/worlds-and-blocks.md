@@ -200,7 +200,7 @@ Las llamadas que los cambian se ejecutan en la instancia global sobre cualquier 
 
 La API 1.108 añade `world_void_damage(world)` para leer y `world_set_void_damage(world, enabled, amount, offset)` para escribir. Solo la instancia global o la que abarca todo el mundo con `world_write` puede cambiar la regla. Se aplica en la barrera del tick y dura hasta que se descarga el mundo.
 
-En un mundo nuevo, los seres vivos sufren 4 de daño al caer más de 64 bloques por debajo del límite inferior de construcción. Un golpe positivo sigue destruyendo el soporte para armaduras. Usa valores finitos y un daño de al menos cero. Desactivar el daño conserva los otros valores. No cambia cuándo desaparecen los objetos ni los proyectiles.
+El umbral de daño es la altura mínima de construcción más `offset`. Un valor negativo sitúa el umbral por debajo de esa altura. El valor predeterminado es `-64`. Por defecto, los seres vivos sufren 4 puntos de daño al caer por debajo del umbral. Un golpe positivo sigue destruyendo el soporte para armaduras. Usa valores finitos y un daño de al menos cero. Desactivar el daño conserva los otros valores. No cambia cuándo desaparecen los objetos ni los proyectiles.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

@@ -1944,6 +1944,6 @@ Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineació
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Solo hay daño por debajo de esa altura. |
+| `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
 | `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
 | `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |

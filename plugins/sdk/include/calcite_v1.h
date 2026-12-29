@@ -5014,11 +5014,12 @@ CALCITE_V1_IMPORT("world_void_damage") int32_t calcite_v1_world_void_damage(uint
  */
 CALCITE_V1_IMPORT("world_set_void_damage") int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
 /* Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can
- * return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. (ID 495)
+ * return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. Returns
+ * `conflict` if another worker owns the entity. (ID 495)
  */
 CALCITE_V1_IMPORT("entity_weapon") int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Reads the current attack stack at the time of the live call, including earlier live changes. (ID
- * 496)
+/* Reads the current attack stack at the time of the live call, including earlier live changes.
+ * Returns `conflict` if another worker owns the entity. (ID 496)
  */
 CALCITE_V1_IMPORT("live_entity_weapon") int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 

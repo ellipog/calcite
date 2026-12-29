@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
 | `enabled` | `bool` | Ob die Leere Schaden verursacht. |
 | `amount` | `f32` | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
-| `offset` | `f64` | Höhe relativ zur unteren Baugrenze der Welt. Nur darunter tritt der Schaden ein. |
+| `offset` | `f64` | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
 
 Gibt bei Erfolg 0 zurück.

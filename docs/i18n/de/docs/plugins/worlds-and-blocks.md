@@ -200,7 +200,7 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 
 Mit API 1.108 liest `world_void_damage(world)` die Regel. Nur die globale Instanz oder die Instanz für die ganze Welt darf sie mit `world_write` über `world_set_void_damage(world, enabled, amount, offset)` ändern. Die Änderung gilt ab der Tick-Grenze bis zum Entladen der Welt.
 
-In einer neuen Welt erleiden Lebewesen 4 Schaden, wenn sie mehr als 64 Blöcke unter die untere Baugrenze fallen. Ein Rüstungsständer wird bei positivem Schaden weiterhin zerstört. Versatz und Schaden müssen endlich sein, der Schaden mindestens null. Beim Ausschalten bleiben die übrigen Werte erhalten. Wann Gegenstände und Geschosse verschwinden, bleibt unverändert.
+Die Schadensgrenze ergibt sich aus der niedrigsten Bauhöhe plus `offset`. Bei negativen Werten liegt sie unter der Baugrenze. Der Standardwert ist `-64`. Lebewesen erleiden standardmäßig 4 Schaden, sobald sie diese Grenze unterschreiten. Ein Rüstungsständer wird bei positivem Schaden weiterhin zerstört. Versatz und Schaden müssen endlich sein, der Schaden mindestens null. Beim Ausschalten bleiben die übrigen Werte erhalten. Wann Gegenstände und Geschosse verschwinden, bleibt unverändert.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

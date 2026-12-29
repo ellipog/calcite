@@ -494,7 +494,7 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 ## entity_weapon
 
-读取当前攻击使用的物品堆栈。其他实体类型返回 `bad_argument`。视图受限时可能返回 `unsupported` 或 `wrong_phase`。响应超过 1 MiB 时返回 `budget_exceeded`。
+读取当前攻击使用的物品堆栈。其他实体类型返回 `bad_argument`。视图受限时可能返回 `unsupported` 或 `wrong_phase`。响应超过 1 MiB 时返回 `budget_exceeded`。若该实体由其他线程处理，则返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,4 +508,4 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 本区域的实体，或拥有 `whole_world` 时任意已加载的实体。 |
 
-结果： `bytes`. 无名 NBT 复合标签，包含字符串 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow` 或 `trident`）和可选的物品堆栈 `item`。`AttackWeapon.read` 会校验堆栈。
+结果： `bytes`. 无名 NBT 复合标签，包含字符串 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident`、`snowball` 或 `ice_ball`）和可选的物品堆栈 `item`。`AttackWeapon.read` 会校验堆栈。

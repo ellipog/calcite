@@ -2754,7 +2754,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_entity_weapon
 
-Lê a pilha do ataque no momento da chamada ao vivo, incluindo alterações anteriores feitas ao vivo.
+Lê a pilha do ataque no momento da chamada ao vivo, incluindo alterações anteriores feitas ao vivo. A chamada retorna `conflict` se outra thread estiver responsável pela entidade.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

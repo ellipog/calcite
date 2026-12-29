@@ -794,6 +794,6 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
 | `enabled` | `bool` | Czy pustka zadaje obrażenia. |
 | `amount` | `f32` | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
-| `offset` | `f64` | Wysokość względem dolnej granicy budowania. Obrażenia pojawiają się tylko poniżej tego poziomu. |
+| `offset` | `f64` | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
 
 W razie powodzenia zwraca 0.

@@ -200,7 +200,7 @@ Anropen som ändrar dem körs i den globala instansen på vilken inläst värld 
 
 Från API 1.108 kan du läsa regeln med `world_void_damage(world)` och ändra den med `world_set_void_damage(world, enabled, amount, offset)`. Bara den globala instansen eller instansen för hela världen med `world_write` får ändra regeln. Ändringen gäller från tickgränsen tills världen läses ur.
 
-I en ny värld tar levande varelser 4 i skada när de faller mer än 64 block under den nedre bygggränsen. En träff som ger skada förstör fortfarande ett rustningsställ. Ange ändliga värden och en skada på minst noll. De andra värdena behålls om du stänger av skadan. Regeln ändrar inte när föremål eller projektiler försvinner.
+Skadegränsen är den lägsta bygghöjden plus `offset`. Ett negativt värde placerar gränsen under bygghöjden. Standardvärdet är `-64`. Levande varelser tar som standard 4 i skada när de befinner sig under gränsen. En träff som ger skada förstör fortfarande ett rustningsställ. Ange ändliga värden och en skada på minst noll. De andra värdena behålls om du stänger av skadan. Regeln ändrar inte när föremål eller projektiler försvinner.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, World, WorldInfo}

@@ -494,7 +494,7 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 ## entity_weapon
 
-現在の攻撃に使うアイテムスタックを読み取ります。対象外のエンティティは `bad_argument`、参照範囲が制限されている場合は `unsupported` または `wrong_phase`、応答が 1 MiB を超える場合は `budget_exceeded` を返します。
+現在の攻撃に使うアイテムスタックを読み取ります。対象外のエンティティは `bad_argument`、参照範囲が制限されている場合は `unsupported` または `wrong_phase`、応答が 1 MiB を超える場合は `budget_exceeded` を返します。別のスレッドがそのエンティティを処理中の場合は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -508,4 +508,4 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。`whole_world` があれば読み込み済みのすべてのエンティティが対象です。 |
 
-結果: `bytes`. 文字列 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident` のいずれか）と、任意のスタック `item` を持つ無名の NBT 複合タグです。`AttackWeapon.read` がスタックを検証します。
+結果: `bytes`. 文字列 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident`、`snowball`、`ice_ball` のいずれか）と、任意のスタック `item` を持つ無名の NBT 複合タグです。`AttackWeapon.read` がスタックを検証します。

@@ -1944,6 +1944,6 @@ Skade fra tomrommet for levende skapninger i en innlastet verden. 16 byte, juste
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Høyde i forhold til nedre byggegrense. Skaden gjelder bare under denne høyden. |
+| `offset` | `f64` | 0 | Høyde i forhold til nedre byggegrense. Negative verdier legger skadeterskelen under denne grensen. Standardverdien er -64. Skaden gjelder bare under terskelen. |
 | `amount` | `f32` | 8 | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
 | `enabled` | `u32` | 12 | 1 hvis regelen er på, ellers 0. |

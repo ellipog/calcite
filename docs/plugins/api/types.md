@@ -1944,6 +1944,6 @@ Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
-| `offset` | `f64` | 0 | Height relative to the world's minimum build height. The hit applies strictly below this point. |
+| `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
 | `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
 | `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |
