@@ -87,9 +87,12 @@ test('the store bar names all three tabs and links back to the forum in the curr
 
 test('every plugin links into its own discussions and the forums link back in every language', () => {
 	const project = projects[0];
+	const contributor = publisherOf({ publisher: { provider: 'github', account_id: '42' }, profile: { name: 'Fern Clerk' } });
+	assert.ok(contributor);
 	for (const locale of LOCALES) {
 		const d = getForumDict(locale);
-		const html = render(locale, <ProjectPage project={project} publisher={null} description={null} />);
+		const html = render(locale, <ProjectPage project={project} publisher={null} coCreators={[contributor]} description={null} />);
+		assert.ok(html.includes('href="' + localePath(locale, '/plugins/creators/github/42') + '"'), locale);
 		assert.ok(html.includes('href="#discussions">' + d.discussions + '</a>'), locale);
 		assert.ok(html.includes('id="discussions"'), locale);
 		assert.ok(html.includes('href="' + localePath(locale, '/forums?plugin=' + project.id) + '"'), locale);
