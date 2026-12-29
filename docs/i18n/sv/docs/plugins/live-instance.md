@@ -338,7 +338,7 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_read`, `live_entity_write` | Dess sparade data, läst och sammanfogad som `/data` gör. Långsammare än de andra. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egen data på en entitet, vilken som helst, sparad med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skadar den, gör det som följer på en attack, ger eller tar bort en effekt, skickar dess händelse till klienter, svingar dess arm. |
-| `live_entity_sounds` | `EntitySounds.read(ctx, who)` i `calcite.sounds` läser ljudinställningarna även om entiteten är tyst. Ange skadetypen som sista argument för att slå upp skadeljudet. `fall(5)` väljer ljudet för ett hårt fall. Slumpen och blocket under fötterna kan ändra vilket ljud som spelas. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` i `calcite.sounds` läser ljudinställningarna även om entiteten är tyst. Ange skadetypen som sista argument för att slå upp skadeljudet. `fall(5)` väljer ljudet för ett hårt fall. |
 | `live_entity_hurt_animation` | Visar träffen direkt utan att orsaka skada. Tar samma argument som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Att rida, vem som rider, var en ryttare sitter. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Kontrollera `raid_status` innan du använder rädens id. Lämna den nuvarande räden innan du går med i en annan. Ange false till `live_raider_leave` för att en räd i närheten inte ska ta tillbaka angriparen. En skyddsregel vid angriparen eller rädens mitt kan hindra ändringen. |
@@ -348,6 +348,10 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` och `entity_tick` för vanillas entiteter av en typ, eller om `item_come`. |
 | `live_watchers` | Spelarna som ser den. |
 | `live_collide`, `live_clip` | Hur långt en låda kan flytta sig, och vad en linje möter. |
+
+`source` anger vilket volymreglage i `SoundSource` som gäller. En zombie har ett eget stegljud i `step`. Om `step` saknas, kontrollera `step_from_block`. För en spelare är värdet `true` och blocket under fötterna avgör ljudet. För ett bi är värdet `false` och det finns inget vanligt stegljud. Bara mobbar har `volume` och `ambient_interval`. Intervallet mäts i tick. En skyltdocka har inget av fälten.
+
+`ambient` följer entitetens aktuella tillstånd. En drunknad zombie i vatten ger `minecraft:entity.drowned.ambient_water`. Om spelet annars skulle välja slumpmässigt ger uppslaget det vanliga ljudet. Det ändrar inget tillstånd och förbrukar inga slumptal. En skeletthäst ger `minecraft:entity.skeleton_horse.swim` för `swim`. En giltig del av draken har de vanliga sim- och plaskljuden utan drakens egna läten.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar samma argument som `entity_swing` och verkar genast. Första halvan av en sving hindrar nästa sving. Föremålet i spelarens hand kan också hindra den. `live_entity_swing` använder fortfarande ett slag på sex tick.
 

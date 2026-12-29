@@ -2674,7 +2674,7 @@ Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per o
 
 ## live_entity_sounds
 
-Les lydene til enheten uten å spille av lyd, trekke tonehøyde eller gjøre skade.
+Leser lydene selv om enheten er lydløs. Oppslaget spiller ikke av lyd, endrer ingen tilstand og bruker ingen tilfeldige tall. `ambient` følger gjeldende tilstand og gir den vanlige lyden når valget ellers ville vært tilfeldig.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2689,4 +2689,4 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `entity` | [`handle:entity`](README.md#handles) | En aktiv enhet. |
 | `damage` | `str` | Skadetypen som velger spillerens skadelyd og avgjør om ulvens rustning tar imot skaden. En ukjent type gir `not_found`. |
 
-Resultat: `bytes`. En NBT-sammensetning med lydkilde, tilgjengelige lyd-ID-er og valgfrie innstillinger for skapningen. `source` (int), `swim`, `splash`, `fast_splash`, [`small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`] (string), [`volume` (float), `interval` (int)].
+Resultat: `bytes`. En NBT-sammensetning inneholder alltid `source` (Int, en verdi fra `SoundSource`), `step_from_block` (Byte, 0 eller 1) og lyd-ID-ene `swim`, `splash`, `fast_splash` (String). Valgfrie ID-er av typen String er `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Utilgjengelige eller deaktiverte lyder utelates. Når `step` mangler, betyr 1 at blokken under føttene bestemmer lyden og 0 at det ikke er noen vanlig skrittlyd. Bare mobs har `volume` (Float) og `ambient_interval` (Int, i ticks). En utstillingsdukke har ingen av delene. Ignorer ukjente nøkler som legges til senere.

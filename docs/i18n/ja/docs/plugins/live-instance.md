@@ -338,7 +338,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
-| `live_entity_sounds` | `calcite.sounds` の `EntitySounds.read(ctx, who)` は無音のエンティティでも設定された音を読み取ります。最後の引数にダメージの種類を渡すと被ダメージ音を調べられます。`fall(5)` は大きな落下音を選びます。抽選や足元のブロックにより実際の音は変わります。 |
+| `live_entity_sounds` | `calcite.sounds` の `EntitySounds.read(ctx, who)` は無音のエンティティでも設定された音を読み取ります。最後の引数にダメージの種類を渡すと被ダメージ音を調べられます。`fall(5)` は大きな落下音を選びます。 |
 | `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 襲撃 ID を使う前に `raid_status` を確認してください。別の襲撃に参加するには先に離脱してください。近くの襲撃に再び参加させないようにするには、`live_raider_leave` に false を渡します。襲撃者の位置か襲撃の中心の保護ルールで変更が拒否されることがあります。 |
@@ -348,6 +348,10 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
 | `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+`source` はどの `SoundSource` の音量設定を使うかを示します。ゾンビには固有の足音 `step` があります。`step` がない場合は `step_from_block` を確認してください。プレイヤーなら `true` で、足元のブロックで足音が決まります。ミツバチなら `false` で、通常の足音はありません。`volume` と `ambient_interval` は Mob のみが持ち、間隔の単位はティックです。マネキンにはどちらのフィールドもありません。
+
+`ambient` はエンティティの現在の状態によって変わります。水中のドラウンドでは `minecraft:entity.drowned.ambient_water` です。再生時にランダムに選ぶ場合は通常の鳴き声を返します。読み取りで状態は変わらず、乱数も消費しません。スケルトンホースは `swim` に `minecraft:entity.skeleton_horse.swim` を返します。ドラゴンの有効な部位には通常の泳ぐ音と水しぶきの音があり、ドラゴン自身の鳴き声は含まれません。
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
 

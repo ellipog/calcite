@@ -2674,7 +2674,7 @@ Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel 
 
 ## live_entity_sounds
 
-Liest die Geräusche der Entität, ohne sie abzuspielen, die Tonhöhe auszulosen oder Schaden zuzufügen.
+Liest auch bei stummgeschalteten Entitäten die Geräusche. Die Abfrage spielt nichts ab, ändert keinen Zustand und zieht keine Zufallszahlen. `ambient` richtet sich nach dem aktuellen Zustand und liefert bei einer Zufallsauswahl den üblichen Laut.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2689,4 +2689,4 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `entity` | [`handle:entity`](README.md#handles) | Eine aktive Entität. |
 | `damage` | `str` | Schadensart für das Verletzungsgeräusch des Spielers und die Prüfung der Wolfsrüstung. Eine unbekannte Art ergibt `not_found`. |
 
-Ergebnis: `bytes`. Ein NBT-Compound mit Geräuschquelle, verfügbaren Geräusch-IDs und optionalen Einstellungen der Kreatur. `source` (int), `swim`, `splash`, `fast_splash`, [`small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`] (string), [`volume` (float), `interval` (int)].
+Ergebnis: `bytes`. Ein NBT-Compound enthält immer `source` (Int, ein Wert aus `SoundSource`), `step_from_block` (Byte, 0 oder 1) und die Geräusch-IDs `swim`, `splash`, `fast_splash` (String). Weitere mögliche IDs vom Typ String sind `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Nicht verfügbare oder abgeschaltete Geräusche fehlen. Fehlt `step`, bestimmt bei 1 der Block unter den Füßen das Geräusch. Bei 0 gibt es kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` (Float) und `ambient_interval` (Int, in Ticks). Eine Schaufensterpuppe hat beides nicht. Ignoriere unbekannte Schlüssel, die später hinzukommen.

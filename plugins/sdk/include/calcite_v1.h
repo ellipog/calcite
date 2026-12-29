@@ -4939,8 +4939,9 @@ CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint
  * player who is dead or already configuring. (ID 484)
  */
 CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
-/* Read the entity’s sound choices without playing anything, rolling pitch or applying damage.
- * (ID 485)
+/* Read the sounds even for a silent entity. This plays nothing, changes no state and draws no
+ * random numbers. `ambient` follows the current state and gives the usual call when the choice
+ * would be random. (ID 485)
  */
 CALCITE_V1_IMPORT("live_entity_sounds") int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 

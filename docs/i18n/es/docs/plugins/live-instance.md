@@ -338,7 +338,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
-| `live_entity_sounds` | `EntitySounds.read(ctx, who)` de `calcite.sounds` lee la configuración incluso si la entidad está silenciada. Pasa el tipo de daño como último argumento para consultar el sonido al recibir daño. `fall(5)` elige el sonido de caída fuerte. El azar y el bloque bajo los pies pueden cambiar lo que suena. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` de `calcite.sounds` lee la configuración incluso si la entidad está silenciada. Pasa el tipo de daño como último argumento para consultar el sonido al recibir daño. `fall(5)` elige el sonido de caída fuerte. |
 | `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |
@@ -348,6 +348,10 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
 | `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+`source` identifica el control de volumen de `SoundSource`. Un zombi tiene su propio sonido en `step`. Si falta `step`, consulta `step_from_block`. Para un jugador vale `true` y el bloque bajo los pies determina el sonido. Para una abeja vale `false` y no hay sonido de pasos habitual. Solo los mobs tienen `volume` y `ambient_interval`. El intervalo se mide en ticks. Un maniquí no tiene ninguno de los dos campos.
+
+`ambient` refleja el estado actual de la entidad. Un ahogado en el agua devuelve `minecraft:entity.drowned.ambient_water`. Si el juego eligiera al azar, la consulta devuelve el sonido habitual. No modifica el estado ni consume números aleatorios. Un caballo esqueleto devuelve `minecraft:entity.skeleton_horse.swim` en `swim`. Una parte válida del dragón tiene los sonidos básicos de natación y salpicadura, sin los rugidos del dragón.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
 
