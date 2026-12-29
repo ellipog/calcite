@@ -153,7 +153,7 @@ import plugin.abi_v1.{LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, STORAGE_KI
 import plugin.abi_v1.{REGISTRY_FLUID}
 import plugin.abi_v1.{LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
-import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
+import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_DISTANCE, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
 import plugin.registries.{Def as PluginDef, Entry as CustomEntry, MobDef, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.abi_v1.{LIVE_CLIP_FALL_DAMAGE, LIVE_CLIP_FLUID_WATER, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LiveHit, LiveWorld, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -400,7 +400,7 @@ import world.crystal.{EndCrystal}
 import world.explosion.{Blown, Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
-import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
+import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, fishing_limit, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat, exact_class, is_boat_kind}
 import world.minecart.{Minecart, fall_taken, is_minecart_kind}
@@ -44933,6 +44933,13 @@ impl Network {
     // Ask once per player shot, before adding the body. The same add functions also
     // restore projectiles and move them between levels. Neither is a new launch.
     fn launch_event(mut self, con: mut Connection, id: i32, body: mut Body, stack: Tag) -> bool {
+        var no_line: f32? = none
+        return self.launch_with_line(mut con, id, mut body, stack, mut no_line)
+    }
+
+    // A rod supplies a limit before the hook enters the level. No other
+    // projectile has a line, even when it was launched without an item.
+    fn launch_with_line(mut self, con: mut Connection, id: i32, body: mut Body, stack: Tag, distance: mut f32?) -> bool {
         if self.dry != none or not self.plugins_listen(EVENT_PROJECTILE_LAUNCH) { return true }
         let shooter = player_handle(mut con.player, mut self.plugin_entities)
         // One who has left has no handle to tell. The shot goes as without a plugin.
@@ -44943,8 +44950,14 @@ impl Network {
         if stack != Tag.End { fields.insert(String("item"), Tag.Str(stack_item(some(stack.copy())))) }
         fields.insert(String("pos"), Tag.List([Tag.Double(body.x), Tag.Double(body.y), Tag.Double(body.z)]))
         fields.insert(String("velocity"), Tag.List([Tag.Double(body.vx), Tag.Double(body.vy), Tag.Double(body.vz)]))
+        if let reach = distance { fields.insert(String("fishing_distance"), Tag.Double(f64(reach))) }
         let outcome = self.client_player_event(mut con, EVENT_PROJECTILE_LAUNCH, fields)
         if outcome.cancelled { return false }
+        if distance != none {
+            if let Tag.Double(limit) = outcome.field("fishing_distance") {
+                if let checked = fishing_limit(limit) { distance = some(checked) }
+            }
+        }
         let Tag.List(v) = outcome.field("velocity") else return true
         if v.len() != 3 { return true }
         let Tag.Double(x) = v[0] else return true
@@ -165628,7 +165641,9 @@ impl Network {
         let eyes = eyes_of(con.player)
         var hook = ThrownItem.hook_cast(id, seed, x, y + eyes, z, con.player.y_rot, con.player.x_rot, owner, luck, lure)
         var worn = false
-        if self.launch_event(mut con, id, mut hook.body, Tag.End) {
+        var distance = some(hook.fishing_distance)
+        if self.launch_with_line(mut con, id, mut hook.body, Tag.End, mut distance) {
+            hook.fishing_distance = distance ?? hook.fishing_distance
             self.thrower = some((owner, con.player.entity_id))
             self.add_thrown(d, hook)
             self.thrower = none
@@ -165878,13 +165893,12 @@ impl Network {
             }
             return some(0)
         }
-        let (dx, dy, dz) = (p.body.x - o.x, p.body.y - o.y, p.body.z - o.z)
         var wear = 0
         var caught = List<Tag>()
         // A stale hook or another player's hook can still have vanilla
         // effects. Do not attribute those outcomes to this player's cast.
         let observe = live and here and mine and self.hooks.has(EVENT_PLAYER_ACTION)
-        if o.can and o.rods and dx * dx + dy * dy + dz * dz <= 1024.0 {
+        if o.can and o.rods and p.in_fishing_range(o.x, o.y, o.z) {
             if let h = p.hooked {
                 // What it hooked pulled a tenth of the way to its owner where it can simulate its
                 // movement here, `pullEntity`: where its level moves it, or a player, as a
@@ -191435,6 +191449,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_fishing_distance(mut self, ctx: CtxToken, hook: AbiHandle, out: mut f64) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_fishing_distance(hook, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_read(entity, mut out)
@@ -194440,9 +194461,19 @@ impl Network {
         return STATUS_OK
     }
 
+    fn on_live_fishing_distance(self, hook: AbiHandle, out: mut f64) -> i32 {
+        let found = self.live_find(hook.raw) else return STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        let held = self.entities[d] else return STATUS_STALE_HANDLE
+        let es = held.value else return STATUS_STALE_HANDLE
+        let distance = es.list.live_fishing_distance(id) else return STATUS_BAD_ARGUMENT
+        out = f64(distance)
+        return STATUS_OK
+    }
+
     fn on_live_entity_set(mut self, entity: AbiHandle, what: u32, value: f64) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or what > LIVE_FIELD_NEEDS_SYNC or not value.is_finite() { return STATUS_BAD_ARGUMENT }
+        if (what > LIVE_FIELD_FIRE_IMMUNE and what < LIVE_FIELD_GLIDING) or what > LIVE_FIELD_FISHING_DISTANCE or not value.is_finite() { return STATUS_BAD_ARGUMENT }
         let slot = match found {
             LiveFound.Mob(d, id) => return if self.live_kept(d, id) { STATUS_CONFLICT } else { self.live_touched(d, id, LiveTouch.Field(what, value)) },
             LiveFound.Player(s) => s,

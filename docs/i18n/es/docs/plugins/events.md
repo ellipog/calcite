@@ -680,7 +680,7 @@ Activa `inventory_events_actor_only = true` en `plugin.toml` solo si `container_
 | `"projectile_fired"` | no | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | no | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | sí | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | sí | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | sí | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
 | `"projectile_prepare"` | sí | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | sí | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | sí | `entity`, `target`*? |
@@ -732,6 +732,8 @@ Todos los proyectiles de la salva comparten un número positivo `shot` en la con
 Ambos eventos indican la mano en `hand` y la pila completa antes del uso en `item`, con los datos personalizados y toda la carga de la ballesta. Si el jugador lanza un objeto, se trata del que tenía en la mano. Cuando se incluye, `ammo` contiene la pila elegida antes de extraer munición, el primer proyectil cargado antes de disparar la ballesta o la flecha o el cohete que salió disparado. Usa `Filter.Weapon` para el objeto en la mano y `Filter.Stack` para la munición aparte. En ambos manejadores, `inventory_set` sobre el inventario del jugador devuelve `STATUS_CONFLICT`. Esto también se aplica a los servicios y eventos personalizados que invoque cualquiera de los dos manejadores.
 
 `"projectile_launch"` se dispara antes de que un jugador lance una flecha, un cohete con ballesta, una poción arrojadiza, una perla de ender, una bola de nieve, una bola de hielo, un huevo, un frasco de experiencia, una carga de viento o un anzuelo. Puedes cancelar cada disparo por separado. Al cancelarlo, se impide que aparezca el proyectil y se omiten los efectos de encantamientos que se activan al aparecer. El uso del objeto sigue contando, incluidos el consumo del objeto y el desgaste del arma.
+
+Al lanzar una caña, `fishing_distance` indica la distancia máxima en bloques entre el anzuelo y su dueño. Empieza en 32. El número debe seguir siendo positivo y finito al redondearlo a `f32`. Solo se puede cambiar este campo al lanzar la caña y no se puede borrar. El anzuelo sigue sujeto justo en el límite. La distancia se vuelve a comprobar en el siguiente tick o al recoger el sedal.
 
 `shooter` es el identificador del jugador como entidad. El identificador `projectile` no tiene instantánea hasta que la entidad entra en el mundo. El anzuelo no tiene `item`. Solo se puede cambiar `velocity`, en bloques por tick, con cada componente entre -10 y 10. Los tridentes lanzados, los ojos de ender, los disparos de criaturas, los dispensadores, los cohetes usados a mano, las invocaciones, los traslados y las cargas de entidades no disparan este evento.
 

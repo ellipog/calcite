@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Si solo se informa de cuánto se movería. |
 
 Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.
+
+## live_fishing_distance
+
+Lee el límite de distancia de un anzuelo. Para cambiarlo, usa `live_entity_set` con `LiveField.fishing_distance`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo que sigue en el mundo. |
+
+Resultado: `f64`. Distancia máxima en bloques entre el anzuelo y quien lo lanzó, con el límite incluido.

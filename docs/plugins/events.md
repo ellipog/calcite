@@ -680,7 +680,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"projectile_fired"` | no | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | no | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | yes | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | yes | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | yes | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
 | `"projectile_prepare"` | yes | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
@@ -732,6 +732,8 @@ All projectiles in a volley share a positive `shot` number on the player’s cur
 Both events give the firing `hand` and the full `item` stack before use, including custom data and the entire crossbow load. For a throw, this is the item in hand. When present, `ammo` is the selected stack before drawing, the first loaded projectile before firing a crossbow, or the exact arrow or rocket that flew. Use `Filter.Weapon` for the held item and `Filter.Stack` for the separate ammo. In either callback, `inventory_set` on the player returns `STATUS_CONFLICT`. This also applies to services and custom events called by either handler.
 
 `"projectile_launch"` fires before a player launches an arrow, crossbow rocket, thrown potion, ender pearl, snowball, ice ball, egg, experience bottle, wind charge or fishing hook. You can cancel each shot separately. Cancelling prevents the projectile from spawning and skips enchantment effects that run on spawn. The item use still counts, including item consumption and weapon wear.
+
+On a rod cast, `fishing_distance` gives the hook's maximum distance from its owner in blocks. It starts at 32. Set a positive number that stays finite and positive when rounded to `f32`. You can only change this field on a rod cast, and you cannot clear it. The hook stays attached at the limit. Its next tick or a reel checks the distance again.
 
 `shooter` is the player’s entity handle. The `projectile` handle has no snapshot until the entity enters the world. A fishing hook has no `item`. Only `velocity` can change, in blocks per tick, each part from -10 to 10. Thrown tridents, eyes of ender, mob shots, dispensers, rockets used by hand, summons, transfers and loads do not fire this event.
 

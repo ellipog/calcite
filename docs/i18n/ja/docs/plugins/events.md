@@ -680,7 +680,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"projectile_fired"` | いいえ | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | いいえ | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | はい | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | はい | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
 | `"projectile_prepare"` | はい | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | はい | `entity`, `target`*? |
@@ -732,6 +732,8 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 両イベントで、`hand` は使用した手、`item` は使用前のスタック全体です。カスタムデータやクロスボウの装填内容をすべて含みます。投げる場合は手に持っていたアイテムです。省略可能な `ammo` は、取り出す前に選んだ弾薬のスタック、クロスボウの発射前なら最初の装填済み発射物、発射後なら実際に飛んだ矢またはロケット花火です。手に持ったアイテムには `Filter.Weapon`、別の弾薬には `Filter.Stack` を使います。どちらのコールバックでも対象プレイヤーへの `inventory_set` は `STATUS_CONFLICT` を返します。これはどちらのハンドラーから呼び出したサービスやカスタムイベントにも適用されます。
 
 `"projectile_launch"` は、プレイヤーが矢やクロスボウのロケット花火を発射する前、ポーション、エンダーパール、雪玉、氷玉、卵、エンチャントの瓶、ウィンドチャージを投げる前、または釣りの浮きを投げる前に発火します。1 発ずつキャンセルできます。キャンセルすると発射物はスポーンせず、スポーン時のエンチャント効果も発動しません。アイテムの使用はカウントされ、アイテムの消費や武器の耐久値の減少も通常どおりです。
+
+釣り竿を投げたときの `fishing_distance` は、持ち主から釣り針までの最大距離をブロック単位で表します。初期値は 32 です。`f32` に丸めても正の有限値になる数を指定します。このフィールドは釣り竿を投げたときだけ変更でき、削除はできません。上限ちょうどなら釣り針は外れません。次のティックまたは巻き取り時に距離を再確認します。
 
 `shooter` はプレイヤーのエンティティハンドルです。`projectile` ハンドルには、エンティティがワールドに入るまでスナップショットがありません。釣りの浮きには `item` がありません。変更できるのは `velocity` のみで、単位は 1 ティックあたりのブロック数、各成分は -10 から 10 までです。トライデントの投擲、エンダーアイ、モブによる発射、ディスペンサー、手で使ったロケット花火、エンティティの召喚、転送、読み込みでは発火しません。
 

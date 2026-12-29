@@ -679,7 +679,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"falling_block_land"` | Nie | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_fired"` | Nie | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | Nie | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
-| `"projectile_launch"` | Tak | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | Tak | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
 | `"projectile_hit"` | Tak | `projectile`, `entity`?, `pos`? |
 | `"projectile_prepare"` | Tak | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Tak | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
@@ -732,6 +732,8 @@ Wszystkie pociski w salwie mają wspólny dodatni numer `shot` w ramach bieżąc
 Oba zdarzenia podają użytą rękę w `hand` i cały stos przed użyciem w `item`, w tym własne dane i pełny ładunek kuszy. Przy rzucie jest to przedmiot trzymany w ręce. Opcjonalne pole `ammo` zawiera wybrany stos przed pobraniem, pierwszy załadowany pocisk przed strzałem z kuszy lub dokładną strzałę albo rakietę, która została wystrzelona. Użyj `Filter.Weapon` dla przedmiotu w ręce i `Filter.Stack` dla osobnej amunicji. W obu procedurach `inventory_set` dla gracza zwraca `STATUS_CONFLICT`. Dotyczy to też usług i własnych zdarzeń wywoływanych przez którąkolwiek z tych procedur.
 
 Serwer wywołuje `"projectile_launch"`, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kuszy, miotaną miksturę, perłę Endu, śnieżkę, kulę lodu, jajko, butelkę doświadczenia, ładunek wiatru lub haczyk wędki. Każdy strzał możesz anulować osobno. Pocisk się wtedy nie pojawi, a zaklęcia działające w chwili jego pojawienia się zostaną pominięte. Użycie przedmiotu nadal się liczy, łącznie z jego zużyciem i zużyciem broni.
+
+Przy zarzucaniu wędki `fishing_distance` określa maksymalną odległość haczyka od właściciela w blokach. Początkowa wartość to 32. Liczba musi być dodatnia i skończona także po zaokrągleniu do `f32`. To pole można zmienić tylko przy zarzucaniu wędki i nie można go usunąć. Na samej granicy haczyk pozostaje na żyłce. Odległość jest sprawdzana ponownie w następnym ticku lub przy zwijaniu żyłki.
 
 Pole `shooter` to uchwyt bytu gracza. Uchwyt `projectile` nie ma migawki, dopóki byt nie pojawi się w świecie. Haczyk wędki nie ma pola `item`. Zmienić można tylko `velocity`, w blokach na tick, przy czym każda składowa musi mieścić się w zakresie od -10 do 10. Zdarzenia nie wywołują rzucone trójzęby, oczy Endu, strzały mobów, dozowniki, rakiety użyte z ręki, przywołania, przeniesienia ani wczytywanie.
 

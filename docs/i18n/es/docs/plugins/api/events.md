@@ -1287,6 +1287,7 @@ Este evento se dispara antes de que un jugador lance una flecha, un cohete con b
 | `item` | `str` | no | El ID de registro del objeto que sirve de proyectil o de la pila de la que se creó, como `minecraft:arrow`. Se omite para los anzuelos. Opcional. |
 | `pos` | `vec3` | no | La posición de lanzamiento, en bloques. |
 | `velocity` | `vec3` | sí | La velocidad inicial, en bloques por tick. Cada componente modificado debe ser finito y estar entre -10 y 10, ambos incluidos. |
+| `fishing_distance` | `f64` | sí | Solo al lanzar la caña. Distancia máxima en bloques hasta quien la lanzó, inicialmente 32. Tras redondear a `f32` debe ser positiva y finita. No se puede borrar. Opcional. |
 
 ## recipe_book_place
 

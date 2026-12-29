@@ -679,7 +679,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"falling_block_land"` | Nein | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_fired"` | Nein | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | Nein | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
-| `"projectile_launch"` | Ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | Ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
 | `"projectile_hit"` | Ja | `projectile`, `entity`?, `pos`? |
 | `"projectile_prepare"` | Ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
@@ -732,6 +732,8 @@ Alle Geschosse einer Salve tragen dieselbe positive Nummer `shot` für die aktue
 Beide Ereignisse liefern die verwendete `hand` und den vollständigen Stapel `item` vor der Benutzung, einschließlich eigener Daten und der gesamten Armbrustladung. Bei einem Wurf ist das der Gegenstand in der Hand. Falls vorhanden, ist `ammo` der ausgewählte Stapel vor der Entnahme, das erste geladene Geschoss vor dem Abfeuern einer Armbrust oder der tatsächlich abgefeuerte Pfeil bzw. die Rakete. Verwende `Filter.Weapon` für den gehaltenen Gegenstand und `Filter.Stack` für die separate Munition. In beiden Rückrufen liefert `inventory_set` für den Spieler `STATUS_CONFLICT`. Das gilt auch für Dienste und eigene Ereignisse, die einer der beiden Handler aufruft.
 
 `"projectile_launch"` tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, eine Enderperle, einen Schneeball, eine Eiskugel, ein Ei, ein Erfahrungsfläschchen, eine Windkugel oder einen Angelhaken abschießt oder wirft. Du kannst jeden Schuss einzeln abbrechen. Dann spawnt das Projektil nicht, und Verzauberungen, die beim Spawnen wirken, entfallen. Der Gegenstand gilt trotzdem als benutzt, samt Verbrauch und Abnutzung der Waffe.
+
+Beim Auswerfen einer Angel gibt `fishing_distance` den maximalen Abstand des Hakens zum Spieler in Blöcken an. Der Anfangswert ist 32. Die Zahl muss auch auf `f32` gerundet positiv und endlich bleiben. Das Feld lässt sich nur beim Auswerfen ändern und kann nicht gelöscht werden. An der Grenze bleibt der Haken an der Leine. Der nächste Tick oder das Einholen prüft den Abstand erneut.
 
 `shooter` ist das Entitäts-Handle des Spielers. Für das Handle `projectile` gibt es keine Momentaufnahme, bis die Entität in die Welt kommt. Bei einem Angelhaken fehlt `item`. Ändern lässt sich nur `velocity`, in Blöcken pro Tick und mit Komponenten von -10 bis 10. Geworfene Dreizacke, Enderaugen, Schüsse von Mobs, Werfer, von Hand gezündete Raketen, Beschwörungen, Übertragungen und das Laden lösen das Ereignis nicht aus.
 

@@ -980,6 +980,7 @@ Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer,
 | `heavy` | 79 | Om en spiller under vann ikke skal regnes som under vann, `isUnderWater`, slik at spilleren går der og ikke begynner å svømme. Pusten og gravefarten følger ikke dette. Lagres ikke. |
 | `damage_cooldown` | 80 | Hvor mange tick til en levende entitet bare tar den skaden som overstiger den forrige, `damageCooldownTime`: det gjelder så lenge tallet er over 10. |
 | `needs_sync` | 81 | Om stedet og farten sendes ved neste oppdatering, `needsSync`, selv om det ikke er tid for det ennå. |
+| `fishing_distance` | 82 | Hvor langt denne fiskekroken kan være fra fiskeren, i blokker. Verdien må være positiv og endelig også etter avrunding til `f32`. Den nye grensen sjekkes neste tikk eller når snøret sveives inn. |
 
 ### LiveSlot
 

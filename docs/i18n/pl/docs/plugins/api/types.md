@@ -980,6 +980,7 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `heavy` | 79 | Czy gracz pod wodą ma być traktowany tak, jakby nie był zanurzony (`isUnderWater`), dzięki czemu chodzi po dnie i nie zaczyna pływać. Nie wpływa to na oddychanie ani szybkość kopania. Ustawienie nie jest zapisywane. |
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
+| `fishing_distance` | 82 | Maksymalna odległość spławika od wędkarza w blokach. Po zaokrągleniu do `f32` wartość musi pozostać dodatnia i skończona. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
 
 ### LiveSlot
 

@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
 
 Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
+
+## live_fishing_distance
+
+Liest die Reichweite eines Angelhakens. Mit `live_entity_set` und `LiveField.fishing_distance` lässt sie sich ändern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch in der Welt ist. |
+
+Ergebnis: `f64`. Der größte zulässige Abstand zwischen Haken und Angler in Blöcken, einschließlich des Grenzwerts.

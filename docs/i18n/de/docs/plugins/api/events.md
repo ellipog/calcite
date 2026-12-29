@@ -1287,6 +1287,7 @@ Tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, 
 | `item` | `str` | nein | Die Register-ID des Projektilgegenstands oder des Stapels, aus dem es entstanden ist, etwa `minecraft:arrow`. Fehlt bei einem Angelhaken. Optional. |
 | `pos` | `vec3` | nein | Die Startposition in Blöcken. |
 | `velocity` | `vec3` | ja | Die Anfangsgeschwindigkeit in Blöcken pro Tick. Jede geänderte Komponente muss endlich sein und zwischen -10 und 10 liegen, beide Werte eingeschlossen. |
+| `fishing_distance` | `f64` | ja | Nur beim Auswerfen einer Angel. Der Höchstabstand zum Angler in Blöcken beträgt anfangs 32. Der Wert muss nach Rundung auf `f32` positiv und endlich bleiben und darf nicht gelöscht werden. Optional. |
 
 ## recipe_book_place
 

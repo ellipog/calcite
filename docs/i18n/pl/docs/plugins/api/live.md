@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
 
 Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.
+
+## live_fishing_distance
+
+Odczytuje limit odległości spławika. Aby go zmienić, użyj `live_entity_set` z `LiveField.fishing_distance`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Spławik obecny w świecie. |
+
+Wynik: `f64`. Maksymalna odległość między spławikiem a wędkarzem w blokach, włącznie z wartością graniczną.

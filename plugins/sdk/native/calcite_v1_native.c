@@ -3664,4 +3664,12 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
     return t->live_storage_move(t->host, ctx, world, x, y, z, side, kind, variant_ptr, variant_len, amount, take, simulate, out);
 }
 
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 453u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_fishing_distance) + sizeof(t->live_fishing_distance) || t->live_fishing_distance == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_fishing_distance(t->host, ctx, hook, out);
+}
+
 #endif

@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Se apenas informa quanto seria movido. |
 
 Resultado: `i64`. A quantidade movida, ou que seria movida com `simulate`: unidades de itens, droplets de fluido ou unidades de energia.
+
+## live_fishing_distance
+
+Lê o limite de distância de um anzol. Use `live_entity_set` com `LiveField.fishing_distance` para alterá-lo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol que ainda está no mundo. |
+
+Resultado: `f64`. Distância máxima em blocos entre o anzol e quem o lançou, incluindo o próprio limite.

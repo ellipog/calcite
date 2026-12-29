@@ -980,6 +980,7 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
+| `fishing_distance` | 82 | How far this fishing hook may be from its owner, in blocks. The value must stay positive and finite when rounded to `f32`. The next tick or reel checks the new limit. |
 
 ### LiveSlot
 

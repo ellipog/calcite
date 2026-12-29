@@ -680,7 +680,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"projectile_fired"` | 否 | `player`、`hand`、`item`、`ammo`?、`projectile`、`shot`、`index` |
 | `"projectile_enter_liquid"` | 否 | `projectile`、`world`、`pos`、`fluid`、`shooter`? |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
-| `"projectile_launch"` | 是 | `player`、`projectile`、`shooter`、`item`?、`pos`、`velocity`* |
+| `"projectile_launch"` | 是 | `player`、`projectile`、`shooter`、`item`?、`pos`、`velocity`*, `fishing_distance`*? |
 | `"projectile_prepare"` | 是 | `player`、`hand`、`item`、`ammo`?、`phase`、`power`? |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
@@ -732,6 +732,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 这两个事件都提供所用的手 `hand` 和使用前手中的完整物品堆叠 `item`，包含自定义数据和弩中所有已装填的投射物。投掷时，后者就是手中的物品。可选的 `ammo` 在取用前表示选中的弹药堆叠，在用弩发射前表示第一枚已装填的投射物，在发射后表示实际射出的箭或烟花火箭。用 `Filter.Weapon` 匹配手中的物品，用 `Filter.Stack` 匹配单独的弹药。在这两个回调中，对该玩家调用 `inventory_set` 都会返回 `STATUS_CONFLICT`。两个处理器调用的服务和自定义事件也受此限制。
 
 `"projectile_launch"` 在玩家射箭、用弩发射烟花火箭、投掷药水、末影珍珠、雪球、冰球、鸡蛋、附魔之瓶或风弹，或抛出浮漂之前触发。每一发都可以单独取消。取消后，投射物不会生成，生成时的附魔效果也不会生效。物品仍算作已使用，物品消耗和武器磨损照常计算。
+
+抛竿时，`fishing_distance` 表示鱼钩与持有者之间的最大距离，单位为方块，初始值为 32。该数值舍入为 `f32` 后仍须为正且有限。只有抛竿时才能修改此字段，不能清空。距离正好达到上限时，鱼钩仍与鱼线相连。下一游戏刻或收竿时会再次检查距离。
 
 `shooter` 是玩家的实体句柄。实体进入世界之前，`projectile` 句柄没有快照。浮漂没有 `item` 字段。只有 `velocity` 可以修改，单位为格每刻，每个分量在 -10 到 10 之间。投掷三叉戟或末影之眼、生物发射投射物、发射器发射、手持使用烟花火箭，以及召唤、转移或加载实体都不会触发此事件。
 

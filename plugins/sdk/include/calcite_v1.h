@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 71u
-#define CALCITE_V1_ABI_VERSION 0x10047u
-#define CALCITE_V1_FN_COUNT 453u
+#define CALCITE_V1_ABI_MINOR 72u
+#define CALCITE_V1_ABI_VERSION 0x10048u
+#define CALCITE_V1_FN_COUNT 454u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -656,6 +656,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_HEAVY 79u
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
+#define CALCITE_V1_LIVE_FIELD_FISHING_DISTANCE 82u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -2415,6 +2416,7 @@ typedef struct CalciteHostV1 {
     int32_t (*ore_setting)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*live_storage_read)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_storage_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+    int32_t (*live_fishing_distance)(void* host, uint64_t ctx, uint64_t hook, double* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4664,6 +4666,10 @@ CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint
  * `abi_version()` is at least `0x10045` (1.69). (ID 452)
  */
 CALCITE_V1_IMPORT("live_storage_move") int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+/* Reads a fishing hook's distance limit. Set it with `live_entity_set` and
+ * `LiveField.fishing_distance`. (ID 453)
+ */
+CALCITE_V1_IMPORT("live_fishing_distance") int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

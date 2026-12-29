@@ -680,7 +680,7 @@ Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_ope
 | `"projectile_fired"` | nej | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | nej | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_distance`*? |
 | `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
@@ -732,6 +732,8 @@ Alla projektiler i en salva har samma positiva nummer `shot` på spelarens aktue
 Båda händelserna anger handen i `hand` och hela stapeln före användning i `item`, inklusive egna data och hela armborstets laddning. Vid ett kast är det föremålet i handen. När `ammo` finns med innehåller fältet den valda stapeln före uttag, den första laddade projektilen innan armborstet avfyras eller just den pil eller raket som avfyrades. Använd `Filter.Weapon` för föremålet i handen och `Filter.Stack` för den separata ammunitionen. I båda återanropen ger `inventory_set` på spelaren `STATUS_CONFLICT`. Det gäller även tjänster och anpassade händelser som någon av de båda hanterarna anropar.
 
 `"projectile_launch"` utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, en enderpärla, en snöboll, en isboll, ett ägg, en erfarenhetsflaska eller en vindladdning, eller kastar ut en fiskekrok. Du kan avbryta varje skott för sig. Då skapas ingen projektil i världen och förtrollningseffekterna som annars skulle aktiveras då uteblir. Användningen räknas fortfarande, inklusive förbrukning av föremålet och slitage på vapnet.
+
+När spelaren kastar ut linan anger `fishing_distance` det största avståndet i block mellan kroken och ägaren. Startvärdet är 32. Talet måste fortfarande vara positivt och ändligt efter avrundning till `f32`. Fältet kan bara ändras vid utkast och kan inte tas bort. Kroken sitter kvar vid gränsen. Avståndet kontrolleras igen vid nästa tick eller när linan vevas in.
 
 `shooter` är spelarens entitetshandtag. Handtaget `projectile` har ingen ögonblicksbild förrän entiteten kommer in i världen. En fiskekrok har inget `item`. Endast `velocity` kan ändras, i block per tick, varje del från -10 till 10. Kastade treuddar, enderögon, skott från varelser, automater, raketer som används för hand, frammaning, överföring och inläsning av entiteter utlöser inte händelsen.
 

@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Om bara mängden som skulle flyttas ska anges. |
 
 Resultat: `i64`. Mängden som flyttades, eller skulle flyttas med `simulate`: antal föremål, droplets av en vätska eller energienheter.
+
+## live_fishing_distance
+
+Läser avståndsgränsen för en fiskekrok. Ändra den med `live_entity_set` och `LiveField.fishing_distance`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En fiskekrok som finns kvar i världen. |
+
+Resultat: `f64`. Största tillåtna avståndet mellan kroken och fiskaren i block, inklusive gränsvärdet.

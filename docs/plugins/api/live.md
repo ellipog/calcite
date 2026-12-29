@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Whether to only report how much would move. |
 
 Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.
+
+## live_fishing_distance
+
+Reads a fishing hook's distance limit. Set it with `live_entity_set` and `LiveField.fishing_distance`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A fishing hook still in the world. |
+
+Result: `f64`. The maximum distance in blocks from the hook to its owner, including the limit.

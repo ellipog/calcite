@@ -2456,3 +2456,21 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | 移動するはずの量だけを返すかどうか。 |
 
 結果: `i64`. 移動した量。`simulate` のときは移動するはずの量。アイテムの個数、液体の droplet 数、またはエネルギー単位。
+
+## live_fishing_distance
+
+釣り針の距離の上限を読み取ります。変更には `live_entity_set` と `LiveField.fishing_distance` を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_fishing_distance(uint64_t ctx, uint64_t hook, double* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | まだワールドに存在する釣り針。 |
+
+結果: `f64`. 釣り針と釣り人の間で許される最大距離（ブロック単位）。上限と同じ距離も許されます。

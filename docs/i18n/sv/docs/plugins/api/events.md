@@ -1287,6 +1287,7 @@ Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armbor
 | `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
 | `pos` | `vec3` | nej | Startpositionen i block. |
 | `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+| `fishing_distance` | `f64` | ja | Bara vid kast med fiskespö. Största avståndet till fiskaren i block, från början 32. Värdet måste vara positivt och ändligt efter avrundning till `f32` och får inte tas bort. Valfritt. |
 
 ## recipe_book_place
 
