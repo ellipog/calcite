@@ -334,7 +334,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
-| `live_entity_get` | `LIVE_FIELD_*` の数値を 1 つ読み取ります。現在読み取れるのは、釣り針が持ち主から離れられる距離 `LIVE_FIELD_FISHING_MAX_DISTANCE` だけです。ほかの多くは `live_entity` と `live_entity_read` で得られます。 |
+| `live_entity_get` | 釣り針の `LIVE_FIELD_FISHING_MAX_DISTANCE` または以下の運動フィールドのいずれかを読み取ります。その他の値は `live_entity` と `live_entity_read` を参照してください。 |
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
@@ -347,6 +347,10 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
 | `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+API 1.97 以降では `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` で空中で維持される垂直速度の割合を取得できます。`LIVE_FIELD_DEFAULT_GRAVITY` には現在の属性修飾子が含まれ、`LIVE_FIELD_GRAVITY` は無重力フラグやトロッコが水中にあるかどうかも考慮します。水中のトロッコでは通常、それぞれ 0.04、0.005 ブロック毎ティック毎ティックです。これらは低速落下などの効果を適用する前の読み取り専用の値で、これだけでは次の速度は分かりません。
+
+3 つのフィールドは Mob、防具立て、ドロップしたアイテム、経験値オーブ、着火済みの TNT、落下中のブロック、ボート、トロッコ、矢、トライデント、ラマの唾を含む通常の投てき物で使えます。プレイヤー、火の玉、ロケット花火、釣り針、独自の種類など、その他のエンティティでは `unsupported` を返します。削除後は `stale_handle` を確認してください。
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
 
@@ -361,7 +365,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-ハンドルは、エンティティがそのワールドにいる間は有効です。別のワールドに移ると、そこでは別のハンドルを持つ別のエンティティになり、そのハンドルは `live_entity_level` が返します。プレイヤーのハンドルは変わりません。エンティティがいなくなると、関数は `not_found` を返します。これはエラーではなく、毎回確かめるべきことです。
+ハンドルは、エンティティがそのワールドにいる間は有効です。別のワールドに移ると、そこでは別のハンドルを持つ別のエンティティになり、そのハンドルは `live_entity_level` が返します。プレイヤーのハンドルは変わりません。エンティティがいなくなると、`live_entity` は `not_found` を、`live_entity_get` は `stale_handle` を返します。これはエラーではなく、毎回確かめるべきことです。
 
 `entity_dismount` では、乗り手を降ろす場所をプラグインが決められます。`Vec3` で応答するか、何も応答せずサーバーの場所に任せます。`entity_seen` は、`live_entity_spawn_data` で `when_seen` を付けて求めたエンティティでだけ届き、そのプレイヤーに送るペイロードで応答します。プラグインの種類のエンティティは、`entity_load` の後にはじめてクライアントに送られるので、そこで設定したものは、`/summon` で加えられたエンティティでも間に合います。
 

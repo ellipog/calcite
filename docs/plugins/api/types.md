@@ -955,7 +955,7 @@ What moves an entity, `MoverType`.
 
 ### LiveField
 
-A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
+A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -997,6 +997,9 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 | `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
+| `air_drag` | 83 | Read only. The fraction of vertical velocity kept in air, including the current drag modifier for living entities. |
+| `default_gravity` | 84 | Read only. Gravity in blocks per tick squared before the no-gravity flag or water adjustment. Includes current attribute modifiers. |
+| `gravity` | 85 | Read only. Gravity after the no-gravity flag and a minecart's water adjustment, before effects such as slow falling. |
 
 ### LiveSlot
 

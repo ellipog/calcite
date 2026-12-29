@@ -334,7 +334,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
-| `live_entity_get` | Leser ett tall for den, etter en `LIVE_FIELD_*`. Foreløpig er det bare `LIVE_FIELD_FISHING_MAX_DISTANCE`, hvor langt en fiskekrok kan være fra eieren. De fleste andre får du fra `live_entity` og `live_entity_read`. |
+| `live_entity_get` | Leser `LIVE_FIELD_FISHING_MAX_DISTANCE` for en fiskekrok eller et av bevegelsesfeltene nedenfor. Se `live_entity` og `live_entity_read` for andre verdier. |
 | `live_entity_read`, `live_entity_write` | De lagrede dataene, lest og flettet slik `/data` gjør. Tregere enn de andre. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egne data på en hvilken som helst entitet, lagret sammen med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
@@ -347,6 +347,10 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` og `entity_tick` for vanilla-entiteter av en type, eller om `item_come`. |
 | `live_watchers` | Spillerne som ser den. |
 | `live_collide`, `live_clip` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
+
+Fra API 1.97 gir `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` andelen av den loddrette farten som beholdes i lufta. `LIVE_FIELD_DEFAULT_GRAVITY` tar med gjeldende attributtjusteringer. `LIVE_FIELD_GRAVITY` tar også hensyn til om tyngdekraften er slått av og om en gruvevogn er i vann. For en vogn i vann er verdiene vanligvis henholdsvis 0,04 og 0,005 blokker per tick i andre. Disse skrivebeskyttede verdiene gjelder før effekter som sakte fall og er ikke nok til å forutsi neste hastighet.
+
+De tre feltene gjelder for skapninger, rustningsstativer, slupne gjenstander, erfaringskuler, antent TNT, fallende blokker, båter, gruvevogner, piler, treforker og vanlige kastede prosjektiler, også lamaspytt. Andre entiteter, som spillere, ildkuler, raketter, fiskekroker og egne typer, gir `unsupported`. Se etter `stale_handle` etter fjerning.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar de samme argumentene som `entity_swing` og virker straks. Den første halvdelen av en bevegelse hindrer en ny. Gjenstanden i spillerens hånd kan også hindre den. `live_entity_swing` bruker fortsatt et slag på seks tikk.
 
@@ -361,7 +365,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir funksjonene `not_found` for den. Det er ingen feil, bare noe du må sjekke hver gang.
+Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir `live_entity` resultatet `not_found` og `live_entity_get` gir `stale_handle`. Det er ingen feil, bare noe du må sjekke hver gang.
 
 `entity_dismount` lar pluginen sette ned en rytter: svar med en `Vec3`, eller ingenting for serverens sted. `entity_seen` kommer bare for entiteter der `live_entity_spawn_data` ba om det med `when_seen`, og besvares med payloaden til den spilleren. Klienter får først tilsendt en entitet av pluginens typer etter `entity_load`, så det som settes der, når dem i tide, også for en som `/summon` la til.
 

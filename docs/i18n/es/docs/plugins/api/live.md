@@ -774,7 +774,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_entity_set
 
-Cambia un número de una entidad.
+Establece un valor numérico modificable de una entidad. Escribir en un campo de solo lectura devuelve `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_entity_get
 
-Lee uno de los números de una entidad que cambia `live_entity_set`. Por ahora solo `fishing_max_distance`, y cualquier otro devuelve `unsupported`. Devuelve `bad_argument` para una entidad que no tiene ese número y para un número que no existe, y `stale_handle` para una entidad que ya no está.
+Lee `fishing_max_distance`, `air_drag`, `default_gravity` o `gravity`. Devuelve `unsupported` para otros campos o valores de movimiento no disponibles, `bad_argument` para campos desconocidos o el límite del sedal sin anzuelo y `stale_handle` si falta la entidad.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

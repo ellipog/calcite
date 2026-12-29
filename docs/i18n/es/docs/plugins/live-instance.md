@@ -334,7 +334,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
-| `live_entity_get` | Lee un número suyo, según un `LIVE_FIELD_*`. Por ahora solo `LIVE_FIELD_FISHING_MAX_DISTANCE`, lo lejos que puede estar un anzuelo de su dueño. La mayoría de los demás los dan `live_entity` y `live_entity_read`. |
+| `live_entity_get` | Lee `LIVE_FIELD_FISHING_MAX_DISTANCE` de un anzuelo o uno de los siguientes campos de movimiento. Para otros valores, consulta `live_entity` y `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
@@ -347,6 +347,10 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
 | `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+Desde la API 1.97, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` da la fracción de la velocidad vertical que se conserva en el aire. `LIVE_FIELD_DEFAULT_GRAVITY` incluye los modificadores actuales de los atributos. `LIVE_FIELD_GRAVITY` tiene en cuenta si la gravedad está desactivada y el agua que rodea a una vagoneta. En una vagoneta en el agua suelen dar 0,04 y 0,005 bloques por tick al cuadrado, respectivamente. Estos valores de solo lectura preceden a efectos como la caída lenta y no bastan para predecir la velocidad siguiente.
+
+Los tres campos se aplican a criaturas, soportes para armaduras, objetos soltados, orbes de experiencia, TNT activada, bloques que caen, barcas, vagonetas, flechas, tridentes y proyectiles arrojados normales, incluida la saliva de llama. Otras entidades, como jugadores, bolas de fuego, cohetes, anzuelos y tipos personalizados, devuelven `unsupported`. Tras eliminar una entidad, comprueba si recibes `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
 
@@ -361,7 +365,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Los handles siguen siendo válidos mientras la entidad está en su mundo. Una que pasa a otro mundo es allí otra entidad con otro handle, el que da `live_entity_level`. Los jugadores conservan el suyo. Cuando una entidad ya no está, las funciones dan `not_found` para ella. No es un error, solo algo que comprobar cada vez.
+Los handles siguen siendo válidos mientras la entidad está en su mundo. Una que pasa a otro mundo es allí otra entidad con otro handle, el que da `live_entity_level`. Los jugadores conservan el suyo. Cuando una entidad ya no está, `live_entity` devuelve `not_found` y `live_entity_get` devuelve `stale_handle`. No es un error, solo algo que comprobar cada vez.
 
 `entity_dismount` permite al plugin elegir dónde queda quien se baja: responde un `Vec3`, o nada para usar el lugar del servidor. `entity_seen` solo llega para las entidades cuyo `live_entity_spawn_data` lo pidió con `when_seen`, y se responde con la carga útil para ese jugador. A los clientes solo se les envía una entidad de los tipos del plugin después de su `entity_load`, así que lo que se fija ahí les llega a tiempo, también para una añadida con `/summon`.
 

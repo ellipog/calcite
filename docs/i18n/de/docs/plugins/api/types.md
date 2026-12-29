@@ -955,7 +955,7 @@ Was eine Entität bewegt, `MoverType`.
 
 ### LiveField
 
-Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 oder 1. Entfernungen werden in Blöcken angegeben.
+Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden in Blöcken angegeben.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
@@ -997,6 +997,9 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
 | `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
+| `air_drag` | 83 | Nur lesbar. Anteil der vertikalen Geschwindigkeit, der in der Luft erhalten bleibt, bei Lebewesen einschließlich des aktuellen Widerstandsmodifikators. |
+| `default_gravity` | 84 | Nur lesbar. Schwerkraft in Blöcken pro Tick zum Quadrat, bevor das Abschalten der Schwerkraft oder Wasser berücksichtigt wird. Aktuelle Attributmodifikatoren zählen mit. |
+| `gravity` | 85 | Nur lesbar. Schwerkraft nach Berücksichtigung der abgeschalteten Schwerkraft und des Wassers bei Loren, vor Effekten wie sanftem Fall. |
 
 ### LiveSlot
 

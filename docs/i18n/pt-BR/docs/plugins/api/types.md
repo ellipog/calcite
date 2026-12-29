@@ -955,7 +955,7 @@ O que move uma entidade, `MoverType`.
 
 ### LiveField
 
-Um número de uma entidade que `live_entity_set` define. O que diz se algo é ou não é vale 0 ou 1. As distâncias são em blocos.
+Campo numérico de uma entidade. Os indicadores valem 0 ou 1. As distâncias são medidas em blocos.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
@@ -997,6 +997,9 @@ Um número de uma entidade que `live_entity_set` define. O que diz se algo é ou
 | `damage_cooldown` | 80 | Por quantos ticks mais uma entidade viva só recebe o dano que passa do último que sofreu, `damageCooldownTime`: conta enquanto está acima de 10. |
 | `needs_sync` | 81 | Se sua posição e seu movimento são enviados na próxima atualização, `needsSync`, mesmo que ainda não fosse a vez. |
 | `fishing_max_distance` | 82 | O quanto este anzol pode ficar longe de quem o lançou, em blocos, acima de 0 e até 512. Começa em 32. O novo limite é verificado no próximo tick ou ao recolher a linha. |
+| `air_drag` | 83 | Somente leitura. Fração da velocidade vertical mantida no ar, incluindo o modificador atual da resistência do ar para seres vivos. |
+| `default_gravity` | 84 | Somente leitura. Gravidade em blocos por tick ao quadrado antes de considerar a desativação da gravidade ou o ajuste pela água. Inclui os modificadores atuais dos atributos. |
+| `gravity` | 85 | Somente leitura. Gravidade após considerar se está desativada e o ajuste para carrinhos na água, antes de efeitos como queda lenta. |
 
 ### LiveSlot
 

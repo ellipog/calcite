@@ -334,7 +334,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
-| `live_entity_get` | Reads one number of it, by a `LIVE_FIELD_*`. So far that's only `LIVE_FIELD_FISHING_MAX_DISTANCE`, how far a fishing hook may be from its owner. `live_entity` and `live_entity_read` give most of the others. |
+| `live_entity_get` | Reads `LIVE_FIELD_FISHING_MAX_DISTANCE` on a fishing hook or one of the motion fields below. For other values see `live_entity` and `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
@@ -347,6 +347,10 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
 | `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
+
+Since API 1.97, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` gives the fraction of vertical speed kept in air. `LIVE_FIELD_DEFAULT_GRAVITY` includes current attribute modifiers. `LIVE_FIELD_GRAVITY` accounts for the no-gravity flag and water around a minecart. A cart in water normally gives 0.04 and 0.005 blocks per tick squared respectively. These read-only values precede effects such as slow falling and cannot predict the next velocity.
+
+The three fields work on mobs, armor stands, dropped items, experience orbs, primed TNT, falling blocks, boats, minecarts, arrows, tridents and ordinary thrown projectiles including llama spit. Other entities, including players, fireballs, rockets, fishing hooks and custom types, return `unsupported`. Check for `stale_handle` after removal.
 
 For a swing of your choice, `live_entity_swing_animation(entity, hand, kind, duration, to_self)` takes the same arguments as `entity_swing` and acts immediately. The first half of a swing blocks another one. An item that disables swinging in a player's hand also blocks it. `live_entity_swing` still uses a six-tick whack.
 
@@ -361,7 +365,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Handles stay valid while the entity is in its world. One that goes to another world is another entity with another handle there, which `live_entity_level` gives. Players keep theirs. Once an entity is gone, the functions give `not_found` for it. That's no error, just something to check each time.
+Handles stay valid while the entity is in its world. One that goes to another world is another entity with another handle there, which `live_entity_level` gives. Players keep theirs. Once an entity is gone, `live_entity` gives `not_found` and `live_entity_get` gives `stale_handle`. That's no error, just something to check each time.
 
 `entity_dismount` lets the plugin put a rider down: answer a `Vec3`, or nothing for the server's place. `entity_seen` comes only for entities whose `live_entity_spawn_data` asked for it with `when_seen`, and is answered with the payload for that player. Clients are sent an entity of the plugin's types only after its `entity_load`, so what's set there reaches them in time, for one `/summon` added too.
 
