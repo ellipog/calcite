@@ -25,7 +25,7 @@ O [Ridgeline](https://calcitemc.com/pt/plugins/ridgeline) envia terreno ao Dista
    plugin install ridgeline
    ```
 
-2. Digite `restart`. O log diz `Loaded plugin ridgeline`.
+2. Digite `restart`. O log diz `Plugin ridgeline`.
 3. Se você [oculta os minérios do x-ray](stop-xray.md), defina `anti_xray = 1` em `plugins/ridgeline/config.toml` antes que jogadores se conectem e digite `restart` de novo. O Ridgeline envia o terreno como ele é, então `hide-ores` não o cobre.
 
 ### O que os jogadores fazem {#what-players-do}

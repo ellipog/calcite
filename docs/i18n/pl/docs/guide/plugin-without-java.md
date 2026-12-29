@@ -94,7 +94,7 @@ pub fn roll(ctx: GlobalCtx) -> Text ! Text {
 Wpisz `restart` w konsoli. W dzienniku pojawi się:
 
 ```text
-Loaded plugin greeter 0.1.0 (native)
+Wczytano wtyczkę greeter 0.1.0 (native)
 ```
 
 Wpisz `roll` w konsoli albo `/roll` w grze:

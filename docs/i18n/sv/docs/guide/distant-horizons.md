@@ -25,7 +25,7 @@ Spelare utan modden kan ansluta till alla tre.
    plugin install ridgeline
    ```
 
-2. Skriv `restart`. I loggen står det `Loaded plugin ridgeline`.
+2. Skriv `restart`. I loggen står det `Läste in pluginen ridgeline`.
 3. Om du [döljer malm för x-ray](stop-xray.md) ställer du in `anti_xray = 1` i `plugins/ridgeline/config.toml` innan spelarna ansluter, och skriver `restart` igen. Ridgeline skickar terrängen som den är, så `hide-ores` täcker den inte.
 
 ### Vad spelarna gör {#what-players-do}

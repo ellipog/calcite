@@ -23,7 +23,7 @@ Un servidor de Minecraft solo acepta jugadores con su misma versión. Un plugin 
    plugin install refract
    ```
 
-2. Escribe `restart`. El registro dice `Loaded plugin refract`.
+2. Escribe `restart`. El registro dice `Plugin refract`.
 
 Los jugadores entran con la dirección de siempre. No hay proxy ni puerto adicional.
 

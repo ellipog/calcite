@@ -25,7 +25,7 @@ Distant Horizons はどのサーバーでも動きますが、それだけでは
    plugin install ridgeline
    ```
 
-2. `restart` と入力します。ログに `Loaded plugin ridgeline` と表示されます。
+2. `restart` と入力します。ログに `プラグイン ridgeline` と表示されます。
 3. [X-ray から鉱石を隠している](stop-xray.md)場合は、プレイヤーが接続する前に `plugins/ridgeline/config.toml` で `anti_xray = 1` に設定し、もう一度 `restart` します。Ridgeline は地形をそのまま送るため、`hide-ores` の対象になりません。
 
 ### プレイヤーがすること {#what-players-do}

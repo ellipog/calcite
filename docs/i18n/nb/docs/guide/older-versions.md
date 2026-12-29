@@ -23,7 +23,7 @@ En Minecraft-server slipper bare inn spillere på sin egen versjon. En plugin so
    plugin install refract
    ```
 
-2. Skriv `restart`. I loggen står det `Loaded plugin refract`.
+2. Skriv `restart`. I loggen står det `Lastet inn pluginen refract`.
 
 Spillerne kobler til med den samme adressen som alltid. Det trengs ingen proxy eller ekstra port.
 

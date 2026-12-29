@@ -25,7 +25,7 @@ Spieler ohne die Mod können allen drei beitreten.
    plugin install ridgeline
    ```
 
-2. Gib `restart` ein. Im Log steht `Loaded plugin ridgeline`.
+2. Gib `restart` ein. Im Log steht `Plugin ridgeline`.
 3. Wenn du [Erze vor Xray verbirgst](stop-xray.md), setze `anti_xray = 1` in `plugins/ridgeline/config.toml`, bevor sich Spieler verbinden, und gib noch einmal `restart` ein. Ridgeline sendet das Gelände, wie es ist, `hide-ores` wirkt dort also nicht.
 
 ### Was die Spieler tun {#what-players-do}

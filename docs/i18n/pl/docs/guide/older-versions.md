@@ -23,7 +23,7 @@ Serwer Minecraft wpuszcza tylko graczy z tą samą wersją gry. Wtyczka, która 
    plugin install refract
    ```
 
-2. Wpisz `restart`. W dzienniku pojawi się `Loaded plugin refract`.
+2. Wpisz `restart`. W dzienniku pojawi się `Wczytano wtyczkę refract`.
 
 Gracze dołączają pod tym samym adresem co zawsze. Nie ma proxy ani dodatkowego portu.
 

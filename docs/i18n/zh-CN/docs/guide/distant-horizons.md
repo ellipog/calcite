@@ -25,7 +25,7 @@ Distant Horizons 在任何服务器上都能用，但单靠它自己只能显示
    plugin install ridgeline
    ```
 
-2. 输入 `restart`。日志会显示 `Loaded plugin ridgeline`。
+2. 输入 `restart`。日志会显示 `已加载插件 ridgeline`。
 3. 如果你[对矿透隐藏矿石](stop-xray.md)，请在玩家连接之前，在 `plugins/ridgeline/config.toml` 中设置 `anti_xray = 1`，然后再次 `restart`。Ridgeline 按原样发送地形，所以 `hide-ores` 对它不起作用。
 
 ### 玩家要做什么 {#what-players-do}

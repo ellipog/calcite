@@ -94,7 +94,7 @@ pub fn roll(ctx: GlobalCtx) -> Text ! Text {
 コンソールに `restart` と入力します。ログに次のように表示されます。
 
 ```text
-Loaded plugin greeter 0.1.0 (native)
+プラグイン greeter 0.1.0（native）
 ```
 
 コンソールで `roll`、またはゲーム内で `/roll` と入力します。

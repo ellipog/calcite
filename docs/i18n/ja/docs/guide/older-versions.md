@@ -23,7 +23,7 @@ Minecraft サーバーに参加できるのは、サーバーと同じバージ�
    plugin install refract
    ```
 
-2. `restart` と入力します。ログに `Loaded plugin refract` と表示されます。
+2. `restart` と入力します。ログに `プラグイン refract` と表示されます。
 
 プレイヤーはいつものアドレスで参加します。プロキシも追加のポートもありません。
 

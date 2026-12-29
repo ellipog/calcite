@@ -23,7 +23,7 @@ O [Refract](https://calcitemc.com/pt/plugins/refract) roda no Linux e no Windows
    plugin install refract
    ```
 
-2. Digite `restart`. O log diz `Loaded plugin refract`.
+2. Digite `restart`. O log diz `Plugin refract`.
 
 Os jogadores entram pelo endereço de sempre. Não há proxy nem porta extra.
 
