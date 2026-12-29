@@ -1517,3 +1517,19 @@ Der Schmiedetisch hat ein Ergebnis für die aktuellen Zutaten. Handler können d
 | `result` | `item` | ja | Das Ergebnis, falls vorhanden. Ein Handler kann es durch eine leere Bytefolge entfernen. Optional. |
 | `template_cost` | `i32` | ja | Verbrauchte Vorlagen, von null bis zur Anzahl im Feld. |
 | `addition_cost` | `i32` | ja | Verbrauchtes Zusatzmaterial, von null bis zur Anzahl im Feld. |
+
+## projectile_enter_liquid
+
+Ein Projektil ist in Wasser oder Lava eingetreten. Das Ereignis meldet jeden Eintritt entlang der Flugbahn, auch in Blöcke mit Wasser. Startet das Projektil in der Flüssigkeit oder bleibt es darin, zählt das nicht als Eintritt. Der Server prüft pro Bewegungsabschnitt bis zu 256 Blockpositionen. Das Ereignis lässt sich nicht abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 96 | 1.69 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Projektil. Über dasselbe Projektil in `projectile_fired` findest du den Gegenstand, mit dem es abgeschossen wurde. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Projektils. |
+| `pos` | `block_pos` | nein | Der erste Block dieses zusammenhängenden Flüssigkeitsabschnitts. |
+| `fluid` | `str` | nein | `minecraft:water` oder `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nein | Die lebende Entität, der das Projektil gehört, sofern in dieser Welt verfügbar. Optional. |
