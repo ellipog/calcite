@@ -481,6 +481,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | --- | --- |
 | `live_worlds`、`live_world` | 已打开的世界，以及某个世界的时间、天气、高度、难度和标志。 |
 | `live_light`、`live_biome` | 某位置的光照和生物群系。 |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. 读取维度规则，也可以计入方块所在生物群系的影响。床应取床头位置。睡眠和设置重生点的条件可能不同。读取不会进行随机判定或加载区块。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
 | `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |

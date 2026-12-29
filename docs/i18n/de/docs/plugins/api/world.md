@@ -758,3 +758,21 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## world_game_features
+
+Listet die in einer geladenen Welt aktivierten Spielfunktionen auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.99 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Ergebnis: `bytes`. Eine NBT-Liste mit den IDs der Funktionen als Zeichenketten. Die Reihenfolge kann sich ändern.

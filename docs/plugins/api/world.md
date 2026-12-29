@@ -758,3 +758,21 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | The chunk's Z. |
 
 Returns 1 for yes and 0 for no.
+
+## world_game_features
+
+Lists the game features enabled in a loaded world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.99 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT list of feature IDs as strings. The order can change.

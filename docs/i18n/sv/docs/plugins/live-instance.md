@@ -481,6 +481,7 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | --- | --- |
 | `live_worlds`, `live_world` | De öppna världarna, och ens tid, väder, höjd, svårighetsgrad och flaggor. |
 | `live_light`, `live_biome` | Ljus och biom på en position. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Läs dimensionens regler eller ta med biomen vid ett block. Använd sängens huvudända. Sömn och val av återfödelseplats kan ha olika villkor. Frågan drar inga slumptal och laddar inga chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Ljud, partiklar, nivåhändelser och sprickor, för spelarna i närheten. |
 | `live_game_event`, `live_explode` | Säger till sculk-sensorer, utlöser en explosion. |
 | `live_minecart_explode` | Spränger en TNT-gruvvagn. Skadan tillskrivs `igniter`, eller med `none` den som tände stubinen. `speed` anges i block per tick, och `-1.0` använder vagnens egen horisontella hastighet. När `tnt_explodes` är avstängd ger anropet false och tar bara bort vagnar med tänd stubin. Skadehanterare kan köras men ingen nästlad `explosion`-händelse utlöses. |

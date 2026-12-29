@@ -481,6 +481,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | --- | --- |
 | `live_worlds`、`live_world` | 開いているワールドと、その時刻、天気、高さ、難易度、フラグ。 |
 | `live_light`、`live_biome` | ある位置の明るさとバイオーム。 |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. ディメンションのルールだけを読むか、ブロックのバイオームも反映できます。ベッドは頭側を指定します。眠れる条件とリスポーン地点を設定できる条件は別です。乱数の消費やチャンクの読み込みはありません。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 近くのプレイヤーへの音、パーティクル、レベルイベント、ひび。 |
 | `live_game_event`、`live_explode` | スカルクセンサーに知らせる、爆発を起こす。 |
 | `live_minecart_explode` | TNT 付きトロッコを爆発させます。ダメージは `igniter` に帰属し、`none` の場合はトロッコに点火した者に帰属します。`speed` は 1 ティックあたりのブロック数で、`-1.0` を渡すとトロッコ自身の水平速度を使います。`tnt_explodes` が無効なら false を返し、点火済みのトロッコだけを削除します。ダメージのハンドラーは実行できますが、入れ子の `explosion` イベントは発生しません。 |

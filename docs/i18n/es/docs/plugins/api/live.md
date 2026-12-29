@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Sus pilas fila a fila, cada una precedida de su longitud como `u32` little-endian. |
 
 Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante y una pila por cada casilla original tras la fabricación. Después, cuántas devoluciones no cupieron, como `u32` little-endian, y para cada una su ranura como `u32` little-endian y su pila, en orden de ranura. El ID y cada pila empiezan por su longitud en bytes como `u32` little-endian. Es posible que versiones posteriores añadan datos al final, así que ignora lo que siga.
+
+## live_environment
+
+Lee las reglas de la dimensión con su hora y clima actuales, antes de aplicar las del bioma.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.99 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: `bytes`. Un compuesto NBT con indicadores de tipo byte y probabilidades de tipo float. `infiniburn` es el nombre opcional de una etiqueta de bloques. Las dos reglas de cama describen cuándo se puede dormir, fijar la reaparición y destruir la cama.
+
+## live_environment_at
+
+Incluye el bioma de este bloque. Devuelve `not_found` si no hay un chunk completo. No carga chunks.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.99 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Un compuesto NBT con indicadores de tipo byte y probabilidades de tipo float. `infiniburn` es el nombre opcional de una etiqueta de bloques. Las dos reglas de cama describen cuándo se puede dormir, fijar la reaparición y destruir la cama.

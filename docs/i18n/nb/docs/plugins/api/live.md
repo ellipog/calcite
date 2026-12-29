@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
 
 Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
+
+## live_environment
+
+Leser reglene i dimensjonen ved gjeldende tid og vær før biomet endrer dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.99 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. En NBT-sammensetning med flagg som byte og sannsynligheter som flyttall. `infiniburn` er navnet på en eventuell blokktagg. De to sengereglene angir vilkårene for å sove, sette startsted og ødelegge sengen.
+
+## live_environment_at
+
+Tar med biomet ved blokken. Gir `not_found` uten en fullstendig chunk. Laster ingen chunk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.99 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En NBT-sammensetning med flagg som byte og sannsynligheter som flyttall. `infiniburn` er navnet på en eventuell blokktagg. De to sengereglene angir vilkårene for å sove, sette startsted og ødelegge sengen.

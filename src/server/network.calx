@@ -490,7 +490,7 @@ import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlac
 import world.blocks.{STATE_COUNT}
 import world.block_level.{BLOCK_BROKEN, BLOCK_BROKEN_PARTICLES, BeaconPulse, Breaker, DispenseSuccess, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
 import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BELL_TICKER, CONDUIT_TICKER, POTENT_SULFUR_TICKER, jukebox_playlist_pos}
-import world.beds.{BedRule}
+import world.beds.{ALWAYS as BED_ALWAYS, WHEN_DARK as BED_WHEN_DARK, BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
 import world.golem_building.{COPPER_GOLEM_BUILT, IRON_GOLEM_BUILT, check_wither_spawn}
@@ -47895,6 +47895,7 @@ impl Network {
             row.set(WORLD_FLAG_RAINING, weather.raining)
             row.set(WORLD_FLAG_THUNDERING, weather.thundering)
         }
+        row.game_features = self.levels[d].features
         row.set(WORLD_FLAG_FIXED_TIME, self.world.dims[d].fixed_time)
         row.set(WORLD_FLAG_HARDCORE, self.world.settings.hardcore)
         row.set(WORLD_FLAG_PVP, self.pvp_in(d))
@@ -180035,6 +180036,63 @@ fn saved_slot(data: JavaHashMap<String, Tag>) -> i32 {
     return if slot >= 0 and slot < 9 { slot } else { 0 }
 }
 
+// Keep the rule as well as its answer. A bed can set spawn in daylight
+// even when it won't let the player sleep.
+fn bed_permission(rule: i32) -> String {
+    return match rule {
+        BED_ALWAYS => String("always"),
+        BED_WHEN_DARK => String("when_dark"),
+        _ => String("never"),
+    }
+}
+
+fn bed_settings(rule: BedRule, dark: bool) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("can_sleep"), Tag.Str(bed_permission(rule.can_sleep)))
+    out.insert(String("can_set_spawn"), Tag.Str(bed_permission(rule.can_set_spawn)))
+    out.insert(String("sleep_now"), flag_tag(rule.may_sleep(dark)))
+    out.insert(String("set_spawn_now"), flag_tag(rule.may_set_spawn(dark)))
+    out.insert(String("destroy_on_use"), flag_tag(rule.destroy_on_use))
+    out.insert(String("destroy_on_leave"), flag_tag(rule.destroy_on_leave))
+    return Tag.Compound(out)
+}
+
+fn gameplay_rules(env: mut Environment, biome: Tag, clocks: Clocks, rain: f32, thunder: f32, dark: bool, infiniburn: own String) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("dark"), flag_tag(dark))
+    if not infiniburn.is_empty() { out.insert(String("infiniburn"), Tag.Str(infiniburn)) }
+    for (name, at) in [
+        ("can_start_raid", can_start_raid()),
+        ("water_evaporates", water_evaporates()),
+        ("respawn_anchor_works", respawn_anchor_works()),
+        ("nether_portal_spawns_piglin", nether_portal_spawns_piglin()),
+        ("fast_lava", fast_lava()),
+        ("increased_fire_burnout", increased_fire_burnout()),
+        ("piglins_zombify", piglins_zombify()),
+        ("snow_golem_melts", snow_golem_melts()),
+        ("creaking_active", creaking_active()),
+        ("bees_stay_in_hive", bees_stay_in_hive()),
+        ("monsters_burn", monsters_burn()),
+        ("can_pillager_patrol_spawn", can_pillager_patrol_spawn()),
+    ] {
+        let v = env.peek_at(at, biome, clocks, rain, thunder)
+        out.insert(String(name), flag_tag(v.flag))
+    }
+    for (name, at) in [
+        ("surface_slime_spawn_chance", surface_slime_spawn_chance()),
+        ("turtle_egg_hatch_chance", turtle_egg_hatch_chance()),
+        ("cat_waking_up_gift_chance", cat_waking_up_gift_chance()),
+    ] {
+        let v = env.peek_at(at, biome, clocks, rain, thunder)
+        out.insert(String(name), Tag.Float(v.number))
+    }
+    for (name, at, straw) in [("bed_rule", bed_rule(), false), ("straw_bed_rule", straw_bed_rule(), true)] {
+        let v = env.peek_at(at, biome, clocks, rain, thunder)
+        out.insert(String(name), bed_settings(BedRule.of(env.rule_of(v), straw), dark))
+    }
+    return Tag.Compound(out)
+}
+
 fn flag_tag(v: bool) -> Tag {
     return Tag.Byte(if v { 1 } else { 0 })
 }
@@ -192801,6 +192859,21 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_environment(mut self, ctx: CtxToken, world: AbiHandle, out: mut List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_environment(world, none, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_environment_at(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_environment(world, some(BlockPos { x, y, z }), mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_biome(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
         let n = unsafe { network_at(self.at) }
@@ -195659,6 +195732,27 @@ impl Network {
         let sky = self.levels[d].light_at(true, x, y, z)
         if kind == LIVE_LIGHT_SKY { return sky }
         return (sky - self.world.dims[d].sky_darken).max(self.levels[d].light_at(false, x, y, z)).max(0)
+    }
+
+    fn on_live_environment(mut self, world: AbiHandle, pos: BlockPos?, out: mut List<u8>) -> i32 {
+        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
+        var biome = Tag.End
+        if let p = pos {
+            if not self.levels[d].full(ChunkPos { x: p.x >> 4, z: p.z >> 4 }) { return STATUS_NOT_FOUND }
+            // Ask once, from the chunk already here. A read mustn't fetch another chunk
+            // or turn a missing biome into the dimension's default.
+            let id = self.levels[d].attribute_biome_at(false, p.x, p.y, p.z)
+            if id < 0 or d >= self.world.mobs.len() or usize.wrap(id) >= self.world.mobs[d].attributes.value.len() { return STATUS_NOT_FOUND }
+            biome = self.world.mobs[d].attributes.value[usize.wrap(id)].copy()
+        }
+        let clocks = self.clocks_in(d)
+        let rain = self.world.dims[d].weather.rain_level()
+        let thunder = self.world.dims[d].weather.thunder_level()
+        let dark = self.world.dims[d].dark_outside()
+        let tag = self.world.dims[d].infiniburn.copy()
+        let data = gameplay_rules(mut self.world.dims[d].environment, biome, clocks, rain, thunder, dark, tag)
+        if let err(_) = data.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
     }
 
     fn on_live_biome(self, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {

@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
 
 Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per original cell after crafting. Then how many returns didn't fit, as a little-endian `u32`, and for each its slot as a little-endian `u32` and its stack, in slot order. The ID and each stack start with their byte length as a little-endian `u32`. Later versions may add to the end, so ignore what follows.
+
+## live_environment
+
+Reads a dimension's gameplay rules at its current time and weather, before biome overrides.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.99 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT compound. Flags are bytes, chances are floats, `infiniburn` is an optional block tag name. The two bed rules give sleep, spawn and destruction conditions.
+
+## live_environment_at
+
+Reads the same rules with the biome at this block. A missing full chunk gives `not_found`. The call never loads one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.99 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. An NBT compound. Flags are bytes, chances are floats, `infiniburn` is an optional block tag name. The two bed rules give sleep, spawn and destruction conditions.

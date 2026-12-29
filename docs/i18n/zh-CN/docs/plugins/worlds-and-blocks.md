@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 与[虚拟边界](virtual-objects.md#camera-and-border)不同，真实边界会阻挡玩家并对其造成伤害。
 
+## 游戏特性 {#game-features}
+
+`world_game_features(world)` (API 1.99)
+
+列出已加载世界中启用的游戏特性。 用 `calcite.worlds.game_features(ctx, world)` 检查 `minecraft:minecart_improvements` 等实验性特性。`has_feature` 检查宿主的功能。 其调用范围和错误与 `world_state` 相同。
+
 ## 规则、时间和天气 {#rules-time-and-weather}
 
 以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.23 加入。

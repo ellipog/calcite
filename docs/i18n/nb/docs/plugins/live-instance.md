@@ -481,6 +481,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | --- | --- |
 | `live_worlds`, `live_world` | De åpne verdenene, og tiden, været, høyden, vanskelighetsgraden og flaggene til en. |
 | `live_light`, `live_biome` | Lys og biom på en posisjon. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Les reglene i dimensjonen alene eller med biomet ved en blokk. Bruk hodeenden av sengen. Søvn og valg av startsted kan ha ulike vilkår. Oppslaget trekker ingen tilfeldige tall og laster ingen chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
 | `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |

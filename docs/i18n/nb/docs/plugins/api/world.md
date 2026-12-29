@@ -758,3 +758,21 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Z for chunken. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## world_game_features
+
+Lister spillfunksjonene som er slått på i en innlastet verden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.99 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. En NBT-liste med funksjonenes ID-er som tekststrenger. Rekkefølgen kan endre seg.

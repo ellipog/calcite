@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 [仮想境界](virtual-objects.md#camera-and-border)とは異なり、実際の境界はプレイヤーを止め、ダメージを与えます。
 
+## ゲームの機能 {#game-features}
+
+`world_game_features(world)` (API 1.99)
+
+読み込んだワールドで有効なゲームの機能を列挙します。 `minecraft:minecart_improvements` などの実験的な機能は `calcite.worlds.game_features(ctx, world)` で確認します。`has_feature` はホストの機能を確認します。 呼び出せるスコープとエラーは `world_state` と同じです。
+
 ## ルール、時刻、天候 {#rules-time-and-weather}
 
 次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを読み取れます。ケイパビリティは不要で、API 1.23 で加わりました。

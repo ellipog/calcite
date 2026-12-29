@@ -481,6 +481,7 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | --- | --- |
 | `live_worlds`, `live_world` | Os mundos abertos, e a hora, o clima, a altura, a dificuldade e as flags de um. |
 | `live_light`, `live_biome` | Luz e bioma em uma posição. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Leia as regras da dimensão ou inclua o bioma de um bloco. Para camas, use a cabeceira. Dormir e definir o renascimento podem ter condições diferentes. A consulta não consome números aleatórios nem carrega chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sons, partículas, eventos de nível e rachaduras, para os jogadores próximos. |
 | `live_game_event`, `live_explode` | Avisam os sensores de sculk, causam uma explosão. |
 | `live_minecart_explode` | Detona um carrinho com TNT. O dano é atribuído a `igniter` ou, com `none`, a quem acendeu o pavio. `speed` é em blocos por tick, e `-1.0` usa a velocidade horizontal do próprio carrinho. Com `tnt_explodes` desativado, a chamada retorna false e só remove carrinhos com o pavio aceso. Os manipuladores de dano podem ser executados, mas não há evento `explosion` aninhado. |

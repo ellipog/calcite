@@ -481,6 +481,7 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | --- | --- |
 | `live_worlds`, `live_world` | Listen die geöffneten Welten auf oder liefern Zeit, Wetter, Höhe, Schwierigkeitsgrad und Flags einer Welt. |
 | `live_light`, `live_biome` | Ermitteln Licht und Biom an einer Position. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Lies die Regeln der Dimension allein oder mit dem Biom am Block. Bei einem Bett zählt das Kopfende. Für Schlaf und Wiedereinstiegspunkt können verschiedene Bedingungen gelten. Die Abfrage zieht keine Zufallszahlen und lädt keine Chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Übermitteln Spielern in der Nähe Geräusche, Partikel, Weltereignisse und Abbaurisse. |
 | `live_game_event`, `live_explode` | Benachrichtigen Sculk-Sensoren oder lösen eine Explosion aus. |
 | `live_minecart_explode` | Lässt eine TNT-Lore explodieren. Der Schaden wird `igniter` zugerechnet, bei `none` dem, der die Lore gezündet hat. `speed` gibt Blöcke pro Tick an, `-1.0` steht für die eigene horizontale Geschwindigkeit der Lore. Ist `tnt_explodes` aus, gibt der Aufruf false zurück und entfernt nur gezündete Loren. Schadenshandler können laufen. Ein verschachteltes `explosion`-Ereignis wird nicht ausgelöst. |

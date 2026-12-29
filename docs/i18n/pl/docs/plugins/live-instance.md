@@ -481,6 +481,7 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | --- | --- |
 | `live_worlds`, `live_world` | Odczyt listy otwartych światów oraz czasu, pogody, wysokości, poziomu trudności i flag wybranego świata. |
 | `live_light`, `live_biome` | Odczyt poziomu oświetlenia i biomu w danym miejscu. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Odczytaj zasady wymiaru same lub z uwzględnieniem biomu bloku. Dla łóżka użyj pozycji wezgłowia. Sen i wybór punktu odrodzenia mogą mieć różne warunki. Odczyt nie losuje wartości ani nie wczytuje chunków. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Wysyłanie pobliskim graczom dźwięków, cząsteczek, zdarzeń świata i pęknięć na blokach. |
 | `live_game_event`, `live_explode` | Powiadamianie czujników sculku i wywoływanie eksplozji. |
 | `live_minecart_explode` | Detonuje wagonik z TNT. Obrażenia przypisuje się `igniter`, a przy `none` temu, kto podpalił lont. `speed` podaje się w blokach na tick, a `-1.0` oznacza własną prędkość poziomą wagonika. Przy wyłączonym `tnt_explodes` wywołanie zwraca false i usuwa tylko wagoniki z zapalonym lontem. Obsługa obrażeń może się wykonać, ale nie wystąpi zagnieżdżone zdarzenie `explosion`. |
