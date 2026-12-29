@@ -1405,7 +1405,7 @@ int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 
 ## player_chunk_sent
 
-查询玩家所在世界内一个区块的发送状态，不加载区块。
+查询玩家所在世界内一个区块的发送状态，不加载区块。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1425,7 +1425,7 @@ int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chun
 
 ## player_sent_chunks
 
-复制服务器已发送给玩家且仍视为已发送的区块。调用时须能访问玩家。
+复制服务器已发送给玩家且仍视为已发送的区块。调用时须能访问玩家。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1439,4 +1439,4 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
 
-结果： `bytes`. 按小端序写入世界句柄、中心 X 和 Z、视距、宽度，后跟发送位图。用 `SentChunks.read` 读取。
+结果： `bytes`. 所有值均为小端序：头部大小为 `u32`（目前为 32），视距为 `i32`，世界句柄为 `u64`，随后中心 X、中心 Z 和宽度各为 `i32`，再加 4 个零字节。头部之后每个区块占一位，从每个字节的最低位开始，并补齐到 8 字节：按 X 分行，行内按 Z 排列，均从中心减去宽度的一半（向下取整）开始。置位表示区块已发送。宽度为 0 表示还没有视图。以后的版本可能加长头部，因此请跳过头部所写的字节数。可用 `SentChunks.read` 读取。

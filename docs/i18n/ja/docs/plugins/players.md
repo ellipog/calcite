@@ -78,7 +78,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
 
-1 チャンクなら `player_chunk_sent(player, chunk_x, chunk_z)` を使う。複数なら `player_sent_chunks(player)` を一度呼び、`contains(x, z)`、`contains_key(key)`、`next()` を使う。初回の送信待ちなら、既にエンティティを追跡していても含まれない。チャンクの読み込みもクライアントの応答待ちもない。取得したスナップショットは変化しない。
+1 チャンクなら `player_chunk_sent(player, chunk_x, chunk_z)` を使います。複数なら `player_sent_chunks(player)` を一度呼び、`contains(x, z)`、`contains_key(key)`、`next()` を使います。初回の送信を待つチャンクは、サーバーが既にエンティティを追跡していても含まれません。どちらもチャンクを読み込まず、クライアントの応答も待ちません。取得したスナップショットは変化しません。送り直しが必要なチャンクは、待っている間は送信済みになりません。ライブインスタンスの `chunk_watch` では、これから送るチャンクはまだ含まれません。
 
 ```calx
 import calcite.{AbiError, Player, RegionCtx}
@@ -94,7 +94,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 }
 ```
 
-`next()` の結果にはワールドと X、Z がある。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納する。`rewind()` で先頭に戻る。参照できない場合は `unsupported`、記録や再生中に非公開の場合は `not_found` になる。
+`next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
 ## プレイヤーの変更 {#changing-a-player}
 

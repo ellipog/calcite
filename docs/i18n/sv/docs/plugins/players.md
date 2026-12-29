@@ -78,7 +78,7 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | `player_selected_slot(player)` | Index för spelarens valda plats i snabbfältet, `0` till `8` (motsvarar snabbfältets platser i `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | En `Merchant` för handelsmenyn som spelaren har öppen: handlarens `entity`, en bybos handels-`xp` och `level`, och `flags` (1 en bybo, inte en vandrande handlare; 2 den har en arbetsplats). En vandrande handlares `xp` och `level` är 0. | `not_found` när ingen handelsmeny är öppen. `out_of_region`, `stale_handle`. |
 
-Använd `player_chunk_sent(player, chunk_x, chunk_z)` för en chunk. För flera anropar du `player_sent_chunks(player)` en gång och använder `contains(x, z)`, `contains_key(key)` eller `next()`. En chunk som väntar på sin första sändning saknas även om servern redan spårar entiteterna där. Inget anrop läser in chunks eller väntar på klienten. Ögonblicksbilden ändras inte.
+Använd `player_chunk_sent(player, chunk_x, chunk_z)` för en chunk. För flera anropar du `player_sent_chunks(player)` en gång och använder `contains(x, z)`, `contains_key(key)` eller `next()`. En chunk som väntar på sin första sändning saknas även om servern redan spårar entiteterna där. Inget anrop läser in chunks eller väntar på klienten. Ögonblicksbilden ändras inte. En chunk som måste skickas på nytt räknas inte som skickad medan den väntar. I `chunk_watch` i en live-instans räknas de chunks som är på väg ut inte ännu.
 
 ```calx
 import calcite.{AbiError, Player, RegionCtx}
@@ -94,7 +94,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 }
 ```
 
-Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de lägsta 32 bitarna och Z i de högsta. Börja om med `rewind()`. En otillgänglig vy ger `unsupported` och en vy som hålls tillbaka vid inspelning eller uppspelning ger `not_found`.
+Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de lägsta 32 bitarna och Z i de högsta. Börja om med `rewind()`. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
 
 ## Ändra en spelare {#changing-a-player}
 

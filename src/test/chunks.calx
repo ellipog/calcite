@@ -6,7 +6,7 @@
 module test.chunks
 
 import server.chunks.{ChunkSender, Chunks, LightSource, NEAR, Next, Spiral, chunks_held, column, in_view, in_view_all, in_view_count}
-import std.bytes.{i32_le, u64_le}
+import std.bytes.{i32_le, u32_le, u64_le}
 import world.light_again.{LightAgain, MAX_LIGHT_AGAIN}
 import world.pos.{ChunkPos}
 
@@ -227,38 +227,57 @@ fn batch(sender: mut ChunkSender, reference: mut Reference, spiral: mut Spiral, 
 fn snapshot(sender: ChunkSender, reference: Reference, center: ChunkPos, view: i32) {
     var data = List<u8>()
     assert(sender.write_sent(73, 1048576, mut data))
-    assert(u64_le(data, 0) == 73 and i32_le(data, 8) == center.x and i32_le(data, 12) == center.z)
-    let width = i32_le(data, 20)
-    assert(i32_le(data, 16) == view and width >= 2 * view + 3)
-    assert(data.len() == 24 + 8 * ((usize.wrap(width * width) + 63) / 64))
-    let inside = in_view_all(center, view)
+    assert(u32_le(data, 0) == 32 and i32_le(data, 4) == view and u64_le(data, 8) == 73)
+    assert(i32_le(data, 16) == center.x and i32_le(data, 20) == center.z and u32_le(data, 28) == 0)
+    let width = i32_le(data, 24)
+    assert(width == 2 * view + 3)
+    assert(data.len() == 32 + 8 * ((usize.wrap(width * width) + 63) / 64))
+    // Every bit of the square, those outside the view and those that fill it up included.
     var count = 0usize
-    for p in inside {
-        let x = (p.x % width + width) % width
-        let z = (p.z % width + width) % width
-        let bit = usize.wrap(x * width + z)
-        let sent = (u32(data[24 + bit / 8]) & (1u32 << (bit % 8))) != 0
-        assert(sender.has(p) == sent)
-        if sent { count += 1 }
+    for bit in 0..(data.len() - 32) * 8 {
+        let set = (u32(data[32 + bit / 8]) & (1u32 << (bit % 8))) != 0
+        let at = i32.wrap(bit)
+        let p = ChunkPos { x: center.x - view - 1 + at / width, z: center.z - view - 1 + at % width }
+        assert(set == (at < width * width and sender.has(p)))
+        if set { count += 1 }
     }
-    assert(count + reference.pending.len() == inside.len())
+    assert(count + reference.pending.len() == in_view_all(center, view).len())
     for p in reference.pending { assert(not sender.has(p)) }
 }
 
 fn snapshot_bounds() {
     var sender = ChunkSender()
     var data = List<u8>()
-    assert(not sender.write_sent(1, 23, mut data))
-    assert(sender.write_sent(1, 24, mut data) and data.len() == 24)
-    assert(i32_le(data, 20) == 0)
+    assert(not sender.write_sent(1, 31, mut data))
+    assert(sender.write_sent(1, 32, mut data) and data.len() == 32)
+    assert(i32_le(data, 24) == 0)
     sender.move_to(ChunkPos { x: -20, z: 4 }, 1024)
     assert(sender.write_sent(1, 1048576, mut data))
     let n = data.len()
-    assert(n == 24 + 8 * ((2051usize * 2051 + 63) / 64))
+    assert(n == 32 + 8 * ((2051usize * 2051 + 63) / 64))
     assert(not sender.write_sent(1, n - 1, mut data) and data.len() == n)
+    // The sender's own square stays wide, and what's given fits the view.
     sender.move_to(ChunkPos { x: 30, z: -4 }, 2)
     assert(sender.write_sent(1, n, mut data))
-    assert(i32_le(data, 16) == 2 and i32_le(data, 20) == 2051)
+    assert(i32_le(data, 4) == 2 and i32_le(data, 24) == 7 and data.len() == 40)
+}
+
+// The chunks of a batch count once it's queued, and no others change meanwhile.
+fn held_out(sender: mut ChunkSender) {
+    let had = sender.view_chunks().filter(|p| sender.has(p))
+    assert(had.len() > 3)
+    var before = List<u8>()
+    assert(sender.write_sent(1, 1048576, mut before))
+    let going: List<ChunkPos> = [had[0], had[had.len() / 2]]
+    sender.hold_out(going.copy())
+    var data = List<u8>()
+    assert(sender.write_sent(1, 1048576, mut data))
+    var fewer = 0
+    for i in 32..data.len() { fewer += before[i].count_ones() - data[i].count_ones() }
+    assert(fewer == 2)
+    for p in had { assert(sender.has(p) and sender.sent_now(p) == not going.contains(p)) }
+    sender.hold_out([])
+    assert(sender.write_sent(1, 1048576, mut data) and data == before)
 }
 
 fn sending() {
@@ -290,6 +309,7 @@ fn sending() {
         }
         snapshot(sender, reference, center, view)
     }
+    held_out(mut sender)
     // What's left goes in the same order, and then nothing's left of either.
     while batch(mut sender, mut reference, mut spiral, center, 64.0) > 0 {
     }

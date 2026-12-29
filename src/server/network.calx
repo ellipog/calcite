@@ -3708,18 +3708,22 @@ struct PlayersNow {
 // its light is pending, before its first batch leaves the server.
 fn sent_chunks_now(network: u64, player: u64, world: u64, pos: (i32, i32)?, out: mut List<u8>) -> (i32, bool) {
     let n = unsafe { network_at(network) }
-    var answer = (STATUS_STALE_HANDLE, false)
+    var answer = (STATUS_UNSUPPORTED, false)
     let at = n.value.conn_of(player)
     if at != 0 {
         let con = unsafe { conn_at(at) }
         let actual = n.value.plugin_world_handle(con.value.player.dim)
-        if world != 0 and actual != world {
+        if con.value.player.removed {
+            // Dead and out of their level (D427).
+            answer = (STATUS_STALE_HANDLE, false)
+        } else if con.value.registry_configuring or con.value.registry_join_waiting or (world != 0 and actual != world) {
+            // A client being reconfigured has dropped every chunk it had.
             answer = (STATUS_WRONG_PHASE, false)
-        } else if not con.value.player.removed {
+        } else {
             if let (x, z) = pos {
                 // Reject impossible coordinates before subtracting the center in `in_view`.
                 let near = x >= -2000000 and x <= 2000000 and z >= -2000000 and z <= 2000000
-                answer = (STATUS_OK, near and con.value.player.sender.has(ChunkPos { x: x, z: z }))
+                answer = (STATUS_OK, near and con.value.player.sender.sent_now(ChunkPos { x: x, z: z }))
             } else if con.value.player.sender.write_sent(actual, MAX_PAYLOAD, mut out) {
                 answer = (STATUS_OK, false)
             } else {
@@ -21972,6 +21976,18 @@ impl Network {
     /// still to be read (CAL-3075).
     pub fn locates_waiting_for_test(self) -> (usize, usize) {
         return (self.locating.len(), self.locate_reads.len())
+    }
+
+    /// `player_sent_chunks` and `player_chunk_sent` of the chunk at `x`, `z` for the player on the
+    /// connection of the entity `id`, whom the call knows in the level `d`.
+    pub fn sent_chunks_for_test(mut self, id: i32, d: usize, x: i32, z: i32, out: mut List<u8>) -> (i32, bool) {
+        let player = plugin_player(self.connections[self.slot_of_entity(id)!]!.value!)
+        let world = self.plugin_world_handle(d)
+        let network = unsafe { u64(addr_of(mut self).addr()) }
+        let (status, _) = sent_chunks_now(network, player, world, none, mut out)
+        let (one, sent) = sent_chunks_now(network, player, world, some((x, z)), mut out)
+        assert(one == status)
+        return (status, sent)
     }
 
     pub fn registry_state_count_for_test(self, d: usize) -> u32 {
@@ -123891,7 +123907,11 @@ impl Network {
         if batch.is_empty() {
             return
         }
-        if not self.live_on.is_empty() { self.live_chunks_watched(mut con, d, batch) }
+        if not self.live_on.is_empty() {
+            con.player.sender.hold_out(batch.copy())
+            self.live_chunks_watched(mut con, d, batch)
+            con.player.sender.hold_out([])
+        }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
         let private_chunks = mapped_chunks(con.hooks, self.net_hooks)

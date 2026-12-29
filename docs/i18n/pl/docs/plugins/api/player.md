@@ -1405,7 +1405,7 @@ W razie powodzenia zwraca 0.
 
 ## player_chunk_sent
 
-Sprawdza wysłanie chunka w świecie gracza. Nie wczytuje go.
+Sprawdza wysłanie chunka w świecie gracza. Nie wczytuje go. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1425,7 +1425,7 @@ Wynik: `bool`. Prawda od wysłania chunka przez serwer, dopóki traktuje go jako
 
 ## player_sent_chunks
 
-Kopiuje chunki wysłane graczowi, które serwer nadal uznaje za wysłane. Wywołanie wymaga dostępu do gracza.
+Kopiuje chunki wysłane graczowi, które serwer nadal uznaje za wysłane. Wywołanie wymaga dostępu do gracza. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1439,4 +1439,4 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
 
-Wynik: `bytes`. Uchwyt świata, środek X i Z, zasięg widzenia i szerokość w kolejności little-endian, a następnie bity nadawcy. Odczyt przez `SentChunks.read`.
+Wynik: `bytes`. Wszystkie wartości w kolejności little-endian: rozmiar nagłówka jako `u32` (obecnie 32), zasięg widzenia jako `i32`, uchwyt świata jako `u64`, następnie środek X, środek Z i szerokość jako `i32` oraz 4 bajty zerowe. Po nagłówku następuje jeden bit na chunk, od najniższego bitu każdego bajtu, z dopełnieniem do 8 bajtów: wiersze według X, a w wierszu według Z, od środka minus połowa szerokości zaokrąglona w dół. Ustawiony bit oznacza wysłany chunk. Szerokość 0 oznacza, że widoku jeszcze nie ma. Późniejsza wersja może wydłużyć nagłówek, więc pomiń tyle bajtów, ile podaje. Odczytuje to `SentChunks.read`.

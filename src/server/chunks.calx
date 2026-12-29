@@ -17,7 +17,7 @@ module server.chunks
 import java.long_set.{LongOpenHashSet}
 import java.top_k.{by_rank, least}
 import protocol.wire.{DecodeError, Reader, Writer}
-import std.bytes.{put_i32_le, put_u64_le}
+import std.bytes.{put_i32_le, put_u32_le, put_u64_le}
 import world.light_again.{LightAgain, MAX_LIGHT_AGAIN, add_light}
 import world.pos.{ChunkPos}
 
@@ -298,6 +298,22 @@ fn read_handed(r: mut Reader, s: mut ChunkSender) ! DecodeError {
     s.max_unacknowledged_batches = try r.i32()
 }
 
+// The size of the header `write_sent` writes.
+const SENT_HEADER: usize = 32
+
+// Copies `count` bits of `from`, from `start` on, to `to` from `place` on, where they're clear.
+fn copy_bits(from: List<u64>, start: usize, to: mut List<u64>, place: usize, count: usize) {
+    var done = 0usize
+    while done < count {
+        let a = start + done
+        let b = place + done
+        let n = (64 - a % 64).min(64 - b % 64).min(count - done)
+        let mask = if n == 64 { u64.MAX } else { (1u64 << n) - 1 }
+        to[b / 64] |= ((from[a / 64] >> (a % 64)) & mask) << (b % 64)
+        done += n
+    }
+}
+
 /// The chunks waiting to be sent to a player, and how many may go, vanilla's `PlayerChunkSender`.
 pub struct ChunkSender {
     // The chunks the client has, a bit each, in a square `width` chunks wide that wraps around,
@@ -337,6 +353,8 @@ pub struct ChunkSender {
     // yet, and what it has, with how much it has to have taken in by then.
     light_new: List<LightAgain> = List<LightAgain>()
     light_asked: List<(LightAgain, u64)> = List<(LightAgain, u64)>()
+    // The batch about to be sent, `hold_out`.
+    leaving: List<ChunkPos> = List<ChunkPos>()
     pub gen: u64 = 1
     pub full_gen: u64 = 1
     pub change_seq: u64 = 0
@@ -898,20 +916,55 @@ impl ChunkSender {
         return (self.sent[at / 64] & (1u64 << (at % 64))) != 0
     }
 
-    /// The sent chunks in one bounded snapshot. Copy the sender's bits only when asked,
-    /// without walking the view or the waiting queue. A wider view keeps the same bits
-    /// after the player reduces their distance, so the width travels with the radius.
+    /// Marks the chunks of `batch`, which are about to be sent, as still on the server for
+    /// `sent_now` and `write_sent`. An empty one ends that.
+    pub fn hold_out(mut self, batch: own List<ChunkPos>) {
+        self.leaving = batch
+    }
+
+    /// Whether the chunk at `pos` has been sent: `has`, without those `hold_out` was given.
+    pub fn sent_now(self, pos: ChunkPos) -> bool {
+        return self.has(pos) and not self.leaving.contains(pos)
+    }
+
+    /// The chunks `sent_now` holds for, as `player_sent_chunks` gives them: the header, then a bit
+    /// a chunk of the square around the view, by `x`, then `z`. False where that's over `limit`.
     pub fn write_sent(self, world: u64, limit: usize, out: mut List<u8>) -> bool {
-        let words = (usize.wrap(self.width) * usize.wrap(self.width) + 63) / 64
-        if limit < 24 or words > (limit - 24) / 8 or words > self.sent.len() { return false }
+        let side = if self.width == 0 { 0i32 } else { 2 * self.view + 3 }
+        let words = (usize.wrap(side) * usize.wrap(side) + 63) / 64
+        if limit < SENT_HEADER or words > (limit - SENT_HEADER) / 8 { return false }
+        var bits: List<u64> = [0u64; words]
+        if side > 0 {
+            let first = self.center_x - side / 2
+            let top = self.center_z - side / 2
+            for x in first..first + side {
+                let (lo, hi) = column(self.center(), self.view, x)
+                var z = lo
+                while z <= hi {
+                    // A column goes round the sender's square at most once.
+                    let from = self.place(ChunkPos { x: x, z: z })
+                    let run = (hi - z + 1).min(self.width - wrap(z, self.width))
+                    copy_bits(self.sent, from, mut bits, usize.wrap((x - first) * side + z - top), usize.wrap(run))
+                    z += run
+                }
+            }
+            for p in self.leaving {
+                if self.has(p) {
+                    let at = usize.wrap((p.x - first) * side + p.z - top)
+                    bits[at / 64] &= ~(1u64 << (at % 64))
+                }
+            }
+        }
         out.clear()
-        out.reserve(24 + words * 8)
+        out.reserve(SENT_HEADER + words * 8)
+        put_u32_le(mut out, u32.wrap(SENT_HEADER))
+        put_i32_le(mut out, self.view)
         put_u64_le(mut out, world)
         put_i32_le(mut out, self.center_x)
         put_i32_le(mut out, self.center_z)
-        put_i32_le(mut out, self.view)
-        put_i32_le(mut out, self.width)
-        for i in 0..words { put_u64_le(mut out, self.sent[i]) }
+        put_i32_le(mut out, side)
+        put_u32_le(mut out, 0)
+        for b in bits { put_u64_le(mut out, b) }
         return true
     }
 

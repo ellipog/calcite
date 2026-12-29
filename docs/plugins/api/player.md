@@ -1405,7 +1405,7 @@ Returns 0 on success.
 
 ## player_chunk_sent
 
-Checks the sender for one chunk in the player's world. Never loads it.
+Checks the sender for one chunk in the player's world. Never loads it. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1425,7 +1425,7 @@ Result: `bool`. True once the server has sent the chunk and until it leaves the 
 
 ## player_sent_chunks
 
-Copies the chunks the server has sent to the player and still counts as sent. Requires a call with the player at hand.
+Copies the chunks the server has sent to the player and still counts as sent. Requires a call with the player at hand. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1439,4 +1439,4 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player in this region. |
 
-Result: `bytes`. A little-endian world handle, center X, center Z, view distance and width, then the sender's bits. Read with `SentChunks.read`.
+Result: `bytes`. All values are little-endian: the header's size as a `u32` (now 32), the view distance as an `i32`, the world handle as a `u64`, then the center X, the center Z and the width as `i32` values and 4 zero bytes. After the header comes one bit per chunk, the lowest bit of each byte first, padded to 8 bytes: rows by X and within a row by Z, each from the center minus half the width, rounded down. A set bit is a sent chunk. A width of 0 means there is no view yet. A later version may make the header longer, so skip as many bytes as it says. `SentChunks.read` reads this.

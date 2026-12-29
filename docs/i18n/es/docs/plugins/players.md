@@ -78,7 +78,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_selected_slot(player)` | La ranura de la barra rápida seleccionada por el jugador, de `0` a `8` (las mismas ranuras que en `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Un `Merchant` para el menú de comercio que el jugador tiene abierto: la `entity` del comerciante, la experiencia de comercio (`xp`) y el nivel (`level`) de un aldeano, y `flags` (1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo). Para un comerciante ambulante, `xp` y `level` valen 0. | `not_found` si no hay ningún menú de comercio abierto. `out_of_region`, `stale_handle`. |
 
-Para un chunk usa `player_chunk_sent(player, chunk_x, chunk_z)`. Para varios llama una vez a `player_sent_chunks(player)` y usa `contains(x, z)`, `contains_key(key)` o `next()`. Un chunk que espera su primer envío no aparece, aunque el servidor ya siga sus entidades. Ninguna llamada carga chunks ni espera al cliente. La instantánea se conserva sin cambios.
+Para un chunk usa `player_chunk_sent(player, chunk_x, chunk_z)`. Para varios llama una vez a `player_sent_chunks(player)` y usa `contains(x, z)`, `contains_key(key)` o `next()`. Un chunk que espera su primer envío no aparece, aunque el servidor ya siga sus entidades. Ninguna llamada carga chunks ni espera al cliente. La instantánea se conserva sin cambios. Un chunk que debe enviarse de nuevo no cuenta como enviado mientras espera. En `chunk_watch` de una instancia en vivo, los chunks que están a punto de salir aún no cuentan.
 
 ```calx
 import calcite.{AbiError, Player, RegionCtx}
@@ -94,7 +94,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 }
 ```
 
-Cada resultado de `next()` tiene un mundo, X y Z. `key()` guarda X en los 32 bits bajos y Z en los 32 altos. `rewind()` vuelve al principio. Si la vista no está disponible se devuelve `unsupported`. Si se oculta al grabar o reproducir se devuelve `not_found`.
+Cada resultado de `next()` tiene un mundo, X y Z. `key()` guarda X en los 32 bits bajos y Z en los 32 altos. `rewind()` vuelve al principio. Devuelve `stale_handle` para un jugador que se ha ido o que murió y no está en ningún mundo, `out_of_region` para uno en otra región, `wrong_phase` mientras su cliente se reconfigura o cambia de mundo, `not_found` mientras su vista se oculta al grabar o reproducir, y `unsupported` en una llamada que no puede acceder a su conexión.
 
 ## Cambiar un jugador {#changing-a-player}
 

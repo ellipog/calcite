@@ -4738,10 +4738,18 @@ CALCITE_V1_IMPORT("entity_swing") int32_t calcite_v1_entity_swing(uint64_t ctx, 
  * and base duration you choose. (ID 462)
  */
 CALCITE_V1_IMPORT("live_entity_swing_animation") int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
-/* Checks the sender for one chunk in the player's world. Never loads it. (ID 463) */
+/* Checks the sender for one chunk in the player's world. Never loads it. Returns `stale_handle`
+ * for a player who has left or who died and isn't in a world, `out_of_region` for one in another
+ * region, `wrong_phase` while their client is being reconfigured or they are changing worlds,
+ * `not_found` while their view is withheld during recording or replay, and `unsupported` in a call
+ * that can't reach their connection. (ID 463)
+ */
 CALCITE_V1_IMPORT("player_chunk_sent") int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
 /* Copies the chunks the server has sent to the player and still counts as sent. Requires a call
- * with the player at hand. (ID 464)
+ * with the player at hand. Returns `stale_handle` for a player who has left or who died and isn't
+ * in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being
+ * reconfigured or they are changing worlds, `not_found` while their view is withheld during
+ * recording or replay, and `unsupported` in a call that can't reach their connection. (ID 464)
  */
 CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 

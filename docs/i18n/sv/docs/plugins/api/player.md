@@ -1405,7 +1405,7 @@ Returnerar 0 vid framgång.
 
 ## player_chunk_sent
 
-Kontrollerar om en chunk i spelarens värld har skickats. Läser aldrig in den.
+Kontrollerar om en chunk i spelarens värld har skickats. Läser aldrig in den. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1425,7 +1425,7 @@ Resultat: `bool`. Sant från att servern skickar chunken så länge den räknas 
 
 ## player_sent_chunks
 
-Kopierar de chunks som servern skickat till spelaren och fortfarande räknar som skickade. Anropet måste ha tillgång till spelaren.
+Kopierar de chunks som servern skickat till spelaren och fortfarande räknar som skickade. Anropet måste ha tillgång till spelaren. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1439,4 +1439,4 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
 
-Resultat: `bytes`. Världshandtag, mittpunkt X och Z, synavstånd och bredd i little-endian, sedan avsändarens bitar. Läs med `SentChunks.read`.
+Resultat: `bytes`. Alla värden är little-endian: huvudets storlek som `u32` (nu 32), synavståndet som `i32`, världens handtag som `u64`, sedan mittpunktens X, mittpunktens Z och bredden som `i32` och 4 nollbyte. Efter huvudet kommer en bit per chunk, den lägsta biten i varje byte först, utfyllt till 8 byte: rader efter X och inom en rad efter Z, båda från mittpunkten minus halva bredden, avrundad nedåt. En satt bit är en skickad chunk. Bredd 0 betyder att det inte finns någon vy ännu. En senare version kan göra huvudet längre, så hoppa över så många byte som det anger. `SentChunks.read` läser detta.
