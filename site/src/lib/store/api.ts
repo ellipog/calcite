@@ -1,7 +1,7 @@
 // The store's data, read on the server from the directory service's public API: every ID's
 // newest release, one ID's releases, and the featured shelves. CALCITE_DIRECTORY_URL is the
-// service's public address. Browse pages can reuse answers for REVALIDATE seconds. A plugin
-// page or a creator's profile must reflect a credit being accepted or withdrawn on the next visit.
+// service's public address. Keep listings and publishers for REVALIDATE seconds. Only a live
+// read can confirm a credit or make a profile public on the strength of that credit.
 
 import { cache } from 'react';
 import type { Locale } from '@/lib/i18n/config';
@@ -92,9 +92,18 @@ export async function catalogue(get = directory(), locale?: Locale): Promise<{ a
 }
 
 /** The project with `id`, with every release. */
-export async function findProject(id: string, get = liveDirectory(), locale?: Locale): Promise<Project | undefined> {
+export async function findProject(id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
 	return releases ? projectOf(releases, locale) : undefined;
+}
+
+/** Credits belong to the current publisher. Never pair a cached project with a new owner's team. */
+export async function findCoCreators(project: Project, get = liveDirectory()): Promise<Publisher[]> {
+	const releases = await readReleases(get, project.id).catch(() => null);
+	const latest = releases?.[0];
+	if (!latest?.co_creators || !sameAccount(latest.publisher, project.listing.publisher)) return [];
+	const profiles = await Promise.all(latest.co_creators.map((a) => readPublisher(get, a).catch(() => null)));
+	return profiles.filter((p) => p !== null);
 }
 
 export const featured = (get = directory()): Promise<Shelf[]> => readShelves(get);

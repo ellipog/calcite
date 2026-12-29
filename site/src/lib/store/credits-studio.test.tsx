@@ -20,10 +20,18 @@ const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([^<]+)<\/butt
 test('the publisher can invite, cancel a pending invitation and remove an accepted credit', () => {
 	const accepted = { ...pending, credit: 8, creator: { ...pending.creator, account_id: '3', login: null }, accepted: true };
 	const html = renderToStaticMarkup(<CreditPanel rows={[pending, accepted]} busy={false} invite={async () => true} remove={() => {}} />);
+	assert.match(html, /<p>Only you can edit and publish\.<\/p>/);
 	assert.match(html, /GitHub username<input required/);
 	assert.match(html, /@creator<\/b><small[^>]*>Pending/);
 	assert.match(html, />3<\/b><small[^>]*>Accepted/);
 	assert.deepEqual(buttons(html), ['Invite', 'Cancel invitation', 'Remove credit']);
+});
+
+test('Studio uses the store’s name for developers in Norwegian and Swedish', () => {
+	for (const locale of ['nb', 'sv'] as const) {
+		const d = getStoreDict(locale);
+		assert.equal(d.credits.heading, d.creators.title, locale);
+	}
 });
 
 test('invitees see the plugin, the inviter and what accepting means, separate from their existing credits', () => {

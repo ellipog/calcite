@@ -92,7 +92,6 @@ export interface Listing {
 	id: string;
 	directory: DirectoryTable;
 	publisher: Account;
-	coCreators?: Account[];
 	icon?: Image;
 	gallery: Image[];
 	video?: Image;
@@ -348,7 +347,6 @@ export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 			...(linkOf(links.issues) ? { issues: linkOf(links.issues) } : {}),
 		},
 		publisher: l.publisher,
-		...(l.co_creators?.length ? { coCreators: l.co_creators } : {}),
 		...(l.icon ? { icon: l.icon } : {}),
 		gallery: l.gallery,
 		...(l.video ? { video: l.video } : {}),

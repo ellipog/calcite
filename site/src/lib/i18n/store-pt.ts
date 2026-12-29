@@ -7,7 +7,7 @@ export const STORE_PT: StoreDict = {
 	credits: {
 		publisher: 'Publicador',
 		heading: 'Cocriadores',
-		intro: 'Convide um cocriador para aparecer na página do plugin. Só você pode editar e publicar o plugin.',
+		intro: 'Só você pode editar e publicar o plugin.',
 		login: 'Nome de usuário do GitHub',
 		invite: 'Convidar',
 		pending: 'Pendente',

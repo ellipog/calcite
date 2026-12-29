@@ -7,7 +7,7 @@ export const STORE_JA: StoreDict = {
 	credits: {
 		publisher: '公開者',
 		heading: '共同制作者',
-		intro: '共同制作者を招待すると、承諾後にプラグインのページに名前が表示されます。編集と公開ができるのはあなただけです。',
+		intro: '編集と公開ができるのはあなただけです。',
 		login: 'GitHub ユーザー名',
 		invite: '招待する',
 		pending: '返答待ち',

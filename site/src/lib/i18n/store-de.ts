@@ -29,7 +29,7 @@ export const STORE_DE: StoreDict = {
 	credits: {
 		publisher: 'Herausgeber',
 		heading: 'Mitentwickler',
-		intro: 'Lade einen Mitentwickler ein, damit sein Name auf der Plugin-Seite erscheint. Nur du kannst das Plugin bearbeiten und veröffentlichen.',
+		intro: 'Nur du kannst das Plugin bearbeiten und veröffentlichen.',
 		login: 'GitHub-Benutzername',
 		invite: 'Einladen',
 		pending: 'Antwort ausstehend',

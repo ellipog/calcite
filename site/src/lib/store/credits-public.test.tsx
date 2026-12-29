@@ -22,16 +22,19 @@ test('accepted credits keep up to eight distinct, valid accounts without changin
 	const listing = apiListingOf({ ...ferry, co_creators: [...invalid, account('1'), ...accounts] });
 	assert.ok(listing);
 	const project = projectOf([listing]);
-	assert.deepEqual(project.listing.coCreators, accounts.slice(0, 8));
+	assert.deepEqual(listing.co_creators, accounts.slice(0, 8));
+	// Cached projects are sent to the browser. Even the account IDs must come from a live read.
+	assert.equal('coCreators' in project.listing, false);
 	assert.deepEqual(creatorsOf([project]), [{ account: ferry.publisher, projects: [project], downloads: ferry.downloads }]);
 });
 
-async function byline(co_creators?: unknown, id = ferry.id) {
+async function byline(co_creators?: unknown, id = ferry.id, live: 'ok' | 'offline' | 'transferred' = 'ok') {
 	const releases = releasesOf(id);
 	const { publisher } = releases[0];
 	const base = process.env.CALCITE_DIRECTORY_URL;
 	const fetch = globalThis.fetch;
 	const asked: string[] = [];
+	const reads: (number | false | undefined)[] = [];
 	process.env.CALCITE_DIRECTORY_URL = 'https://directory.example.invalid';
 	globalThis.fetch = (async (url, init) => {
 		const path = new URL(String(url)).pathname;
@@ -40,8 +43,13 @@ async function byline(co_creators?: unknown, id = ferry.id) {
 			return Response.json({ listings: [releases[0]] });
 		}
 		if (path === `/api/v1/listings/${id}`) {
-			assert.equal(init?.next?.revalidate, 0);
-			return Response.json({ releases: releases.map((r) => ({ ...r, co_creators, downloads: 99 })) });
+			reads.push(init?.next?.revalidate);
+			if (init?.next?.revalidate === 60) {
+				return Response.json({ releases: releases.map((r) => ({ ...r, co_creators: [account('3')], downloads: 99 })) });
+			}
+			if (live === 'offline') throw new TypeError('directory unavailable');
+			const owner = live === 'transferred' ? account('6') : publisher;
+			return Response.json({ releases: [{ ...releases[0], publisher: owner, co_creators, downloads: 123 }] });
 		}
 		asked.push(path);
 		if (path.endsWith('/' + publisher.account_id)) return Response.json({ publisher, profile: { name: 'Thimble Tram' } });
@@ -51,6 +59,7 @@ async function byline(co_creators?: unknown, id = ferry.id) {
 	}) as typeof fetch;
 	try {
 		const page = await projectPage({ params: Promise.resolve({ locale: 'nb', id }) });
+		assert.deepEqual(reads, live === 'offline' ? [60, 0, 0] : [60, 0]);
 		const html = renderToStaticMarkup(
 			<LocaleProvider locale="nb" dict={getClientDict('nb')}>
 				<StoreProvider d={d} categories={[]}>
@@ -96,20 +105,47 @@ test('absent, malformed and unavailable credits keep the original solo byline', 
 	assert.equal((await byline([account('4'), account('5')])).line, solo.line);
 });
 
-test('a creator profile reads its current visibility on every visit, including after a credit is withdrawn', async () => {
+test('a failed live read or a transfer shows the cached plugin without old or unrelated credits', async () => {
+	const solo = await byline();
+	assert.deepEqual(await byline([account('2')], ferry.id, 'offline'), solo);
+	assert.deepEqual(await byline([account('2')], ferry.id, 'transferred'), solo);
+});
+
+test('only listed owners can fall back to a saved profile, and a live 404 always wins', async () => {
 	const base = process.env.CALCITE_DIRECTORY_URL;
 	const fetch = globalThis.fetch;
 	process.env.CALCITE_DIRECTORY_URL = 'https://directory.example.invalid';
-	let accepted = true;
+	let status = 200;
+	let listings = [ferry];
+	const cached: string[] = [];
 	globalThis.fetch = (async (url, init) => {
-		if (new URL(String(url)).pathname === '/api/v1/listings') return Response.json({ listings: [] });
-		assert.equal(init?.next?.revalidate, 0);
-		return accepted ? Response.json({ publisher: account('2'), profile: {}, login: 'Fern' }) : new Response(null, { status: 404 });
+		const path = new URL(String(url)).pathname;
+		if (path === '/api/v1/listings') return Response.json({ listings });
+		const id = path.split('/').at(-1)!;
+		if (init?.next?.revalidate === 60) {
+			cached.push(id);
+			return Response.json({ publisher: account(id), profile: {}, login: 'Saved' });
+		}
+		return status === 200 ? Response.json({ publisher: account(id), profile: {}, login: 'Current' }) : new Response(null, { status });
 	}) as typeof fetch;
 	try {
-		assert.equal((await creatorOf('github', '2', 'en'))?.publisher.login, 'Fern');
-		accepted = false;
-		assert.equal(await creatorOf('github', '2', 'en'), null);
+		const owner = () => creatorOf('github', ferry.publisher.account_id, 'en');
+		const guest = () => creatorOf('github', '2', 'en');
+		assert.equal((await owner())?.publisher.login, 'Current');
+		assert.equal((await guest())?.publisher.login, 'Current');
+		assert.deepEqual(cached, [ferry.publisher.account_id]);
+		status = 404;
+		assert.equal(await owner(), null);
+		assert.equal(await guest(), null);
+		status = 503;
+		const fallback = await owner();
+		assert.equal(fallback?.publisher.login, 'Saved');
+		assert.deepEqual(fallback?.projects.map((p) => p.id), [ferry.id]);
+		assert.equal(await guest(), null);
+		assert.ok(cached.every((id) => id === ferry.publisher.account_id));
+		// Even a previously cached owner loses the fallback with their last listing.
+		listings = [];
+		assert.equal(await owner(), null);
 	} finally {
 		globalThis.fetch = fetch;
 		if (base === undefined) delete process.env.CALCITE_DIRECTORY_URL;

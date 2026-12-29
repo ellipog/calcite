@@ -29,7 +29,7 @@ export const STORE_PL: StoreDict = {
 	credits: {
 		publisher: 'Wydawca',
 		heading: 'Współtwórcy',
-		intro: 'Zaproś współtwórcę, by jego nazwa pojawiła się na stronie wtyczki. Tylko ty możesz edytować i publikować wtyczkę.',
+		intro: 'Tylko ty możesz edytować i publikować wtyczkę.',
 		login: 'Nazwa użytkownika na GitHubie',
 		invite: 'Zaproś',
 		pending: 'Oczekuje na odpowiedź',

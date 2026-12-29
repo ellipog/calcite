@@ -7,7 +7,7 @@ export const STORE_ZH: StoreDict = {
 	credits: {
 		publisher: '发布者',
 		heading: '共同创作者',
-		intro: '邀请共同创作者在插件页面上署名。只有你可以编辑和发布插件。',
+		intro: '只有你可以编辑和发布插件。',
 		login: 'GitHub 用户名',
 		invite: '邀请',
 		pending: '等待回复',
