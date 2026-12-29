@@ -68,7 +68,7 @@ import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE, event_info}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
-import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, Outgoing as PluginSend, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings, Trip}
 import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
@@ -190373,14 +190373,18 @@ fn plugin_channels_keep_framed_packets() {
     end_server(server)
 }
 
-// Makes every entity event it's given the one numbered 77.
+// Makes every entity event it's given the one numbered 77, and sends a swing of its own after each.
 struct ReplaceEvents {}
+
+fn plugin_swing() -> List<u8> {
+    return encode_play(ClientboundAnimate { entity_id: 99, action: 3u8 })
+}
 
 impl NetPlugins for ReplaceEvents {
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
         var body = numbered_event(77)
         _ = body.remove(0)
-        return NetActions { replacement: some(body) }
+        return NetActions { replacement: some(body), sends: [PluginSend { state: PROTOCOL_STATE_PLAY, channel: "", payload: plugin_swing(), packet: true }] }
     }
 }
 
@@ -190420,12 +190424,38 @@ fn an_interception_leaves_other_packets_framed() {
             }
             if way == 1 { expected.push(swing(n + 2)) }
             expected.push(if hooked { numbered_event(77) } else { packet.copy() })
+            if hooked { expected.push(plugin_swing()) }
         }
     }
     server.flush()
     client.read(mut server, expected.len())
     assert(client.got == expected, "the client read other packets, or in another order")
     end_server(server)
+}
+
+// What a player says is framed for everyone else too, unless a plugin intercepts player chat.
+@test
+fn chat_is_framed_unless_it_is_intercepted() {
+    for (pid, framed) in [(ClientboundSystemChat.id(State.Play), true), (ClientboundPlayerChat.id(State.Play), false)] {
+        let net = Net.new()!
+        let (network, slot, _) = encrypted_server(net, false)
+        var server = network
+        let (other, at) = ticking_server(net)
+        var spare = other
+        var sender = spare.take_conn(at)!
+        let id = Uuid.new(1, 2)
+        sender.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+        sender.carried.adopting = true
+        var hooks = NetHooks()
+        assert(hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(pid), PRIORITY_OBSERVE) == 0)
+        server.set_net_hooks(hooks)
+        server.sync_fast_send_slot(slot)
+        let before = server.connections[slot]!.value!.player.next_chat_index
+        server.broadcast_chat(mut sender, ChatMessage.unsigned(id, "hello", 1234), false, Set<u64>())
+        assert(server.connections[slot]!.value!.player.next_chat_index == before + 1, "the player wasn't sent the chat")
+        assert(server.fast_send[slot].raw_buf.is_empty() != framed, "with packet {pid} intercepted")
+        end_server(server)
+    }
 }
 
 // What an entity's tracker sends is framed past every plugin, so not while one intercepts any packet
