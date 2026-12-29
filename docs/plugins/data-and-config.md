@@ -122,20 +122,25 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 
 ## Config sections
 
-Use `calcite.configuration` for nested settings or keys known only at runtime. Paths follow TOML quoting rules, so `eu.west` here is one name. Only a missing setting gets the fallback of 3. A bad path, wrong type or value outside the range fails.
+Use `calcite.configuration` for nested settings or keys known only at runtime. Paths follow TOML quoting rules. `quote` makes any name one part of a path, even one with a dot or a quote in it. Only a missing setting gets the fallback of 3. A bad path, wrong type or value outside the range fails.
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` lists nested paths in table order. `set_defaults` supplies fallback values. `is_set` ignores them and `contains` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. Only during load can `write_defaults` offer missing settings through `config_write_default`.
+`keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
 
 ## Server ore settings
 

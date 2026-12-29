@@ -3,12 +3,22 @@
 module configuration
 
 import abi
-import calcite.{AbiError, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8}
-import kit.{TickCtx, checked, config_table}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8}
+import kit.{TickCtx, checked}
 import std.toml.{Toml, parse as parse_toml, write as write_toml}
 
 // Bound recursion on constructed tables and paths as well as parsed arrays and inline tables.
 const MAX_DEPTH: usize = 512
+
+// Bytes in a path. The TOML reader recurses once for each part, before the depth is known.
+const MAX_PATH: usize = 4096
+
+/// One name as a part of a path, quoted if it needs to be. Use it for a name that is only known
+/// at runtime, such as a world's.
+pub fn quote(key: String) -> String {
+    if bare(key) { return key.copy() }
+    return "{Toml.Str(key.copy())}"
+}
 
 pub struct Section {
     fields: LinkedMap<String, Toml>
@@ -21,19 +31,27 @@ impl Section {
     }
 
     pub fn parse(text: String) -> Section ! String {
-        let fields = try config_table(text)
+        let doc = match parse_toml(text) {
+            ok(d) => d,
+            err(e) => fail "line {e.line}: {e.message}",
+        }
+        let Toml.Table(fields) = doc else fail "isn't a table"
         try check_depth(fields, 0)
-        return Section { fields: fields, defaults: LinkedMap<String, Toml>() }
+        return Section { fields: fields.copy(), defaults: LinkedMap<String, Toml>() }
     }
 
-    /// The config in force this tick. Keep the snapshot for as many reads as needed.
+    /// The config in force this tick. Keep the snapshot for as many reads as needed. What is
+    /// wrong with a config that doesn't read is logged.
     pub fn read<C: TickCtx>(ctx: C) -> Section ! AbiError {
         var bytes = List<u8>()
         _ = try checked(abi.config_read(ctx.tick_token(), mut bytes))
         let text = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
         return match Section.parse(text) {
             ok(s) => s,
-            err(_) => fail AbiError { code: STATUS_BAD_ARGUMENT },
+            err(e) => {
+                _ = try checked(abi.log(ctx.tick_token(), LOG_LEVEL_WARN, "config.toml: {e}"))
+                fail AbiError { code: STATUS_BAD_ARGUMENT }
+            },
         }
     }
 
@@ -54,7 +72,7 @@ impl Section {
     }
 
     /// A key in this section or its defaults.
-    pub fn contains(self, path: String) -> bool ! String {
+    pub fn has(self, path: String) -> bool ! String {
         return try visit(self.fields, self.defaults, try path_parts(path), 0, present)
     }
 
@@ -68,19 +86,19 @@ impl Section {
         return try visit(self.fields, self.defaults, try path_parts(path), 0, subsection)
     }
 
-    pub fn string(self, path: String) -> String? ! String {
+    pub fn get_string(self, path: String) -> String? ! String {
         let v = try self.get(path) else return none
         let s = v.as_str() else fail "`{path}` should be a string"
         return some(s)
     }
 
-    pub fn boolean(self, path: String) -> bool? ! String {
+    pub fn get_bool(self, path: String) -> bool? ! String {
         let v = try self.get(path) else return none
         let b = v.as_bool() else fail "`{path}` should be true or false"
         return some(b)
     }
 
-    pub fn integer(self, path: String, min: i64 = i64.MIN, max: i64 = i64.MAX) -> i64? ! String {
+    pub fn get_int(self, path: String, min: i64 = i64.MIN, max: i64 = i64.MAX) -> i64? ! String {
         if min > max { fail "empty range for `{path}`" }
         let v = try self.get(path) else return none
         let n = v.as_i64() else fail "`{path}` should be an integer"
@@ -88,13 +106,13 @@ impl Section {
         return some(n)
     }
 
-    pub fn number(self, path: String) -> f64? ! String {
+    pub fn get_number(self, path: String) -> f64? ! String {
         let v = try self.get(path) else return none
         let n = v.as_f64() else fail "`{path}` should be a number"
         return some(n)
     }
 
-    pub fn strings(self, path: String) -> List<String>? ! String {
+    pub fn get_strings(self, path: String) -> List<String>? ! String {
         let v = try self.get(path) else return none
         let Toml.Array(items) = v else fail "`{path}` should be an array"
         var out = List<String>()
@@ -105,7 +123,7 @@ impl Section {
         return some(out)
     }
 
-    pub fn integers(self, path: String) -> List<i64>? ! String {
+    pub fn get_ints(self, path: String) -> List<i64>? ! String {
         let v = try self.get(path) else return none
         let Toml.Array(items) = v else fail "`{path}` should be an array"
         var out = List<i64>()
@@ -128,14 +146,27 @@ impl Section {
         return some(out)
     }
 
-    /// Paths in document order. With `deep`, each table is followed by its keys. An array
-    /// always counts as one value. Missing defaults come last in each table if requested.
-    pub fn keys(self, deep: bool = false, include_defaults: bool = false) -> List<String> {
+    /// The names in this section itself, in document order. A name isn't a path: give it to
+    /// `quote` before using it in one. Missing defaults come last if requested.
+    pub fn keys(self, include_defaults: bool = false) -> List<String> {
+        var out = List<String>()
+        for (k, _) in self.fields { out.push(k.copy()) }
+        if include_defaults {
+            for (k, _) in self.defaults {
+                if not self.fields.contains(k) { out.push(k.copy()) }
+            }
+        }
+        return out
+    }
+
+    /// The path of every key at every depth, in document order, each table before its keys. An
+    /// array counts as one value. Missing defaults come last in each table if requested.
+    pub fn paths(self, include_defaults: bool = false) -> List<String> {
         var out = List<String>()
         if include_defaults {
-            collect(self.values(true), String(), deep, mut out)
+            collect(self.values(true), String(), mut out)
         } else {
-            collect(self.fields, String(), deep, mut out)
+            collect(self.fields, String(), mut out)
         }
         return out
     }
@@ -174,10 +205,11 @@ impl Section {
         return text
     }
 
-    /// Only during load. Offer this section's explicit values as defaults for config.toml.
-    /// Existing keys keep their values. This doesn't save edits over the operator's choices.
+    /// Only during load. Add this section's values and defaults to config.toml where the file
+    /// lacks them. Existing keys keep their values, so this can't save an edit over the
+    /// operator's choice.
     pub fn write_defaults(self, ctx: GlobalCtx) ! AbiError {
-        let ok(text) = self.encode() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        let ok(text) = self.encode(true) else fail AbiError { code: STATUS_BAD_ARGUMENT }
         try ctx.config_write_default(text)
     }
 }
@@ -187,6 +219,7 @@ impl Section {
 // assignments or extra tables can't turn into edits.
 fn path_parts(path: String) -> List<String> ! String {
     if path.is_empty() or path.starts_with(".") or path.ends_with(".") or path.contains("\n") or path.contains("\r") { fail "invalid config path" }
+    if path.len() > MAX_PATH { fail "config path is too long" }
     let split = path.split(".")
     if not split.is_empty() and split.all(|k| bare(k)) {
         if split.len() > MAX_DEPTH { fail "config path is too deep" }
@@ -218,14 +251,11 @@ fn bare(key: String) -> bool {
     return true
 }
 
-fn collect(fields: LinkedMap<String, Toml>, prefix: String, deep: bool, out: mut List<String>) {
+fn collect(fields: LinkedMap<String, Toml>, prefix: String, out: mut List<String>) {
     for (k, v) in fields {
-        let key = if bare(k) { k.copy() } else { "{Toml.Str(k.copy())}" }
-        let path = "{prefix}{key}"
+        let path = "{prefix}{quote(k)}"
         out.push(path.copy())
-        if deep {
-            if let Toml.Table(child) = v { collect(child, "{path}.", true, mut out) }
-        }
+        if let Toml.Table(child) = v { collect(child, "{path}.", mut out) }
     }
 }
 

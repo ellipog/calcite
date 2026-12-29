@@ -122,20 +122,25 @@ Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wer
 
 ## Sekcje konfiguracji {#config-sections}
 
-Użyj `calcite.configuration` dla zagnieżdżonych ustawień lub kluczy poznawanych dopiero w czasie działania programu. W ścieżkach obowiązują zasady cytowania TOML, więc `eu.west` to tutaj jedna nazwa. Wartość 3 jest używana tylko wtedy, gdy brakuje ustawienia. Nieprawidłowa ścieżka, błędny typ lub wartość poza zakresem powodują błąd.
+Użyj `calcite.configuration` dla zagnieżdżonych ustawień lub kluczy poznawanych dopiero w czasie działania programu. W ścieżkach obowiązują zasady cytowania TOML. `quote` zamienia dowolną nazwę w jedną część ścieżki, nawet jeśli zawiera ona kropkę lub cudzysłów. Wartość 3 jest używana tylko wtedy, gdy brakuje ustawienia. Nieprawidłowa ścieżka, błędny typ lub wartość poza zakresem powodują błąd.
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` wylicza zagnieżdżone ścieżki w kolejności wpisów w tabeli. `set_defaults` ustawia wartości zapasowe. `is_set` je pomija, a `contains` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Tylko podczas ładowania `write_defaults` może uzupełnić brakujące ustawienia za pomocą `config_write_default`.
+`keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
 
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 

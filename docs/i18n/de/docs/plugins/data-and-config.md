@@ -122,20 +122,25 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 
 ## Konfigurationsabschnitte {#config-sections}
 
-Mit `calcite.configuration` liest du verschachtelte Einstellungen oder Schlüssel, die erst zur Laufzeit bekannt sind. Für Pfade gelten die TOML-Regeln für Anführungszeichen. Daher ist `eu.west` hier ein einzelner Name. Nur bei einer fehlenden Einstellung gilt der Ersatzwert 3. Ein ungültiger Pfad, ein falscher Typ oder ein Wert außerhalb des Bereichs führt zu einem Fehler.
+Mit `calcite.configuration` liest du verschachtelte Einstellungen oder Schlüssel, die erst zur Laufzeit bekannt sind. Für Pfade gelten die TOML-Regeln für Anführungszeichen. `quote` macht jeden Namen zu einem einzelnen Teil des Pfads, auch wenn er einen Punkt oder ein Anführungszeichen enthält. Nur bei einer fehlenden Einstellung gilt der Ersatzwert 3. Ein ungültiger Pfad, ein falscher Typ oder ein Wert außerhalb des Bereichs führt zu einem Fehler.
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` listet verschachtelte Pfade in Tabellenreihenfolge auf. `set_defaults` legt Ersatzwerte fest. `is_set` ignoriert sie, `contains` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Nur beim Laden kann `write_defaults` über `config_write_default` fehlende Einstellungen ergänzen.
+`keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
 
 ## Erzeinstellungen des Servers {#server-ore-settings}
 

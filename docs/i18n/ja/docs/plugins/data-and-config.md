@@ -122,20 +122,25 @@ greeting = "Welcome back"
 
 ## 設定のセクション {#config-sections}
 
-設定が入れ子になっている場合や、実行時にキーが決まる場合は `calcite.configuration` を使います。パスの引用符は TOML と同じ規則に従うため、この例の `eu.west` は 1 つの名前です。設定がない場合に限り 3 を使います。パスや型が不正な場合や、値が範囲外の場合はエラーになります。
+設定が入れ子になっている場合や、実行時にキーが決まる場合は `calcite.configuration` を使います。パスの引用符は TOML と同じ規則に従います。`quote` を使うと、ドットや引用符を含む名前でもパスの 1 つの要素になります。設定がない場合に限り 3 を使います。パスや型が不正な場合や、値が範囲外の場合はエラーになります。
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` は入れ子のパスをテーブル内の順序で列挙します。`set_defaults` で指定した補完値は、`is_set` の判定には含まれず、`contains` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。`write_defaults` が `config_write_default` を通じて不足している設定を補えるのは、読み込み時だけです。
+`keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
 
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 

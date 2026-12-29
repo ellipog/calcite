@@ -122,20 +122,25 @@ O host lê o arquivo quando o plugin carrega, e de novo quando um [recarregament
 
 ## Seções de configuração {#config-sections}
 
-Use `calcite.configuration` para configurações aninhadas ou chaves conhecidas apenas em tempo de execução. Os caminhos seguem as regras de aspas do TOML, então `eu.west` é um único nome neste exemplo. O valor 3 só é usado quando falta a configuração. Um caminho inválido, um tipo incorreto ou um valor fora do intervalo gera um erro.
+Use `calcite.configuration` para configurações aninhadas ou chaves conhecidas apenas em tempo de execução. Os caminhos seguem as regras de aspas do TOML. `quote` transforma qualquer nome em uma única parte do caminho, mesmo que ele contenha um ponto ou aspas. O valor 3 só é usado quando falta a configuração. Um caminho inválido, um tipo incorreto ou um valor fora do intervalo gera um erro.
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` lista os caminhos aninhados na ordem da tabela. `set_defaults` fornece valores alternativos. `is_set` os ignora e `contains` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Só durante o carregamento `write_defaults` pode acrescentar configurações ausentes com `config_write_default`.
+`keys()` lista os nomes de uma seção, e `paths()`, o caminho de cada chave em todos os níveis. `set_defaults` e `add_default` fornecem valores alternativos. `is_set` os ignora e `has` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Durante o carregamento, `write_defaults` acrescenta ao `config.toml` os valores da seção que faltam no arquivo, inclusive os alternativos.
 
 ## Configurações de minérios do servidor {#server-ore-settings}
 

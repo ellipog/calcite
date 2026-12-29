@@ -122,20 +122,25 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 
 ## Konfigurationsavsnitt {#config-sections}
 
-Använd `calcite.configuration` för nästlade inställningar eller nycklar som blir kända först när programmet körs. Sökvägar följer TOML:s regler för citattecken, så `eu.west` är ett enda namn här. Värdet 3 används bara om inställningen saknas. Ogiltig sökväg, fel typ eller ett värde utanför intervallet ger ett fel.
+Använd `calcite.configuration` för nästlade inställningar eller nycklar som blir kända först när programmet körs. Sökvägar följer TOML:s regler för citattecken. `quote` gör vilket namn som helst till en enda del av sökvägen, även om det innehåller en punkt eller ett citattecken. Värdet 3 används bara om inställningen saknas. Ogiltig sökväg, fel typ eller ett värde utanför intervallet ger ett fel.
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` listar nästlade sökvägar i tabellens ordning. `set_defaults` anger reservvärden. `is_set` bortser från dem och `contains` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Bara vid inläsning kan `write_defaults` lägga till inställningar som saknas via `config_write_default`.
+`keys()` listar namnen i ett avsnitt och `paths()` sökvägen till varje nyckel på alla nivåer. `set_defaults` och `add_default` anger reservvärden. `is_set` bortser från dem och `has` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Vid inläsning lägger `write_defaults` till de av avsnittets värden som saknas i `config.toml`, även reservvärdena.
 
 ## Serverns inställningar för att dölja malm {#server-ore-settings}
 

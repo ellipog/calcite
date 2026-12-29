@@ -122,20 +122,25 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 
 ## Deler av konfigurasjonen {#config-sections}
 
-Bruk `calcite.configuration` for nøstede innstillinger eller nøkler som først blir kjent når programmet kjører. Stier følger reglene for anførselstegn i TOML, så `eu.west` er ett navn her. Bare når innstillingen mangler, brukes verdien 3. Ugyldig sti, feil type eller en verdi utenfor intervallet gir en feil.
+Bruk `calcite.configuration` for nøstede innstillinger eller nøkler som først blir kjent når programmet kjører. Stier følger reglene for anførselstegn i TOML. `quote` gjør et hvilket som helst navn til én del av stien, også når det inneholder et punktum eller et anførselstegn. Bare når innstillingen mangler, brukes verdien 3. Ugyldig sti, feil type eller en verdi utenfor intervallet gir en feil.
 
 ```calx
-import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.configuration.{Section}
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
 
-fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     let settings = try Section.read(ctx)
-    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
-    return limit ?? 3
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
 }
 ```
 
-`keys(true)` viser nøstede stier i tabellens rekkefølge. `set_defaults` angir reserveverdier. `is_set` ser bort fra dem, og `contains` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Bare under innlasting kan `write_defaults` legge til manglende innstillinger via `config_write_default`.
+`keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
 
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 
