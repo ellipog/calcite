@@ -361,7 +361,7 @@ Gracz otwiera pojemnik.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać losowania lub wznowienia zapisanego widoku. Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.62. Opcjonalne. |
 | `info` | `nbt` | nie | Informacje o menu, które zwróci `menu_info`. Pole pomijane dla menu wirtualnego. Opcjonalne. |
-| `title` | `text` | tak | Tytuł widoczny dla gracza. Opcjonalne. |
+| `title` | `text` | tak | Tytuł widoczny dla gracza. Zmienić go może tylko plugin z `api_version` 1.90 lub nowszym. Opcjonalne. |
 
 ## container_close
 

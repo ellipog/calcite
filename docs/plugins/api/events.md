@@ -361,7 +361,7 @@ A player is opening a container.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | yes | Only the owner can request a `roll` or `resume` a saved view. Setting this back to `none` withdraws the request. Since 1.62. Optional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Only the owner receives the result. The inventory is empty for `resume` and holds the new loot for `roll`. Since 1.62. Optional. |
 | `info` | `nbt` | no | What `menu_info` will say of the menu, left out for a virtual one. Optional. |
-| `title` | `text` | yes | The title the player sees. Optional. |
+| `title` | `text` | yes | The title the player sees. Only a plugin whose `api_version` is 1.90 or later can change it. Optional. |
 
 ## container_close
 

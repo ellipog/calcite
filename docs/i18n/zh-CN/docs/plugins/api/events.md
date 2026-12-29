@@ -361,7 +361,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | 是 | 只有预留插件可以请求抽取战利品或恢复已保存的视图。将值改回 `none` 即可撤回请求。自 1.62 版起提供。 可选。 |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | 否 | 只有预留插件会收到结果。值为 `resume` 时物品栏为空，值为 `roll` 时物品栏中有新抽取的战利品。自 1.62 版起提供。 可选。 |
 | `info` | `nbt` | 否 | 打开后 `menu_info` 对该菜单给出的内容，虚拟菜单则省略。 可选。 |
-| `title` | `text` | 是 | 玩家看到的标题。 可选。 |
+| `title` | `text` | 是 | 玩家看到的标题。只有 `api_version` 为 1.90 或更高的插件才能更改它。 可选。 |
 
 ## container_close
 

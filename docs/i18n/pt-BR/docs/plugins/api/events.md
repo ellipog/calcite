@@ -361,7 +361,7 @@ Um jogador está abrindo um contêiner.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | sim | Somente o proprietário pode pedir um novo sorteio ou retomar uma visualização salva. O valor `none` retira a solicitação. Desde a versão 1.62. Opcional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | não | Somente o proprietário recebe o resultado. Com `resume`, o inventário fica vazio. Com `roll`, ele contém os novos itens. Desde a versão 1.62. Opcional. |
 | `info` | `nbt` | não | O que `menu_info` dirá do menu, omitido para um virtual. Opcional. |
-| `title` | `text` | sim | O título que o jogador vê. Opcional. |
+| `title` | `text` | sim | O título que o jogador vê. Só um plugin com `api_version` 1.90 ou posterior pode alterá-lo. Opcional. |
 
 ## container_close
 

@@ -361,7 +361,7 @@ En spelare håller på att öppna en behållare.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bara ägaren kan begära nytt byte eller återuppta en sparad vy. Med `none` drar ägaren tillbaka sin begäran. Från och med 1.62. Valfritt. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nej | Bara ägaren får resultatet. Vid `resume` är inventariet tomt och vid `roll` innehåller det det nya bytet. Från och med 1.62. Valfritt. |
 | `info` | `nbt` | nej | Det `menu_info` kommer att säga om menyn, utelämnat för en virtuell. Valfritt. |
-| `title` | `text` | ja | Titeln som spelaren ser. Valfritt. |
+| `title` | `text` | ja | Titeln som spelaren ser. Bara ett plugin med `api_version` 1.90 eller senare kan ändra den. Valfritt. |
 
 ## container_close
 

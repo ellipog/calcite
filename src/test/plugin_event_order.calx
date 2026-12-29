@@ -2,22 +2,27 @@
 /// `projectile_launch`, `entity_coming` and `projectile_fired`, and what comes of refusing it at each of the first
 /// three; an anvil's result by `anvil_prepare` and then `menu_result`; and an enchanting table's offers and what one
 /// puts on by `enchanting_prepare`, `enchant_offers`, `enchanting_apply` and `enchant_item`. The later of two sees
-/// what the earlier left, and what it leaves is what the player gets. On native and wasm guests.
+/// what the earlier left, and what it leaves is what the player gets. And what `inventory_set` does in `item_damage`:
+/// it's let through, but not while the player finishes eating. On native and wasm guests.
 module test.plugin_event_order
 
+import pack.repository.{Setup as PackSetup}
 import plugin.loader.{Notice}
 import protocol.play.{ServerboundPlayerAction, ServerboundUseItem}
 import protocol.state.{State}
 import server.link.{Link}
 import std.env.{variable}
-import std.fs.{temp_dir}
+import std.fs.{make_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.menu_client.{MenuClient}
 import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
 import world.digging.{RELEASE_USE_ITEM}
 import world.menu.{ANVIL_MENU, ENCHANTMENT_MENU}
+import world.modes.{Difficulty, GameType}
 import world.pos.{BlockPos}
 
 // Tells each event and does what its rule says.
@@ -34,6 +39,7 @@ pub struct Teller {
     prepares: Prepares
     shoots: Shoots
     launches: Launches
+    spawns: Spawns
     comes: Comes
     flown: Flown
     forges: Forges
@@ -42,6 +48,7 @@ pub struct Teller {
     shows: Shows
     applies: Applies
     enchants: Enchants
+    wears: Wears
 }
 
 @session(per: Owner.Global)
@@ -51,8 +58,8 @@ pub struct Rule {
 
 @command("teller")
 pub fn obey(ctx: GlobalCtx, rule: Greedy) -> Text ! Text {
-    let told = Rule { text: rule.text.copy() }
-    told.put(ctx)!
+    let now = Rule { text: rule.text.copy() }
+    now.put(ctx)!
     return Text.plain("done.")
 }
 
@@ -94,9 +101,18 @@ pub fn launches(ctx: RegionCtx, e: Event) ! AbiError {
     if try told(ctx, "launch", "no launch") { try Event.cancel(ctx, true) }
 }
 
+@on("entity_spawn")
+pub fn spawns(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    if (try Rule.of(ctx)).text != "no spawn" { return }
+    _ = try told(ctx, "spawn", "")
+    try Event.cancel(ctx, true)
+}
+
 @on("entity_coming")
 pub fn comes(ctx: RegionCtx, e: Event) ! AbiError {
-    if e.fields.find("kind") != some(Tag.String("minecraft:arrow")) { return }
+    let Tag.String(kind) = e.fields["kind"] else return
+    if kind != "minecraft:arrow" { return }
     if try told(ctx, "coming", "no coming") { try Event.cancel(ctx, true) }
 }
 
@@ -107,9 +123,9 @@ pub fn flown(ctx: RegionCtx, e: Event) ! AbiError {
 }
 
 fn named(value: Tag?) -> String {
-    let Tag.Compound(m) = value ?? Tag.End else return String("nothing")
+    let Tag.Compound(m) = value.copy() ?? Tag.End else return String("nothing")
     let Tag.String(id) = m["id"] else return String("nothing")
-    let count = if let Tag.Int(n) = m.find("count") ?? Tag.End { n } else { 1 }
+    let Tag.Int(count) = m["count"] else return String("nothing")
     return "{count} {id[10..]}"
 }
 
@@ -161,6 +177,14 @@ fn levels(e: Event) -> String {
 pub fn applies(ctx: RegionCtx, e: Event) ! AbiError {
     let to = if try told(ctx, "enchanting_apply {levels(e)}", "nothing") { row([]) } else { row([("minecraft:looting", Tag.Int(2))]) }
     try ctx.event_set_field("enchantments", to_bytes(to))
+}
+
+@on("item_damage")
+pub fn wears(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try Rule.of(ctx)).text != "wear" { return }
+    let player = e.player("player") else panic("no player")
+    let said = match ctx.inventory_set(try ctx.player_inventory(player), 8, to_bytes(stack("minecraft:stone", 1))) { ok => String("ok"), err(why) => String(why.name()) }
+    _ = try told(ctx, "wear {said}", "")
 }
 
 @on("enchant_item")
@@ -223,6 +247,9 @@ fn shots(rig: mut Rig) {
     shoots(mut rig, "no shoot", "prepare, shoot", false, true, false, 3)
     shoots(mut rig, "no launch", "prepare, shoot, launch", true, true, false, 4)
     shoots(mut rig, "no coming", "prepare, shoot, launch, coming", false, true, false, 5)
+    // An arrow that may not spawn is no refusal of the shot, so the bow wears.
+    shoots(mut rig, "no spawn", "prepare, shoot, launch, spawn", true, true, false, 6)
+    rule(mut rig, "look")
     // Nothing's left of those that were refused.
     rig.tick_n(5)
     assert(not holds(mut rig, String("entity @e[type=!minecraft:player]")), "a refused arrow stayed")
@@ -237,7 +264,7 @@ fn anvil(rig: mut Rig, c: mut MenuClient) {
         rule(mut rig, text)
         rig.console("give Steve minecraft:stick")
         c.open(mut rig, ANVIL, ANVIL_MENU, 3, 10)
-        c.pick(mut rig, "minecraft:stick")
+        c.pick(mut rig, "stick")
         c.settle(mut rig)
         _ = heard(mut rig)
         c.click(mut rig, 0)
@@ -266,11 +293,11 @@ fn table(rig: mut Rig, c: mut MenuClient) {
         rig.console("give Steve minecraft:lapis_lazuli 10")
         rig.console("give Steve minecraft:diamond_sword")
         c.open(mut rig, TABLE, ENCHANTMENT_MENU, 2, 20)
-        c.pick(mut rig, "minecraft:lapis_lazuli")
+        c.pick(mut rig, "lapis_lazuli")
         c.settle(mut rig)
         c.click(mut rig, 1)
         c.settle(mut rig)
-        c.pick(mut rig, "minecraft:diamond_sword")
+        c.pick(mut rig, "diamond_sword")
         c.settle(mut rig)
         _ = heard(mut rig)
         c.click(mut rig, 0)
@@ -289,13 +316,62 @@ fn table(rig: mut Rig, c: mut MenuClient) {
     c.close(mut rig)
 }
 
+// A pack whose advancement for bread hits who eats it, in the middle of the eating.
+const MCMETA: str = #"{"pack":{"description":"eats","min_format":129,"max_format":129}}"#
+const EATS: str = #"{"criteria":{"eats":{"trigger":"minecraft:consume_item","conditions":{"item":{"items":"minecraft:bread"}}}},"rewards":{"function":"t:hit"}}"#
+
+fn put(dir: String, name: str, text: str) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), String(text))!
+}
+
+fn packed(dir: String) {
+    let root = join(dir, "on")
+    put(root.copy(), "pack.mcmeta", MCMETA)
+    put(join(root.copy(), "data/t/advancement"), "eats.json", EATS)
+    put(join(root, "data/t/function"), "hit.mcfunction", "damage @s 8 minecraft:mob_attack\n")
+}
+
+fn eating(rig: mut Rig) {
+    rig.console("clear Steve")
+    rule(mut rig, "wear")
+    rig.console("item replace entity Steve armor.chest with minecraft:iron_chestplate")
+    rig.tick()
+    rig.console("damage Steve 8 minecraft:mob_attack")
+    rig.tick_n(2)
+    expect(mut rig, "wear ok", "a hit")
+    assert(holds(mut rig, String("items entity Steve hotbar.8 minecraft:stone")), "what the handler gave isn't there")
+    assert(holds(mut rig, String("items entity Steve armor.chest minecraft:iron_chestplate[minecraft:damage=2]")), "the chestplate didn't wear")
+    // The same hit as they finish a loaf of bread.
+    rig.console("clear Steve minecraft:stone")
+    rig.console("effect give Steve minecraft:instant_health 1 5 true")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:bread 3")
+    rig.console("effect give Steve minecraft:hunger 3 255 true")
+    rig.tick_n(70)
+    _ = heard(mut rig)
+    rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 30, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.tick_n(40)
+    expect(mut rig, "wear conflict", "a hit while eating")
+    assert(holds(mut rig, String("items entity Steve weapon.mainhand minecraft:bread[minecraft:count=2]")), "a loaf of bread isn't gone")
+    assert(not holds(mut rig, String("items entity Steve hotbar.8 minecraft:stone")), "a refused write went through")
+}
+
 fn exercise(dir: String, wasm: bool) {
-    let vanilla = load_vanilla_data()
+    var vanilla = load_vanilla_data()
+    let packs = join(dir.copy(), "datapacks")
+    packed(packs.copy())
+    let config = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    vanilla.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy() })
+    vanilla.world.allow = some(AllowList.nothing())
     let net = Net.new()!
     var server = open_server_on(vanilla, Link.live(net), join(dir.copy(), "world"), true)
     server.install_plugins(plugin_host(dir, [String("teller")], wasm: wasm))
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.set_level(some(LevelData.new_world(String("order"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)), String("order"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console("reload")
+    rig.tick()
     let steve = rig.join("Steve")
     rig.clients[steve].play_bytes = some([])
     rig.console("op Steve")
@@ -314,6 +390,7 @@ fn exercise(dir: String, wasm: bool) {
     shots(mut rig)
     anvil(mut rig, mut c)
     table(mut rig, mut c)
+    eating(mut rig)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }

@@ -361,7 +361,7 @@ En spiller åpner en beholder.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bare eieren kan be om nytt bytte eller fortsette en lagret visning. Med `none` trekker eieren forespørselen tilbake. Fra og med 1.62. Valgfritt. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nei | Bare eieren får resultatet. Ved `resume` er inventaret tomt, og ved `roll` inneholder det det nye byttet. Fra og med 1.62. Valgfritt. |
 | `info` | `nbt` | nei | Det `menu_info` kommer til å si om menyen, utelatt for en virtuell. Valgfritt. |
-| `title` | `text` | ja | Tittelen spilleren ser. Valgfritt. |
+| `title` | `text` | ja | Tittelen spilleren ser. Bare en plugin med `api_version` 1.90 eller nyere kan endre den. Valgfritt. |
 
 ## container_close
 

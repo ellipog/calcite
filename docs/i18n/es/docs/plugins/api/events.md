@@ -361,7 +361,7 @@ Un jugador está abriendo un contenedor.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | sí | Solo el propietario puede solicitar botín nuevo o retomar una vista guardada. Con `none` retira la solicitud. Desde la versión 1.62. Opcional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Solo el propietario recibe el resultado. Con `resume` el inventario está vacío y con `roll` contiene el nuevo botín. Desde la versión 1.62. Opcional. |
 | `info` | `nbt` | no | Lo que `menu_info` dirá del menú; se omite para uno virtual. Opcional. |
-| `title` | `text` | sí | El título que ve el jugador. Opcional. |
+| `title` | `text` | sí | El título que ve el jugador. Solo puede cambiarlo un plugin cuya `api_version` sea 1.90 o posterior. Opcional. |
 
 ## container_close
 

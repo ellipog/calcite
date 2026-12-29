@@ -361,7 +361,7 @@ Ein Spieler öffnet einen Container.
 | `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Nur der Besitzer kann Beute auswürfeln lassen oder eine gespeicherte Ansicht fortsetzen. Mit `none` nimmt er die Anforderung zurück. Seit 1.62. Optional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nein | Nur der Besitzer erhält das Ergebnis. Bei `resume` ist das Inventar leer, bei `roll` enthält es die neue Beute. Seit 1.62. Optional. |
 | `info` | `nbt` | nein | Was `menu_info` über das Menü sagen wird. Entfällt bei einem virtuellen Menü. Optional. |
-| `title` | `text` | ja | Der Titel, den der Spieler sieht. Optional. |
+| `title` | `text` | ja | Der Titel, den der Spieler sieht. Nur ein Plugin mit `api_version` 1.90 oder neuer kann ihn ändern. Optional. |
 
 ## container_close
 
