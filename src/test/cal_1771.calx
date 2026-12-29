@@ -301,6 +301,46 @@ fn test_entity_io_full_save_writes_regions_together() {
     }
 }
 
+// Writes that are due by the time a full save asks for them, as a slow disk has them, go together too: that
+// save waits for them as it does for the rest. With nothing asked, or a read that waits, or an answer that's
+// for no full save, they go a region at a time.
+fn test_entity_io_due_writes_go_with_a_full_save() {
+    let net = Net.new()!
+    for (full, synced, left) in [(true, true, 4usize), (true, false, 11usize), (false, true, 11usize)] {
+        let dir = fresh_dir("entity_due_together")
+        let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), synced)
+        var (state, asks, to_asks, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, true, false)
+        state.clock_override = some(1000u64)
+        for x in 0..12 {
+            let pos = ChunkPos { x: x * 32, z: 0 }
+            to_asks.send(Ask.Write(pos, some(entity_tag(pos, "minecraft:cow", "10.0")), 1))
+        }
+        state.drain_asks(mut asks)
+        while state.inbox_len() > 0 { assert(step_entity_io(mut state, mut asks, false), "expected ingestion") }
+        state.clock_override = some(1000u64 + WRITE_COALESCE_NS)
+        var reply = Receiver<bool>()
+        to_asks.send(if full { Ask.Sync(reply.sender()) } else { Ask.Flush(reply.sender()) })
+        to_asks.send(Ask.Read(ChunkPos { x: 0, z: 0 }))
+        assert(step_entity_io(mut state, mut asks, false) and done.next() != none, "the read is answered in the first step")
+        assert(state.writes.len() == 12, "no region goes before the read that waits")
+        assert(step_entity_io(mut state, mut asks, false), "expected regions to be written")
+        assert(state.writes.len() == left, "full {full}, synced {synced}: {state.writes.len()} regions left after one step, not {left}")
+        assert(reply.next() == none, "it's answered while there's more to write")
+        var steps = 0
+        var answer: bool? = none
+        while answer == none and steps < 50 {
+            _ = step_entity_io(mut state, mut asks, false)
+            answer = reply.next()
+            steps += 1
+        }
+        assert(answer == some(true) and state.writes.is_empty(), "it's answered once all of it is written")
+        for x in 0..12 { assert(exists(join(dir.copy(), "r.{x}.0.mca")), "r.{x}.0.mca is there") }
+        to_asks.send(Ask.Close)
+        assert(step_entity_io(mut state, mut asks, false), "expected close step")
+        cleanup_dir(dir)
+    }
+}
+
 // One region file of a full save that can't be opened costs none of the others, wherever it comes among them,
 // and only its own chunks are reported.
 fn test_entity_io_full_save_past_a_bad_region() {
@@ -1789,6 +1829,7 @@ pub fn main() {
     test_network_save_pass_with_fresh_chunk_keeps_move_atomic()
     test_entity_jobs_coalesced_batch_has_no_duplicate_keys()
     test_entity_io_full_save_writes_regions_together()
+    test_entity_io_due_writes_go_with_a_full_save()
     test_entity_io_full_save_past_a_bad_region()
     test_entity_io_full_save_tells_what_the_first_try_said()
     test_entity_jobs_live_roundtrip()

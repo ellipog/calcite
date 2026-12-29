@@ -34,8 +34,9 @@ pub struct LampItem {
 | Atributo | Registra |
 | --- | --- |
 | `@block(id, template:)` | Un bloque que se comporta como `template` (por defecto `minecraft:stone`). Cada campo es una de sus propiedades: un `bool` tiene los valores `false` y `true`, un entero los de `@range(min, max)`, que caben en su tipo y, si empiezan dentro de un `i32`, no pasan de 2.147.483.647, y un `String` los de `@values("a", "b")`, escritos con minúsculas, dígitos y `_`. El valor por defecto de cada campo es un literal, y esos valores forman su estado por defecto. Un bloque tiene como máximo 65.536 estados. |
-| `@item(id, base:)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` y `crafting_remainder` (`String`), `creative`, `swings` y `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (una `List<String>` de literales), `reloadable` y `retired` (`bool`). `base` puede ser el argumento en lugar de un campo. Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` o `base` que no es un ID, hace fallar la compilación. |
+| `@item(id, base:)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` y `crafting_remainder` (`String`), `can_fit_inside_container` (`bool`), `creative`, `swings` y `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (una `List<String>` de literales), `reloadable` y `retired` (`bool`). `base` puede ser el argumento en lugar de un campo. Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` o `base` que no es un ID, hace fallar la compilación. |
 | `@entity(id)` | Un tipo de entidad, de la misma forma, con `template` y `display` (`String`), `width`, `height` y `eye_height` (`f32`), `category` (`String`), `tracking_range` y `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` e `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (un `String` con el SNBT de una lista de 3 números), `mob` (un `String` con el SNBT de un compuesto), `data` (un `String` con el SNBT de una lista de compuestos de ranuras) y `callbacks` (`List<String>`). El servidor comprueba el `codec` de una ranura de `data`, y que su `default` encaje en él, al cargar el plugin. |
+| `@fluid(id)` | Un fluido cuyas claves de definición son sus campos con sus valores por defecto: `block` y `bucket` (`String`), `tick_rate`, `spread` y `slope_distance` (`i32`), `source_conversion` (`bool`), `turns_lava` (`List<String>`), `physics` (`String`: `none`, `water` o `lava`), `fall_distance` (`f32`) y `translation_key` (`String`, la clave que el cliente traduce para su nombre, por defecto la de su bloque). Las definiciones de `REGISTRY_FLUID` toman las mismas claves. |
 
 Las claves que un campo no puede dar, como la `resistance` de un bloque o su señal de redstone en algunos estados, se registran con `registry_register` y `block_states_register` en una parte propia. La misma lámpara, tan resistente a las explosiones como la piedra y con una señal de redstone de 15 cuando está encendida:
 
@@ -101,22 +102,65 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Elegir variantes de animales {#choosing-animal-variants}
+
+Una vez cargado el plugin, `ctx.synced_entry_name("cat_variant", "black")` devuelve `minecraft:black` si la entrada está activa. La consulta usa el registro sincronizado vinculado a la llamada. Tener un archivo en disco no basta para activar una entrada. Un nombre que falta o un registro ajeno a este conjunto devuelve `not_found`.
+
+Usa `calcite.variants` en una región o con `whole_world` para elegir [variantes registradas](live-instance.md#animal-variants) de un gato, una gallina, una vaca, una rana, un cerdo, un lobo o un nautilo zombi existente. `AnimalVariants.read` lee todo el NBT de la entidad. `VariantEdit` comprueba cada valor de `skin` y `sound` según la especie antes de poner en cola una única modificación con `world_write`. Las ranas y los nautilos zombis solo admiten la apariencia.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Los campos omitidos conservan su valor. Si la llamada tiene éxito, el cambio queda en cola. Vuelve a leer el animal en una llamada posterior para confirmar el resultado. Un animal generado antes en la misma llamada todavía no se puede leer ni cambiar y da `stale_handle`. En ese caso, indica su `variant` en el NBT de `entity_spawn`.
+
 ## Eventos de juego {#game-events}
 
 En cualquier ámbito, usa `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obtener el identificador de un paso. Pásalo a `ctx.game_event_info` para leer su alcance (`range`) de 16 bloques y su frecuencia (`frequency`) de 1. La consulta no requiere permisos adicionales. Un plugin en vivo puede enviar el evento con `live_game_event`.
 
 El alcance determina en qué secciones de chunk busca el servidor. Cada receptor también comprueba su propia distancia. Usa `id_in_tag` para consultar las etiquetas actuales de los paquetes de datos. Una frecuencia de 0 indica que el evento carece de frecuencia de vibración. Los eventos propios de los plugins devuelven `unsupported`.
 
+## Archivos de etiquetas {#tag-files}
+
+Usa `calcite.tag_files` para escribir una etiqueta en un paquete de datos. Guarda el JSON de `tools_file` en la ruta devuelta, `data/garden/tags/item/tools.json`. Escribe `TagEntry.id` sin el prefijo `#`. Usa `tag: true` para incluir otra etiqueta del mismo registro y `required: false` para omitir una referencia que no exista.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` y `TagFile.json` conservan el orden y las referencias repetidas de cada archivo. Si se omite el espacio de nombres, se usa `minecraft`. El servidor combina los paquetes en orden, expande las etiquetas anidadas y conserva la primera aparición de cada entrada. Usa `replace: true` para descartar las aportaciones de paquetes anteriores y `live_tag` para consultar los miembros actuales.
+
 ## Qué se puede registrar {#what-can-be-registered}
 
 | Registro | Claves de la definición |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template`, el bloque de vanilla cuyo comportamiento tiene (por defecto `minecraft:stone`); `shown`, el estado de vanilla que ven en su lugar los clientes de vanilla, como `minecraft:oak_slab[type=top]`; `hardness`, `resistance`, `sound`; `light` y `opacity`, de 0 a 15; `collision` y `outline`, listas de cajas `[x0, y0, z0, x1, y1, z1]` en dieciseisavos de bloque; `support`, también cajas, la forma por la que se guía lo que se apoya en él o cuelga de él (por defecto la de su colisión); `ignite` y `burn`, de 0 a 255, la probabilidad de que el fuego de al lado lo prenda y lo consuma (por defecto la de su plantilla); `weak`, `strong` y `conductor`, su señal de redstone; `analog`, si un comparador lo lee (por defecto lo de su plantilla); `loot_table`, lo que suelta (por defecto la de su propio ID, `<namespace>:blocks/<path>`, si la tiene el paquete de datos del plugin o el de un mundo, y si no la de su plantilla; `minecraft:empty` para nada), y `tool`, si solo suelta algo con la herramienta adecuada; `push`, lo que le hace un pistón: `push_pull`, `push`, `popped`, `immoveable` o `ignore_entity`; `bounce`, qué parte de una caída devuelve, de 0 a 1; `replaceable`, `random_ticks`; `solid`, si impide el movimiento, de modo que la lluvia se detiene en él y los mobs lo cuentan como la cima de una columna (por defecto, si tiene `collision`); `suffocates`, si se asfixia quien tiene la cabeza dentro, `burns`, si la lava lo prende, y `map_color`, el número de su color en los mapas (cada uno, por defecto, el de su plantilla); `skylight`, si la luz del cielo lo atraviesa entera, `occludes`, `shape_occludes` y `occlusion`, las caras que cubre como bits en el orden de las direcciones, que son la forma en que tapa la luz y a sus vecinos (por defecto lo de su plantilla); `fluid`, el fluido que contiene, y `fluid_level`, 0 para una fuente, de 1 a 7 cada vez menos y 8 para el que cae; `air`; `fall_damage`, la parte de una caída sobre él que queda para hacer daño, de 0 a 1; `landing_particles`, si lo que cae en él levanta su polvo (por defecto true); `friction`, lo resbaladizo que es; `passes_power`, si transmite la energía que lo rodea donde es un `conductor` (por defecto true); `wire`, los lados desde los que se le conecta el cable de redstone, 1 desplazado por la dirección del cable hacia él (0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este) y 64 para el cable un bloque más arriba o más abajo; `pathfindable`, si las rutas de los mobs pasan por él; `picked`, el objeto que se obtiene al seleccionarlo; `absorbs`, los tipos de objetos lanzados, como `minecraft:egg`, que desaparecen al golpearlo sin que ocurra nada más; `no_flow`, el eje, `x` o `z`, por el que no fluye un fluido situado encima, o tres pasos de -1 a 1 hasta el bloque cuyo `no_flow` toma; `plain_rail`, si es un raíl que solo hace lo que hacen todos los raíles, haga lo que haga de más su plantilla; `door`, si es una puerta `wooden`, una `iron` o una `trapdoor` para los mobs, las cargas de viento y las escaleras de mano, que se guían por sus `open`, `half`, `facing` y `powered` y hacen que lo abra su plugin, con su callback `open`; `collision_for`, un compuesto con su colisión para un `player`, un `item` y una `minecart` donde es otra para ellos; `scaffold`, si su colisión es solo para lo que está encima y no baja, como la del andamio, donde agacharse sirve para bajar; `counts_as`, la clave de los datos guardados de su entidad de bloque con el estado de bloque (`{id, properties}`) que cuenta en su lugar para lo resbaladizo, duro, ruidoso y resistente a explosiones que es, qué lo excava, cómo amortigua una caída, qué rompen los jefes y si potencia una mesa de encantamientos; `turned`, `left_right` y `front_back`, [en qué se convierten sus estados](#blocks-that-turn) cuando una estructura los gira o los refleja; `own_shape`, si el plugin da a algunos cajas propias con `live_block_boxes` (por defecto false), que solo son su contorno donde `collision` está vacía; `weathers`, el bloque en el que se convierte al azar con la intemperie, como el cobre, `age`, lo desgastado que está, de 0 a 3, y `waxed`, el bloque en que lo convierte un panal; `block_entity`, y `has_block_entity`, false para los estados que no la tienen; `container`, si las tolvas, los soltadores y los fabricadores meten y sacan pilas de él, según responde la instancia live de su plugin a `container_read`; `item`, el objeto que es, el que recibe un jugador que lo selecciona y el que duplica una losa de él (por defecto el primer objeto personalizado cuyo `block` es; si no hay ninguno, no tiene); y sus estados. |
-| `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca cuando su plugin no se queda con el uso, según las reglas de la `template` de ese bloque: una losa se duplica, las escaleras giran, un muro se conecta y una puerta recibe su mitad superior; `base`, el objeto de vanilla que ven en su lugar los clientes de vanilla; `creative`, si un jugador en creativo puede crearlo (por defecto true); `use_duration`, cuántos ticks dura un uso, al menos 1 (por defecto lo que digan sus componentes); `crafting_remainder`, el objeto que deja cada uno al fabricar, al destilar o como combustible; `swings`, false si no se mueve el brazo del jugador que lo sostiene; `breaks_blocks`, false si un jugador no rompe ningún bloque con él en la mano principal; `callbacks`, una lista de `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` y `dispense`. |
+| `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca cuando su plugin no se queda con el uso, según las reglas de la `template` de ese bloque: una losa se duplica, las escaleras giran, un muro se conecta y una puerta recibe su mitad superior; `base`, el objeto de vanilla que ven en su lugar los clientes de vanilla; `creative`, si un jugador en creativo puede crearlo (por defecto true); `use_duration`, cuántos ticks dura un uso, al menos 1 (por defecto lo que digan sus componentes); `crafting_remainder`, el objeto que deja cada uno al fabricar, al destilar o como combustible; `can_fit_inside_container`, si se permite meterlo en un objeto contenedor como una caja de shulker, por defecto falso si su bloque es una caja de shulker y verdadero en caso contrario; `swings`, false si no se mueve el brazo del jugador que lo sostiene; `breaks_blocks`, false si un jugador no rompe ningún bloque con él en la mano principal; `callbacks`, una lista de `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` y `dispense`. |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`; `predicate`, un predicado de objetos que lo acompaña, para comandos y paquetes: `id`, su nombre en `minecraft:data_component_predicate_type`, `field`, el campo del registro del códec que compara con el valor que recibe, y `default`, el valor de ese campo para una pila sin el componente. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, los bloques en los que puede estar; `ticks`; `sync`, si los cambios se envían a los jugadores del chunk. |
 | `REGISTRY_ENTITY_TYPE` | `mob`, que [lo convierte en una criatura](entities.md#mobs); `template`, el tipo de vanilla que se muestra a clientes sin el tipo personalizado; `width` y `height`, cada uno finito y de 0 o más (0 por 0 como el `marker` de vanilla), y `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `sync_velocity`, si se envía su movimiento cuando cambia (por defecto true); `no_gravity`; `no_physics`, si atraviesa los bloques cuando su plugin la mueve; `held`, `[x, y, z]`, dónde la sujeta lo que monta, desde sus pies; `saved`, si se guarda con su chunk, también lo que la monta (por defecto true); `solo_rider`, si un jugador que va solo en ella se la lleva al salir, como con un caballo, en vez de dejarla en su chunk (por defecto true); `attached`, si cuelga de un bloque como un cuadro: un pistón, un shulker o cualquier otra cosa que la mueva o la empuje llama a su `hurt` con `minecraft:generic_kill` en vez de moverla, y no la alcanza una explosión que deja los bloques intactos o viene de algo que está en el agua (por defecto false); `pickable`, si las flechas y otros proyectiles, los anzuelos y las lanzas la alcanzan, según su caja, y llaman a su `hurt` cuando hacen daño (por defecto false); `ignore_rider_moves`, si no tiene ningún efecto lo que diga el cliente de un jugador que la monta sobre dónde está, para un vehículo que cada cliente mueve por su cuenta mientras es el plugin quien decide dónde está: sin ella, una posición a más de un bloque se registra en el log y se le devuelve la correcta. Con ella, una posición distinta de la del servidor solo cuenta como actividad del jugador, para el tiempo máximo de inactividad (por defecto false); `pick_item`, el objeto que recibe un jugador que la selecciona con el botón central del ratón; `data`, sus propias ranuras de datos sincronizados. |
-| `REGISTRY_FLUID` | `block`, su bloque de fluido, cuya propiedad `level` dice cuánto hay, 0 para una fuente, de 1 a 7 cada vez menos y 8 para el que cae (sin ella no fluye); `bucket`, su cubo, que los jugadores y los dispensadores vacían y llenan; `tick_rate`, los ticks entre sus pasos (por defecto 5); `spread`, hasta dónde fluye en terreno llano, de 1 a 8 (por defecto 4; las reglas de vanilla no tienen ninguna de las distancias de 4 a 6, así que quedan en 3; la del agua es 7); `slope_distance`, hasta dónde busca una bajada, de 1 a 8 (por defecto 4); `source_conversion`, si dos fuentes forman una tercera (por defecto true); `turns_lava`, dos estados de bloque, como `minecraft:oak_log[axis=x]`, en los que se convierten una fuente de lava y la lava que fluye a su lado; `physics`, cómo se mueve lo que está dentro: `none`, como en el aire (por defecto), `water`, para que nade, flote y se ahogue como en el agua, o `lava`, para que vaya lento como en lava poco profunda y no arda, y los objetos se hundan; y `fall_distance`, la parte de una caída que queda después de cada movimiento en él, de 0 a 1 (por defecto 0 con `water`, 0.5 con `lava` y 1 con `none`). Otro fluido solo ocupa su lugar si su bloque está en la etiqueta de bloques `minecraft:washed_away_by_fluids`, como el agua y la lava, que añade el paquete de datos del plugin. Hay sitio para 29 fluidos, entre todos los plugins. |
+| `REGISTRY_FLUID` | `block`, su bloque de fluido, cuya propiedad `level` dice cuánto hay, 0 para una fuente, de 1 a 7 cada vez menos y 8 para el que cae (sin ella no fluye); `bucket`, su cubo, que los jugadores y los dispensadores vacían y llenan; `tick_rate`, los ticks entre sus pasos (por defecto 5); `spread`, hasta dónde fluye en terreno llano, de 1 a 8 (por defecto 4; las reglas de vanilla no tienen ninguna de las distancias de 4 a 6, así que quedan en 3; la del agua es 7); `slope_distance`, hasta dónde busca una bajada, de 1 a 8 (por defecto 4); `source_conversion`, si dos fuentes forman una tercera (por defecto true); `turns_lava`, dos estados de bloque, como `minecraft:oak_log[axis=x]`, en los que se convierten una fuente de lava y la lava que fluye a su lado; `physics`, cómo se mueve lo que está dentro: `none`, como en el aire (por defecto), `water`, para que nade, flote y se ahogue como en el agua, o `lava`, para que vaya lento como en lava poco profunda y no arda, y los objetos se hundan; `translation_key`, la clave que el cliente traduce para su nombre (por defecto la de su bloque, `block.<namespace>.<path>`); y `fall_distance`, la parte de una caída que queda después de cada movimiento en él, de 0 a 1 (por defecto 0 con `water`, 0.5 con `lava` y 1 con `none`). Otro fluido solo ocupa su lugar si su bloque está en la etiqueta de bloques `minecraft:washed_away_by_fluids`, como el agua y la lava, que añade el paquete de datos del plugin. Hay sitio para 29 fluidos, entre todos los plugins. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
 | `REGISTRY_SOUND_EVENT` | `range`, la distancia fija a la que se oye. |
@@ -126,6 +170,8 @@ El alcance determina en qué secciones de chunk busca el servidor. Cada receptor
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, su sprite en el atlas `map_decorations` del cliente (por defecto su propio ID); `show_on_item_frame`, si se dibuja en un mapa puesto en un marco (por defecto false); `track_count`, si cuenta para las 256 decoraciones a partir de las cuales un mapa no acepta más estandartes (por defecto false). Sus marcas se ponen en los mapas con [`live_map_mark`](live-instance.md#marks-on-maps). A un cliente que no lo tiene no se le envían. |
 
 Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Los biomas y tipos de daño conservan la definición tal como se da. El host comprueba los [encantamientos](#enchantments) con el mismo códec que un paquete de datos.
+
+Los tipos de daño de los plugins van después de los de los paquetes seleccionados. Un paquete puede incluir `frost:chill` en `data/minecraft/tags/damage_type/is_freezing.json`. El combate usa la etiqueta y la definición registrada desde el primer golpe. Un paquete y un plugin no pueden definir el mismo tipo.
 
 Un bloque cuya definición tiene `container` solo es accesible para la instancia live de otro plugin cuando la definición tiene también `container_shared: 1b`; sin ella esas llamadas dan `not_found` y la instancia del bloque no se consulta, mientras las tolvas, los soltadores y los fabricadores siguen llegando a él.
 
@@ -337,6 +383,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` es un número positivo de ticks. `SoundSettings.push_sound_cooldown` se expresa en segundos. Usa `DamageAmount` para aplicar daño por contacto constante o con una distribución uniforme, normal acotada o trapezoidal. `location_based_effects` conserva el JSON de cada efecto y su condición opcional. Al cargar el paquete, el servidor comprueba el contenido y las referencias al registro.
 
+## Tipos de daño {#damage-types}
+
+Usa `calcite.damage_types` para preparar un paquete de datos. Guarda el JSON de `frost_file` en la ruta devuelta, `data/bells/damage_type/frost.json`. Cuando el servidor cargue el paquete, pasa `bells:frost` a `live_entity_hurt`. El campo `message_id` es el sufijo de la clave de traducción del mensaje de muerte.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` lee JSON y `DamageType.live` lee el archivo seleccionado del paquete. Ninguna de las dos funciones modifica el registro. `exhaustion` debe poder representarse como un `f32` finito. `DamageType.json` omite `effects` y `death_message_type` cuando tienen sus valores predeterminados, `hurt` y `default`. Las etiquetas de tipos de daño van en archivos separados.
+
 ## Clientes {#clients}
 
 Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.
@@ -421,6 +495,8 @@ En un `ItemEdit`, `ArmorTrim.set` y `ArmorTrim.read` admiten entradas por nombre
 
 `recipe_register(name, definition)` añade una receta mientras se carga el plugin. `definition` es texto JSON con la forma que tiene una receta de un paquete de datos, con un `type` completo. Requiere `registries`.
 
+Desde la API 1.107, una casilla de una receta con o sin forma puede usar una etiqueta como `"#minecraft:planks"`. Úsala sola. Las listas y las comprobaciones de componentes siguen requiriendo identificadores de objetos. Al crear la tabla de recetas, el servidor resuelve las etiquetas según los paquetes seleccionados. Si falta una etiqueta o está vacía, omite toda la receta y lo indica en el registro. Una etiqueta también puede contener objetos de plugins. Al recargar los paquetes pueden cambiar las opciones o volver a estar disponible una receta omitida.
+
 Un plugin que sincroniza recetas con clientes con mods puede llamar a `recipe_stream` cuando la tabla esté lista. Pasa los identificadores de serializador anunciados por el cliente. La función codifica la tabla activa y las declaraciones de plugins compatibles con los códecs de red vanilla. El plugin decide cuándo y por qué canal enviar los datos. Para el formato de red de referencias de receta vanilla, usa `recipe_holders_stream`.
 
 Registra la receta personalizada y su ejemplo calcite:example mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.
@@ -474,6 +550,10 @@ impl Part for Recipes {
 
 Cada tipo empieza por `minecraft:`. En los tipos de fabricación, `"player_only": true` reserva la receta a los jugadores: los fabricadores la omiten. Para que una receta dependa de quién la fabrica, compruébalo en [`"craft_item"`](events.md#blocks-items-and-inventories). Los ingredientes fuera de la cuadrícula de fabricación son objetos de vanilla. Un resultado puede ser uno de los objetos propios del plugin si ya está registrado y tiene una `base`.
 
+Usa `GridIngredient` e `IngredientPart` de `calcite.ingredients` para un valor de `key` en una receta con forma o una entrada de `ingredients`. Llama a `.json()` en `GridIngredient.Item("flint")` o en `GridIngredient.Choices(set)` con un `RegistrySet` no vacío de objetos o una etiqueta de objetos de `RegistrySet.tag`. El aire produce `bad_argument`. También una etiqueta en un servidor anterior a la API 1.107.
+
+Con `Json` de `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` exige un libro llamado Notes. También puedes comprobar `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` y `PotionDurationScale`. Indica cada componente una sola vez. Debe coincidir el valor efectivo de cada componente indicado, incluidos los valores predeterminados. Se permiten componentes adicionales. `recipe_register` valida la receta completa.
+
 Si un paquete de datos tiene una receta con el mismo nombre, prevalece la suya. De forma predeterminada, el plugin debe declarar las mismas recetas al recargarse.
 
 Con `plugin-reload-registry-policy=reconfigure`, declara la lista completa en `on_load`. Conserva el nombre para cambiar una receta, usa un nombre nuevo para añadir otra u omítela para eliminarla. Si la recarga se completa, se conserva el orden de los plugins y se actualizan los libros de recetas y las vistas previas de fabricación abiertas. Si el servidor rechaza la recarga, se mantienen las recetas anteriores.
@@ -506,6 +586,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 Con `live`, `JukeboxSong.live` y `Instrument.live` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. Si falta, devuelven `not_found`. Usa `JukeboxSong.read` o `Instrument.read` si ya tienes el JSON. En un `ItemEdit`, `set_song` acepta la clave de una canción y `song_of` lee la clave efectiva. `InstrumentRef.set` e `InstrumentRef.read` también admiten un `Instrument<Tag>` definido en el objeto. Las referencias se comprueban al construir el objeto.
+
+## Conjuntos de sonidos de bloques {#block-sound-sets}
+
+Un `BlockSoundSet` permite usar distintos sonidos al romper, pisar, colocar o golpear un bloque y al aterrizar sobre él. Cada sonido es opcional y admite un `SoundEvent` por nombre o definido en línea. Tanto `volume` (de 0,00001 a 10) como `pitch` (de 0,00001 a 2) valen 1 por defecto.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Con `live`, `BlockSoundSet.live` lee el archivo de mayor prioridad para una clave. Si falta, devuelve `not_found`. Usa `BlockSoundSet.read` para el JSON que ya tengas. Guarda el resultado de este ejemplo como `data/minecraft/block_sound_set/amethyst_block.json` en un paquete de datos. Editar la definición no cambia el mundo en ejecución. La consulta por clave no indica qué conjunto usa un estado de bloque.
 
 ## En un paquete de datos {#in-a-data-pack}
 

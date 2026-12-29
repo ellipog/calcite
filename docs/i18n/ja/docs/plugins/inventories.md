@@ -61,6 +61,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 同じリージョンコールバックの中で `inventory_get` から現在のスロットの内容を取得し、`spend` に渡します。`some` が返ったときだけ `inventory_set` を呼びます。`build` はインベントリを変更せずにスタック全体を検証します。前の呼び出しで得た値を書き戻さないでください。
 
 `change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
+
+`parry` は通常の最大リーチを 4 ブロックに設定し、ガード中に条件を満たす攻撃のダメージを半減させます。`attack_range` のないアイテムはプレイヤーの `entity_interaction_range` を使います。`parry` のあとはコンポーネントの値に切り替わり、当たり判定の余白は 0.3、クリエイティブのリーチは 5 になります。`read` は継承した値も読み取り、コンポーネントがなければ `none` を返します。`set` が置き換えるのはそのコンポーネントだけです。`damage_reductions` では一致するすべてのルールが順番に適用されます。空のリストではダメージを軽減しません。`types` と `bypassed_by` には `REGISTRY_DAMAGE_TYPE` の `RegistrySet`、アイテムの消耗には `BlockingWear`、効果音には `SoundEvent` を使います。
 
 `put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
 
@@ -158,6 +172,26 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` は、アイテム、手、ブロック、ワールド、パーミッションなどを基に、イベントに一致する最初のルールのインデックスを返します。何かを実行することはありません。 |
 | `calcite.item_instances` | 一点物のアイテム。それぞれが、非公開コンポーネントと保存されるレコードにシリアル番号とリビジョンを持ち、古いリビジョンのコピーは拒否されます。グローバルインスタンスからのみ呼び出してください。アイテムを安全に渡す方法は、モジュールの冒頭のコメントで説明しています。 |
 | `calcite.item_models` | ビルドツール向け：リソースパックのアイテム定義、モデル、テクスチャ、装備のファイルを作ります（`ModelPack`）。これらはパッケージ化する前にプラグインのフォルダーに入れます。 |
+
+### パックを作る前に画像を確認する {#check-image-files-before-packing}
+
+`TextureAsset.new` は ID と PNG を対応付けます。`identifier()` は ID、`texture_path()` はリソースキー、`file()` はプラグインのルートからの相対パスを返します。`TextureAsset.from_file` は通常のパスから ID を推定します。第 2 引数で指定するキーはクライアントが画像を探す場所を表し、参照先は変更できません。
+
+パスを指定する場合は `smith:textures/entity/ash.png` のように `textures/` 配下の PNG を指定します。動物のスキンや着用中の装備のアニメーションには `none` を渡します。アニメーションのメタデータは、ブロックやアイテムのテクスチャなど、アトラス内のスプライトに適用されます。
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` は成体の画像から順に重複を除いて列挙します。`EquipmentLayers.textures()` は描画順を保ちます。同じ ID でも部位によってファイルが異なることがあります。`missing_textures` はこの名前空間で不足するファイルを 1 回ずつ列挙します。`include_external` を `true` にすると他の名前空間も含めます。確認できるのはこのビルドに追加したファイルだけです。
 
 ### 装備セットとステータス {#equipment-sets-and-stats}
 
@@ -219,6 +253,7 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 | --- | --- | --- |
 | `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、送信だけで保存されないプラグインのコンポーネント、`"calcite:item"` を設定する `custom_data`、NBT で 2 MiB を超えるスタック、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
 | `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
+| `item_potion(stack)` | スタックのポーションの内容、適用前の基本効果と表示色を読み取ります。効果は付与しません。 保存された `contents`、リスト `base_effects`、32 ビット整数 `color` を含む NBT コンパウンド。コンポーネントがない場合やスタックが空の場合は 0 バイトです。 | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | 材料を 1 個使うと通常クラフト欄に残るアイテムを返します。残るのは 1 個で、コンポーネントは既定のままです。 | 何も残らない場合や残るアイテムが利用できない場合は `not_found`、エントリが無効、廃止済み、または別のレジストリに属する場合は `bad_handle`、ロード中やアイテムレジストリの準備が整う前は `wrong_phase`。 |
 
 水入りバケツを使うと空のバケツが残ります。カスタムアイテムの場合は、登録前に `ItemType.crafting_remainder` に `some(String("minecraft:bowl"))` などの値を設定します。本の複製のように、何が残るかをレシピ側で決める場合もあります。`minecraft:use_remainder` コンポーネントはアイテムを使用したときに適用されます。
@@ -230,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+ポーションや効果付きの矢を編集するときは基本効果を分けておきます。カスタム効果のリストに加えると二重に適用されます。`effects()` は持続時間を調整する前の両方の効果を順番に返します。
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## 仮想コンテナ {#virtual-containers}

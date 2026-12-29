@@ -61,6 +61,7 @@ Registre o tipo durante o carregamento, com a capacidade `registries`. Plugins n
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_get` para `spend`. Chame `inventory_set` apenas se receber `some`. `build` valida a pilha inteira sem alterar o inventário. Não grave uma cópia de uma chamada anterior.
 
 `change` consulta a alteração e `component` o valor efetivo. `unset` oculta o padrão, `reset` o restaura e `copy_component` copia um valor resolvido. Use `set` para qualquer componente persistente aceito pelo codec. As regras de `Tool` determinam velocidade e drops separadamente, em ordem. `modifier` substitui um par de atributo e ID. `on_consume` acrescenta um efeito.
+
+`parry` define o alcance máximo normal em quatro blocos e reduz pela metade o dano dos golpes que atendem às condições durante o bloqueio. Um item sem `attack_range` usa o `entity_interaction_range` do jogador. Depois de `parry`, ele usa os valores do componente, com uma margem de 0.3 ao redor da entidade e alcance de 5 no modo criativo. `read` inclui os valores herdados e retorna `none` se o componente estiver ausente. `set` substitui apenas esse componente. Todas as regras aplicáveis em `damage_reductions` são executadas em ordem. Uma lista vazia não bloqueia nenhum dano. Use um `RegistrySet` de `REGISTRY_DAMAGE_TYPE` para `types` ou `bypassed_by`, `BlockingWear` para o desgaste do item e `SoundEvent` para os sons.
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.
 
@@ -158,6 +172,26 @@ Outros módulos ajudam com o resto:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` dá o índice da primeira regra que corresponde a um evento, por item, mão, bloco, mundo, permissão e assim por diante. Não executa nada. |
 | `calcite.item_instances` | Itens únicos. Cada um recebe um número de série e uma revisão em componentes privados e um registro salvo, e uma cópia de uma revisão antiga é recusada. Chame-o só da instância global. O cabeçalho do módulo explica como entregar um item com segurança. |
 | `calcite.item_models` | Para uma ferramenta de build: gera as definições de itens, os modelos, as texturas e os arquivos de equipamento de um pacote de recursos (`ModelPack`), que vão na pasta do plugin antes de ele ser empacotado. |
+
+### Confira as imagens antes de montar o pacote {#check-image-files-before-packing}
+
+`TextureAsset.new` associa um ID ao seu PNG. `identifier()` retorna o ID, `texture_path()` a chave do recurso e `file()` o caminho relativo à raiz do plugin. `TextureAsset.from_file` deduz o ID usual. Uma segunda chave explícita descreve onde o cliente já procura a imagem. Ela não muda esse local.
+
+Um caminho explícito deve indicar um PNG em `textures/`, como `smith:textures/entity/ash.png`. Use `none` como animação nas aparências dos animais e nos equipamentos vestidos. Os metadados de animação se aplicam aos sprites de um atlas, como as texturas de blocos e itens.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` lista cada imagem uma única vez, começando pelos adultos. `EquipmentLayers.textures()` mantém a ordem de desenho. Partes do corpo diferentes podem usar o mesmo ID com arquivos distintos. `missing_textures` lista uma vez cada arquivo ausente neste espaço de nomes. Defina `include_external` como `true` para incluir os outros espaços. A verificação só considera os arquivos adicionados a esta compilação.
 
 ### Conjuntos de equipamento e atributos {#equipment-sets-and-stats}
 
@@ -219,6 +253,7 @@ Crie uma estrela com `FireworkExplosion` e escolha uma forma com `FireworkShape`
 | --- | --- | --- |
 | `item_make(item, count, components)` | Monta uma pilha de `count` de `item`, a entrada de registro de um item, com `components`: um compound de patches de componentes de dados, como o `components` de uma pilha os guarda, em que `!` antes de um ID remove esse componente, ou bytes vazios para nenhum. Retorna a pilha como NBT, como `inventory_set` a aceita. A pilha é verificada como o vanilla verifica uma montada a partir do argumento de item de um comando: cada componente com o codec dele, e a quantidade de 1 até o tamanho máximo de pilha do item. | `bad_handle` para uma entrada que não é um item. `bad_argument` para ar, uma quantidade fora de 1 até o tamanho da pilha, um tipo de componente que não existe, um valor que o codec dele não aceita, um componente de plugin que é enviado mas nunca salvo, um `custom_data` que define `"calcite:item"`, uma pilha com mais de 2 MiB de NBT, ou `components` que não é um compound. `bad_layout` se `components` não for NBT. `wrong_phase` antes de o mundo ter os registros dele, como em `on_load`. |
 | `item_component(stack, component)` | Um componente de dados de uma pilha como NBT, dada a entrada de registro do tipo de componente: o valor da própria pilha, ou senão o padrão do item dela. Bytes vazios quando nenhum dos dois o tem, ou para uma pilha vazia. | `bad_handle` para uma entrada que não é um tipo de componente. `bad_argument` para uma pilha que não é lida como uma. `bad_layout` se `stack` não for NBT. `wrong_phase` antes de o mundo ter os registros dele. |
+| `item_potion(stack)` | Lê o conteúdo de poção de uma pilha, os efeitos básicos antes do uso e a cor exibida. Não aplica efeitos. Um composto NBT com o valor salvo `contents`, a lista `base_effects` e o inteiro de 32 bits `color`. Retorna zero bytes se o componente não existir ou a pilha estiver vazia. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade do ingrediente. Fica um, com os componentes padrão. | `not_found` se não sobrar nenhum item ou se ele estiver indisponível. `bad_handle` se a entrada for inválida, o item tiver sido retirado ou a entrada pertencer a outro registro. `wrong_phase` durante o carregamento ou antes de os registros de itens estarem prontos. |
 
 Um balde de água deixa um balde vazio. Para um item personalizado, atribua a `ItemType.crafting_remainder` um valor como `some(String("minecraft:bowl"))` antes de registrá-lo. A receita pode determinar o que sobra, como na cópia de um livro. O componente `minecraft:use_remainder` se aplica ao usar um item.
@@ -230,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Ao editar uma poção ou flecha com efeito, mantenha os efeitos básicos separados. Incluí-los na lista de efeitos personalizados duplicaria a dose. `effects()` lista os dois grupos em ordem antes do ajuste da duração.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Contêineres virtuais {#virtual-containers}
