@@ -98,6 +98,7 @@ Om serverns ägare har satt `plugin-web-url` börjar alla adresser med den i st�
 
 | Fel | Orsak |
 | --- | --- |
+| `bad_argument` | Sökvägen kan inte vara en sidsökväg: den börjar inte med `/`, börjar med `//`, har en `.`- eller `..`-del i sökvägen (även escapad), är över 2048 byte, eller har ett kontrolltecken eller ett tecken utanför ASCII eller ett förbjudet tecken som mellanslag eller omvänt snedstreck |
 | `not_found` | Sökvägen ligger inte under någon av pluginens rutter |
 | `denied` | Adressen kan inte vetas: servern står bakom Velocity-vidarebefordran, klienten skickade en värd som inte är ett vanligt namn eller en IP-adress, eller så når bara den här maskinen adressen i `plugin-web-bind`. Ägaren måste sätta `plugin-web-url` |
 

@@ -98,6 +98,7 @@ Hat der Serverbetreiber `plugin-web-url` gesetzt, beginnt jede Adresse stattdess
 
 | Fehler | Ursache |
 | --- | --- |
+| `bad_argument` | Der Pfad kann kein Seitenpfad sein: Er beginnt nicht mit `/`, beginnt mit `//`, enthält einen `.`- oder `..`-Teil im Pfad (auch escapet), ist länger als 2048 Byte oder enthält ein Steuer- oder Nicht-ASCII-Zeichen oder ein verbotenes Zeichen wie ein Leerzeichen oder einen Backslash |
 | `not_found` | Der Pfad liegt unter keiner Route des Plugins |
 | `denied` | Die Adresse lässt sich nicht ermitteln: Der Server läuft hinter der Velocity-Weiterleitung, der Client hat einen Host gesendet, der weder ein einfacher Name noch eine IP-Adresse ist, oder nur dieser Rechner erreicht die Adresse in `plugin-web-bind`. Der Betreiber muss `plugin-web-url` setzen |
 
