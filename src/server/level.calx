@@ -1362,6 +1362,12 @@ impl Columns {
     }
 
     fn saved_cache_put(mut self, k: i64, flat_template: bool, min_y: i32, sec_count: usize, ticking_mask: u64, single_biome: i32, chunk: own Shared<Chunk>, tick_bits: own Shared<TickBits>?, no_refs: bool, no_refs_gen: u64) -> usize {
+        if sec_count > 255usize {
+            if self.rtick_kind == RTICK_SAVED and self.rtick_key == k {
+                self.invalidate_rtick()
+            }
+            return SAVED_NO_SLOT
+        }
         if self.saved_cache.is_empty() {
             self.saved_cache = List<SavedCacheEntry>()
             self.saved_cache.reserve(SAVED_CACHE_CAP)
@@ -1377,9 +1383,6 @@ impl Columns {
             self.rtick_flat_light = false
             self.rtick_no_refs = false
             self.rtick_no_refs_known = false
-        }
-        if sec_count > 255usize {
-            return SAVED_NO_SLOT
         }
         self.saved_cache[slot] = SavedCacheEntry {
             key: k,
@@ -4665,6 +4668,14 @@ pub struct FlatTickBatch {
     pub seed_held: bool = false
     pub was_raining: bool = false
     pub was_darken: i32 = 0
+    pub was_speed: i32 = 0
+    pub was_has_ticks: bool = false
+    pub was_has_precip: bool = false
+    pub was_has_sky: bool = false
+    pub was_sea: i32 = 0
+    pub was_weather_rev: u64 = 0u64
+    pub was_env_addr: usize = 0usize
+    pub was_climate_addr: usize = 0usize
 }
 
 struct ReadySlot {
@@ -6574,6 +6585,7 @@ impl Level {
         worker.columns.invalidate_rtick()
         if not was_open or worker.weather_config_revision != self.weather_config_revision or worker.columns.flat_tick_flags_ready != self.columns.flat_tick_flags_ready {
             worker.columns.flat = self.columns.flat.copy()
+            worker.columns.saved_cache_clear()
             worker.columns.shared_flat = self.columns.shared_flat.copy()
             worker.columns.flat_uniform_blocks = self.columns.flat_uniform_blocks
             worker.columns.flat_min_y = self.columns.flat_min_y
@@ -10463,6 +10475,7 @@ impl Level {
     /// light once it's opened.
     pub fn ground(mut self, flat: own FlatChunk) {
         self.columns.invalidate_rtick()
+        self.columns.saved_cache_clear()
         self.columns.topo_gen += 1u64
         self.columns.flat_single_biome = flat.chunk.single_biome()
         let y0 = self.min_section * 16
@@ -13878,9 +13891,14 @@ impl Level {
                 let nr = self.columns.rtick_no_refs
                 let gen = self.columns.rests.index_gen
                 let slot = self.columns.saved_cache_put(k, found_flat_template, min_y, n, mask, found_sbiome, sc, found_bits, nr, gen)
+                if slot == SAVED_NO_SLOT {
+                    self.columns.invalidate_rtick()
+                    return some((min_y, n, mask))
+                }
                 self.columns.rtick_saved_slot = slot
             } else {
-                self.columns.rtick_saved_slot = SAVED_NO_SLOT
+                self.columns.invalidate_rtick()
+                return some((min_y, n, mask))
             }
         } else {
             self.columns.rtick_saved_slot = SAVED_NO_SLOT
@@ -14650,17 +14668,23 @@ impl Level {
         }
         let gen = self.columns.rests.index_gen
         let no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
-        self.columns.rtick_key = k
-        self.columns.rtick_kind = found_kind
         if found_kind == RTICK_SAVED {
             if let sc = found_saved {
-                self.columns.rtick_saved_slot = self.columns.saved_cache_put(k, false, min_y, n, mask, sbiome, sc, found_bits, no_refs, gen)
+                let slot = self.columns.saved_cache_put(k, false, min_y, n, mask, sbiome, sc, found_bits, no_refs, gen)
+                if slot == SAVED_NO_SLOT {
+                    self.columns.invalidate_rtick()
+                    return false
+                }
+                self.columns.rtick_saved_slot = slot
             } else {
-                self.columns.rtick_saved_slot = SAVED_NO_SLOT
+                self.columns.invalidate_rtick()
+                return false
             }
         } else {
             self.columns.rtick_saved_slot = SAVED_NO_SLOT
         }
+        self.columns.rtick_key = k
+        self.columns.rtick_kind = found_kind
         self.columns.rtick_min_y = min_y
         self.columns.rtick_sec_count = n
         self.columns.rtick_mask = mask
@@ -15083,6 +15107,8 @@ impl Level {
                 }
             }
         }
+        let env_addr = if let shared = env { unsafe { addr_of(shared.value).addr() } } else { 0usize }
+        let climate_addr = if let cl = climate { unsafe { addr_of(cl.value).addr() } } else { 0usize }
         return FlatTickBatch {
             active: true,
             sec_count: sec_count,
@@ -15093,6 +15119,14 @@ impl Level {
             seed_held: true,
             was_raining: self.place.raining,
             was_darken: self.place.darken,
+            was_speed: speed,
+            was_has_ticks: has_ticks,
+            was_has_precip: precipitation != none,
+            was_has_sky: self.has_sky,
+            was_sea: self.sea,
+            was_weather_rev: self.weather_config_revision,
+            was_env_addr: env_addr,
+            was_climate_addr: climate_addr,
         }
     }
 
@@ -15105,7 +15139,9 @@ impl Level {
 
     pub fn reload_flat_tick_batch(mut self, batch: mut FlatTickBatch, speed: i32, env: Shared<Env>?, has_ticks: bool, precipitation: Precipitation?, climate: Shared<Temperatures>?) {
         if batch.active and not batch.seed_held {
-            if self.columns.flat_uniform_blocks and not self.random_slot.is_empty() and self.quarantined.is_empty() and not self.rule_claims.on and self.terrain == none and self.region == none and self.flat_light_uniform and self.columns.flat_tick_flags_ready and batch.was_raining == self.place.raining and batch.was_darken == self.place.darken {
+            let env_addr = if let shared = env { unsafe { addr_of(shared.value).addr() } } else { 0usize }
+            let climate_addr = if let cl = climate { unsafe { addr_of(cl.value).addr() } } else { 0usize }
+            if speed > 0 and speed == batch.was_speed and has_ticks == batch.was_has_ticks and (precipitation != none) == batch.was_has_precip and self.has_sky == batch.was_has_sky and self.sea == batch.was_sea and self.weather_config_revision == batch.was_weather_rev and env_addr == batch.was_env_addr and climate_addr == batch.was_climate_addr and self.sections > 0 and usize.wrap(self.sections) == batch.sec_count and self.columns.flat_uniform_blocks and not self.random_slot.is_empty() and self.quarantined.is_empty() and not self.rule_claims.on and self.terrain == none and self.region == none and self.flat_light_uniform and self.columns.flat_tick_flags_ready and batch.was_raining == self.place.raining and batch.was_darken == self.place.darken {
                 if let raw = self.random_slot[0].raw_seed_if_untaped() {
                     batch.seed = raw
                     batch.seed_held = true
@@ -15742,19 +15778,23 @@ impl Level {
                     let flat_light = if self.flat_light_uniform { (self.columns.cf_get(k) & CF_LIGHT_MATCHES_FLAT) != 0u8 } else { false }
                     if let sc = hit_saved {
                         let slot = self.columns.saved_cache_put(k, false, min_y, sec_count, hit_mask, hit_sbiome, sc, hit_bits, false, 0u64)
-                        self.columns.rtick_key = k
-                        self.columns.rtick_kind = RTICK_SAVED
-                        self.columns.rtick_saved_slot = slot
-                        self.columns.rtick_min_y = min_y
-                        self.columns.rtick_sec_count = sec_count
-                        self.columns.rtick_mask = hit_mask
-                        self.columns.rtick_single_biome = hit_sbiome
-                        self.columns.rtick_cx = pos.x
-                        self.columns.rtick_cz = pos.z
-                        self.columns.rtick_flat_around = false
-                        self.columns.rtick_flat_light = flat_light
-                        self.columns.rtick_no_refs = false
-                        self.columns.rtick_no_refs_known = false
+                        if slot != SAVED_NO_SLOT {
+                            self.columns.rtick_key = k
+                            self.columns.rtick_kind = RTICK_SAVED
+                            self.columns.rtick_saved_slot = slot
+                            self.columns.rtick_min_y = min_y
+                            self.columns.rtick_sec_count = sec_count
+                            self.columns.rtick_mask = hit_mask
+                            self.columns.rtick_single_biome = hit_sbiome
+                            self.columns.rtick_cx = pos.x
+                            self.columns.rtick_cz = pos.z
+                            self.columns.rtick_flat_around = false
+                            self.columns.rtick_flat_light = flat_light
+                            self.columns.rtick_no_refs = false
+                            self.columns.rtick_no_refs_known = false
+                        } else {
+                            self.columns.invalidate_rtick()
+                        }
                     } else if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
                         let cslot = Columns.saved_cache_slot(k)
                         if self.columns.saved_cache[cslot].valid and self.columns.saved_cache[cslot].key == k {
@@ -32409,9 +32449,8 @@ impl Level {
             self.drop_packed_at(k)
             saved += 1
         }
-        let prev = self.eager_order.copy()
         self.eager_order = left
-        self.eager_left = some(prev)
+        self.eager_left = none
         self.eager_next_ready = if self.eager_order.is_empty() or min_ready == i64.MAX { -1 } else { min_ready }
     }
 
@@ -46872,12 +46911,17 @@ impl CollisionBlocks for Level {
                             return some(sc.value.world_block(x, y, z))
                         }
                     }
-                    if self.columns.rtick_kind == RTICK_FLAT and self.columns.flat_uniform_blocks {
-                        let ly = y - self.columns.flat_min_y
-                        if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
-                            return some(self.columns.flat_layer_states[usize.wrap(ly)])
+                    if self.columns.rtick_kind == RTICK_FLAT {
+                        if self.columns.flat_uniform_blocks {
+                            let ly = y - self.columns.flat_min_y
+                            if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+                                return some(self.columns.flat_layer_states[usize.wrap(ly)])
+                            }
+                            return some(AIR_STATE)
                         }
-                        return some(AIR_STATE)
+                        if let f = self.columns.flat {
+                            return some(f.chunk.world_block(x, y, z))
+                        }
                     }
                 } else if self.opened {
                     let cf = self.columns.cf_get_xz(cx, cz)
