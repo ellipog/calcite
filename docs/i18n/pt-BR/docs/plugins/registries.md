@@ -107,6 +107,30 @@ Em qualquer escopo, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 
 
 O alcance determina quais seções de chunk o servidor pesquisa. Cada ouvinte também verifica a própria distância. Use `id_in_tag` para conferir as tags atuais dos pacotes de dados. Uma frequência de 0 significa que o evento não tem frequência de vibração. Eventos próprios de plugins retornam `unsupported`.
 
+## Arquivos de tags {#tag-files}
+
+Use `calcite.tag_files` para escrever uma tag em um pacote de dados. Salve o JSON de `tools_file` no caminho retornado, `data/garden/tags/item/tools.json`. Informe `TagEntry.id` sem o prefixo `#`. Use `tag: true` para incluir outra tag do mesmo registro e `required: false` para ignorar uma referência ausente.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` e `TagFile.json` preservam a ordem e as referências repetidas em um arquivo. Se você omitir o namespace, o padrão será `minecraft`. O servidor combina os pacotes em ordem, expande as tags aninhadas e mantém a primeira ocorrência de cada entrada. Use `replace: true` para descartar as entradas dos pacotes anteriores e `live_tag` para consultar os membros atuais.
+
 ## O que pode ser registrado {#what-can-be-registered}
 
 | Registro | Chaves da definição |

@@ -107,6 +107,30 @@ In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVEN
 
 Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
 
+## Tag-Dateien {#tag-files}
+
+Mit `calcite.tag_files` schreibst du ein Tag in ein Datenpaket. Speichere die JSON-Daten aus `tools_file` unter dem zurückgegebenen Pfad `data/garden/tags/item/tools.json`. Gib `TagEntry.id` ohne vorangestelltes `#` an. Mit `tag: true` bindest du ein anderes Tag derselben Registry ein. Mit `required: false` werden fehlende Verweise übersprungen.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` und `TagFile.json` behalten die Reihenfolge und mehrfache Verweise innerhalb einer Datei bei. Ohne Namespace gilt `minecraft`. Der Server führt die Pakete der Reihe nach zusammen, löst verschachtelte Tags auf und behält jeden Eintrag beim ersten Auftreten. Mit `replace: true` verwirfst du die Beiträge früherer Pakete. Mit `live_tag` liest du die aktuellen Mitglieder.
+
 ## Registrierbare Einträge {#what-can-be-registered}
 
 | Registry | Schlüssel der Definition |

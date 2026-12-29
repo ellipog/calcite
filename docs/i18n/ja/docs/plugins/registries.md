@@ -107,6 +107,30 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
 
+## タグファイル {#tag-files}
+
+`calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
