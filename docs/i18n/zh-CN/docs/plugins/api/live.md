@@ -2519,13 +2519,145 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 
 成功时返回 0。
 
+## live_minecart_explode
+
+立即引爆 TNT 矿车。发生爆炸时返回 true。爆炸威力由矿车决定。已点燃的矿车不会炸毁铁轨和支撑铁轨的方块。关闭 `tnt_explodes` 时不会发生爆炸，且只移除已点燃的矿车。如果保护规则拒绝、矿车正在爆炸、矿车在当前刻属于其他区域，或矿车自身的运动或威力不是有限值，则返回 `conflict`。如果所在区块未完全加载，则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | TNT 矿车。 |
+| `igniter` | [`handle:entity`](README.md#handles) | 伤害归于谁，或传入 0 表示点燃矿车者。 可以是空句柄。 |
+| `speed` | `f64` | 以格每刻为单位的速度。速度越快爆炸越强，最高按 5 计算。传入 -1 可使用矿车自身的水平速度。其他负值或非有限值会返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_raider
+
+读取已加载袭击者当前参与的袭击。若有待处理的更改，可能返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 女巫、灾厄村民或劫掠兽。 |
+
+结果： [`layout:LiveRaider`](types.md#liveraider). 袭击者的世界和参与情况。
+
+## live_raider_join
+
+将袭击者加入袭击的最后一波，与游戏自行招募时相同。它不会成为该波的队长。袭击已将其计入队伍时返回 false。找不到袭击，或袭击者或袭击中心所在区块未完全加载时返回 `not_found`。以下情况返回 `conflict`：保护规则拒绝；另一场袭击已将其计入队伍；袭击已结束、未处于活动状态或不是 96 格内最近的袭击；`raids` 规则已关闭；袭击者在其他世界、不允许加入袭击或已闲置超过 2400 刻；某个区域正在处理它。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `world` | [`handle:world`](README.md#handles) | 该袭击者和袭击共同所在的世界。 |
+| `raid` | `i32` | 袭击 ID。 |
+
+是则返回 1，否则返回 0。
+
+## live_raider_leave
+
+让袭击者退出所属袭击，不计入任何人的功劳。没有袭击将其计入队伍时返回 false。所在区块未完全加载时返回 `not_found`。袭击者所在位置或袭击中心的保护规则拒绝，或某个区域正在处理它时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `may_rejoin` | `bool` | 今后是否可以再次加入袭击。传入 true 时，附近的袭击可能在一秒内重新招募它。对未参与袭击的袭击者同样有效。 |
+
+是则返回 1，否则返回 0。
+
+## live_player_hook
+
+查找玩家在这个世界中当前使用的浮漂。玩家未抛竿时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 钓鱼的玩家。 |
+
+结果： [`handle:entity`](README.md#handles). 本次抛竿的浮漂。
+
+## live_hook_pull
+
+将钩住的实体拉向玩家，但不收竿。未钩住实体时返回 false。鱼线超过最大长度时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_hook_retrieve
+
+收回浮漂并返回应消耗的耐久度，不会磨损钓鱼竿。没有钓鱼竿时返回 `conflict`。鱼线超过最大长度时会直接收回，没有渔获，并返回 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。浮漂已不存在时返回 `stale_handle`，传入其他实体时返回 `bad_argument`。 |
+| `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
+
+返回数量。 应消耗的耐久度点数。
+
 ## live_craft_preview
 
 预览一次合成，不改变物品栏。按配方顺序查找，没有结果时返回 `not_found`，遇到尚未得到所属插件答复的配方时返回 `pending`。不会触发回调。这是在玩家合成栏或工作台中的合成，而不是在合成器中的合成。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | live | `live` | `live` | 不绑定协议版本 |
+| 481 | 1.92 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);

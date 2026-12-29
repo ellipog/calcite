@@ -38,7 +38,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `/` | `src/app/[locale]/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, the compatibility search over the guide, the differences in `rig/differences/` and the protocol bot's scenarios in `src/rig/session.calx` (`compatibilityIndex()` in `src/lib/repo.ts`), the count of cases for each step of world generation from `cases/<probe>/*.json`, and the `/sethome` handler in `src/components/site/plugin-preview.tsx`, copied from `src/test/plugin_sdk.calx` |
 | `/benchmarks` | `src/lib/data.ts` |
 | `/minecraft-server-software` | `src/lib/i18n/compare.ts` and its translations, with the speeds from `src/lib/data.ts`. What it says about the other servers is looked up by hand, on the day in `CHECKED` |
-| `/github` | `src/lib/i18n/github.ts`, with the numbers `.github/workflows/github-stats.yml` counts once a day (`tools/github_stats.calx`) and keeps in `charts/other/github-stats/numbers.json` on the `media` branch, read at most every 15 minutes (`src/lib/github.ts`) |
+| `/github` | `src/lib/i18n/github.ts`, with numbers counted in `src/lib/github.ts` from the pull requests and CI runs that `.github/workflows/github-stats.yml` lists once a day (`tools/github_stats.calx`) in `charts/other/github-stats/events.json` on the `media` branch. A webhook on the repo sends each new one to `/api/github`, and `/api/github/changes` tells the open pages (`src/lib/github-live.ts`). The key in the webhook's address has its SHA-256 there as `KEY_HASH`, so a new key needs a new hash |
 | `/docs` and `/docs/*` | `docs/guide/README.md` and the pages it lists, then `plugins/api/HOST_API.md` and the plugin guide pages it lists, then the plugin ABI reference in `docs/plugins/api/`, in the order its `README.md` lists them |
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
 | `/profile` and `/profile/*` | The profiler's viewer, `src/components/profile/`, and the profiles servers upload to `/api/profiles` |
@@ -238,4 +238,4 @@ The Store deployment uses `STORE_BUILD=public` to include the Store without the 
 
 Until `STORE_INDEXABLE=1` is set and deployed, Store pages say `noindex, nofollow` and the sitemap leaves the Store out. Creator Studio and the admin pages stay `noindex` either way.
 
-Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.
+Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/github`, `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.

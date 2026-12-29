@@ -457,6 +457,8 @@ Dla dostawcy 8 serwer wywołuje operację 0 (`roll`) po wylosowaniu łupów z ta
 
 Serwer losuje łupy z tabeli przed wywołaniem dostawcy, więc rejestracja nigdy nie zmienia samego losowania w wersji Vanilla. Możesz przekazać operację dalej raz, z oryginalnymi danymi wejściowymi. Funkcja `provider_call_next` przechodzi do kolejnej warstwy lub do logiki Vanilla, a `provider_call_vanilla` zwraca już wylosowane stosy przedmiotów.
 
+Po dodaniu `import calcite.loot_roll.{LootRoll}` użyj `try LootRoll.read(op, input)` w funkcji `@override` lub `try LootRoll.from_input(input)` dla całego bufora z `invocation_input`. W migawce zarówno zapisane narzędzie `tool`, jak i każda rola bytu są opcjonalne. Może na przykład brakować `attacking_player`, a jego profil `player` też jest opcjonalny. Nieznane pola są pomijane. Niewłaściwa operacja, błędne pola lub dodatkowe bajty na końcu powodują błąd `bad_layout`. Przekaż dalej oryginalne bajty bez zmian.
+
 Dane wejściowe zaczynają się od identyfikatora operacji typu `u32` zapisanego w kolejności little-endian. Po nim następuje nienazwany znacznik NBT typu compound. Jeśli dane pole nie dotyczy danego losowania, serwer je pomija.
 
 | Pole | Typ | Znaczenie |

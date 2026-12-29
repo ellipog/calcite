@@ -313,9 +313,10 @@ Med `agent-tools=true` kan AI-agenter som Claude Code och Codex använda servern
 2. Skriv `agents add <name> <level>` i konsolen. Nyckeln skrivs till `agents/<name>.key`.
 3. Ge agenten adressen, och nyckeln som bearer-token: `Authorization: Bearer <key>`.
 
-Nivån är `look`, `play` eller `full`. Varje nivå har också verktygen från nivåerna före, och `play` har inga egna än.
+Nivån är `look`, `play` eller `full`. Varje nivå har också verktygen från nivåerna före.
 
 - **`look`** visar hur det går för servern och vilka som är inne, ticktider, minne och vad varje plugin kostar, loggen och inställningarna, och blocken, entiteterna och en karta över ett område. Den ändrar ingenting.
+- **`play`** har också en egen spelare, som heter `AI-<name>`, och som går med, ser sig omkring, går, chattar, bryter och placerar block, använder föremål, slåss, öppnar behållare och tillverkar saker. Den behöver inget Minecraft-konto och kontrolleras inte mot vitlistan, men du kan sparka ut den och stänga av den. Den tar ingen spelares plats, och ingen behöver vänta på att den sover. Högst 8 spelar samtidigt. Den lämnar när agenten inte har använt den på 10 minuter, och när servern startar om eller går tillbaka till ett ögonblick. Spelaren ser inte genom väggar, men verktygen i `look` gör det.
 - **`full`** kör kommandon som konsolen gör, ändrar inställningar och kör ticks. Ge den bara till en agent som du skulle låta använda konsolen. Operatörer får veta vad kommandona gör. Agenten kan inte använda `/agents`. Som över RCON kan den bara uppdatera Calcite och ändra plugins med `restart-into-from-rcon=true`. Den kan också [spara ett ögonblick](#moments) av servern och gå tillbaka till det.
 
 - **Vilka som kan ansluta:** Bara program på den här datorn. För andra sätter du `management-server-host` till en adress de når och `management-server-tls-keystore` till ditt certifikat. Utan TLS kan agenter inte ansluta där.

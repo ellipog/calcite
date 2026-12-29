@@ -114,6 +114,12 @@ Las intercepciones de lo que envía un cliente usan el presupuesto para clientes
 
 Si un plugin intercepta handshakes, Calcite ejecuta la cadena de intercepciones para un máximo de 16 handshakes por tick de juego entre todos los clientes. Al alcanzar el límite, los handshakes restantes y los paquetes que los siguen esperan. En ticks posteriores, los handshakes pendientes se procesan en el orden de aceptación de sus conexiones. Sin intercepciones de handshakes, este límite no se aplica.
 
+Para seleccionar un host virtual, usa `calcite.handshake` al interceptar el saludo inicial con `raw_packets` y la versión de protocolo correspondiente fijada. `server_hostname(ctx)` lee el nombre antes de la consulta o del primer marcador. `set_server_hostname(ctx, name)` cambia solo ese nombre y conserva la consulta, los marcadores, el protocolo, el puerto y la intención. No altera la dirección del cliente, su identidad ni su sesión. Los observadores no pueden cambiar el nombre.
+
+`server_hostname` da la dirección a la que se conectó el cliente. Si el dominio tiene un registro SRV, es el destino de ese registro, y `typed_host` de `connection_info` es el nombre que escribió el jugador. Cambiar el nombre no cambia `typed_host`. Los nombres conservan las mayúsculas y el punto final que envió el cliente, así que ignora ambas cosas al compararlos. `set_server_hostname` parte del saludo tal como lo recibió la llamada y sustituye a un `handshake_replace` anterior de la misma llamada.
+
+Usa un nombre que no esté vacío y solo contenga letras y números Unicode, `.`, `-` o `_`. El campo entero, incluido el sufijo existente, admite hasta 1024 unidades de código UTF-16. Un nombre de reemplazo no válido devuelve `bad_argument` y un saludo mal formado devuelve `bad_layout`.
+
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Se suscribe a un tipo de paquete, al cargar. Devuelve la suscripción. | `unsupported` en el login. `bad_argument` para un estado o una dirección que no existe, un ID más allá de los paquetes del estado en esa dirección, o una prioridad más allá de `PRIORITY_OBSERVE`. `denied` para los paquetes de arriba, y para los paquetes que envía el servidor que [siguen siendo de Calcite](#what-an-interception-may-change). `wrong_phase` después de la carga. |
@@ -179,6 +185,28 @@ Desde una llamada net, va a la propia conexión de la llamada, en el estado actu
 | `stale_handle` | En una llamada net, otra conexión. Desde una región o la instancia global, el handle de la conexión actual, o un jugador que se ha ido o se está yendo. |
 | `bad_handle` | `connection` no es un handle de conexión. |
 | `budget_exceeded` | Los cambios en cola de la llamada pasan de 8 MiB. |
+
+### Dibujar en un mapa {#drawing-on-a-map}
+
+Usa `calcite.maps` para enviar un rectángulo de píxeles a una conexión. El envío requiere `raw_packets` y el protocolo 779. Se conservan las decoraciones y los datos guardados del mapa. Las siguientes actualizaciones del servidor pueden tapar el dibujo. `filled_map(id)` crea un objeto para un ID existente. `map_id(ctx, item)` lo lee. Obtén la escala y el estado de bloqueo con `live_map` en una instancia en vivo.
+
+Usa un `Canvas` para cada vista distinta. `Canvas.new()` empieza transparente. `Canvas.new(base)` acepta 16.384 bytes por filas. En `put` y `fill`, `none` revela el fondo. Los bytes 0–3 dibujan píxeles transparentes y 248–255 no son válidos. `draw` comprueba todo el origen antes de recortar a las coordenadas 0–127. `packed` combina el `map_color` de un bloque con un tono de 0 a 3. Pasa a `Palette.from_rgb` tus 244 colores en el orden de los bytes 4–247. `nearest` compara hasta 244 colores y devuelve 0 si el alfa es menor que 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` devuelve la vista completa. Envíala primero, también cuando el canvas tiene un fondo. `changes()` devuelve un rectángulo que incluye los píxeles entre los cambios. El canvas no conoce los píxeles del mapa guardado, así que sin un fondo son transparentes. Llama a `acknowledge(patch)` una vez encolados todos los envíos previstos de ese rectángulo. Los píxeles que cambian después de `changes()` siguen pendientes.
+
+Un canvas solo permanece en memoria en una instancia en vivo o en un `Global` de un plugin Wasm. La memoria de un plugin nativo corriente se vacía después de cada llamada. Allí, vuelve a crear el canvas y envía `snapshot()`.
 
 ## Canales de payloads personalizados {#custom-payload-channels}
 
