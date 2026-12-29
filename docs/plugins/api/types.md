@@ -362,7 +362,7 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `player_leave` | 22 | A player is about to leave, before they're saved: they can still be read and changed. Input: their handle as a little-endian `u64`. |
 | `payload` | 23 | A player's client sent a custom payload on a channel whose namespace is the plugin's ID, registered or not. Input: the player's handle as a little-endian `u64`, the channel with its length before it as a little-endian `u32`, then the payload's data. |
 | `block_entity_data` | 24 | The server put NBT into one of the plugin's block entities: `/data`, `/setblock`, `/fill` and `/clone`, a structure, or the item it was placed from; or it came into the world without its block's `place`, as `strict` of `/setblock`, `/fill`, `/clone` and `/place template` leaves that out, with NBT or without. It comes after the block's `place` where there's one, as the step that did it ends. What a structure put there has `calcite:placed`, a byte of 1, in a chunk that's generated too, until `live_block_entity_write` puts something else there. What `live_block_entity_write` puts there isn't told. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`, then what it holds now as `live_block_entity_read` gives it. |
-| `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`. Answer nothing where there's no container now, else the byte 1, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
+| `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out, or another plugin's live instance reaches it with `live_container` and the like when its definition also has `container_shared`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`, 6 where another plugin names none, for all slots. Answer nothing where there's no container now, else the byte 1, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
 | `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer the byte 1 if it may, or 0. A plugin that answers `container_fits` is asked this only for a stack to take. |
 | `container_set` | 27 | A slot `container_read` gave holds another stack now. Input as for `container_read`, then the slot as a little-endian `u32` and the stack. |
 | `chunk_watch` | 28 | A player's client is about to get a chunk with block entities of the plugin's: `live_block_entity_write` what changed in them since, and the client gets that. Input: the player's handle as a little-endian `u64`, then as for `chunk_load`. |
@@ -596,6 +596,16 @@ A block face.
 | `south` | 3 | +Z. |
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
+
+### LootAction
+
+What the reservation owner requests when a player opens a container.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | Decline the open or withdraw an earlier request. |
+| `resume` | 1 | Resume a saved view without rolling loot. |
+| `roll` | 2 | Roll the loot table for this player. |
 
 ### ClickAction
 

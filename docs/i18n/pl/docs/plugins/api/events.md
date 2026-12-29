@@ -302,6 +302,10 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.62. Opcjonalne. |
+| `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
+| `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
+| `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Gracz otwiera pojemnik.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
+| `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwierany jeszcze pojemnik. Od wersji 1.62. Opcjonalne. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać losowania lub wznowienia zapisanego widoku. Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.62. Opcjonalne. |
 
 ## container_close
 
@@ -1410,3 +1417,103 @@ Doświadczenie ma naprawić przedmiot. Anulowanie pozostawia go bez zmian i prze
 | `target` | `i32` | tak | Miejsce przedmiotu do naprawy. Ustaw indeks w ekwipunku od 0 do 40. |
 | `worth` | `i32` | nie | Liczba punktów wytrzymałości, które można przywrócić dostępnym doświadczeniem. |
 | `left` | `i32` | tak | Zachowane doświadczenie od zera do points. Zwykły koszt jest zaokrąglany w dół i może wynosić zero. Opcjonalne. |
+
+## anvil_prepare
+
+Kowadło ustala wynik po zmianie któregoś stosu lub nazwy. Zdarzenie nie zachodzi, gdy pierwsze pole jest puste. Procedury obsługi ustalają wyświetlany wynik oraz koszt. Anulowanie pozostawia puste pole wyniku. Odbiór opróżnia pierwsze pole, zużywa `materials` przedmiotów z drugiego i `cost` poziomów oraz może uszkodzić kowadło. W trybie kreatywnym nie obowiązują koszt poziomów ani `limit`. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Kowadło, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `first` | `item` | nie | Stos w pierwszym polu. |
+| `second` | `item` | nie | Stos w drugim polu, pomijany, gdy jest pusty. Opcjonalne. |
+| `name` | `str` | nie | Wpisana nazwa do 50 znaków lub pusty ciąg. Klient wysyła nazwę po każdym naciśnięciu klawisza. |
+| `result` | `item` | tak | Wynik, nawet jeśli jest za drogi. Pomijany, gdy go nie ma. Można ustawić własny wynik. Opcjonalne. |
+| `cost` | `i32` | tak | Koszt w poziomach od 0 do 32767. Wartość 0 oznacza brak opłaty. |
+| `materials` | `i32` | tak | Liczba zużywanych przedmiotów z drugiego stosu, najwyżej tyle, ile zawiera stos. |
+| `limit` | `i32` | tak | Próg zbyt wysokiego kosztu, domyślnie 40, co najmniej 1. Sama zmiana nazwy jest zawsze możliwa. Klient od 40 poziomów wyświetla „Zbyt drogie!”, nawet gdy wolno odebrać wynik. |
+| `uncapped` | `item` | nie | Wynik bez ograniczenia poziomów zaklęć, pomijany, gdy nic się nie zmienia. Opcjonalne. |
+| `uncapped_cost` | `i32` | nie | Koszt wyniku `uncapped`. Może przekroczyć 32767. Procedura może ustawić `cost` najwyżej na 32767. Opcjonalne. |
+
+## grindstone_prepare
+
+Kamień szlifierski ustala wynik po zmianie jednego ze stosów. Zdarzenie nie zachodzi, gdy oba pola są puste. Procedury obsługi ustalają wynik, który gracz widzi i może odebrać. Anulowanie pozostawia puste pole wyniku. Odbiór opróżnia oba pola wejściowe. Oba pola wejściowe nadal przyjmują tylko przedmioty dozwolone przez grę, czyli takie, które mogą się zużywać lub mają zaklęcia. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Kamień szlifierski, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `first` | `item` | nie | Stos w górnym polu, pomijany, gdy jest pusty. Opcjonalne. |
+| `second` | `item` | nie | Stos w dolnym polu, pomijany, gdy jest pusty. Opcjonalne. |
+| `result` | `item` | tak | Wynik, pomijany, gdy go nie ma. Można ustawić własny wynik. Opcjonalne. |
+| `xp_min` | `i32` | tak | Najmniejsza liczba punktów doświadczenia, od 0 do 1000000. |
+| `xp_max` | `i32` | tak | Największa liczba punktów doświadczenia, od 0 do 1000000. Przy odbiorze liczba jest losowana pomiędzy obiema granicami. Wartości poniżej `xp_min` są traktowane jak `xp_min`. |
+
+## enchanting_prepare
+
+Stół do zaklinania oblicza oferty dla włożonego przedmiotu. Przy pustym polu zdarzenie nie zachodzi. Procedury obsługi ustalają wyświetlane oferty i działanie przycisków. Po anulowaniu nie ma ofert. Ziarno się nie zmienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Stół, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `item` | `item` | nie | Przedmiot. |
+| `enchantable` | `bool` | nie | Czy przedmiot można normalnie zakląć przy stole. Procedura może dodać oferty również dla innych przedmiotów. |
+| `shelves` | `i32` | nie | Liczba biblioteczek w zasięgu stołu, od 0 do 32. Gra uwzględnia najwyżej 15. |
+| `lapis` | `i32` | nie | Lazuryt w stole. |
+| `seed` | `i32` | nie | Ziarno użyte do utworzenia ofert. |
+| `offers` | `list:nbt` | tak | Trzy oferty od góry do dołu. Każda zawiera `required_level`, czyli wymagany poziom od 0 do 32767 (0 oznacza brak oferty), `enchantments`, czyli poziomy od 1 do 255 według identyfikatorów, oraz wskazówkę `clue` i `clue_level`. Bez `clue` serwer wybiera jedno z przyznawanych zaklęć, a pusty ciąg ukrywa wskazówkę. Oferty zużywają odpowiednio 1, 2 lub 3 poziomy i tyle samo lazurytu. Zmiana zaklęć aktualizuje wskazówkę, chyba że zmieniono ją równocześnie. |
+
+## enchanting_apply
+
+Gracz zamierza zakląć przedmiot przy stole do zaklinania. Poza trybem kreatywnym ma wymagany poziom i lazuryt. Anulowanie niczego nie zużywa, a oferty i ziarno pozostają bez zmian. Zdarzenie nie zachodzi, jeśli oferta nie daje żadnego zaklęcia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Stół, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `button` | `i32` | nie | Numer oferty, od 0 do 2 od góry do dołu. |
+| `item` | `item` | tak | Przedmiot przed zaklęciem. Można go zastąpić innym. Książka staje się potem zaklętą książką. |
+| `enchantments` | `nbt` | tak | Zaklęcia według identyfikatorów, z poziomami od 1 do 255. Wyższy poziom już obecnego zaklęcia pozostaje. Pusty znacznik złożony nic nie dodaje, pozostałe skutki nadal obowiązują. |
+| `clue` | `str` | nie | Zaklęcie pokazane graczowi, pomijane przy braku wskazówki. Opcjonalne. |
+| `clue_level` | `i32` | nie | Poziom `clue`. Opcjonalne. |
+| `required_level` | `i32` | nie | Poziom wymagany przez ofertę. |
+| `levels` | `i32` | tak | Zużywane poziomy, domyślnie od 1 do 3, co najmniej 0. Gracz w trybie kreatywnym także je traci. Jeśli inny gracz ma za mało poziomów, nic się nie dzieje. |
+| `lapis` | `i32` | tak | Zużywany lazuryt, domyślnie od 1 do 3, co najmniej 0. Tryb kreatywny nie zużywa lazurytu. Jeśli w pozostałych trybach zapas jest za mały, nic się nie dzieje. |
+
+## smithing_prepare
+
+Stół kowalski ma wynik dla obecnych składników. Procedury obsługi mogą zmienić wynik i zużycie szablonów oraz dodatków. Odebranie wyniku zawsze zużywa jeden przedmiot bazowy. Anulowanie pozostawia puste pole wyniku. Każdy kolejny wynik wymaga osobnej decyzji, również przy stosach składników. Jeżeli stosy nie mieszczą się w zdarzeniu, serwer zapisuje ostrzeżenie w dzienniku i stosuje zwykły wynik gry.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Stół, wartość pomijana przy otwieraniu bez bloku. Opcjonalne. |
+| `recipe` | `str` | nie | Identyfikator pasującej receptury, jeśli istnieje. Obecnie zdarzenie zachodzi tylko wtedy, gdy receptura pasuje. Opcjonalne. |
+| `template` | `item` | nie | Stos szablonów, pomijany, gdy jest pusty. Opcjonalne. |
+| `base` | `item` | nie | Stos przedmiotów bazowych. |
+| `addition` | `item` | nie | Stos dodatków, pomijany, gdy jest pusty. Opcjonalne. |
+| `result` | `item` | tak | Wynik, który otrzyma gracz. Pole jest pomijane, jeśli nie ma wyniku. Ustaw pustą sekwencję bajtów, aby go usunąć. Opcjonalne. |
+| `template_cost` | `i32` | tak | Liczba zużywanych szablonów, od zera do liczby w polu. |
+| `addition_cost` | `i32` | tak | Liczba zużywanych dodatków, od zera do liczby w polu. |

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie (`require-trusted-plugins=false`) serwer przyznaje każde znane uprawnienie wymienione w pliku `plugin.toml`, o ile nie figuruje ono na liście `deny` w pliku `plugins/capabilities.toml`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
 
-Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 33 uprawnień. Pozostałe 24 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
+Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 34 uprawnień. Pozostałe 25 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z ośmioma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
+W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z ośmioma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
 
 Serwer wczyta wtyczkę, nawet jeśli nie otrzymała wszystkich wymaganych uprawnień. W konsoli zobaczysz, których jej brakuje. Dla każdego z nich `has_capability` zwróci fałsz, a każda funkcja wymagająca tego uprawnienia zwróci `missing_capability`. Jeśli nowa wersja wtyczki miałaby otrzymać inny zestaw uprawnień, serwer odmówi [ponownego wczytania wtyczki](reloading.md). Aby zmiana weszła w życie, trzeba wtedy ponownie uruchomić serwer.
+
+Jeśli błąd wyłączy wtyczkę, jej reguły `reserved_loot` nadal obowiązują. Gdy wtyczki brakuje, nie uda się jej wczytać lub nie ma uprawnienia, pojemniki pozostają bez ochrony.
 
 ## Budżety czasu {#budgets}
 

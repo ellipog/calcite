@@ -107,6 +107,8 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
 
+A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
+
 ### Blocks that turn
 
 A structure that's placed turned or mirrored, by `/place`, a structure block, a jigsaw or world generation, and `blocks_transform` turn and mirror the states of vanilla's blocks. A plugin's block stays as it is unless its definition says which of its states each one becomes:

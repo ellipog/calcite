@@ -563,6 +563,20 @@ Mantén `restart: unless-stopped` o `Restart=on-failure`. El supervisor se encar
 
 Igual que Java, Calcite sube su límite de archivos abiertos hasta donde el sistema lo permite. Si aun así queda por debajo de 4096, el registro lo avisa al arrancar el servidor. Súbelo con `LimitNOFILE=` en la unidad de systemd o con `docker run --ulimit nofile=`.
 
+## Varios servidores tras un solo puerto {#several-servers-behind-one-port}
+
+Con un `network.toml` al lado, el proceso que inicias ejecuta varios servidores tras un solo puerto ([Cómo funciona una red de servidores](../../../network-design.md), en inglés). Mantiene el puerto e inicia un supervisor para cada servidor, así que lo que dice esta página vale para cada uno por separado. Esto es lo que cambia:
+
+- **SIGUSR2** al proceso que iniciaste hace lo mismo que `restart` en su consola: todos los servidores en marcha se reinician, uno tras otro. También inicia los que terminaron por sí solos, como uno que falló demasiadas veces. Uno que detuviste sigue detenido y uno dormido sigue dormido. SIGUSR1 no hace nada.
+- **SIGTERM, SIGINT y SIGHUP** detienen todos los servidores. El proceso termina cuando se han detenido.
+- **Un servidor que falla demasiadas veces** termina y los demás siguen. `start SERVER`, `restart` o SIGUSR2 lo inicia de nuevo. Hasta entonces, si es el servidor de entrada, a quien entra se le dice que el servidor está cerrado.
+- **Un servidor que tiene que [detenerse antes](#restarts-that-stop-first)** para reiniciarse lo vuelve a iniciar su supervisor. Sus jugadores van al servidor de entrada. Si es el propio servidor de entrada, se les dice que vuelvan a entrar, y quien entra mientras tanto espera a que esté en marcha.
+- **`update`** instala la nueva compilación para todos los servidores, ya que comparten un programa, y reinicia aquel en el que lo escribiste. Escríbelo en un servidor y luego escribe `restart` en la consola de la red para que los demás también la usen. El proceso que iniciaste, que mantiene el puerto, sigue con la compilación anterior hasta que detengas la red y la inicies de nuevo.
+- **`upgrade`** también cambia el programa para todos los servidores, pero comprueba los plugins y hace la copia de seguridad del mundo solo del servidor en el que lo escribiste. Haz antes una copia de los demás. Después, detén la red e iníciala de nuevo para que todos pasen a la nueva versión de Minecraft.
+- **`auto-update=apply`** se rechaza en una red, porque un servidor cambiaría el programa de los demás.
+- **El registro.** Lo que dice la propia red, como un fallo o un reinicio, está en `logs/latest.log` junto a `network.toml`. Cada servidor tiene su propio registro en su carpeta.
+- **El código de salida** es 0 tras detenerla. Si los servidores terminaron por sí solos, es el del último que lo hizo, y si no se pudo iniciar ninguno, es 1.
+
 ## Guardar el mundo en un plugin de almacenamiento {#keeping-the-world-in-a-storage-plugin}
 
 Los chunks, las entidades y los puntos de interés están en los archivos de región de vanilla, salvo que los guarde un plugin de almacenamiento. Pon el plugin en `plugins/` y concédele `providers` y `dynamic_worlds` en `plugins/capabilities.toml`. Después, crea un mundo nuevo con él o traslada el que ya tienes.
@@ -596,7 +610,7 @@ Antes de activarlo:
 
 - **El mundo se queda quieto.** Nada crece ni se mueve, igual que cuando el servidor está en pausa.
 - **Los plugins también se detienen.** Se descargan cuando el servidor se duerme y se cargan de nuevo cuando despierta, así que entretanto no hacen nada, y el servidor no busca actualizaciones. Si un plugin cambia lo que muestra la lista de servidores, se muestra la última respuesta que dio sin nadie conectado.
-- **RCON, el query y el servidor de gestión deben estar desactivados**, porque nada les respondería. Con alguno activado, el servidor sigue despierto y lo indica en el registro.
+- **RCON, el query, el servidor de gestión y `agent-tools` deben estar desactivados**, porque nada les respondería. Con alguno activado, el servidor sigue despierto y lo indica en el registro.
 - **Ningún plugin puede tener [páginas web](plugins/web-pages.md)**, porque nada respondería por ellas. Mientras alguno las tenga, el servidor sigue despierto y lo indica en el registro. `plugin-web=false` las desactiva.
 - **Necesita que el supervisor mantenga las conexiones**: Linux o macOS, con `crash-guard` y `crash-keep-players` activados y `record-inputs` desactivado. En otro caso, el servidor sigue despierto y lo indica en el registro.
 - Un comando escrito mientras el servidor guarda para dormirse se pierde. `stop` no.

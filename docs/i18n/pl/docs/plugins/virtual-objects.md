@@ -34,7 +34,7 @@ Zmiany wchodzą w życie natychmiast po powrocie z funkcji, a do graczy trafiaj�
 | Rodzaj | Opis |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Bloki](#fake-blocks) wyświetlane w miejscu prawdziwych bloków. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | [Byt](#fake-entities-and-holograms), w tym także byt wyświetlający. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | [Byt](#fake-entities-and-holograms), w tym także byt wyświetlający lub [wirtualny gracz](#fake-players). |
 | `VIRTUAL_KIND_HOLOGRAM` | [Wiersze tekstu](#fake-entities-and-holograms) unoszące się we wskazanym miejscu. |
 | `VIRTUAL_KIND_BOSS_BAR` | [Pasek bossa](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | [Panel boczny, drużyna lub wyniki](#virtual-hud) na liście graczy albo pod ich nazwami. |
@@ -186,7 +186,7 @@ Wirtualny blok widzi tylko klient. Przy wszystkich obliczeniach serwer nadal bie
 
 ## Wirtualne byty i hologramy {#fake-entities-and-holograms}
 
-Jeden obiekt reprezentuje jeden wirtualny byt. Może to być dowolny typ bytu, który serwer potrafi wysłać do klienta, z wyjątkiem gracza i smoka Endu. Hologram to byt wyświetlający wiersze tekstu, zawsze zwrócony w stronę patrzącego.
+Jeden obiekt reprezentuje jeden wirtualny byt. Może to być dowolny typ bytu, który serwer potrafi wysłać do klienta, z wyjątkiem smoka Endu. Hologram to byt wyświetlający wiersze tekstu, zawsze zwrócony w stronę patrzącego.
 
 | Pole | Typ | Opis |
 | --- | --- | --- |
@@ -198,12 +198,18 @@ Jeden obiekt reprezentuje jeden wirtualny byt. Może to być dowolny typ bytu, k
 | `data` | Int | Tylko dla wirtualnego bytu. Dane z pakietu tworzącego byt, na przykład identyfikator stanu spadającego bloku. Tak jak w przypadku prawdziwego spadającego bloku każdy klient otrzymuje identyfikator zgodny z własną numeracją stanów. Domyślnie 0. |
 | `invisible` | Byte | Tylko dla wirtualnego bytu. Wartość 1 oznacza byt niewidoczny, a 0 widoczny. |
 | `pose` | String | Tylko dla wirtualnego bytu. Nazwa pozy zapisana małymi literami, na przykład `"crouching"` lub `"sleeping"`. |
+| `name` | String | Tylko dla [wirtualnego gracza](#fake-players). Nazwa o długości od 1 do 16 znaków. Wirtualny gracz musi ją mieć. |
+| `skin` | Tag złożony | Tylko dla [wirtualnego gracza](#fake-players). Skórka w formacie zwracanym przez `player_skin`. Pusty tag oznacza domyślną skórkę, która obowiązuje też, gdy nie podasz tego pola. |
+| `equipment` | Tag złożony | Tylko dla wirtualnego bytu żywego typu. Trzymane i noszone przedmioty w formacie zwracanym przez `item_make`, według miejsca: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` i `saddle`. Pusty tag opróżnia miejsce. Wymaga API 1.65. |
+| `look_range` | Int | Tylko dla wirtualnego bytu żywego typu. Z ilu bloków byt patrzy na gracza, od 0 do 64. Każdy gracz widzi, że byt patrzy właśnie na niego, a gracze stojący dalej widzą go zwróconego zgodnie z `rotation`. Domyślnie 0, czyli nigdy. Wymaga API 1.65. |
 | `lines` | Lista | Tylko dla hologramu. Do 256 wierszy, każdy w postaci ciągu znaków lub komponentu tekstowego. |
 | `nbt` | Tag złożony | Wartości z poniższej listy w formacie używanym do zapisu bytu. |
 
 W `nbt` dla dowolnego typu bytu możesz podać `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` i `TicksFrozen`. Byty wyświetlające blok, przedmiot lub tekst obsługują też wspólne pola wyświetlania (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) oraz pola właściwe dla danego typu. Dla bloku jest to `block_state`, dla przedmiotu `item` i `item_display`, a dla tekstu `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` i `alignment`. Dla bytu interakcji możesz podać `width`, `height` i `response`. Serwer odczytuje wartości tak samo jak przy wczytywaniu danego bytu. Jeśli nie potrafi odczytać wartości, pozostawia wartość domyślną. Tekst hologramu pochodzi z pola `lines` niezależnie od zawartości `nbt`.
 
-Przy aktualizacji możesz podać dowolne z tych pól. Pozostałe zachowują swoje wartości. Wartości z `nbt` uzupełniają wcześniej podane dane. Po zmianie `type` obowiązuje zasięg nowego typu, chyba że podasz `range`. Z dotychczasowych wartości `nbt` pozostają tylko te dozwolone dla wszystkich typów. Każdy gracz widzi łącznie do 4096 wirtualnych bytów ze wszystkich wtyczek. Pola obiektu wraz z wierszami tekstu i wartościami `nbt` ze wszystkich aktualizacji mogą zajmować do 256 KiB. Każdy ciąg znaków może mieć do 65 535 bajtów w kodowaniu Modified UTF-8. W formacie używanym przy restarcie na gorąco listy i tagi złożone mogą mieć do 512 poziomów zagnieżdżenia. Wiersz tekstu znajduje się na czwartym poziomie, a wartość `nbt` na drugim. Do limitu 1 048 576 wirtualnych bloków na jedno wykonanie pola wliczają się jako jeden blok plus kolejny za każde 16 bajtów. Wirtualne byty i hologramy jednej wtyczki mogą zajmować łącznie do 32 MiB. Próba utworzenia lub aktualizacji obiektu, która przekroczyłaby ten limit, zwraca `denied`.
+Przy aktualizacji możesz podać dowolne z tych pól. Pozostałe zachowują swoje wartości. Wartości z `nbt` uzupełniają wcześniej podane dane. Po zmianie `type` obowiązuje zasięg nowego typu, chyba że podasz `range`. Z dotychczasowych wartości `nbt` pozostają tylko te dozwolone dla wszystkich typów. Znikają też pola `name` i `skin` wirtualnego gracza oraz `equipment` i `look_range`. Przy aktualizacji `equipment` zmienia tylko podane miejsca. Każdy gracz widzi łącznie do 4096 wirtualnych bytów ze wszystkich wtyczek. Pola obiektu wraz z wierszami tekstu i wartościami `nbt` ze wszystkich aktualizacji mogą zajmować do 256 KiB. Każdy ciąg znaków może mieć do 65 535 bajtów w kodowaniu Modified UTF-8. W formacie używanym przy restarcie na gorąco listy i tagi złożone mogą mieć do 512 poziomów zagnieżdżenia. Wiersz tekstu znajduje się na czwartym poziomie, a wartość `nbt` na drugim. Do limitu 1 048 576 wirtualnych bloków na jedno wykonanie pola wliczają się jako jeden blok plus kolejny za każde 16 bajtów. Aktualizacja podająca tylko `pos`, `rotation` lub oba pola liczy się jako jeden blok i jeszcze jeden na każdego gracza, któremu byt jest pokazywany, więc przy przesuwaniu bytu pomijaj pozostałe pola. Wirtualne byty i hologramy jednej wtyczki mogą zajmować łącznie do 32 MiB. Próba utworzenia lub aktualizacji obiektu, która przekroczyłaby ten limit, zwraca `denied`.
+
+Aktualizacja może też zawierać `animation`, czyli ruch, który wirtualny byt żywego typu wykonuje jeden raz: `swing_main_hand`, `swing_off_hand` lub `hurt`. Ręka wykonuje ruch właściwy dla trzymanego przedmiotu, a `hurt` nie odtwarza dźwięku. Widzą to tylko gracze, którzy mają wtedy byt w zasięgu, i nic z tego nie jest zapamiętywane. Podaj ją samą albo razem z `pos` i `rotation`, co łącznie liczy się tak samo jak samo przesunięcie. Wymaga API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -223,11 +229,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-Tak jak w przypadku prawdziwego bytu serwer wysyła graczowi wirtualny byt, gdy klient ma już jego chunk, a odległość w poziomie nie przekracza ani zasięgu bytu, ani zasięgu widzenia gracza. Gdy te warunki przestają być spełnione, serwer usuwa byt, a gdy znów są spełnione, wysyła go ponownie. Przy zmianie położenia lub wartości pól serwer wysyła tylko odpowiednią aktualizację. Przy zmianie typu lub świata usuwa byt i wysyła go od nowa.
+Tak jak w przypadku prawdziwego bytu serwer wysyła graczowi wirtualny byt, gdy klient ma już jego chunk, a odległość w poziomie nie przekracza ani zasięgu bytu, ani zasięgu widzenia gracza. Gdy te warunki przestają być spełnione, serwer usuwa byt, a gdy znów są spełnione, wysyła go ponownie. Przy zmianie położenia lub wartości pól serwer wysyła tylko odpowiednią aktualizację. Przy zmianie typu, świata, nazwy lub skórki usuwa byt i wysyła go od nowa.
 
 Wirtualny byt widzi tylko klient. Byt sam się nie porusza, nie spada ani nie wydaje dźwięków. Ma ujemny identyfikator sieciowy, więc nie zajmuje żadnego identyfikatora z puli prawdziwych bytów ani nie dzieli go z prawdziwym bytem. Jeśli surowy pakiet wysłany przez wtyczkę utworzy u klienta prawdziwy byt z identyfikatorem wirtualnego bytu, wirtualny byt otrzyma u tego klienta inny identyfikator.
 
 Zasubskrybuj zdarzenie `virtual_interact`, aby otrzymywać informacje o tym, kiedy gracze atakują wirtualne byty utworzone przez twoją wtyczkę lub ich używają. Zdarzenie zawiera gracza, uchwyt obiektu wirtualnego i rodzaj akcji. Przy użyciu bytu dowiesz się też, której ręki gracz użył, gdzie trafił względem bytu i czy trzymał wciśnięty klawisz skradania. Te trzy wartości pochodzą od klienta. Gra nie wykonuje żadnej domyślnej akcji. Serwer ignoruje kliknięcia wirtualnego bytu usuniętego przy przeładowaniu wtyczki.
+
+## Wirtualni gracze {#fake-players}
+
+Wirtualny byt typu `player` to wirtualny gracz, na przykład sprzedawca. Wymaga API 1.65. Starszy serwer zwraca `bad_argument`.
+
+`calcite.kit.FakeEntity` buduje specyfikację. Do aktualizacji zacznij od pustego i podaj tylko to, co się zmienia.
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+Działa tak jak każdy inny wirtualny byt, także przy kliknięciach. Nie ma go na liście graczy, a serwer nie liczy go jako gracza. Klient mimo to podpowiada jego nazwę podczas pisania na czacie.
+
+Tekst nad głową pochodzi z pola `name`, a nie z `CustomName`. Aby zmienić jego kolor, ukryć go lub coś do niego dodać, utwórz [drużynę](#virtual-hud) z tą nazwą w `members` i pokaż ją tym samym graczom. Wirtualny gracz o tej samej nazwie co prawdziwy należy do tej samej drużyny, więc prefiks lub kolor jednego widać też u drugiego.
+
+Klient wyświetla tylko skórki podpisane przez Mojang, dlatego podaj też `signature`. Bez podpisu widać domyślną skórkę.
 
 ## Przeładowanie wtyczki i restart serwera {#reloads-and-restarts}
 

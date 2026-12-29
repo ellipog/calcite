@@ -51,7 +51,7 @@ import std.zstd
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, HELD_LIMIT, Held, HeldCount, HeldSaves, Known, PACKED_LIMIT, RETRY_NS, RecordKey, Room, newest_sections, resolved, section_bytes, section_number}
 import storage.region.{Compression, External, ReadError, Stored, empty_stream, encode, unpack}
-import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
+import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, SyncThreads, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, decode_section_entry, read_section_state, section_revision, validate_section_snapshot, validate_zstd_frame, wire_section_revision}
 import storage.unsynced.{Unsynced}
 import storage.world.{FirstLevel, join}
@@ -3558,10 +3558,11 @@ impl RecordStore {
 
     /// Writes each of `records`, its position and its bytes from `encode_tag`, or none to delete
     /// it, in order, with `now` their time, in seconds since 1970: those that failed, with why.
-    /// Anvil writes them as `RegionStorage.write` does, and where that fails, every record fails
-    /// with it, as before. A delete of anything but an entity chunk, and an empty save, are refused
-    /// and fail, and nothing is written of them. `times` has when each was taken, by its place, where
-    /// that's known: an instance is given none that's older than what it has (CAL-3281).
+    /// Anvil writes them as `RegionStorage.write_each` does: with `sync-chunk-writes`, those in a region
+    /// file that can't be written fail, and without, every record fails with one. A delete of anything
+    /// but an entity chunk, and an empty save, are refused and fail, and nothing is written of them.
+    /// `times` has when each was taken, by its place, where that's known: an instance is given none
+    /// that's older than what it has (CAL-3281).
     pub fn write(mut self, records: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>, times: List<(ChunkPos, Instant)> = [], pregen: bool = false) -> WriteFailures {
         var out = WriteFailures()
         if let why = self.after_close() {
@@ -3768,6 +3769,15 @@ impl RecordStore {
         return RevisionRead.Failed(false, String("the store does not expose provider revisions"))
     }
 
+    /// Whether saves in several region files take about as long as in one: each is synced as it's written, all
+    /// at the same time.
+    pub fn syncs_together(self) -> bool {
+        return match self.backend {
+            Backend.Anvil(storage) => storage.syncs_writes(),
+            Backend.Instance(_) => false,
+        }
+    }
+
     /// Forces what's written to the disk, as `RegionStorage.sync_all` does, or has the instance
     /// make its saves durable: none, or why it couldn't.
     pub fn sync(mut self) -> String? {
@@ -3922,14 +3932,7 @@ impl RecordStore {
         let id = self.id.copy()
         match mut self.backend {
             Backend.Anvil(storage) => {
-                match storage.write(records, now, mut lines) {
-                    ok => {},
-                    err(e) => {
-                        for (pos, _) in records {
-                            out.failed.push((pos, "{e}"))
-                        }
-                    },
-                }
+                for (pos, e) in storage.write_each(records, now, mut lines) { out.failed.push((pos, "{e}")) }
             },
             Backend.Instance(link) => {
                 write_instance(mut link, kind, records, id, mut lines, mut out, times)
@@ -3947,14 +3950,7 @@ impl RecordStore {
         match mut self.backend {
             Backend.Anvil(storage) => {
                 var owned_records = records
-                match storage.write_taking(mut owned_records, now, mut lines) {
-                    ok => {},
-                    err(e) => {
-                        for (pos, _) in owned_records {
-                            out.failed.push((pos, "{e}"))
-                        }
-                    },
-                }
+                for (pos, e) in storage.write_taking(mut owned_records, now, mut lines) { out.failed.push((pos, "{e}")) }
             },
             Backend.Instance(link) => {
                 write_instance(mut link, kind, records, id, mut lines, mut out, times)
@@ -4627,6 +4623,8 @@ pub struct StoreOwners {
     held_limit: u64 = HELD_LIMIT
     packed_limit: u64 = PACKED_LIMIT
     retry_ns: u64 = RETRY_NS
+    // What the region files of all its Anvil stores are written and synced on, several at a time.
+    threads: SyncThreads
 }
 
 // A provider world's stores held open: its ID and its folder.
@@ -4658,7 +4656,7 @@ impl StoreOwners {
     pub fn new() -> StoreOwners {
         let released = Receiver<Released>()
         let to_released = released.sender()
-        return StoreOwners { released: released, to_released: to_released }
+        return StoreOwners { released: released, to_released: to_released, threads: SyncThreads.new() }
     }
 
     /// A crash recovery's, whose calls may take longer.
@@ -4699,6 +4697,7 @@ impl StoreOwners {
         for kind in kinds() {
             var store = RecordStore.anvil(id.copy(), kind, join(folder.copy(), String(kind.folder())), sync)
             store.released = some(self.to_released.copy())
+            if let Backend.Anvil(storage) = mut store.backend { storage.share_threads(self.threads.share()) }
             stores.put(kind, store)
         }
         return stores

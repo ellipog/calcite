@@ -52,7 +52,7 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 | `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. |
 | `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
 
-Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab.
+Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab. Die Momentaufnahmen für `reserved_loot` sind schreibgeschützt.
 
 ## Eigene Gegenstände {#custom-items}
 
@@ -266,7 +266,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut.
+Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut. In reservierten Menüs, die nur Entnahmen zulassen, können mehrere Umschaltklicks aus demselben Tick verschiedene noch unveränderte Slots erreichen. Jeder Klick muss einzeln bestätigt werden.
 
 Damit Spieler Gegenstände im Menü aufbewahren können, rufst du `inventory_set_virtual_interactive` nach `inventory_track_virtual` auf. Für die ersten beiden Reihen einer Truhe setzt du `put` und `take` jeweils auf `(1u64 << 18) - 1`. Alle übrigen Slots bleiben Schaltflächen. In den beiden Reihen lassen sich Gegenstände wie in einer Truhe verschieben. Nach jedem Klick liefert `"virtual_menu"` den neuen Inhalt der Slots. Dein Plugin verwaltet diese Gegenstände selbst. Speichere sie daher nach jedem Klick. Beim Schließen erhalten Spieler nur den Stapel am Cursor zurück. Mit `closed` erhältst du noch einmal den Inhalt der Slots.
 

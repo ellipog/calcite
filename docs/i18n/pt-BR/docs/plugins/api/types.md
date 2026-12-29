@@ -362,7 +362,7 @@ Para que o servidor chama uma instância live, além das chamadas que todo plugi
 | `player_leave` | 22 | Um jogador está prestes a sair, antes de ser salvo: ainda pode ser lido e alterado. Entrada: seu identificador como `u64` little-endian. |
 | `payload` | 23 | O cliente de um jogador enviou um payload personalizado em um canal cujo namespace é o ID do plugin, registrado ou não. Entrada: o identificador do jogador como `u64` little-endian, o canal precedido do seu tamanho como `u32` little-endian e os dados do payload. |
 | `block_entity_data` | 24 | O servidor pôs NBT em uma das entidades de bloco do plugin: `/data`, `/setblock`, `/fill` e `/clone`, uma estrutura ou o item com que foi colocada; ou ela chegou ao mundo sem o `place` do seu bloco, que o `strict` de `/setblock`, `/fill`, `/clone` e `/place template` omite, com ou sem NBT. Vem depois do `place` do bloco, se houver, quando termina o passo que o fez. O que uma estrutura pôs ali tem `calcite:placed`, um byte 1, também em um chunk que é gerado, até que `live_block_entity_write` ponha outra coisa. O que `live_block_entity_write` põe não é avisado. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian e o estado do bloco como `u32` little-endian, seguidos do que ela contém agora, como `live_block_entity_read` o dá. |
-| `container_read` | 25 | Um funil, carrinho com funil, liberador ou fabricador quer colocar uma pilha em um dos blocos do plugin cuja definição tem `container`, ou retirar uma. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado do bloco como `u32` little-endian e o lado pelo qual é acessado como `u32` little-endian. Não responda nada se agora não há contêiner; do contrário o byte 1 e, para cada slot que esse lado alcança, em ordem, seu número e o tamanho da sua pilha como `u32` little-endian e a pilha. |
+| `container_read` | 25 | Um funil, carrinho com funil, liberador ou fabricador quer colocar uma pilha em um dos blocos do plugin cuja definição tem `container`, ou retirar uma, ou a instância de outro plugin acessa o bloco com `live_container` e semelhantes, o que exige `container_shared`. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado do bloco como `u32` little-endian e o lado pelo qual é acessado como `u32` little-endian. Não responda nada se agora não há contêiner; do contrário o byte 1 e, para cada slot que esse lado alcança, em ordem, seu número e o tamanho da sua pilha como `u32` little-endian e a pilha. Se ela não indica um lado, o lado é 6, que abrange todos os slots. |
 | `container_may` | 26 | Se uma pilha pode entrar em um slot que `container_read` deu, `canPlaceItem` e `canPlaceItemThroughFace`, ou ser retirada dele, `canTakeItem` e `canTakeItemThroughFace`. Entrada como em `container_read`, seguida do slot e de 1 para retirar ou 0 para colocar, como `u32` little-endian, e da pilha: a que é colocada, ou toda a do slot. Responda o byte 1 se pode, ou 0. A um plugin que responde `container_fits`, isto só é perguntado para uma pilha a retirar. |
 | `container_set` | 27 | Um slot que `container_read` deu tem agora outra pilha. Entrada como em `container_read`, seguida do slot como `u32` little-endian e da pilha. |
 | `chunk_watch` | 28 | O cliente de um jogador está prestes a receber um chunk com entidades de bloco do plugin: grave com `live_block_entity_write` o que mudou nelas desde então, e é isso que o cliente recebe. Entrada: o identificador do jogador como `u64` little-endian, e depois como em `chunk_load`. |
@@ -596,6 +596,16 @@ Uma face de um bloco.
 | `south` | 3 | +Z. |
 | `west` | 4 | -X. |
 | `east` | 5 | +X. |
+
+### LootAction
+
+O que o plugin que reservou o recipiente solicita quando um jogador o abre.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | Negar a abertura ou retirar uma solicitação anterior. |
+| `resume` | 1 | Retomar uma visualização salva sem sortear os itens de novo. |
+| `roll` | 2 | Sortear os itens da tabela de saque para este jogador. |
 
 ### ClickAction
 

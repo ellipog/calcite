@@ -108,7 +108,7 @@ Um plugin da loja é instalado com `/plugin install` ([Instalar plugins](../guid
 
 Inicie o servidor. Por padrão, um pacote fora da lista roda o `plugin.wasm`, se houver um, ou senão a biblioteca nativa dele. Com `require-trusted-plugins=true`, adicione o ID do manifesto a `trusted-plugins` para rodar a biblioteca nativa ou selecione o build WASM dele com `wasm-plugins`. `trusted-source-plugins` só autoriza builds locais com `--safe-only` a partir do código-fonte. Veja [calcite.properties](../guide/configuration.md#plugins).
 
-O código nativo roda sem isolamento e pode ser executado assim que a biblioteca é aberta. Por padrão, todo plugin recebe as capacidades que solicita, esteja na lista ou não. Com `require-trusted-plugins=true`, `trusted-plugins` concede todas as capacidades solicitadas, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` e `protect_mining`. A lista confia no ID, não em um arquivo específico. Verifique qualquer binário nativo antes de instalá-lo, inclusive as substituições.
+O código nativo roda sem isolamento e pode ser executado assim que a biblioteca é aberta. Por padrão, todo plugin recebe as capacidades que solicita, esteja na lista ou não. Com `require-trusted-plugins=true`, `trusted-plugins` concede todas as capacidades solicitadas, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` e `protect_mining`. A lista confia no ID, não em um arquivo específico. Verifique qualquer binário nativo antes de instalá-lo, inclusive as substituições.
 
 ## Cargos dos jogadores {#player-ranks}
 
@@ -119,6 +119,8 @@ Plugins nativos e WASM podem usar `player_join` ou `tick_start` global. As alter
 - Solicite `session_op` para `player_set_op_level`. `player_admin` não basta. Com `require-trusted-plugins=true`, um plugin chamado `ranks` também precisa de `grant = ["session_op"]` em `[plugins.ranks]` no arquivo `plugins/capabilities.toml`. `player_set_op_level(player, 0)` suspende as permissões de operador. Os níveis 1 a 4 permitem comandos que podem fazer alterações persistentes. `player_clear_op_level(player)`, a desconexão ou o descarregamento restauram o nível atual de `ops.json`. O nível temporário não é salvo.
 
 ## Publicar via MCP {#publish-through-mcp}
+
+[API da loja de plugins](store-api.md) mostra como conectar um agente, publicar pelo GitHub Actions e consultar a loja.
 
 Emita uma chave de criador em uma conta autenticada no diretório. Clientes HTTP enviam a chave como token Bearer para `POST /mcp`. Para stdio, compile o agente com `calx build src/directory/agent.calx -o build/directory-agent`. Informe a URL completa, o caminho absoluto da chave e o caminho absoluto de um diretório de pacotes dedicado e confiável. Use HTTPS, exceto em conexões de loopback local.
 

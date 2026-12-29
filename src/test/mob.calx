@@ -35,6 +35,7 @@ import random.source.{RandomSource}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import world.damage.{Damage, DamageTypes}
+import world.living.{Death, same_worn}
 import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
@@ -51,7 +52,7 @@ import world.effects.{ActiveEffect, OOZING, WEAKNESS, WEAVING, WIND_CHARGED}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.entities.{EntityTicking, Entities, MobClaims, StackSizes, dismounts_underwater}
-import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, Value}
+import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
 import world.entity_facts.{CREATURE, MONSTER, types as entity_types}
 import world.experience_orb.{Follower}
 import world.raids.{RaidView}
@@ -559,7 +560,44 @@ fn despawning(s: Setup) {
     check(mb.living.body.random.next_long() == mirror.next_long() and mb.no_action_time == 700, "doing nothing past 32 blocks didn't draw its chance")
     var near = mooshroom(s, 8, 155)
     near.no_action_time = 700
+    var roll = near.living.body.random
+    _ = roll.next_int_below(800)
     check(not near.check_despawn(false, some(10.0 * 10.0)) and near.no_action_time == 0, "within 32 blocks its ticks doing nothing didn't start again")
+    check(near.living.body.random.next_long() == roll.next_long(), "a nearby idle mob skipped its draw before resetting")
+    var zombie = animal(s, ZOMBIE, "zombie", 10, 155)
+    zombie.no_action_time = 600
+    var quiet = zombie.living.body.random
+    check(not zombie.check_despawn(false, some(128.0 * 128.0)), "a zombie despawned at exactly 128 blocks")
+    check(zombie.no_action_time == 600 and zombie.living.body.random.next_long() == quiet.next_long(), "a zombie rolled or reset at 600 ticks on the boundary")
+    zombie.living.body.vehicle = some(11)
+    check(not zombie.check_despawn(false, some(129.0 * 129.0)), "a mounted zombie lost its persistence")
+    zombie.living.body.vehicle = none
+    check(zombie.check_despawn(false, some(129.0 * 129.0)), "an unmounted zombie stayed beyond 128 blocks")
+    // Mob.checkDespawn continues past the first discard. At 128 blocks only
+    // a winning roll removes the zombie. At 129 it still takes the same draw.
+    // The first nextInt(800) is 560 for seed 0 and 0 for seed 923.
+    for (seed, distance, gone) in [(0i64, 129.0, true), (0i64, 128.0, false), (923i64, 129.0, true), (923i64, 128.0, true)] {
+        var far = animal(s, ZOMBIE, "zombie", 12, 155)
+        far.no_action_time = 601
+        far.living.body.random = LegacyRandom.new(seed)
+        var expected = LegacyRandom.new(seed)
+        _ = expected.next_int_below(800)
+        let d = some(distance * distance)
+        let before = far.check_despawn_readonly(false, d)
+        check(far.check_despawn(false, d) == gone, "wrong idle zombie despawn")
+        check(far.living.body.random.raw_seed() == expected.raw_seed(), "a far idle zombie did not draw exactly once")
+        check(before == 2 and far.no_action_time == 601, "the idle draw must run without resetting the timer")
+    }
+    var edge = animal(s, ZOMBIE, "zombie", 13, 155)
+    edge.no_action_time = 600
+    let outside = some(129.0 * 129.0)
+    let seed_before = edge.living.body.random.raw_seed()
+    check(edge.check_despawn_readonly(false, outside) == 1 and edge.check_despawn(false, outside), "a far zombie stayed at 600 ticks")
+    check(edge.living.body.random.raw_seed() == seed_before, "a far zombie rolled at 600 ticks")
+    edge.no_action_time = 601
+    edge.persistence_required = true
+    check(edge.check_despawn_readonly(false, outside) == 0 and not edge.check_despawn(false, outside), "a persistent zombie despawned")
+    check(edge.living.body.random.raw_seed() == seed_before, "a far persistent zombie drew an idle chance")
     var stays = mooshroom(s, 9, 155)
     stays.persistence_required = true
     stays.no_action_time = 700
@@ -2680,6 +2718,51 @@ fn slime_near_ground(s: Setup) {
     println("slime_near_ground: heard as it lands, and one a hair above the ground stays there")
 }
 
+// Every player is within 32 blocks, so a distance bound suffices for despawning. Only the
+// second group has a player the slime may target, four blocks off among twelve farther away.
+fn slime_among_players(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone"), flat: true }
+    for near in [false, true] {
+        var store = Entities.new()
+        var fresh = animal(s, SLIME, "slime", 100, 777i64)
+        fresh.set_slime_size(1, true)
+        fresh.living.snap_to(4.5, 1.0, 4.5, 0.0f32, 0.0f32)
+        store.add_mob(fresh)
+        // Give it the same settled turn in mid-hop as in slime_near_ground.
+        var sounds = List<EntitySound>()
+        for _ in 0..40 {
+            store.tick(s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, mut sounds)
+            _ = store.take_shown()
+        }
+        var slime = store.lend_mob(100) ?? panic("the slime's gone")
+        slime.living.body.y = 3.0
+        slime.living.body.vx = 0.0
+        slime.living.body.vy = -0.1
+        slime.living.body.vz = 0.0
+        slime.living.body.fall = 0.0
+        slime.living.body.on_ground = false
+        // On tick 42 its target selector runs. Seed 10 draws 113 for the ambient sound,
+        // then 0 for the one-in-five chance to look for a player.
+        slime.living.body.tick_count = 41
+        slime.living.body.random.set_seed(10)
+        let (x, z) = (slime.living.body.x, slime.living.body.z)
+        store.give_back_mob(slime)
+        var players = List<Follower>()
+        for i in 1..=13 {
+            let dx = if near and i == 1 { 4.0 } else { 23.0 + 0.5 * f64(i) }
+            players.push(Follower { id: i, x: x + dx, y: 1.0, z: z, eyes: 1.62f32, spectator: false, dead: false, enemy: true, uuid: some((1i64, i64(i))) })
+        }
+        let before = store.fast_slime_hits
+        store.begin_tick()
+        while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, players, mut sounds) {}
+        store.end_tick()
+        let expected: i32? = if near { some(1) } else { none }
+        check(store.mob(100).target == expected, if near { "the slime missed the nearest player" } else { "the slime chose a distant player" })
+        check((store.fast_slime_hits > before) != near, "the slime took the wrong path")
+        check(store.mob(100).no_action_time == 1, "a slime close to players didn't start its idle time again")
+    }
+}
+
 fn slimes(s: Setup) {
     var nobody = Unmade {}
     let fresh = animal(s, SLIME, "slime", 7, 155)
@@ -3572,6 +3655,17 @@ fn pushing(s: Setup) {
     // The pig's own push pushed the player away from it too, kept for the server (CAL-174).
     let by_pig = near.take_player_pushes()
     check(by_pig.len() == 1 and by_pig[0] == (1, -q, 0.0), "a pig's push of a player wasn't kept")
+    // A push from a saved place across a section edge must return the
+    // pusher to its current place with the impulse from the old one.
+    var away = Entities.new()
+    var saved = still_pig(s, 9001, 21.4, 0.5)
+    saved.push_place = some((10.4, 1.0, 0.5))
+    away.add_mob(saved)
+    away.place_player(1, 10.0, 1.0, 0.5)
+    tick_once(s, mut away, w, players)
+    let back_here = away.mob(9001)
+    check(back_here.push_place == none and back_here.living.body.x == 21.4 and back_here.living.body.vx == q, "saved push did not restore the pig")
+    check(away.take_player_pushes() == by_pig, "saved push did not reach the original player")
     let found = near.pushed_by_player(1, 10.0, 0.5, player, true, true, none, s.lf, s.f, w, [])
     check(found == 1 and near.mob(7).living.body.vx == q + q, "a player didn't push a pig away")
     let back = near.take_player_pushes()
@@ -3965,6 +4059,26 @@ fn still_pig(s: Setup, id: i32, x: f64, z: f64) -> Mob {
     return m
 }
 
+// A moving pig leaves section zero on the first turn. The next turns
+// stay in the new section. Check the tracker against the actual section map.
+fn finished_sections(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    store.set_check_entities(true)
+    var pig = animal(s, PIG, "pig", 9001, 155)
+    pig.living.snap_to(15.875, 1.0, 0.5, 0.0f32, 0.0f32)
+    pig.living.body.vx = 1.5
+    store.add_mob(pig)
+    for _ in 0..3 {
+        tick_once(s, mut store, w, List<Follower>())
+        let cached = store.track_place(9001)!
+        store.debug_no_hot_reads = true
+        let direct = store.track_place(9001)!
+        store.debug_no_hot_reads = false
+        check(cached == direct and direct.0 >= 16.0 and direct.0 < 32.0 and not direct.2, "pig's position disagreed with its section")
+    }
+}
+
 fn cod_school(s: Setup) {
     let w = World { stone: f_state(s.f, "minecraft:stone"), water: some(f_state(s.f, "minecraft:water")) }
     var store = Entities.new()
@@ -3984,6 +4098,9 @@ fn cod_school(s: Setup) {
     }
     check(store.mob(7).school_size == 2 and store.mob(7).needs_school(), "the leader stopped checking its school")
     check(store.mob(8).follows_leader() and not store.mob(8).needs_school(), "the follower lost its leader while waiting")
+    check(store.mob(7).told.is_empty() and store.mob(8).told.is_empty(), "a fish kept its school message after delivery")
+    tick_once(s, mut store, w, List<Follower>())
+    check(store.mob(7).school_size == 2 and store.mob(8).leader == some(7), "the following turn repeated or lost the school change")
 }
 
 // A tick of `store`'s entities in `w` with `players`.
@@ -4002,6 +4119,17 @@ fn f_state(f: Facts, name: str) -> u32 {
 // Freezing hurts a blaze, a strider and a magma cube five times as much, `#freeze_hurts_extra_types`,
 // and a zombie as much as it says (CAL-577).
 fn freeze_hurts(s: Setup) {
+    var pig = still_pig(s, 9, 0.5, 0.5)
+    let snow = World { stone: f_state(s.f, "minecraft:stone") }
+    let speed = pig.living.attributes.value(s.lf.movement_speed)
+    pig.living.body.tick_count = 40
+    pig.living.body.in_powder_snow = true
+    pig.living.freeze_for_ticks(s.lf, 140)
+    check(pig.living.ai_end(s.lf, s.f, s.t, snow), "a fully frozen pig missed its damage tick")
+    check(pig.living.attributes.value(s.lf.movement_speed) < speed, "a fully frozen pig didn't slow down")
+    pig.living.data.set(TICKS_FROZEN, Value.Number(0))
+    check(not pig.living.ai_end(s.lf, s.f, s.t, snow), "a thawed pig took freeze damage")
+    check(pig.living.attributes.value(s.lf.movement_speed) == speed, "a thawed pig kept the speed penalty")
     for (species, name, lost) in [(BLAZE, "blaze", 5.0f32), (STRIDER, "strider", 5.0f32), (MAGMA_CUBE, "magma_cube", 5.0f32), (ZOMBIE, "zombie", 1.0f32)] {
         var mob = animal(s, species, name, 7, 155)
         let before = mob.living.health()
@@ -4101,6 +4229,30 @@ fn hurt_draws(s: Setup) {
     println("hurt draws: immunity, then immunity, armor effectiveness and protection in its actuallyHurt")
 }
 
+// A queue taken for the level keeps the loot and the order of events after the mob reuses it.
+fn queued_death(s: Setup) {
+    var cow = animal(s, COW, "cow", 9, 155)
+    var death = Death { x: 1.0, y: 2.0, z: 3.0, damage: 17 }
+    death.this = some(LootEntity { kind: String("minecraft:cow") })
+    death.attacker = some(LootEntity { kind: String("minecraft:player") })
+    death.direct_attacker = some(LootEntity { kind: String("minecraft:arrow") })
+    death.equipment.push(Tag.Str(String("boots")))
+    cow.living.show(Shown.Event(3i8), 0)
+    cow.living.show(Shown.Died(Box(death)), 2)
+    cow.living.show_in_order(Shown.Damaged(17), 1, 0)
+    let queued = cow.living.shown.copy()
+    cow.living.shown.clear()
+    cow.living.shown_after.clear()
+    cow.living.show(Shown.Check, 0)
+    check(queued.len() == 3 and queued[0] == Shown.Event(3i8) and queued[1] == Shown.Damaged(17), "a copied death queue lost its order")
+    let Shown.Died(record) = queued[2] else panic("a copied queue lost the death")
+    let victim = record.value.this else panic("a copied death lost the victim")
+    let killer = record.value.attacker else panic("a copied death lost the attacker")
+    let arrow = record.value.direct_attacker else panic("a copied death lost the projectile")
+    check(victim.kind == "minecraft:cow" and killer.kind == "minecraft:player" and arrow.kind == "minecraft:arrow", "a copied death mixed up its loot contexts")
+    check(record.value.damage == 17 and record.value.equipment[0] == Tag.Str(String("boots")), "a copied death lost the damage or equipment")
+}
+
 // A mob's death loot is a player's kill only while it still remembers the player who hurt it,
 // `dropAllDeathLoot`'s `playerKilled`, `lastHurtByPlayerMemoryTime` over 0 (CAL-1353): a cow
 // killed with its memory at 1 dies a player's kill, and one killed with it at 0 doesn't, though
@@ -4123,8 +4275,8 @@ fn player_kills(s: Setup) {
         for e in cow.living.shown {
             if let Shown.Died(death) = e {
                 deaths += 1
-                check(death.killed_by == some((1i64, 2i64)), "a cow that still kept its player didn't give them the kill")
-                check(death.player_killed == (memory > 0), "a cow's death wasn't a player's kill as its memory has it")
+                check(death.value.killed_by == some((1i64, 2i64)), "a cow that still kept its player didn't give them the kill")
+                check(death.value.player_killed == (memory > 0), "a cow's death wasn't a player's kill as its memory has it")
             }
         }
         check(deaths == 1, "a cow hit for 100 didn't die once")
@@ -4309,9 +4461,9 @@ fn drowning(s: Setup) {
             },
             Shown.Died(d) => {
                 died += 1
-                let (table, seed) = d.loot.copy() ?? (String(), -1i64)
-                check(table == "minecraft:entities/cow" and seed == 0 and d.equipment.is_empty() and d.reward == 0 and d.killed_by == none, "a drowned cow's death wasn't its loot table's alone")
-                check(d.damage == s.lf.damage.id("drown"), "a drowned cow didn't die of drowning")
+                let (table, seed) = d.value.loot.copy() ?? (String(), -1i64)
+                check(table == "minecraft:entities/cow" and seed == 0 and d.value.equipment.is_empty() and d.value.reward == 0 and d.value.killed_by == none, "a drowned cow's death wasn't its loot table's alone")
+                check(d.value.damage == s.lf.damage.id("drown"), "a drowned cow didn't die of drowning")
             },
             _ => {},
         }
@@ -5065,6 +5217,7 @@ pub fn main() {
     slimes(s)
     slime_fast_parity(s)
     slime_near_ground(s)
+    slime_among_players(s)
     zombie_villagers(s)
     villager_trades(s)
     villager_demand(s)
@@ -5087,10 +5240,12 @@ pub fn main() {
     zombie_horses(s)
     crowded_handles(s)
     pushing(s)
+    finished_sections(s)
     lent_related_reads(s)
     drowning(s)
     freeze_hurts(s)
     hurt_draws(s)
+    queued_death(s)
     player_kills(s)
     broken_body_armor(s)
     gone_names(s)
@@ -5237,6 +5392,12 @@ fn saddled_first_tick(s: Setup) {
     a.wear_from_dispenser(Saddles {}, 7, saddle.copy(), false, mut sounds)
     var fresh = animal(s, PIG, "pig", 48, 408)
     check(a.living.equipment[7] != none, "a pig saddled before its first tick wasn't saddled")
+    let empty = List<Tag?>()
+    check(same_worn(empty, fresh.living.equipment) and same_worn(fresh.living.equipment, empty), "unoccupied slots differed from a new snapshot")
+    check(not same_worn(empty, a.living.equipment) and not same_worn(a.living.equipment, empty), "a saddle beyond the shorter list disappeared")
+    var padded = a.living.equipment.copy()
+    padded.push(none)
+    check(same_worn(a.living.equipment, padded) and not same_worn(fresh.living.equipment, padded), "an empty tail changed the saddle comparison")
     check(sounds.is_empty() and a.living.shown.is_empty(), "a pig sounded or posted its saddle before its first tick")
     check(a.living.body.random.next_long() == fresh.living.body.random.next_long(), "a pig drew for its saddle before its first tick")
     var b = animal(s, PIG, "pig", 48, 408)
@@ -5772,8 +5933,8 @@ fn wolf_credit(s: Setup) {
         wolf.die_outside(Sizes(), Damage.of(s.lf.damage, "generic"))
         for w in wolf.living.shown {
             if let Shown.Died(death) = w {
-                let (most, _) = death.hurt_by ?? (0i64, 0i64)
-                told = "{told}{death.owner == some((1i64, 2i64))} {most} {death.hurt_by_player}; "
+                let (most, _) = death.value.hurt_by ?? (0i64, 0i64)
+                told = "{told}{death.value.owner == some((1i64, 2i64))} {most} {death.value.hurt_by_player}; "
             }
         }
     }
@@ -5799,8 +5960,8 @@ fn named_death(s: Setup) {
         zombie.die_outside(Sizes(), Damage.of(s.lf.damage, "generic"))
         for w in zombie.living.shown {
             if let Shown.Died(death) = w {
-                let (most, _) = death.hurt_by ?? (0i64, 0i64)
-                told = "{told}{death.combat != none} {most} {death.owner == none}; "
+                let (most, _) = death.value.hurt_by ?? (0i64, 0i64)
+                told = "{told}{death.value.combat != none} {most} {death.value.owner == none}; "
             }
         }
     }
@@ -6146,6 +6307,18 @@ fn projectile_shots(s: Setup) {
 // `handlePortal` sets the cooldown and leaves it where `getPortalDestination` gives none
 // (CAL-687).
 fn portal_stuck(s: Setup) {
+    var away = mooshroom(s, 8, 156)
+    away.living.body.x = 1.25
+    away.living.body.last_known = some((1.0, 1.0, 0.5))
+    away.living.body.portal_cooldown = 1
+    away.living.invulnerable_time = 2
+    let age = away.living.body.tick_count
+    check(away.living.entity_tick_portal(s.lf) == none, "a mob away from portals travelled")
+    check(away.living.body.portal_cooldown == 0 and away.living.invulnerable_time == 1 and away.living.body.tick_count == age + 1, "a tick away from portals skipped a timer")
+    check(away.living.body.xo == 1.25 and away.living.body.known_dx == 0.25, "a tick away from portals lost the mob's motion")
+    away.living.body.inside_portal(1, 1, 0, 300, false)
+    check(away.living.entity_tick_portal(s.lf) != none, "a mob couldn't enter a portal after waiting out its cooldown")
+    check(away.living.entity_tick_portal(s.lf) == none and away.living.body.portal_process == none, "a portal stayed active after the mob left")
     let w = World { stone: f_state(s.f, "minecraft:stone") }
     let players: List<Follower> = [Follower { id: 1, x: 10.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false }]
     for stuck in [false, true] {
@@ -6563,6 +6736,14 @@ fn riding_checks(s: Setup) {
     println("riding: a warden and an ender dragon ride nothing unforced, and #dismounts_underwater in full")
 }
 
+// The saddle must remain equippable after read_saddle checks the stack on each tick.
+fn tick_saddled(s: Setup, store: mut Entities, w: World, players: List<Follower>) {
+    store.begin_tick()
+    var sounds = List<EntitySound>()
+    while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Patched {}, w, -64, false, players, mut sounds) {}
+    store.end_tick()
+}
+
 // How a vehicle a player steers is known to move, `getKnownMovement` (CAL-1116): a saddled pig
 // whose rider holds a carrot on a stick as they last moved, which the `movement` predicate reads,
 // and its own motion where they hold none or it's dead; a boat as its first rider, a player, last
@@ -6605,16 +6786,28 @@ fn steered_known(s: Setup) {
     let w = World { stone: f_state(s.f, "minecraft:stone") }
     var ridden = Entities.new()
     var steered = still_pig(s, 60, 0.5, 0.5)
-    steered.living.equipment[7] = some(saddle.copy())
+    steered.living.equipment[7] = some(parse("\{id:\"minecraft:saddle\",count:1,components:\{\"minecraft:equippable\":\{slot:\"saddle\"\}\}\}")!)
     ridden.add_mob(steered)
     check(ridden.seat_player(110, (7i64, 8i64), 60, false), "a player didn't board a saddled pig to tick")
     let rider = Follower { id: 110, x: 0.5, y: 1.6, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, riding: true, uuid: some((7i64, 8i64)), steers_pigs: true, known_dx: 0.15, known_dz: -0.25 }
-    tick_once(s, mut ridden, w, [rider.copy()])
+    tick_saddled(s, mut ridden, w, [rider.copy()])
+    check(ridden.mob(60).saddled(), "the steering fixture lost its saddle after validation")
     check(ridden.mob(60).living.body.steerer_known == some((0.15, 0.0, -0.25)), "a pig's tick didn't keep its steering rider's movement")
     var unsteered = rider.copy()
     unsteered.steers_pigs = false
-    tick_once(s, mut ridden, w, [unsteered])
+    tick_saddled(s, mut ridden, w, [unsteered.copy()])
     check(ridden.mob(60).living.body.steerer_known == none, "a pig's tick kept the movement of a rider who doesn't steer it")
+    check(ridden.mob(60).player_controller([unsteered, rider.copy()]) == none, "a later matching UUID overrode a rider without a steering item")
+    var other = rider.copy()
+    other.id = 111
+    other.uuid = some((9i64, 10i64))
+    var translated = rider.copy()
+    translated.server_steers = true
+    translated.yaw = 65.0f32
+    tick_saddled(s, mut ridden, w, [other.copy(), translated])
+    check(ridden.mob(60).living.body.steerer_known == none and ridden.mob(60).living.body.y_rot == 65.0f32, "a server-steered pig missed its rider's yaw or used client motion")
+    tick_saddled(s, mut ridden, w, [other, rider.copy()])
+    check(ridden.mob(60).living.body.steerer_known == some((0.15, 0.0, -0.25)) and ridden.mob(60).living.body.y_rot == rider.yaw, "a pig switching to client steering missed its rider in a later slot")
     println("steered known: a steered pig and a boat as their rider moved, a dead or unsteered pig its own, a minecart within 0.4, kept by a pig's tick")
 }
 

@@ -107,6 +107,8 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 
 Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
 
+Ett block vars definition har `container` är också bara nåbart av en annan plugins live-instans när definitionen har `container_shared: 1b`; utan den ger anropen `not_found` och blockets instans tillfrågas inte, medan trattar, utmatare och tillverkare fortfarande når det.
+
 ### Block som vrids {#blocks-that-turn}
 
 En struktur som placeras vriden eller speglad, av `/place`, ett strukturblock, ett pusselblock eller världsgenereringen, och `blocks_transform` vrider och speglar tillstånden hos vanillas block. En plugins block förblir som det är om inte dess definition säger vilket av dess tillstånd vart och ett blir:
