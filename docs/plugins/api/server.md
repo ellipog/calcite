@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Result: `str`. The name, such as `world`.
+
+## server_ticking_worlds
+
+Whether this call runs during a world's tick. Nested calls see the same phase. Both `tick_start` and `tick_end` run outside it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returns 1 for yes and 0 for no.

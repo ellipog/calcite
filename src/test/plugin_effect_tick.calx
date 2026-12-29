@@ -2,7 +2,7 @@
 /// Compare the recorded server with the same inputs replayed on one and four workers.
 module test.plugin_effect_tick
 
-import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK}
+import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import registry.builtin.{builtin_entries}
@@ -16,15 +16,18 @@ import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on,
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 
 const PULSES: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED}
 import calcite.attrs.{Priority, entity_filter, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "pulses", api: "1.95")
+@plugin(id: "pulses", api: "1.96")
 pub struct Pulses {
     subjects: Subjects
     pigs: Pigs
+    starting: Starting
+    finished: Finished
+    region_end: RegionEnd
     pulse: Pulse
     seen: Seen
 }
@@ -35,8 +38,33 @@ pub struct Pigs {}
 @entity_filter(types: "pig, player")
 pub struct Subjects {}
 
+@on("tick_start")
+pub fn starting(ctx: GlobalCtx, e: Event) ! AbiError {
+    _ = e
+    assert(not (try ctx.server_ticking_worlds()))
+}
+
+@on("tick_end")
+pub fn finished(ctx: GlobalCtx, e: Event) ! AbiError {
+    _ = e
+    assert(not (try ctx.server_ticking_worlds()))
+}
+
+@on("tick_end")
+pub fn region_end(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    assert(not (try ctx.server_ticking_worlds()))
+}
+
 @on("entity_effect_tick", filter: "Subjects")
 pub fn pulse(ctx: RegionCtx, e: Event) ! AbiError {
+    // The mob acts in the level tick. The player acts later in the connection pass.
+    let in_world = not e.fields.contains("player")
+    assert((try ctx.server_ticking_worlds()) == in_world)
+    let service = try ctx.service_lookup("watcher", "phase", "1")
+    let reply = try ctx.service_call(service, 0, [])
+    assert(reply == [if in_world { 1u8 } else { 0u8 }])
+    assert((try ctx.server_ticking_worlds()) == in_world)
     let entity = e.entity("entity") else fail AbiError { code: -1 }
     let who = try ctx.entity_snapshot(entity)
     assert(who.entity == entity.raw and who.health > 0.0f32)
@@ -69,10 +97,28 @@ pub fn pulse(ctx: RegionCtx, e: Event) ! AbiError {
 
 @on("entity_effect_tick", priority: Priority.Observe, filter: "Pigs")
 pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(try ctx.server_ticking_worlds())
     assert(not e.fields.contains("player"))
     let err(refused) = Event.cancel(ctx, false) else fail AbiError { code: -5 }
     assert(refused.code == STATUS_DENIED)
     try ctx.log(LOG_LEVEL_INFO, "pig cancelled {try ctx.event_cancelled()}")
+}
+"#
+
+const WATCHER: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{export_service, plugin}
+
+@plugin(id: "watcher", api: "1.96")
+pub struct Watcher {
+    phase: Phase
+}
+
+@export_service("phase")
+pub fn phase(ctx: RegionCtx, input: List<u8>) -> List<u8> ! AbiError {
+    assert(input.is_empty())
+    let active = try ctx.server_ticking_worlds()
+    return [if active { 1u8 } else { 0u8 }]
 }
 "#
 
@@ -114,8 +160,14 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     let hp = if active { 9 } else { 10 }
     check(mut rig, "if entity @a[name=Steve,nbt=\{Health:{hp}.0f\}] unless data entity Steve active_effects[0]")
 
+    // Tick the pig in a different region from Steve, with both regions active.
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 1024.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(20)
+    assert(rig.server.chunk_owner_for_test(0, 0, 0) != rig.server.chunk_owner_for_test(0, 64, 0))
     // No action when first given. Poison is due with 50 and 25 ticks left.
-    rig.console("summon minecraft:pig 4.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"subject\"]\}")
+    rig.console("summon minecraft:pig 1028.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"subject\"]\}")
     // No handler asked for cows. This one takes both doses.
     rig.console("summon minecraft:cow 8.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"aside\"]\}")
     rig.console("effect give @e[tag=aside] minecraft:poison 3")
@@ -144,6 +196,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     rig.tick_n(21)
     check(mut rig, "unless data entity Steve active_effects[0]")
     let driver = mut rig.server.driver.value else panic("missing effect tick driver")
+    assert(not driver.host.bindings.ticking_worlds)
     let got = notices(mut driver.host)
     if active {
         assert(got == [
@@ -162,14 +215,17 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
 fn exercise(dir: String, active: bool, replay: bool) {
     let workers = case_workers()
     set_workers(workers)
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["pulses"], wasm: some(WasmConfig { allow_download: true }) }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["pulses", "watcher"], wasm: some(WasmConfig { allow_download: true }) }
     settings.budgets.tick_ms = 500
-    if not active { settings.quarantined = ["pulses"] }
+    if not active { settings.quarantined = ["pulses", "watcher"] }
     let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
     assert(host.listens(EVENT_ENTITY_EFFECT_TICK) == active)
+    assert(host.listens(EVENT_TICK_START) == active and host.listens(EVENT_TICK_END) == active)
+    assert(not host.bindings.ticking_worlds)
     let net = Net.new()!
     let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
     var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    assert(server.use_parallel_regions(true))
     server.install_plugins(host)
     server.reseed_levels(0, 1685)
     if replay {
@@ -208,12 +264,13 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_EFFECT_TICK_FIXTURES")
     let publish = "CALCITE_BUILD_EFFECT_TICK_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["pulses"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["pulses", "watcher"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "pulses", String(PULSES), "\"events\", \"world_write\"", runtime == "wasm", "1.95"))
+            assert(build_plugin(dir.copy(), "pulses", String(PULSES), "\"events\", \"world_write\", \"messaging\"", runtime == "wasm", "1.96"))
+            assert(build_plugin(dir.copy(), "watcher", String(WATCHER), "\"messaging\"", runtime == "wasm", "1.96"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_effect_tick", "CALCITE_EFFECT_TICK_CONTROL", dir.copy(), true)

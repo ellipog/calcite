@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Ergebnis: `str`. Der Name, wie `world`.
+
+## server_ticking_worlds
+
+Gibt an, ob dieser Aufruf während des Ticks einer Welt läuft. Verschachtelte Aufrufe sehen dieselbe Phase. `tick_start` und `tick_end` liegen beide außerhalb dieser Phase.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.

@@ -3904,4 +3904,12 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
     return t->chunk_entities_loaded(t->host, ctx, world, chunk_x, chunk_z);
 }
 
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 483u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_ticking_worlds) + sizeof(t->server_ticking_worlds) || t->server_ticking_worlds == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_ticking_worlds(t->host, ctx);
+}
+
 #endif

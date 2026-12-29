@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultat: `str`. Navnet, for eksempel `world`.
+
+## server_ticking_worlds
+
+Om dette kallet kjører mens serveren tikker en verden. Nøstede kall ser samme fase. Både `tick_start` og `tick_end` kjører utenfor den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.

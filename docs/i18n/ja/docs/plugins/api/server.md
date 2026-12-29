@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 結果: `str`. `world` などの名前。
+
+## server_ticking_worlds
+
+この呼び出しがワールドのティック処理中かどうかを返します。ネストした呼び出しでも同じフェーズを参照します。`tick_start` と `tick_end` はどちらもこの処理の外で実行されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+該当する場合は 1、そうでなければ 0 を返します。

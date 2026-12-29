@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultado: `str`. O nome, como `world`.
+
+## server_ticking_worlds
+
+Indica se esta chamada ocorre durante o tick de um mundo. As chamadas aninhadas veem a mesma fase. Tanto `tick_start` quanto `tick_end` ocorrem fora dela.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

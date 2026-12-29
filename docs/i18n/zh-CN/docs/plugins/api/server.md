@@ -185,3 +185,17 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 结果： `str`. 名称，例如 `world`。
+
+## server_ticking_worlds
+
+本次调用是否发生在服务器执行世界刻的过程中。嵌套调用看到的阶段相同。`tick_start` 和 `tick_end` 都在此阶段之外执行。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+是则返回 1，否则返回 0。
