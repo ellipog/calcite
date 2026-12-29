@@ -321,7 +321,7 @@ Un jugador está abriendo un contenedor.
 | `pos` | `block_pos` | no | El bloque del contenedor. Se omite si no tiene bloque, como el contenedor de una entidad. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
 | `reserved_by` | `str` | no | El plugin que reservó este contenedor aún sin abrir. Desde la versión 1.62. Opcional. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sí | Solo el propietario puede solicitar botín nuevo o retomar una vista guardada. Con `none` retira la solicitud. Desde la versión 1.62. Opcional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sí | Solo el propietario puede solicitar `roll` (botín nuevo) o `resume` (retomar una vista guardada). Con `none` retira la solicitud. Desde la versión 1.62. Opcional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Solo el propietario recibe el resultado. Con `resume` el inventario está vacío y con `roll` contiene el nuevo botín. Desde la versión 1.62. Opcional. |
 
 ## container_close
