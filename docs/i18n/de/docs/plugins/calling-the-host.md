@@ -83,6 +83,21 @@ Die Konstanten `REGISTRY_*` bezeichnen die einzelnen Registries. Ein mit `id_res
 | `text_parse` | Eine Textkomponente im NBT-Format aus Markup wie `<green>Hi <bold>{name}`. `kit.Text.parse` kapselt diesen Aufruf. | `unsupported` auf Worker-Threads der Weltgenerierung. |
 | `text_plain` | Der Klartext einer Komponente mit englischen Übersetzungen wie im Serverlog. Fehlt ein Schlüssel in Vanilla, erhältst du den Ersatztext der Komponente oder den Schlüssel selbst. Beim Laden der Plugins während des Serverstarts wurden die Vanilla-Texte noch nicht eingelesen. Dann erhältst du für Übersetzungen immer den Ersatztext oder den Schlüssel. | `bad_argument`, wenn die Bytes keine Textkomponente bilden. `unsupported` auf Worker-Threads der Weltgenerierung. |
 
+## Vektoren und Quader {#vectors-and-boxes}
+
+Mit `calcite.geometry` kannst du mit `Vec3`, `Location` und `Aabb` rechnen, ohne den Server aufzurufen. `rotate` erwartet Winkel im Bogenmaß. `direction` liest Gier- und Nickwinkel in Grad. Für verschiedene Welten gibt `location_distance` den Wert `none` zurück.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` schließt die Flächen an den kleineren Koordinaten ein und die an den größeren aus. `ray_trace` liefert die erste Fläche in Reichweite, bei einem Start im Inneren die Austrittsfläche. Bei einem Fehlschuss oder einem Nullvektor als Richtung ist das Ergebnis `none`. Geprüft wird nur der angegebene Quader. Blöcke im Weg halten den Strahl nicht auf. `player_location` liegt an den Füßen des Spielers. Erhöhe `y` vor dem Zielen also auf Augenhöhe, bei einem stehenden Spieler um 1,62 Blöcke.
+
 ## Zugriff auf die gesamte Welt {#the-whole-world}
 
 Normalerweise laufen Plugin-Aufrufe in einer einzelnen Region oder ohne Regionszuordnung im globalen Scope. Den übrigen Server erreichen sie über [Nachrichten](tasks-and-messages.md#messages). Code für Server mit nur einem Thread, etwa ein portiertes Bukkit-Plugin, muss mitunter bei jedem Aufruf auf beliebige Spieler, Blöcke und Entitäten zugreifen können. Fordere dafür in `plugin.toml` die Berechtigung `whole_world` an.

@@ -83,6 +83,21 @@ Rejestry wskazujesz za pomocą stałych `REGISTRY_*`. Uchwyt zwrócony przez `id
 | `text_parse` | Komponent tekstowy w formacie NBT utworzony z tekstu ze znacznikami, np. `<green>Hi <bold>{name}`. Z tej funkcji korzysta `kit.Text.parse`. | `unsupported` w wątkach roboczych generujących świat. |
 | `text_plain` | Zwykły tekst komponentu z angielskimi tłumaczeniami, tak jak w dzienniku serwera. Jeśli w podstawowej wersji gry brakuje klucza, funkcja zwraca tekst zastępczy komponentu lub sam klucz. Gdy serwer przy starcie wczytuje wtyczki, nie ma jeszcze w pamięci tekstów gry, więc próba tłumaczenia zawsze zwraca tekst zastępczy lub klucz. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego. `unsupported` w wątkach roboczych generujących świat. |
 
+## Wektory i prostopadłościany {#vectors-and-boxes}
+
+Moduł `calcite.geometry` pozwala wykonywać obliczenia na wartościach `Vec3`, `Location` i `Aabb` bez wywołań serwera. `rotate` przyjmuje kąty w radianach. `direction` odczytuje kąty obrotu i nachylenia w stopniach. Dla różnych światów `location_distance` zwraca `none`.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia. `player_location` to pozycja stóp gracza, więc przed celowaniem podnieś `y` do wysokości oczu, o 1,62 bloku dla stojącego gracza.
+
 ## Dostęp do całego świata {#the-whole-world}
 
 Wywołania wtyczki wykonują się w jednym regionie albo w zakresie globalnym, bez przypisanego regionu. Z resztą serwera wtyczka komunikuje się za pomocą [wiadomości](tasks-and-messages.md#messages). Kod pisany z myślą o jednowątkowym serwerze, na przykład wtyczka przeniesiona z Bukkit, potrzebuje przy każdym wywołaniu dostępu do dowolnego gracza, bloku lub bytu. W tym celu wtyczka prosi o uprawnienie `whole_world` w pliku `plugin.toml`.
