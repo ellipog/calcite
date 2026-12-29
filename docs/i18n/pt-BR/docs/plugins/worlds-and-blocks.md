@@ -223,6 +223,27 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
+## Dados e faces dos blocos {#block-data-and-faces}
+
+`BlockFace.relative` conta passos na grade de blocos e retorna `none` se uma coordenada sair do intervalo permitido. Apenas as seis faces do bloco têm eixo (`axis()`) e identificador (`id()`). Este exemplo enche de água a escada de carvalho acima de um bloco sem mudar a forma nem a orientação dela.
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+Com `BlockData.parse`, o servidor preenche os valores padrão. `matches` verifica apenas as propriedades indicadas no padrão. `merge` aplica só essas propriedades e exige um padrão lido de uma string para o mesmo tipo de bloco. `text(true)` omite os valores padrão que você não especificou. `transform` usa `blocks_transform` em um único estado. Só `place` altera o mundo e, assim como `block_set`, exige `world_write`.
+
 ## Como é um bloco {#what-a-block-is-like}
 
 Estas dizem como é um estado de bloco onde quer que ele seja colocado, tanto para os blocos do vanilla quanto para os dos plugins. Elas chegaram com a API 1.39, não precisam de mundo nem de capacidade e funcionam em todos os escopos depois que os plugins carregam. Só uma chamada de armazenamento, o `init` e o `shutdown` de um provedor de geração do mundo e os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) recebem `wrong_phase`.
