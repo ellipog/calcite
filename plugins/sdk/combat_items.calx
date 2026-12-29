@@ -1,0 +1,214 @@
+/// Reach and blocking on individual stacks or item definitions.
+module combat_items
+
+import calcite.{AbiError, REGISTRY_DAMAGE_TYPE}
+import items.{ItemEdit}
+import kit.{Ctx}
+import pack_entries.{bad_entry}
+import registry_sets.{RegistrySet}
+import sounds.{SoundEvent}
+import std.nbt.{Tag}
+
+// The codec drops fields that equal their defaults. Required fields in a
+// reduction or wear formula still have to be present, even when zero.
+fn number(value: Tag, name: String, fallback: f32? = none) -> f32 ! AbiError {
+    if let part = value.get(name) {
+        let n = part.as_float() else fail bad_entry()
+        return f32.nearest(n)
+    }
+    let n = fallback else fail bad_entry()
+    return n
+}
+
+fn bounded(n: f32, high: f32 = f32.MAX) ! AbiError {
+    // The host compares the lower bound in float order, including signed zero.
+    if not n.is_finite() or n.total_cmp(0.0f32) == Ordering.Less or n > high { fail bad_entry() }
+}
+
+/// Distances in blocks. The normal and creative reaches are independent. An item without this
+/// component uses the player's `entity_interaction_range` and no hitbox margin, so giving it
+/// `AttackRange()` changes both.
+pub struct AttackRange {
+    pub min_reach: f32 = 0.0f32
+    pub max_reach: f32 = 3.0f32
+    pub min_creative_reach: f32 = 0.0f32
+    pub max_creative_reach: f32 = 5.0f32
+    pub hitbox_margin: f32 = 0.3f32
+    pub mob_factor: f32 = 1.0f32
+}
+
+impl AttackRange {
+    fn check(self) ! AbiError {
+        try bounded(self.min_reach, 64.0f32)
+        try bounded(self.max_reach, 64.0f32)
+        try bounded(self.min_creative_reach, 64.0f32)
+        try bounded(self.max_creative_reach, 64.0f32)
+        try bounded(self.hitbox_margin, 1.0f32)
+        try bounded(self.mob_factor, 2.0f32)
+    }
+
+    pub fn as_tag(self) -> Tag ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Tag>()
+        m.insert("min_reach", Tag.Float(self.min_reach))
+        m.insert("max_reach", Tag.Float(self.max_reach))
+        m.insert("min_creative_reach", Tag.Float(self.min_creative_reach))
+        m.insert("max_creative_reach", Tag.Float(self.max_creative_reach))
+        m.insert("hitbox_margin", Tag.Float(self.hitbox_margin))
+        m.insert("mob_factor", Tag.Float(self.mob_factor))
+        return Tag.Compound(m)
+    }
+
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("attack_range", try self.as_tag())
+    }
+
+    /// The resolved component, including an inherited value, or none if absent.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> AttackRange? ! AbiError {
+        let value = try item.component(ctx, "attack_range") else return none
+        let Tag.Compound(_) = value else fail bad_entry()
+        var out = AttackRange()
+        out.min_reach = try number(value, "min_reach", some(out.min_reach))
+        out.max_reach = try number(value, "max_reach", some(out.max_reach))
+        out.min_creative_reach = try number(value, "min_creative_reach", some(out.min_creative_reach))
+        out.max_creative_reach = try number(value, "max_creative_reach", some(out.max_creative_reach))
+        out.hitbox_margin = try number(value, "hitbox_margin", some(out.hitbox_margin))
+        out.mob_factor = try number(value, "mob_factor", some(out.mob_factor))
+        try out.check()
+        return some(out)
+    }
+}
+
+fn damage_types(set: RegistrySet) -> Tag ! AbiError {
+    if set.registry() != REGISTRY_DAMAGE_TYPE { fail bad_entry() }
+    return set.to_nbt()
+}
+
+/// One reduction for an incoming hit. The angle is in degrees to either
+/// side of the direction the player faces. Omit types to match all damage.
+pub struct DamageReduction {
+    pub horizontal_blocking_angle: f32 = 90.0f32
+    pub types: RegistrySet? = none
+    pub base: f32 = 0.0f32
+    pub factor: f32 = 1.0f32
+}
+
+impl DamageReduction {
+    fn check(self) ! AbiError {
+        if not self.horizontal_blocking_angle.is_finite() or self.horizontal_blocking_angle <= 0.0f32 { fail bad_entry() }
+        if not self.base.is_finite() or not self.factor.is_finite() { fail bad_entry() }
+    }
+
+    fn tag(self) -> Tag ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Tag>()
+        m.insert("horizontal_blocking_angle", Tag.Float(self.horizontal_blocking_angle))
+        if let types = self.types { m.insert("type", try damage_types(types)) }
+        m.insert("base", Tag.Float(self.base))
+        m.insert("factor", Tag.Float(self.factor))
+        return Tag.Compound(m)
+    }
+
+    fn read<C: Ctx>(ctx: C, value: Tag) -> DamageReduction ! AbiError {
+        var out = DamageReduction { base: try number(value, "base"), factor: try number(value, "factor") }
+        out.horizontal_blocking_angle = try number(value, "horizontal_blocking_angle", some(out.horizontal_blocking_angle))
+        try out.check()
+        if let types = value.get("type") { out.types = some(try RegistrySet.from_nbt(ctx, REGISTRY_DAMAGE_TYPE, types)) }
+        return out
+    }
+}
+
+/// Wear on the blocking stack once the damage blocked reaches the threshold.
+pub struct BlockingWear {
+    pub threshold: f32 = 1.0f32
+    pub base: f32 = 0.0f32
+    pub factor: f32 = 1.0f32
+}
+
+impl BlockingWear {
+    fn check(self) ! AbiError {
+        try bounded(self.threshold)
+        if not self.base.is_finite() or not self.factor.is_finite() { fail bad_entry() }
+    }
+
+    fn tag(self) -> Tag ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Tag>()
+        m.insert("threshold", Tag.Float(self.threshold))
+        m.insert("base", Tag.Float(self.base))
+        m.insert("factor", Tag.Float(self.factor))
+        return Tag.Compound(m)
+    }
+
+    fn read(value: Tag) -> BlockingWear ! AbiError {
+        let out = BlockingWear {
+            threshold: try number(value, "threshold"),
+            base: try number(value, "base"),
+            factor: try number(value, "factor"),
+        }
+        try out.check()
+        return out
+    }
+}
+
+/// All matching reductions contribute, in order. A default component has
+/// one full reduction. An explicitly empty list reduces no damage.
+pub struct BlocksAttacks {
+    pub block_delay_seconds: f32 = 0.0f32
+    pub disable_cooldown_scale: f32 = 1.0f32
+    pub damage_reductions: List<DamageReduction> = [DamageReduction()]
+    pub item_damage: BlockingWear = BlockingWear()
+    pub bypassed_by: RegistrySet? = none
+    pub block_sound: SoundEvent? = none
+    pub disabled_sound: SoundEvent? = none
+}
+
+impl BlocksAttacks {
+    fn check(self) ! AbiError {
+        try bounded(self.block_delay_seconds)
+        try bounded(self.disable_cooldown_scale)
+    }
+
+    pub fn as_tag(self) -> Tag ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Tag>()
+        m.insert("block_delay_seconds", Tag.Float(self.block_delay_seconds))
+        m.insert("disable_cooldown_scale", Tag.Float(self.disable_cooldown_scale))
+        m.insert("item_damage", try self.item_damage.tag())
+        if let types = self.bypassed_by { m.insert("bypassed_by", try damage_types(types)) }
+        if let sound = self.block_sound { m.insert("block_sound", try sound.as_tag()) }
+        if let sound = self.disabled_sound { m.insert("disabled_sound", try sound.as_tag()) }
+        var rules = List<Tag>()
+        for rule in self.damage_reductions { rules.push(try rule.tag()) }
+        m.insert("damage_reductions", Tag.List(rules))
+        return Tag.Compound(m)
+    }
+
+    /// Replace this component only after checking all the reductions and sounds.
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("blocks_attacks", try self.as_tag())
+    }
+
+    /// The resolved component, including an inherited value, or none if absent. Tags stay
+    /// references, and explicit damage types resolve in this call. A command or data pack can
+    /// give an item numbers `set` refuses, such as an infinite wear or a sound's negative range.
+    /// Those fail with `bad_argument`; `ItemEdit.component` still returns the raw value.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> BlocksAttacks? ! AbiError {
+        let value = try item.component(ctx, "blocks_attacks") else return none
+        let Tag.Compound(_) = value else fail bad_entry()
+        var out = BlocksAttacks()
+        out.block_delay_seconds = try number(value, "block_delay_seconds", some(out.block_delay_seconds))
+        out.disable_cooldown_scale = try number(value, "disable_cooldown_scale", some(out.disable_cooldown_scale))
+        try out.check()
+        if let part = value.get("item_damage") { out.item_damage = try BlockingWear.read(part) }
+        if let types = value.get("bypassed_by") { out.bypassed_by = some(try RegistrySet.from_nbt(ctx, REGISTRY_DAMAGE_TYPE, types)) }
+        if let sound = value.get("block_sound") { out.block_sound = some(try SoundEvent.from_tag(sound)) }
+        if let sound = value.get("disabled_sound") { out.disabled_sound = some(try SoundEvent.from_tag(sound)) }
+        if let part = value.get("damage_reductions") {
+            let Tag.List(rules) = part else fail bad_entry()
+            out.damage_reductions.clear()
+            for rule in rules { out.damage_reductions.push(try DamageReduction.read(ctx, rule)) }
+        }
+        return some(out)
+    }
+}
