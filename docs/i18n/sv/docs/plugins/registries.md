@@ -108,6 +108,10 @@ Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anrop
 
 Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens. Ett insticksprograms egen händelse ger `unsupported`.
 
+## Effekter och drycker {#effects-and-potions}
+
+Använd `calcite.status_effects` i alla omfång. `EffectType.read(ctx, speed, 1)` (`effect_info`) ger färgen, kategorin och ändringen av rörelsehastighet för Snabbhet II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) ger effekterna med halverad varaktighet. Anropen använder registerhandtag. De ger ingen effekt och tar inte med anpassade effekter från flaskan.
+
 ## Taggfiler {#tag-files}
 
 Använd `calcite.tag_files` för att skriva en tagg i ett datapaket. Spara JSON-innehållet från `tools_file` på sökvägen som funktionen returnerar, `data/garden/tags/item/tools.json`. Ange `TagEntry.id` utan inledande `#`. Använd `tag: true` för att ta med en annan tagg i samma register och `required: false` för att hoppa över en referens som saknas.

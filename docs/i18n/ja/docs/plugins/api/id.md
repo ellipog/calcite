@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | ゲームイベントレジストリのエントリ。 |
 
 結果: [`layout:GameEventInfo`](types.md#gameeventinfo). イベントの範囲と周波数。
+
+## effect_info
+
+効果の定義と指定した強さでの属性修飾子を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 組み込みまたはプラグインが登録した `mob_effect` エントリ。 |
+| `amplifier` | `i32` | 0 から 255 までの、0 始まりの増幅値。 |
+
+結果: `bytes`. NBT コンパウンド。パーティクル、音、修飾子のデータがあるのは組み込みの効果だけです。 `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+ベースポーションの効果を順に読み取ります。組み込みのレシピがないエントリでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | `potion` エントリ。 |
+| `scale` | `f32` | 有限の非負の持続時間倍率。元の持続時間には 1 を指定します。 |
+
+結果: `bytes`. NBT リスト。水のようなベースでは空になります。 [{`id` (string), `ticks`, `amplifier` (int)}].

@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | En post i registret över spelhändelser. |
 
 Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Händelsens räckvidd och frekvens.
+
+## effect_info
+
+Läs effektens definition och attributändring vid den valda styrkan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | En inbyggd `mob_effect`-post eller en som ett insticksprogram har registrerat. |
+| `amplifier` | `i32` | Förstärkare från 0 till 255, där 0 är första nivån. |
+
+Resultat: `bytes`. En NBT-sammansättning. Bara inbyggda effekter har data om partiklar, ljud eller attributändringar. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+Läs effekterna i en grunddryck i ordning. En post utan inbyggt recept ger `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | En `potion`-post. |
+| `scale` | `f32` | En ändlig, icke-negativ faktor för varaktigheten. Använd 1 för ursprunglig varaktighet. |
+
+Resultat: `bytes`. En NBT-lista som är tom för baser som vatten. [{`id` (string), `ticks`, `amplifier` (int)}].

@@ -108,6 +108,10 @@ Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som he
 
 Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
 
+## Effekter og drikker {#effects-and-potions}
+
+Bruk `calcite.status_effects` i alle virkeområder. `EffectType.read(ctx, speed, 1)` (`effect_info`) gir fargen, kategorien og endringen i bevegelsesfart for Hurtighet II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) gir effektene med halv varighet. Kallene bruker registerhåndtak. De legger ikke på effekter og tar ikke med egendefinerte effekter fra flasken.
+
 ## Taggfiler {#tag-files}
 
 Bruk `calcite.tag_files` til å skrive en tagg i en datapakke. Lagre JSON-innholdet fra `tools_file` på filstien funksjonen returnerer, `data/garden/tags/item/tools.json`. Oppgi `TagEntry.id` uten `#` foran. Bruk `tag: true` for å ta med en annen tagg i samme register og `required: false` for å hoppe over en referanse som mangler.

@@ -3936,4 +3936,20 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
     return t->live_fluid_info(t->host, ctx, world, fluid, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 487u || (size_t)t->struct_size < offsetof(CalciteHostV1, effect_info) + sizeof(t->effect_info) || t->effect_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->effect_info(t->host, ctx, effect, amplifier, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 488u || (size_t)t->struct_size < offsetof(CalciteHostV1, potion_recipe) + sizeof(t->potion_recipe) || t->potion_recipe == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->potion_recipe(t->host, ctx, potion, scale, out_ptr, out_cap);
+}
+
 #endif

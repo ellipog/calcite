@@ -108,6 +108,10 @@ W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:ste
 
 Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca sprawdza też odległość od źródła. Użyj `id_in_tag`, aby sprawdzić aktualne tagi pakietów danych. Częstotliwość 0 oznacza, że zdarzenie nie ma częstotliwości wibracji. Dla zdarzenia wtyczki wywołanie zwraca `unsupported`.
 
+## Efekty i mikstury {#effects-and-potions}
+
+`calcite.status_effects` działa w każdym zakresie. `EffectType.read(ctx, speed, 1)` (`effect_info`) zwraca kolor, kategorię i modyfikator prędkości ruchu dla Szybkości II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) zwraca efekty o połowę krótsze. Wywołania używają uchwytów rejestru. Nie nakładają efektów i pomijają niestandardowe efekty w butelce.
+
 ## Pliki tagów {#tag-files}
 
 Użyj `calcite.tag_files`, aby zapisać tag w paczce danych. Zapisz JSON z `tools_file` pod zwróconą ścieżką `data/garden/tags/item/tools.json`. Podaj `TagEntry.id` bez początkowego znaku `#`. Ustaw `tag: true`, aby dołączyć inny tag z tego samego rejestru, lub `required: false`, aby pominąć odwołanie do nieistniejącego elementu.

@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | En oppføring i registeret for spillhendelser. |
 
 Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Hendelsens rekkevidde og frekvens.
+
+## effect_info
+
+Les definisjonen av effekten og attributtendringen ved den valgte styrken.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | En innebygd `mob_effect`-oppføring eller en som en plugin har registrert. |
+| `amplifier` | `i32` | Forsterker fra 0 til 255, der 0 er første nivå. |
+
+Resultat: `bytes`. En NBT-forbindelse. Bare innebygde effekter har data om partikler, lyd eller attributtendringer. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+Les effektene til en grunndrikk i rekkefølge. En oppføring uten innebygd oppskrift gir `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | En `potion`-oppføring. |
+| `scale` | `f32` | En endelig, ikke-negativ faktor for varigheten. Bruk 1 for opprinnelig varighet. |
+
+Resultat: `bytes`. En NBT-liste som er tom for baser som vann. [{`id` (string), `ticks`, `amplifier` (int)}].

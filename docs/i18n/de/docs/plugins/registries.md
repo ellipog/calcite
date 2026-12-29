@@ -108,6 +108,10 @@ In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVEN
 
 Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
 
+## Effekte und Tränke {#effects-and-potions}
+
+`calcite.status_effects` ist in jedem Kontext verfügbar. `EffectType.read(ctx, speed, 1)` (`effect_info`) liefert Farbe, Kategorie und den Modifikator der Bewegungsgeschwindigkeit für Schnelligkeit II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) liefert die Effekte mit halber Dauer. Die Aufrufe verwenden Registry-Handles. Sie wenden keine Effekte an und lassen eigene Effekte der Flasche aus.
+
 ## Tag-Dateien {#tag-files}
 
 Mit `calcite.tag_files` schreibst du ein Tag in ein Datenpaket. Speichere die JSON-Daten aus `tools_file` unter dem zurückgegebenen Pfad `data/garden/tags/item/tools.json`. Gib `TagEntry.id` ohne vorangestelltes `#` an. Mit `tag: true` bindest du ein anderes Tag derselben Registry ein. Mit `required: false` werden fehlende Verweise übersprungen.

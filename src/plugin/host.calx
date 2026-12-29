@@ -28,7 +28,7 @@ import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
-import world.effects.{effect_id as gear_effect_id}
+import world.effects.{BENEFICIAL, HARMFUL, contents_effects, effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
@@ -60,7 +60,7 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_INVENTORY_CLICK, EVENT_PLAYER_EXPERIENCE_GAIN, LOOT_ACTION_ROLL, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_INVENTORY_CLICK, EVENT_PLAYER_EXPERIENCE_GAIN, LOOT_ACTION_ROLL, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -117,7 +117,7 @@ import std.random.{Random}
 import std.text.mutf8.{encoded_len}
 import std.thread.{sleep}
 import world.advancements.{Advancements}
-import world.attributes.{broken}
+import world.attributes.{attribute_name, broken, operation_name_str}
 import world.crafting.{crafting_remainder_item}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
@@ -3340,6 +3340,66 @@ impl CoreState {
         let e = b.custom.value.entry(REGISTRY_ENTITY_TYPE, id) else return false
         let Def.Entity(def) = e.def else return false
         return def.mob != none
+    }
+
+    // Read the definition, including entries registered earlier in this load (D2865).
+    fn effect_description(mut self, id: u32, amplifier: i32, loading: bool) -> Tag ! i32 {
+        if self.bindings == none { fail STATUS_WRONG_PHASE }
+        var fields = JavaHashMap<String, Tag>()
+        if id >= self.bindings!.custom.value.base(REGISTRY_MOB_EFFECT) {
+            var found = self.bindings!.custom.value.declared_effect(id)
+            if found == none and loading and self.effects != 0 {
+                let e = self.changes()
+                if let reg = e.value.load { found = reg.custom.declared_effect(id) }
+                unsafe { _ = e.into_ptr() }
+            }
+            let (name, custom) = found else fail STATUS_BAD_HANDLE
+            fields.insert(String("id"), Tag.Str(name.copy()))
+            fields.insert(String("category"), Tag.Str(custom.category.copy()))
+            fields.insert(String("color"), Tag.Int(custom.color))
+            fields.insert(String("instant"), Tag.Byte(if custom.instant { 1i8 } else { 0i8 }))
+            return Tag.Compound(fields)
+        }
+        let name = self.name_of(REGISTRY_MOB_EFFECT, id) else fail STATUS_BAD_HANDLE
+        let types = self.bindings!.custom.value.builtin_effects else fail STATUS_UNSUPPORTED
+        if usize(id) >= types.value.len() { fail STATUS_UNSUPPORTED }
+        let effect = types.value[usize(id)].copy()
+        if name != "minecraft:{effect.name}" { fail STATUS_UNSUPPORTED }
+        let category = if effect.category == BENEFICIAL { "beneficial" } else if effect.category == HARMFUL { "harmful" } else { "neutral" }
+        fields.insert(String("id"), Tag.Str(name.copy()))
+        fields.insert(String("category"), Tag.Str(String(category)))
+        fields.insert(String("color"), Tag.Int(effect.color))
+        fields.insert(String("instant"), Tag.Byte(if effect.instantaneous() { 1i8 } else { 0i8 }))
+        if let particle = self.name_of(REGISTRY_PARTICLE_TYPE, u32.wrap(effect.particle)) {
+            fields.insert(String("particle"), Tag.Str(particle.copy()))
+            fields.insert(String("tinted"), Tag.Byte(if effect.colored { 1i8 } else { 0i8 }))
+        }
+        if let sound = effect.sound { fields.insert(String("sound"), Tag.Str("minecraft:{sound}")) }
+        if let (attribute, modifier) = effect.modifier_at(amplifier) {
+            var m = JavaHashMap<String, Tag>()
+            m.insert(String("attribute"), Tag.Str(attribute_name(attribute)))
+            m.insert(String("id"), Tag.Str(modifier.id.to_string()))
+            m.insert(String("amount"), Tag.Double(modifier.amount))
+            m.insert(String("operation"), Tag.Str(String(operation_name_str(modifier.operation))))
+            fields.insert(String("modifier"), Tag.Compound(m))
+        }
+        return Tag.Compound(fields)
+    }
+
+    fn recipe_effects(self, id: u32, name: String, scale: f32) -> Tag ! i32 {
+        // A registered name alone has no recipe. Water has a real, empty one.
+        let b = self.bindings else fail STATUS_WRONG_PHASE
+        if id >= b.custom.value.base(REGISTRY_POTION) { fail STATUS_UNSUPPORTED }
+        var result = List<Tag>()
+        for dose in contents_effects(Tag.Str(name.copy()), scale) {
+            let key = self.name_of(REGISTRY_MOB_EFFECT, u32.wrap(dose.id)) else fail STATUS_UNSUPPORTED
+            var row = JavaHashMap<String, Tag>()
+            row.insert(String("id"), Tag.Str(key.copy()))
+            row.insert(String("ticks"), Tag.Int(dose.duration()))
+            row.insert(String("amplifier"), Tag.Int(dose.amplifier()))
+            result.push(Tag.Compound(row))
+        }
+        return Tag.List(result)
     }
 
     fn resolve(self, registry: u32, name: String) -> u32? {
@@ -9771,6 +9831,39 @@ impl HostV1 for CoreHost {
         out.push_str(name)
         return STATUS_OK
     }
+    fn effect_info(mut self, ctx: CtxToken, effect: AbiHandle, amplifier: i32, out: mut List<u8>) -> i32 {
+        let (registry, id) = entry_of(effect) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_MOB_EFFECT { return STATUS_BAD_HANDLE }
+        if amplifier < 0 or amplifier > 255 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let tag = match s.value.effect_description(id, amplifier, ctx.in_load()) {
+            ok(v) => v,
+            err(status) => { unsafe { _ = s.into_ptr() }; return status },
+        }
+        unsafe { _ = s.into_ptr() }
+        out.clear()
+        if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn potion_recipe(mut self, ctx: CtxToken, potion: AbiHandle, scale: f32, out: mut List<u8>) -> i32 {
+        let (registry, id) = entry_of(potion) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_POTION { return STATUS_BAD_HANDLE }
+        if not scale.is_finite() or scale < 0.0f32 { return STATUS_BAD_ARGUMENT }
+        var name = String()
+        let resolved = self.id_name(ctx, potion, mut name)
+        if resolved != STATUS_OK { return resolved }
+        let s = unsafe { state_at(self.state) }
+        let tag = match s.value.recipe_effects(id, name, scale) {
+            ok(v) => v,
+            err(status) => { unsafe { _ = s.into_ptr() }; return status },
+        }
+        unsafe { _ = s.into_ptr() }
+        out.clear()
+        if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     fn game_event_info(mut self, ctx: CtxToken, event: AbiHandle, out: mut GameEventInfo) -> i32 {
         let (registry, id) = entry_of(event) else return STATUS_BAD_HANDLE
         if registry != REGISTRY_GAME_EVENT { return STATUS_BAD_HANDLE }

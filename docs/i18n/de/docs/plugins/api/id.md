@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | Ein Eintrag der Registry für Spielereignisse. |
 
 Ergebnis: [`layout:GameEventInfo`](types.md#gameeventinfo). Reichweite und Frequenz des Ereignisses.
+
+## effect_info
+
+Liest die Effektdefinition und den Attributmodifikator für die angegebene Stärke.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Ein eingebauter oder von einem Plugin registrierter Eintrag in `mob_effect`. |
+| `amplifier` | `i32` | Verstärker von 0 bis 255. Die erste Stufe hat den Wert 0. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund. Nur eingebaute Effekte haben Daten zu Partikeln, Geräuschen oder Modifikatoren. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+Liest die Effekte eines Grundtranks in ihrer Reihenfolge. Ein Eintrag ohne eingebautes Rezept liefert `unsupported`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | Ein Eintrag in `potion`. |
+| `scale` | `f32` | Ein endlicher, nicht negativer Faktor für die Dauer. Mit 1 bleibt die Dauer unverändert. |
+
+Ergebnis: `bytes`. Eine NBT-Liste, die bei Grundlagen wie Wasser leer ist. [{`id` (string), `ticks`, `amplifier` (int)}].

@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | Una entrada del registro de eventos de juego. |
 
 Resultado: [`layout:GameEventInfo`](types.md#gameeventinfo). Alcance y frecuencia del evento.
+
+## effect_info
+
+Consulta la definición del efecto y su modificador de atributo para la intensidad indicada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Una entrada de `mob_effect` integrada o registrada por un plugin. |
+| `amplifier` | `i32` | Amplificador de 0 a 255, con el primer nivel en 0. |
+
+Resultado: `bytes`. Un compuesto NBT. Solo los efectos integrados tienen datos de partículas, sonido o modificadores. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+Consulta en orden los efectos de una poción base. Una entrada sin receta integrada devuelve `unsupported`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | Una entrada de `potion`. |
+| `scale` | `f32` | Multiplicador de duración finito y no negativo. Usa 1 para conservar la duración original. |
+
+Resultado: `bytes`. Una lista NBT, vacía en bases como el agua. [{`id` (string), `ticks`, `amplifier` (int)}].

@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | 游戏事件注册表中的条目。 |
 
 结果： [`layout:GameEventInfo`](types.md#gameeventinfo). 事件的范围和频率。
+
+## effect_info
+
+读取效果定义和指定强度下的属性修饰符。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 内置或插件注册的 `mob_effect` 条目。 |
+| `amplifier` | `i32` | 从零开始的增幅等级，范围为 0 到 255。 |
+
+结果： `bytes`. NBT 复合标签。只有内置效果才包含粒子、声音或修饰符数据。 `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+按顺序读取基础药水的效果。没有内置配方的条目返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | `potion` 条目。 |
+| `scale` | `f32` | 非负有限的持续时间倍数。使用 1 保持原始时长。 |
+
+结果： `bytes`. NBT 列表。水等基础药水的列表为空。 [{`id` (string), `ticks`, `amplifier` (int)}].

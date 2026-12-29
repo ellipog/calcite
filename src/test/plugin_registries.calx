@@ -9,8 +9,8 @@ module test.plugin_registries
 
 import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
-import nbt.tag.{Tag}
-import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, GameEventInfo, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, GameEventInfo, REGISTRY_GAME_EVENT, REGISTRY_POTION, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
 import plugin.crafting.{RecipeReader}
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
@@ -350,6 +350,71 @@ fn vanilla_names(regs: Registries) {
     let effects = collect_effects(state, true)
     h.end()
     yes(effects.load!.custom.custom_count(REGISTRY_ENCHANTMENT) == 1, "only the new name is registered")
+}
+
+fn registry_result(bytes: List<u8>) -> Tag {
+    var at: usize = 0
+    var acc = Accounter.with_quota(4096)
+    let tag = read_any(bytes, mut at, mut acc)!
+    yes(at == bytes.len(), "only one tag")
+    return tag
+}
+
+fn status_effects(regs: Registries) {
+    var h = HostBox.new(String("testmod"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+    let state = h.attach(Bindings.empty(some(Shared(regs.copy()))))
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    var out = List<u8>()
+    var effect = AbiHandle { raw: 0 }
+    var potion = AbiHandle { raw: 0 }
+    let types = builtin(regs, "mob_effect")
+    for i in 0..types.entries.len() {
+        let key = types.entries[i].to_string()
+        yes(host.id_resolve(ctx, REGISTRY_MOB_EFFECT, key, mut effect) == STATUS_OK, "resolve {key}")
+        yes(host.effect_info(ctx, effect, 255, mut out) == STATUS_OK, "read {key}")
+        let Tag.Compound(data) = registry_result(out) else panic("expected an effect")
+        let Tag.Str(name) = data["id"] else panic("missing id")
+        yes(name == key and data.contains("particle"), "the definition of {key}")
+        if key == "minecraft:strength" {
+            let Tag.Compound(modifier) = data["modifier"] else panic("missing modifier")
+            let Tag.Double(amount) = modifier["amount"] else panic("missing amount")
+            yes(amount == 768.0, "the largest amplifier gives 256 levels")
+        }
+    }
+    let recipes = builtin(regs, "potion")
+    for i in 0..recipes.entries.len() {
+        let key = recipes.entries[i].to_string()
+        yes(host.id_resolve(ctx, REGISTRY_POTION, key, mut potion) == STATUS_OK, "resolve {key}")
+        yes(host.potion_recipe(ctx, potion, 1.0f32, mut out) == STATUS_OK, "read {key}")
+        let Tag.List(doses) = registry_result(out) else panic("expected a recipe")
+        let empty = key == "minecraft:water" or key == "minecraft:mundane" or key == "minecraft:thick" or key == "minecraft:awkward"
+        yes(doses.is_empty() == empty, "base effects for {key}")
+    }
+    for bad in [-1, 256] {
+        yes(host.effect_info(ctx, effect, bad, mut out) == STATUS_BAD_ARGUMENT, "invalid amplifier")
+    }
+    for bad in [-0.5f32, f32.NAN, f32.INFINITY] {
+        yes(host.potion_recipe(ctx, potion, bad, mut out) == STATUS_BAD_ARGUMENT, "invalid multiplier")
+    }
+    yes(host.effect_info(ctx, potion, 0, mut out) == STATUS_BAD_HANDLE, "a potion is not an effect")
+    yes(host.potion_recipe(ctx, effect, 1.0f32, mut out) == STATUS_BAD_HANDLE, "an effect is not a potion")
+    let custom = entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(types.entries.len()))
+    let other = entry_handle(REGISTRY_POTION, u32.wrap(recipes.entries.len()))
+    yes(host.effect_info(ctx, custom, 0, mut out) == STATUS_BAD_HANDLE, "unregistered effect")
+    yes(host.potion_recipe(ctx, other, 1.0f32, mut out) == STATUS_BAD_HANDLE, "unregistered potion")
+    yes(host.registry_register(ctx, REGISTRY_MOB_EFFECT, "speed", def("\{category:'harmful',color:17,instant:1b\}"), mut effect) == STATUS_OK, "custom speed")
+    yes(host.effect_info(ctx, effect, 1, mut out) == STATUS_OK, "read the plugin's speed during load")
+    let Tag.Compound(data) = registry_result(out) else panic("missing speed")
+    let Tag.Str(key) = data["id"] else panic("missing key")
+    let Tag.Str(category) = data["category"] else panic("missing category")
+    let Tag.Int(color) = data["color"] else panic("missing color")
+    let Tag.Byte(instant) = data["instant"] else panic("missing instant")
+    yes(key == "testmod:speed" and category == "harmful" and color == 17 and instant == 1 and data.len() == 4, "no vanilla modifier or particle")
+    yes(host.registry_register(ctx, REGISTRY_POTION, "water", def("\{\}"), mut potion) == STATUS_OK, "custom potion")
+    yes(host.potion_recipe(ctx, potion, 1.0f32, mut out) == STATUS_UNSUPPORTED, "a registered name alone has no recipe")
+    _ = collect_effects(state, true)
+    h.end()
 }
 
 // A game event's metadata is available at load, including where another
@@ -788,6 +853,7 @@ pub fn main() {
     vanilla_names(regs)
     vanilla_paths(regs)
     game_events(regs)
+    status_effects(regs)
     append_reload(regs)
     reload_mobs(regs)
     append_item_registries(regs)

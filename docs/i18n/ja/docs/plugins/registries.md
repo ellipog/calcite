@@ -108,6 +108,10 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
 
+## 効果とポーション {#effects-and-potions}
+
+`calcite.status_effects` はどのスコープでも使えます。`EffectType.read(ctx, speed, 1)` (`effect_info`) で移動速度上昇 II の色、分類、移動速度の修飾子が得られます。`recipe(ctx, potion, 0.5f32)` (`potion_recipe`) は持続時間を半分にした各効果を返します。どちらもレジストリのハンドルを使い、効果を付与せず、瓶に追加された独自の効果を含みません。
+
 ## タグファイル {#tag-files}
 
 `calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。

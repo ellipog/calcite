@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | Wpis w rejestrze zdarzeń gry. |
 
 Wynik: [`layout:GameEventInfo`](types.md#gameeventinfo). Zasięg i częstotliwość zdarzenia.
+
+## effect_info
+
+Odczytuje definicję efektu i modyfikator atrybutu dla podanej siły.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Wbudowany wpis `mob_effect` lub wpis zarejestrowany przez wtyczkę. |
+| `amplifier` | `i32` | Wzmocnienie od 0 do 255. Pierwszy poziom ma wartość 0. |
+
+Wynik: `bytes`. Złożony znacznik NBT. Tylko wbudowane efekty mają dane cząsteczek, dźwięku lub modyfikatora. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+Odczytuje kolejne efekty bazowej mikstury. Wpis bez wbudowanej receptury zwraca `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | Wpis `potion`. |
+| `scale` | `f32` | Skończony, nieujemny mnożnik czasu trwania. Użyj 1, aby zachować pierwotny czas. |
+
+Wynik: `bytes`. Lista NBT, pusta dla baz takich jak woda. [{`id` (string), `ticks`, `amplifier` (int)}].

@@ -118,3 +118,41 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | An entry of the game event registry. |
 
 Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and frequency.
+
+## effect_info
+
+Read an effect’s definition and the attribute modifier at the requested strength.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | A `mob_effect` entry, built in or registered by a plugin. |
+| `amplifier` | `i32` | Zero-based amplifier, 0 to 255. |
+
+Result: `bytes`. An NBT compound. Only built-in effects have particle, sound or modifier data. `id`, `category` (string), `color` (int), `instant` (byte), [`particle` (string), `tinted` (byte)], [`sound` (string)], [`modifier` (compound: `id`, `attribute`, `operation` (string), `amount` (double))].
+
+## potion_recipe
+
+Read a base potion’s doses in order. An entry without a built-in recipe returns `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_potion_recipe(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | A `potion` entry. |
+| `scale` | `f32` | A finite, nonnegative duration multiplier. Use 1 for the original durations. |
+
+Result: `bytes`. An NBT list, empty for a base like water. [{`id` (string), `ticks`, `amplifier` (int)}].

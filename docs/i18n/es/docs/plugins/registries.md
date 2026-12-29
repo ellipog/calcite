@@ -108,6 +108,10 @@ En cualquier ámbito, usa `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")
 
 El alcance determina en qué secciones de chunk busca el servidor. Cada receptor también comprueba su propia distancia. Usa `id_in_tag` para consultar las etiquetas actuales de los paquetes de datos. Una frecuencia de 0 indica que el evento carece de frecuencia de vibración. Los eventos propios de los plugins devuelven `unsupported`.
 
+## Efectos y pociones {#effects-and-potions}
+
+Usa `calcite.status_effects` en cualquier ámbito. `EffectType.read(ctx, speed, 1)` (`effect_info`) devuelve el color, la categoría y el modificador de velocidad de movimiento de Velocidad II. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) devuelve los efectos con la mitad de duración. Las llamadas usan identificadores del registro. No aplican efectos ni incluyen los efectos personalizados del frasco.
+
 ## Archivos de etiquetas {#tag-files}
 
 Usa `calcite.tag_files` para escribir una etiqueta en un paquete de datos. Guarda el JSON de `tools_file` en la ruta devuelta, `data/garden/tags/item/tools.json`. Escribe `TagEntry.id` sin el prefijo `#`. Usa `tag: true` para incluir otra etiqueta del mismo registro y `required: false` para omitir una referencia que no exista.

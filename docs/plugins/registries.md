@@ -108,6 +108,10 @@ In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get
 
 The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
 
+## Effects and potions
+
+Use `calcite.status_effects` in any scope. `EffectType.read(ctx, speed, 1)` (`effect_info`) gives Speed II’s color, category and movement speed modifier. `recipe(ctx, potion, 0.5f32)` (`potion_recipe`) gives the doses at half duration. These calls use registry handles. They do not apply effects or include a bottle’s custom doses.
+
 ## Tag files
 
 Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
