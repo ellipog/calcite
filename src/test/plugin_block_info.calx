@@ -17,7 +17,7 @@ import plugin.notices.{why}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundSystemChat, ClientboundUpdateMobEffect, EffectId, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundSetBeacon}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import registry.registries.{Registries, builtin_registries}
@@ -32,13 +32,15 @@ import std.pool.{set_workers}
 import std.time.{Instant}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
-import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, click_slot, open_server_on, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates}
+import world.effects.{effect_id}
 import world.modes.{Difficulty, GameType}
 import world.outline.{Outlines}
 import world.outline_shapes.{moved_states}
+import world.pos.{BlockPos}
 import world.states.{StateCodec}
 import worldgen.facts.{Facts}
 
@@ -48,14 +50,19 @@ const CAPABILITIES: str = "\"commands\", \"registries\", \"modded_clients\", \"p
 const LONG_MS: i32 = 5000
 
 const GEOLOGIST: str = #"
-import calcite.{AbiError, BLOCK_FLAG_FALLS, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_SOLID, GlobalCtx, PROVIDER_MOB_AI_OP_SENSE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE}
+import calcite.{AbiError, BLOCK_FLAG_FALLS, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_SOLID, GlobalCtx, PROVIDER_MOB_AI_OP_SENSE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_WRONG_PHASE}
 import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_UPDATE_CLIENTS, BlockPos, REGISTRY_FLUID, STATUS_MISSING_CAPABILITY}
+import calcite.artwork.{placed_banner_layers, set_placed_banner_layers}
 import calcite.attrs.{block, command, override, plugin}
+import calcite.beacons.{Beacon, BeaconPower}
 import calcite.block_data.{BlockData}
 import calcite.blocks.{Axis, BlockFace, FluidState}
 import calcite.blocks.{DOWN, EAST, ShapeBox, UP, breakable, burns, collision, has, outline, pushable, sturdy, top, waterlogged}
 import calcite.kit.{Greedy, Part, Source, Text, to_bytes}
-import std.nbt.{parse_snbt}
+import calcite.{STATUS_CONFLICT}
+import calcite.block_instances.{BlockIdentity}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, VaultPhase, ticks_until}
+import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "geologist", api: "1.39")
 pub struct Geologist {
@@ -166,6 +173,91 @@ fn answered(ctx: GlobalCtx, line: String) -> String ! AbiError {
 @command("ask")
 pub fn ask(ctx: GlobalCtx, line: Greedy) -> Text { return Text.plain(match answered(ctx, line.text) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
+fn trial_checks(ctx: RegionCtx) ! AbiError {
+    let spawner = try BlockData.parse(ctx, "trial_spawner")
+    let vault = try BlockData.parse(ctx, "vault")
+    let empty = try nbt("\{id:'minecraft:trial_spawner'\}")
+    let cold = try TrialSpawner.decode(spawner, empty)
+    assert(cold.phase == TrialPhase.Inactive and not cold.ominous)
+    assert(cold.cooldown_ends_at == 0 and cold.next_mob_spawns_at == 0)
+    assert(cold.target_cooldown_length == 36000 and cold.required_player_range == 14)
+    let display = try nbt("\{id:'minecraft:vault',shared_data:\{connected_particles_range:99.0d,state_updating_resumes_at:77L\}\}")
+    let closed = try Vault.decode(vault, display)
+    assert(closed.phase == VaultPhase.Inactive and not closed.ominous)
+    assert(closed.state_updating_resumes_at == 0 and closed.activation_range == 4.0 and closed.deactivation_range == 4.5)
+    let err(wrong_state) = Vault.decode(spawner, display) else panic("accepted another block")
+    let err(tile) = TrialSpawner.decode(spawner, display) else panic("accepted another block entity")
+    assert(wrong_state.code == STATUS_BAD_ARGUMENT and tile.code == STATUS_BAD_ARGUMENT)
+
+    var trailing = empty.copy()
+    trailing.push(0)
+    for raw in [List<u8>(), to_bytes(Tag.Int(1)), try nbt("\{\}"), try nbt("\{id:1\}"), trailing] {
+        let err(e) = TrialSpawner.decode(spawner, raw) else panic("accepted a malformed tag")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+
+    let small = try nbt("\{id:'minecraft:trial_spawner',cooldown_ends_at:-4L,next_mob_spawns_at:5000000000L,required_player_range:1\}")
+    for (name, phase) in [("active", TrialPhase.Active), ("waiting_for_reward_ejection", TrialPhase.WaitingForRewardEjection), ("ejecting_reward", TrialPhase.EjectingReward)] {
+        let state = try spawner.with_property(ctx, "trial_spawner_state", String(name))
+        let trial = try TrialSpawner.decode(state, small)
+        assert(trial.phase == phase and trial.required_player_range == 1)
+        assert(trial.cooldown_ends_at == -4 and trial.next_mob_spawns_at == 5000000000i64)
+    }
+    let lit = try vault.with_property(ctx, "vault_state", "active")
+    let equal = try Vault.decode(lit, try nbt("\{id:'minecraft:vault',config:\{activation_range:5,deactivation_range:5.0f\}\}"))
+    assert(equal.phase == VaultPhase.Active and equal.activation_range == 5.0 and equal.deactivation_range == 5.0)
+    assert(ticks_until(10, 8) == 0 and ticks_until(10, 10) == 0 and ticks_until(-1, 0) == 0)
+    assert(ticks_until(2, 5000000000i64) == 4999999998i64 and ticks_until(i64.MIN, i64.MAX) == i64.MAX)
+
+    for field in ["target_cooldown_length:-1", "required_player_range:0", "required_player_range:129", "cooldown_ends_at:'late'"] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:trial_spawner',{field}\}")!)
+        let err(e) = TrialSpawner.decode(spawner, raw) else panic("accepted {field}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for field in ["config:3", "config:\{activation_range:5.0d\}", "server_data:[]", "server_data:\{state_updating_resumes_at:1.5d\}"] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:vault',{field}\}")!)
+        let err(e) = Vault.decode(vault, raw) else panic("accepted {field}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for n in [f64.NAN, f64.INFINITY] {
+        var config = LinkedMap<String, Tag>()
+        config.insert("deactivation_range", Tag.Double(n))
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("id", Tag.String("minecraft:vault"))
+        fields.insert("config", Tag.Compound(config))
+        let err(e) = Vault.decode(vault, to_bytes(Tag.Compound(fields))) else panic("accepted a non-finite range")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    let err(limit) = TrialSpawner.decode(spawner, String("x").repeat(1048577).to_bytes()) else panic("accepted an oversized input")
+    assert(limit.code == STATUS_BUDGET_EXCEEDED)
+}
+
+fn trial_timers(ctx: RegionCtx, expired: bool) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let pos = BlockPos { x: 6, y: -60, z: 2 }
+    let trial = try TrialSpawner.read(ctx, world, BlockPos { x: 8, y: -60, z: 2 })
+    let vault = try Vault.read(ctx, world, pos)
+    let now = try ctx.server_tick()
+    if expired {
+        assert(trial.phase == TrialPhase.WaitingForPlayers and not trial.ominous)
+        assert(trial.cooldown_ends_at == 0 and trial.next_mob_spawns_at == 0)
+        assert(vault.phase == VaultPhase.Ejecting and not vault.ominous)
+        let remaining = ticks_until(now, vault.state_updating_resumes_at)
+        assert(remaining > 0 and remaining <= 20)
+        return "trial timers advanced."
+    }
+    try trial_checks(ctx)
+    let err(wrong) = TrialSpawner.read(ctx, world, pos) else panic("read the vault as a spawner")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    assert(trial.phase == TrialPhase.Cooldown and trial.ominous)
+    assert(trial.cooldown_ends_at == 5000000000i64 and trial.next_mob_spawns_at == 5000000001i64)
+    assert(trial.target_cooldown_length == 0 and trial.required_player_range == 128)
+    assert(vault.phase == VaultPhase.Unlocking and vault.ominous)
+    assert(vault.activation_range == 4.25 and vault.deactivation_range == 6.0)
+    assert(vault.state_updating_resumes_at == 5000000002i64 and ticks_until(now, vault.state_updating_resumes_at) > 0)
+    return "trial timers checked."
+}
+
 fn check_faces() {
     let pos = BlockPos { x: -17, y: 8, z: 21 }
     for id in 0u32..6 {
@@ -237,6 +329,7 @@ fn fluid_checks(ctx: RegionCtx) ! AbiError {
 fn data_checks(ctx: RegionCtx) -> String ! AbiError {
     check_faces()
     try fluid_checks(ctx)
+    try beacon_checks()
     let chest = try BlockData.parse(ctx, "chest[type=left,waterlogged=true,facing=west]")
     let wet = try BlockData.parse(ctx, "chest[waterlogged=true]")
     let dry = try BlockData.parse(ctx, "chest[waterlogged=false]")
@@ -267,7 +360,66 @@ fn data_checks(ctx: RegionCtx) -> String ! AbiError {
     }
     let err(duplicate) = BlockData.parse(ctx, "chest[facing=north,facing=east]") else panic("duplicate facing")
     assert(duplicate.code == STATUS_BAD_ARGUMENT)
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let here = BlockIdentity { world: world, pos: BlockPos { x: 6, y: -60, z: 5 }, kind: "geologist:ore" }
+    var data = try here.load_data(ctx, 701)
+    assert(data.is_empty())
+    try data.set("sample", 42i32)
+    let err(denied) = here.save_data(ctx, 701, data) else panic("saved without world_write")
+    assert(denied.code == STATUS_MISSING_CAPABILITY)
+    let copied = BlockIdentity { world: world, pos: BlockPos { x: 7, y: -60, z: 5 }, kind: here.kind.copy() }
+    let err(moved) = copied.load_data(ctx, 701) else panic("accepted a copied identity")
+    assert(moved.code == STATUS_CONFLICT)
     return String("block data checked.")
+}
+
+fn beacon_checks() ! AbiError {
+    let large = String("x").repeat(1048577).to_bytes()
+    let err(limit) = Beacon.decode(large) else panic("accepted oversized data")
+    assert(limit.code == STATUS_BUDGET_EXCEEDED)
+    let cold = try Beacon.decode(try nbt("\{id:'minecraft:beacon',primary_effect:'haste'\}"))
+    assert(cold.tier == 0 and cold.primary == some(BeaconPower.Haste) and cold.pulse_effects().is_empty())
+    let odd = try Beacon.decode(try nbt("\{id:'minecraft:beacon',Levels:4,primary_effect:'minecraft:night_vision',secondary_effect:'regeneration'\}"))
+    assert(odd.primary == none and odd.secondary == some(BeaconPower.Regeneration) and odd.pulse_effects().is_empty())
+    let pair = try Beacon.decode(try nbt("\{id:'minecraft:beacon',Levels:2,primary_effect:'jump_boost',secondary_effect:'minecraft:resistance'\}"))
+    assert(pair.primary == some(BeaconPower.JumpBoost) and pair.secondary == some(BeaconPower.Resistance))
+    assert(pair.pulse_effects().len() == 1)
+    for field in ["Levels:5", "Levels:-1", "Levels:1b"] {
+        let err(e) = Beacon.decode(to_bytes(parse_snbt("\{id:'minecraft:beacon',{field}\}")!)) else panic("accepted {field}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    var wrong = try nbt("\{id:'minecraft:chest'\}")
+    let err(other) = Beacon.decode(wrong) else panic("read a chest as a beacon")
+    assert(other.code == STATUS_BAD_ARGUMENT)
+    wrong.push(0)
+    let err(extra) = Beacon.decode(wrong) else panic("accepted trailing bytes")
+    assert(extra.code == STATUS_BAD_LAYOUT)
+    for (tier, ticks) in [(1, 220), (2, 260), (3, 300), (4, 340)] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:beacon',Levels:{tier},primary_effect:'speed',secondary_effect:'minecraft:regeneration'\}")!)
+        let effects = (try Beacon.decode(raw)).pulse_effects()
+        assert(effects.len() == (if tier == 4 { 2usize } else { 1usize }))
+        assert(effects[0].power == BeaconPower.Speed and effects[0].ticks == ticks and effects[0].amplifier == 0)
+        if tier == 4 {
+            assert(effects[1].power == BeaconPower.Regeneration and effects[1].ticks == ticks and effects[1].amplifier == 0)
+        }
+    }
+    let invalid = try Beacon.decode(try nbt("\{id:'minecraft:beacon',Levels:4,primary_effect:2,secondary_effect:'other:speed'\}"))
+    assert(invalid.primary == none and invalid.secondary == none and invalid.pulse_effects().is_empty())
+    let changed = try Beacon.decode(try nbt("\{id:'minecraft:beacon',Levels:1,primary_effect:'strength',secondary_effect:'strength'\}"))
+    assert(changed.primary == some(BeaconPower.Strength) and changed.secondary == changed.primary)
+    assert(changed.pulse_effects()[0].amplifier == 0)
+}
+
+fn beacon_at(ctx: RegionCtx) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let beacon = try Beacon.read(ctx, world, BlockPos { x: 0, y: -60, z: 3 })
+    let first = if let power = beacon.primary { power.id() } else { "-" }
+    let second = if let power = beacon.secondary { power.id() } else { "-" }
+    var result = "tier {beacon.tier} {first} {second}"
+    for effect in beacon.pulse_effects() {
+        result.push_str(" {effect.power.id()}/{effect.amplifier}/{effect.ticks}")
+    }
+    return "{result}."
 }
 
 fn transform_checks(ctx: RegionCtx) -> String ! AbiError {
@@ -287,6 +439,10 @@ fn transform_checks(ctx: RegionCtx) -> String ! AbiError {
     assert(original.id() == try ctx.block_get(world, pos))
     let err(grant) = original.place(ctx, world, pos, BLOCK_UPDATE_CLIENTS) else panic("wrote without world_write")
     assert(grant.code == STATUS_MISSING_CAPABILITY)
+    let banner = BlockPos { x: 4, y: -60, z: 3 }
+    assert((try placed_banner_layers(ctx, world, banner)).is_empty())
+    let err(write) = set_placed_banner_layers(ctx, world, banner, []) else panic("edited a banner without world_write")
+    assert(write.code == STATUS_MISSING_CAPABILITY)
     return String("transforms checked.")
 }
 
@@ -294,7 +450,11 @@ fn transform_checks(ctx: RegionCtx) -> String ! AbiError {
 @command("near")
 pub fn near(ctx: RegionCtx, src: Source, line: Greedy) -> Text {
     _ = src
+    if line.text == "trials" or line.text == "advanced" {
+        return Text.plain(match trial_timers(ctx, line.text == "advanced") { ok(s) => s, err(e) => "trial failed {e.code}." })
+    }
     if line.text == "data" { return Text.plain(match data_checks(ctx) { ok(s) => s, err(e) => "data failed {e.code}." }) }
+    if line.text == "beacon" { return Text.plain(match beacon_at(ctx) { ok(s) => s, err(e) => "beacon failed {e.code}." }) }
     if line.text == "turn" { return Text.plain(match transform_checks(ctx) { ok(s) => s, err(e) => "transform failed {e.code}." }) }
     return Text.plain(match answered(GlobalCtx { token: ctx.token }, line.text) { ok(s) => s, err(e) => "failed {e.code}." })
 }
@@ -870,6 +1030,71 @@ fn started(dir: String, link: own Link, net: Net, host: own PluginHost, terrain:
     return rig
 }
 
+fn beacon_speed(rig: mut Rig, speed: i32) -> bool {
+    let player = rig.clients[0].id
+    let packets = rig.clients[0].play_bytes.take()!
+    for (id, bytes) in packets {
+        if id != ClientboundUpdateMobEffect.id(State.Play) { continue }
+        var reader = Reader.new(bytes.copy())
+        let update = ClientboundUpdateMobEffect.read(mut reader)!
+        if update.entity_id != player or update.effect != speed { continue }
+        assert(update.amplifier == 1 and update.duration == 340 and (update.flags & 1) == 1, "wrong beacon effect")
+        return true
+    }
+    return false
+}
+
+// The player chooses the same power twice. Inspect while the payment is still
+// in the menu, then compare the selection with the actual pulse on the wire.
+fn beacon_selection(rig: mut Rig) -> String {
+    rig.console("fill -4 -64 -1 4 -61 7 minecraft:iron_block")
+    rig.console("setblock 0 -59 3 minecraft:stone")
+    rig.console("setblock 0 -60 3 minecraft:beacon\{Levels:4,primary_effect:'minecraft:night_vision'\}")
+    let cold = asked(mut rig, "near beacon")
+    assert(cold.contains("tier 0 - -."), cold.copy())
+    rig.console("setblock 0 -59 3 minecraft:air")
+    rig.tick_n(82)
+
+    rig.console("item replace entity Steve hotbar.0 with minecraft:emerald")
+    rig.send(0, use_on(BlockPos { x: 0, y: -60, z: 3 }, 1))
+    rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let menu = rig.clients[0].container
+    assert(menu > 0, "the beacon menu did not open")
+    let state = rig.clients[0].state_id
+    // The payment slot and 27 inventory slots come before the hotbar.
+    rig.send(0, click_slot(menu, state, 28i16, 0i8, 1))
+    rig.tick()
+    let paid = asked(mut rig, "near beacon")
+    assert(paid.contains("tier 4 - -."), paid.copy())
+
+    let speed = effect_id(String("minecraft:speed"))!
+    let choice = EffectId { id: speed }
+    rig.clients[0].play_bytes = some([])
+    rig.send(0, packet(ServerboundSetBeacon { primary: some(choice), secondary: some(choice) }, State.Play))
+    rig.tick()
+    assert(not rig.clients[0].closed, "the payment or selection was refused")
+    rig.send(0, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick()
+    let before = answer(mut rig, "data get block 0 -60 3")
+    let chosen = asked(mut rig, "near beacon")
+    assert(chosen.contains("tier 4 minecraft:speed minecraft:speed minecraft:speed/1/340."), chosen.copy())
+    assert(answer(mut rig, "data get block 0 -60 3") == before, "reading the beacon changed it")
+    rig.tick_n(80)
+    assert(beacon_speed(mut rig, speed), "the beacon never pulsed")
+
+    // A blocked beam stops the pulses. The last tier survives even if the base changes.
+    rig.console("setblock 0 -59 3 minecraft:stone")
+    rig.tick_n(2)
+    rig.console("setblock 4 -64 7 minecraft:air")
+    rig.console("effect clear Steve")
+    rig.clients[0].play_bytes = some([])
+    rig.tick_n(80)
+    assert(asked(mut rig, "near beacon") == chosen, "the blocked beam forgot its selection")
+    assert(not beacon_speed(mut rig, speed), "a blocked beacon pulsed")
+    return chosen
+}
+
 fn scene(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     trace.push(says(mut rig, "ask about stone", "minecraft:stone entity none fluid none 0 flags 2530 push 0 hard 15 blast 60 light 0 15 fire 0 0 is breakable pushable floor ceiling wall."))
@@ -899,9 +1124,15 @@ fn scene(rig: mut Rig) -> List<String> {
     assert(i32.parse(count.copy())! >= 6, hopper.copy())
     trace.push(hopper)
 
+    // The same saved tag at two positions. Only the original placement matches.
+    for x in [6, 7] {
+        rig.console("setblock {x} -60 5 geologist:ore\{'geologist:block_identity_v1':\{serial:701L,world:'minecraft:overworld',pos:[I;6,-60,5]\}\}")
+    }
+    rig.tick()
     let data = asked(mut rig, "near data")
     assert(data.contains("block data checked."), data.copy())
     trace.push(data)
+    trace.push(trial_snapshots(mut rig))
 
     // A player's region gives what the console's call does.
     for line in ["about stone", "shape oak_fence[east=true,north=true]", "codes 4294967295 0"] {
@@ -917,8 +1148,32 @@ fn scene(rig: mut Rig) -> List<String> {
     trace.push(says(mut rig, "ask survey {past - 200} {past}", "sum "))
     trace.push(says(mut rig, "ask survey 11000 11400", "sum "))
 
+    trace.push(beacon_selection(mut rig))
     no_faults(mut rig)
     return trace
+}
+
+fn trial_snapshots(rig: mut Rig) -> String {
+    // The outer cooldown and player range apply to both named and inline configurations.
+    rig.console(#"setblock 8 -60 2 trial_spawner[trial_spawner_state=cooldown,ominous=true]{normal_config:"minecraft:trial_chamber/breeze/normal",ominous_config:{spawn_range:7},cooldown_ends_at:5000000000L,next_mob_spawns_at:5000000001L,target_cooldown_length:0,required_player_range:128}"#)
+    rig.console(#"setblock 6 -60 2 vault[vault_state=unlocking,ominous=true]{config:{activation_range:4.25d,deactivation_range:6.0d},shared_data:{connected_particles_range:8.0d},server_data:{state_updating_resumes_at:5000000002L,rewarded_players:[[I;1,2,3,4]]}}"#)
+    rig.tick_n(2)
+    assert(answer(mut rig, "execute if data block 6 -60 2 server_data.rewarded_players[0]").contains("passed"), "no vault history to check")
+    let before = answer(mut rig, "data get block 6 -60 2 server_data.rewarded_players")
+    let first = asked(mut rig, "near trials")
+    assert(first.contains("trial timers checked."), first.copy())
+    assert(before == answer(mut rig, "data get block 6 -60 2 server_data.rewarded_players"), "reading changed vault history")
+
+    // Start with expired deadlines and let the real tickers advance both machines.
+    rig.console("setblock 8 -60 2 air")
+    rig.console("setblock 6 -60 2 air")
+    rig.tick()
+    rig.console(#"setblock 8 -60 2 trial_spawner[trial_spawner_state=cooldown,ominous=true]{cooldown_ends_at:-1L}"#)
+    rig.console(#"setblock 6 -60 2 vault[vault_state=unlocking]{server_data:{state_updating_resumes_at:-1L}}"#)
+    rig.tick_n(2)
+    let second = asked(mut rig, "near advanced")
+    assert(second.contains("trial timers advanced."), second.copy())
+    return second
 }
 
 // A mob's `sense` calls, which run ahead on the workers with the tables a worldgen stage made. A
@@ -996,6 +1251,9 @@ fn unrecorded(dir: String) {
     _ = says(mut rig, "ask about stone", "minecraft:stone ")
     set_budget(mut rig, LONG_MS)
     assert(tables_made(rig), "no tables kept")
+    rig.console("setblock 4 -60 2 minecraft:stone")
+    rig.console("setblock 4 -60 3 minecraft:red_wall_banner[facing=south]")
+    rig.tick()
     let turned = asked(mut rig, "near turn")
     assert(turned.contains("transforms checked."), turned.copy())
     no_faults(mut rig)

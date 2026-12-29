@@ -420,7 +420,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_entity
 
-Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove` og `entity_nbt_merge`, som gir `denied` for en spiller.
+Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove`, `entity_nbt_merge` og `entity_nbt_remove`, som gir `denied` for en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1487,7 +1487,7 @@ Ber om ny konfigurering for en spiller i spill. Krever også `modded_clients`. V
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | versjonsuavhengig |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);

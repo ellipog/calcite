@@ -420,7 +420,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_entity
 
-Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove` und `entity_nbt_merge` geben für Spieler `denied` zurück.
+Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove`, `entity_nbt_merge` und `entity_nbt_remove` geben für Spieler `denied` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1487,7 +1487,7 @@ Fordert für einen Spieler im Spiel eine erneute Konfiguration an. Erfordert zus
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | versionsunabhängig |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);

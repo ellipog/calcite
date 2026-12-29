@@ -83,6 +83,7 @@ Ein Spieler hat den Server verlassen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nein | Warum diese Sitzung endete. Seit 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Ein Spieler wird gleich teleportiert.
 | `to` | `vec3` | ja | Das Ziel. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt des Spielers. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nein | Der Grund für die Teleportation. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nein | Die ursprünglichen Flags für relative Werte. Die Koordinaten in `to` sind immer absolut. |
 
 ## player_change_world
 
@@ -1676,3 +1678,20 @@ Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor 
 | `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
 | `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
 | `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |
+
+## entity_effect_tick
+
+Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspringt nur diese Wirkung. Die Zeit läuft weiter.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der betroffene Spieler, die Kreatur oder der Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der aktive Statuseffekt. |
+| `duration` | `i32` | nein | Verbleibende Ticks vor dieser Wirkung, bei unbegrenzter Dauer -1. |
+| `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
+| `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
+| `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |

@@ -472,3 +472,22 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Un punto finito dentro del mundo. Se ignora si `use_point` es falso. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entity_nbt_remove
+
+Elimina un campo NBT de primer nivel al aplicar el cambio. Si falta el campo, no hace nada. Devuelve `denied` para un jugador y para `id`, `UUID` y `Pos`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad de esta región. |
+| `name` | `str` | Nombre literal de campo de 1 a 65535 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.
