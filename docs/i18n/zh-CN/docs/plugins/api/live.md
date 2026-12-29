@@ -2674,7 +2674,7 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 
 ## live_clip_hits
 
-按 `live_clip` 的顺序返回线段上的所有命中。每格只保留方块和流体中较近的命中，不移动端点。每个轴最多 4096 格。
+按 `live_clip` 的顺序遍历各格，保留原始端点，每个轴最多 4096 格。若线段在同一格内同时命中方块和流体，则返回两个命中，较近的在前。距离完全相等时方块在前。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | 采用每个方块的哪种形状。 |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | 哪些流体算数。 |
 
-结果： [`layouts:LiveHit`](types.md#livehit). 每个命中的格子对应一个 `LiveHit`。未命中或线段长度为零时返回空列表。
+结果： [`layouts:LiveRayHit`](types.md#liverayhit). 每次命中返回一个 `LiveRayHit`。禁用流体后只保留方块命中。未命中或线段长度为零时返回空列表。

@@ -2674,7 +2674,7 @@ Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosi
 
 ## live_clip_hits
 
-Wszystkie trafienia w kolejności `live_clip`. W każdej komórce liczy się bliższe trafienie bloku lub płynu. Końce odcinka pozostają bez zmian. Do 4096 bloków na każdej osi.
+Odwiedza komórki w kolejności `live_clip`, zachowując końce odcinka, do 4096 bloków na każdej osi. Jeśli odcinek przecina blok i płyn w tej samej komórce, zwraca oba trafienia od najbliższego. Przy dokładnie równych odległościach pierwsze jest trafienie bloku.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Który kształt każdego bloku uwzględnić. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Które płyny uwzględnić. |
 
-Wynik: [`layouts:LiveHit`](types.md#livehit). Jeden `LiveHit` na trafioną komórkę. Lista jest pusta przy braku trafień lub zerowej długości odcinka.
+Wynik: [`layouts:LiveRayHit`](types.md#liverayhit). Jeden `LiveRayHit` na trafienie. Po wyłączeniu płynów pozostają tylko trafienia bloków. Brak trafień lub odcinek o zerowej długości daje pustą listę.

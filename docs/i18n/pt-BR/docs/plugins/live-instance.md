@@ -348,17 +348,33 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_watchers` | Os jogadores que a veem. |
 | `live_collide`, `live_clip`, `live_clip_hits` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
 
-Use `live_clip_hits` para enxergar atrás de um bloco. O primeiro contato corresponde a `live_clip`. Ignorar uma célula não move o início da linha. O bloco e seu fluido compartilham um resultado. Células indisponíveis são ignoradas.
+`live_clip` continua retornando um único `LiveHit`. `live_clip_hits` retorna um `LiveRayHit` por contato, com `fluid` igual a 0 para um bloco ou 1 para um fluido. Uma célula pode ter os dois contatos, o mais próximo primeiro. Em caso de empate exato, o bloco vem primeiro. Com os fluidos desativados, os contatos com blocos continuam iguais. Os extremos permanecem fixos e as células indisponíveis são ignoradas.
 
-`Ray.directed` recebe o início, uma direção não nula e um alcance finito em blocos. `first_block` escolhe o primeiro contato aceito. `first` também testa as caixas que `live_entities` retorna para a máscara indicada. Lê as duas listas antes de aplicar os filtros. O bloco vence em caso de empate. Se a linha começar dentro de uma caixa de entidade, retorna o início sem face. Uma linha de comprimento zero não tem alvo. Use `padding` de 0 a 4096 para ampliar apenas as caixas das entidades.
+`Ray.directed` recebe o início, uma direção não nula e um alcance finito em blocos. `Ray.first_block` passa cada contato com um bloco ou fluido ao filtro como `LiveRayHit` e retorna o primeiro contato aceito como `LiveRayHit?`. O exemplo `first_water` ignora blocos, inclusive paredes.
+
+`Ray.first` também testa as caixas que `live_entities` retorna para a máscara indicada. Lê as duas listas antes de aplicar os filtros. Se a linha começar dentro de uma caixa de entidade, retorna o início sem face. Uma linha de comprimento zero não tem alvo. Use `padding` de 0 a 4096 para ampliar apenas as caixas das entidades.
+
+O resultado pode ser `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` ou `RayTarget.Entity`. A entidade só tem prioridade se estiver mais de `1e-7` blocos à frente do contato aceito com o bloco ou fluido. Se o raio partir dos olhos de um jogador, exclua esse jogador como em `aim`.
+
+`inside` vale 1 quando a forma contém o ponto a um milésimo do percurso original. O resultado mantém esse ponto. Apenas ao comparar distâncias, `Ray.first` considera a distância até esse contato como zero se o início estiver na célula atingida. A célula inclui os limites inferiores e exclui os superiores.
 
 ```calx
-import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
-import calcite.rays.{Ray}
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
 
-pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
-    let ray = try Ray.directed(eye, look, 24.0)
-    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
 }
 ```
 
@@ -589,11 +605,12 @@ Adicione entradas `SpawnRule` a `spawn_conditions` para o surgimento natural. Um
 
 Em uma chamada live, as funções dos escopos de região e global que não dependem de uma região também funcionam: `log`, `id_resolve`, `player_send`, `data_read` e `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` e assim por diante. Elas funcionam para qualquer jogador, onde quer que ele esteja, e precisam das mesmas capacidades que em outros lugares. O que elas mudam acontece quando a chamada termina, e não acontece se ela falha.
 
-Estas não funcionam, e têm uma função live no lugar:
+Estas funções comuns não estão disponíveis em uma chamada live.
 
-| Em vez de | Que dá | Use |
+| Em vez de | Que dá | Alternativa |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Chame a função no escopo de região ou de servidor. |
 | `entity_spawn` e outras chamadas sobre as entidades de uma região | `wrong_phase` ou `unsupported` | `live_entity_spawn` e as outras |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |

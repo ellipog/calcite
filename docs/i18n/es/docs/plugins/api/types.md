@@ -1949,3 +1949,19 @@ Estado, bioma y clima de un bloque cargado. 24 bytes, con alineación de 8.
 | `downfall` | `f32` | 12 | Precipitación propia del mismo bioma, independiente del tiempo actual. |
 | `state` | `u32` | 16 | El ID del estado del bloque en tiempo de ejecución. |
 | `suffocating` | `u32` | 20 | 1 si el bloque causa asfixia aquí, 0 en caso contrario. Una caja de shulker debe tener la tapa cerrada. |
+
+### LiveRayHit
+
+Un impacto del segmento con un bloque o un fluido. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Coordenada X del impacto. |
+| `y` | `f64` | 8 | Coordenada Y del impacto. |
+| `z` | `f64` | 16 | Coordenada Z del impacto. |
+| `block_x` | `i32` | 24 | Coordenada X de la celda. |
+| `block_y` | `i32` | 28 | Coordenada Y de la celda. |
+| `block_z` | `i32` | 32 | Coordenada Z de la celda. |
+| `side` | `u32` | 36 | El lado con el que se topó (0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este). |
+| `fluid` | `u32` | 40 | 1 para un fluido, 0 para un bloque. |
+| `inside` | `u32` | 44 | 1 si el punto situado a una milésima del recorrido original está dentro de la forma, y 0 en caso contrario. Con 1, ese punto es el impacto devuelto. |

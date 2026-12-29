@@ -1949,3 +1949,19 @@ Blockzustand, Biom und Klima an einem geladenen Block. 24 Byte, ausgerichtet auf
 | `downfall` | `f32` | 12 | Niederschlagswert desselben Bioms, unabhängig vom aktuellen Wetter. |
 | `state` | `u32` | 16 | Die Laufzeit-ID des Blockzustands. |
 | `suffocating` | `u32` | 20 | 1, wenn der Block hier Ersticken verursacht, sonst 0. Bei einer Shulkerkiste muss der Deckel geschlossen sein. |
+
+### LiveRayHit
+
+Ein Treffer der Strecke auf einen Block oder eine Flüssigkeit. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Die X-Koordinate des Treffers. |
+| `y` | `f64` | 8 | Die Y-Koordinate des Treffers. |
+| `z` | `f64` | 16 | Die Z-Koordinate des Treffers. |
+| `block_x` | `i32` | 24 | Die X-Koordinate der Zelle. |
+| `block_y` | `i32` | 28 | Die Y-Koordinate der Zelle. |
+| `block_z` | `i32` | 32 | Die Z-Koordinate der Zelle. |
+| `side` | `u32` | 36 | Die getroffene Seite (0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten). |
+| `fluid` | `u32` | 40 | 1 für eine Flüssigkeit, 0 für einen Block. |
+| `inside` | `u32` | 44 | 1, wenn der Punkt bei einem Tausendstel der ursprünglichen Strecke innerhalb der Form liegt, sonst 0. Bei 1 ist dieser Punkt der gemeldete Treffer. |

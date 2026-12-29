@@ -2674,7 +2674,7 @@ Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante y una pila p
 
 ## live_clip_hits
 
-Todos los impactos en el orden de `live_clip`. En cada celda se conserva el impacto más cercano entre el bloque y el fluido, sin cambiar los extremos de la línea. Máximo de 4096 bloques por eje.
+Recorre las celdas en el orden de `live_clip` con los extremos originales, hasta 4096 bloques por eje. Si el segmento toca un bloque y un fluido en la misma celda, devuelve ambos impactos, primero el más cercano. En un empate exacto va primero el bloque.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Qué forma de cada bloque cuenta. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Qué fluidos cuentan. |
 
-Resultado: [`layouts:LiveHit`](types.md#livehit). Un `LiveHit` por celda alcanzada. La lista está vacía si no hay impacto o la línea tiene longitud cero.
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Un `LiveRayHit` por impacto. Al desactivar los fluidos solo quedan los impactos con bloques. Si no hay impacto o el segmento tiene longitud cero, la lista está vacía.

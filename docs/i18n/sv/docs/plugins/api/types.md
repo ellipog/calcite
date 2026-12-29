@@ -1949,3 +1949,19 @@ Tillstånd, biom och klimat för ett inläst block. 24 byte, justerat till 8.
 | `downfall` | `f32` | 12 | Nederbördsvärdet för samma biom, oberoende av det aktuella vädret. |
 | `state` | `u32` | 16 | Blocktillståndets ID vid körning. |
 | `suffocating` | `u32` | 20 | 1 om blocket orsakar kvävning här, annars 0. En shulkerlåda måste ha stängt lock. |
+
+### LiveRayHit
+
+En träff på ett block eller en vätska längs linjen. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Träffpunktens X-koordinat. |
+| `y` | `f64` | 8 | Träffpunktens Y-koordinat. |
+| `z` | `f64` | 16 | Träffpunktens Z-koordinat. |
+| `block_x` | `i32` | 24 | Cellens X-koordinat. |
+| `block_y` | `i32` | 28 | Cellens Y-koordinat. |
+| `block_z` | `i32` | 32 | Cellens Z-koordinat. |
+| `side` | `u32` | 36 | Sidan den mötte (0 ned, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster). |
+| `fluid` | `u32` | 40 | 1 för en vätska, 0 för ett block. |
+| `inside` | `u32` | 44 | 1 om punkten en tusendel längs den ursprungliga linjen ligger i formen, annars 0. Vid 1 är det den punkten som returneras som träffpunkt. |

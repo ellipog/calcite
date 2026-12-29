@@ -2674,7 +2674,7 @@ Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel 
 
 ## live_clip_hits
 
-Alle Treffer entlang der Linie in der Reihenfolge von `live_clip`. Pro Zelle zählt der nähere Treffer mit Block oder Flüssigkeit. Beide Endpunkte bleiben gleich. Höchstens 4096 Blöcke je Achse.
+Durchläuft die Zellen in der Reihenfolge von `live_clip` mit den ursprünglichen Endpunkten, höchstens 4096 Blöcke je Achse. Trifft die Strecke in einer Zelle Block und Flüssigkeit, kommen beide Treffer zurück, der nähere zuerst. Bei genau gleichem Abstand kommt der Block zuerst.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Welche Form jedes Blocks zählt. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Welche Flüssigkeiten zählen. |
 
-Ergebnis: [`layouts:LiveHit`](types.md#livehit). Ein `LiveHit` je getroffener Zelle. Leer ohne Treffer oder bei einer Linie der Länge null.
+Ergebnis: [`layouts:LiveRayHit`](types.md#liverayhit). Ein `LiveRayHit` je Treffer. Ohne Flüssigkeiten bleiben nur Blocktreffer. Ohne Treffer oder bei einer Strecke der Länge null bleibt die Liste leer.

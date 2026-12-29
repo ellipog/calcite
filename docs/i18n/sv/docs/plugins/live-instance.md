@@ -348,17 +348,33 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_watchers` | Spelarna som ser den. |
 | `live_collide`, `live_clip`, `live_clip_hits` | Hur långt en låda kan flytta sig, och vad en linje möter. |
 
-Använd `live_clip_hits` för att se förbi ett block. Första träffen motsvarar `live_clip`. Att hoppa över en cell flyttar inte linjens början. Blocket och vätskan delar en träff. Otillgängliga celler hoppas över.
+`live_clip` ger fortfarande en enda `LiveHit`. `live_clip_hits` ger en `LiveRayHit` per träff med `fluid` satt till 0 för ett block eller 1 för en vätska. Samma cell kan ge båda träffarna, den närmaste först. Vid exakt samma avstånd kommer blocket först. När vätskor är avstängda är blockträffarna oförändrade. Ändpunkterna ligger kvar och otillgängliga celler hoppas över.
 
-`Ray.directed` tar en startpunkt, en riktning skild från noll och en ändlig räckvidd i block. `first_block` väljer första godkända träffen. `first` testar även boxarna som `live_entities` ger för masken. Båda listorna läses innan filtren körs. Vid lika avstånd vinner blocket. Om linjen börjar i en entitetsbox får du startpunkten utan sida. En linje med längden noll saknar mål. Ange `padding` från 0 till 4096 för att enbart utöka entitetsboxarna.
+`Ray.directed` tar en startpunkt, en riktning skild från noll och en ändlig räckvidd i block. `Ray.first_block` skickar varje träff på ett block eller en vätska till filtret som en `LiveRayHit` och returnerar den första godkända träffen som `LiveRayHit?`. Exemplet `first_water` bortser från block, även väggar.
+
+`Ray.first` testar även boxarna som `live_entities` ger för masken. Båda listorna läses innan filtren körs. Om linjen börjar i en entitetsbox får du startpunkten utan sida. En linje med längden noll saknar mål. Ange `padding` från 0 till 4096 för att enbart utöka entitetsboxarna.
+
+Resultatet kan vara `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` eller `RayTarget.Entity`. En entitet vinner bara om den är mer än `1e-7` block närmare än den godkända träffen på ett block eller en vätska. Utgå från spelarens ögon och uteslut spelaren själv som i `aim`.
+
+`inside` är 1 när formen innehåller punkten en tusendel längs den ursprungliga linjen. Resultatet behåller den punkten. Bara när avstånden jämförs räknar `Ray.first` avståndet till träffen som noll om startpunkten ligger i den träffade cellen. Cellen omfattar de nedre gränserna men utesluter de övre.
 
 ```calx
-import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
-import calcite.rays.{Ray}
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
 
-pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
-    let ray = try Ray.directed(eye, look, 24.0)
-    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
 }
 ```
 
@@ -589,11 +605,12 @@ Lägg till `SpawnRule` i `spawn_conditions` för att djuren ska dyka upp naturli
 
 I ett liveanrop fungerar också funktioner i region- och det globala scopet som inte går efter en region: `log`, `id_resolve`, `player_send`, `data_read` och `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` och så vidare. De fungerar för vilken spelare som helst, var de än är, och kräver samma behörigheter som annars. Det som de ändrar händer när anropet är slut, och inte alls om det misslyckas.
 
-De här fungerar inte, och har en livefunktion i stället:
+De här vanliga funktionerna är inte tillgängliga i ett liveanrop.
 
-| I stället för | Som ger | Använd |
+| I stället för | Som ger | Alternativ |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Anropa funktionen i region- eller serveromfång. |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |

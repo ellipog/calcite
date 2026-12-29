@@ -2674,7 +2674,7 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 
 ## live_clip_hits
 
-線分上のすべての交点を `live_clip` と同じ順で返します。各マスではブロックと液体のうち近い方だけを残します。両端は動かしません。各軸で最大 4096 ブロックです。
+元の両端点を使い、各軸で最大 4096 ブロックまで `live_clip` と同じ順序でマスをたどります。同じマスでブロックと液体の両方に当たると、両方の交点を近い順に返します。距離が完全に等しい場合はブロックが先です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | 各ブロックのどの形を数えるか。 |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | どの液体を数えるか。 |
 
-結果: [`layouts:LiveHit`](types.md#livehit). 当たったマスごとに `LiveHit` が 1 件。何にも当たらない場合や長さが 0 の場合は空です。
+結果: [`layouts:LiveRayHit`](types.md#liverayhit). 交点ごとに `LiveRayHit` を 1 件返します。液体を対象外にするとブロックの交点だけになります。交点がない場合や長さ 0 の線分では空のリストを返します。

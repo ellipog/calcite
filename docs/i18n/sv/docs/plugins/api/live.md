@@ -2674,7 +2674,7 @@ Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per urspru
 
 ## live_clip_hits
 
-Alla träffar i samma ordning som `live_clip`. I varje cell räknas den närmaste träffen på ett block eller en vätska. Båda ändpunkterna ligger fast. Högst 4096 block längs varje axel.
+Går igenom cellerna i samma ordning som `live_clip` med de ursprungliga ändpunkterna, högst 4096 block per axel. Om linjen träffar både ett block och en vätska i samma cell returneras båda träffarna med den närmaste först. Vid exakt samma avstånd kommer blocket först.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Vilken form av varje block som räknas. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Vilka vätskor som räknas. |
 
-Resultat: [`layouts:LiveHit`](types.md#livehit). En `LiveHit` per träffad cell. Listan är tom om linjen missar eller har längden noll.
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). En `LiveRayHit` per träff. När vätskor är avstängda återstår bara blockträffar. Inga träffar eller en linje av längden noll ger en tom lista.

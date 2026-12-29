@@ -348,17 +348,33 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip`、`live_clip_hits` | 盒子能移动多远，以及一条线会碰到什么。 |
 
-使用 `live_clip_hits` 可以查看方块后面的目标。第一次命中与 `live_clip` 一致。跳过一个格子不会移动起点。同格的方块和流体共用一个结果。无法读取的格子会被跳过。
+`live_clip` 仍只返回一个 `LiveHit`。`live_clip_hits` 为每次命中返回一个 `LiveRayHit`，其中 `fluid` 为 0 表示方块，为 1 表示流体。同一格内可以返回两次命中，较近的在前。距离完全相等时方块在前。禁用流体后，方块命中与原来相同。线段端点保持不变，无法读取的格子会被跳过。
 
-`Ray.directed` 接受起点、非零方向和以方块为单位的有限距离。`first_block` 选择第一个满足条件的命中。`first` 还会检查 `live_entities` 按指定掩码返回的包围盒。两份列表都读完后才执行筛选。距离相同时优先选择方块。若起点位于实体包围盒内，命中点就是起点，没有命中面。零长度线段没有目标。将 `padding` 设为 0 到 4096，只扩大实体的包围盒。
+`Ray.directed` 接受起点、非零方向和以方块为单位的有限距离。`Ray.first_block` 将每次方块或流体命中以 `LiveRayHit` 传给筛选函数，返回类型为 `LiveRayHit?`，取第一个符合条件的命中。示例 `first_water` 忽略所有方块，包括墙壁。
+
+`Ray.first` 还会检查 `live_entities` 按指定掩码返回的包围盒。两份列表都读完后才执行筛选。若起点位于实体包围盒内，命中点就是起点，没有命中面。零长度线段没有目标。将 `padding` 设为 0 到 4096，只扩大实体的包围盒。
+
+结果可以是 `RayTarget.Block(LiveRayHit)`、`RayTarget.Fluid(LiveRayHit)` 或 `RayTarget.Entity`。只有实体比已接受的方块或流体命中点更近，且距离差大于 `1e-7` 格时，才优先选择实体。若从玩家眼睛发射射线，请像 `aim` 那样排除该玩家本人。
+
+若从原线段起点前进全长的千分之一后落在形状内部，`inside` 为 1。返回的命中点保持不变。仅在比较距离时，如果起点位于命中的格内，`Ray.first` 才将这种命中的距离视为零。各轴的范围包含下限，不包含上限。
 
 ```calx
-import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
-import calcite.rays.{Ray}
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
 
-pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
-    let ray = try Ray.directed(eye, look, 24.0)
-    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
 }
 ```
 
@@ -589,11 +605,12 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 
 在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。
 
-以下函数不可用，请改用 live 函数：
+在 live 回调中无法使用下列常规函数。
 
-| 代替 | 它返回 | 使用 |
+| 代替 | 它返回 | 替代方式 |
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `block_conditions` | `out_of_region` | 在区域或服务器作用域中调用。 |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |

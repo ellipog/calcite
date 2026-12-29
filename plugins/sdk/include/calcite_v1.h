@@ -2055,6 +2055,29 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, downfall) == 12, "Ca
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, state) == 16, "CalciteV1BlockConditions.state is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, suffocating) == 20, "CalciteV1BlockConditions.suffocating is at 20");
 
+/* One contact with a block or a fluid along the line. */
+typedef struct CalciteV1LiveRayHit {
+    double x;
+    double y;
+    double z;
+    int32_t block_x;
+    int32_t block_y;
+    int32_t block_z;
+    uint32_t side;
+    uint32_t fluid;
+    uint32_t inside;
+} CalciteV1LiveRayHit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveRayHit) == 48, "CalciteV1LiveRayHit is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, x) == 0, "CalciteV1LiveRayHit.x is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, y) == 8, "CalciteV1LiveRayHit.y is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, z) == 16, "CalciteV1LiveRayHit.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, block_x) == 24, "CalciteV1LiveRayHit.block_x is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, block_y) == 28, "CalciteV1LiveRayHit.block_y is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, block_z) == 32, "CalciteV1LiveRayHit.block_z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, side) == 36, "CalciteV1LiveRayHit.side is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, fluid) == 40, "CalciteV1LiveRayHit.fluid is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, inside) == 44, "CalciteV1LiveRayHit.inside is at 44");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -4953,8 +4976,9 @@ CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint
  * invalid world handle gives `stale_handle`. (ID 484)
  */
 CALCITE_V1_IMPORT("block_conditions") int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
-/* All contacts along the line in `live_clip` order. Keeps the nearer block or fluid hit in each
- * cell and uses the original endpoints. At most 4,096 blocks along each axis. (ID 485)
+/* Visit cells in `live_clip` order with the original endpoints, up to 4,096 blocks per axis. If
+ * the line hits both a block and a fluid in one cell, return both, nearer first. An exact tie puts
+ * the block first. (ID 485)
  */
 CALCITE_V1_IMPORT("live_clip_hits") int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 

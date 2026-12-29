@@ -2674,7 +2674,7 @@ Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per o
 
 ## live_clip_hits
 
-Alle treff i samme rekkefølge som `live_clip`. Hver celle gir det nærmeste treffet på en blokk eller væske. Begge endepunktene ligger fast. Høyst 4096 blokker langs hver akse.
+Går gjennom cellene i samme rekkefølge som `live_clip` med de opprinnelige endepunktene, opptil 4096 blokker per akse. Treffer linjen både en blokk og en væske i samme celle, returneres begge treffene med det nærmeste først. Ved nøyaktig lik avstand kommer blokken først.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Hvilken form av hver blokk som teller. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Hvilke væsker som teller. |
 
-Resultat: [`layouts:LiveHit`](types.md#livehit). Én `LiveHit` per truffet celle. Listen er tom ved bom eller en linje uten lengde.
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). Ett `LiveRayHit` per treff. Når væsker er slått av, gjenstår bare blokktreff. Ingen treff eller en linje med lengde null gir en tom liste.

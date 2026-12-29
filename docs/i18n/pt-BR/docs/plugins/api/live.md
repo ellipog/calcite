@@ -2674,7 +2674,7 @@ Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por
 
 ## live_clip_hits
 
-Todos os contatos na ordem de `live_clip`. Em cada célula conta o contato mais próximo entre o bloco e o fluido, sem mudar as extremidades da linha. Até 4096 blocos por eixo.
+Percorre as células na ordem de `live_clip` com os extremos originais, até 4096 blocos por eixo. Se o segmento atingir um bloco e um fluido na mesma célula, retorna os dois contatos, o mais próximo primeiro. Em caso de empate exato, o bloco vem primeiro.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Que forma de cada bloco conta. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Que fluidos contam. |
 
-Resultado: [`layouts:LiveHit`](types.md#livehit). Um `LiveHit` por célula atingida. A lista fica vazia se não houver contato ou se o comprimento for zero.
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Um `LiveRayHit` por contato. Com os fluidos desativados, só restam os contatos com blocos. Se não houver contato ou o segmento tiver comprimento zero, a lista fica vazia.

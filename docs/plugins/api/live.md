@@ -2674,7 +2674,7 @@ Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per orig
 
 ## live_clip_hits
 
-All contacts along the line in `live_clip` order. Keeps the nearer block or fluid hit in each cell and uses the original endpoints. At most 4,096 blocks along each axis.
+Visit cells in `live_clip` order with the original endpoints, up to 4,096 blocks per axis. If the line hits both a block and a fluid in one cell, return both, nearer first. An exact tie puts the block first.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2692,4 +2692,4 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of each block counts. |
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
 
-Result: [`layouts:LiveHit`](types.md#livehit). One `LiveHit` per cell the line hits. Empty for a miss or a zero-length line.
+Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. With fluids disabled, only block hits remain. A miss or a zero-length line gives an empty list.

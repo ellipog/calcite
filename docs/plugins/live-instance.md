@@ -348,17 +348,33 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_watchers` | The players who see it. |
 | `live_collide`, `live_clip`, `live_clip_hits` | How far a box can move, and what a line meets. |
 
-To look past a block, use `live_clip_hits`. The first contact matches `live_clip`. A rejected cell does not move the start of the line. The block and its fluid share one result. Unavailable cells are skipped.
+`live_clip` still returns a single `LiveHit`. `live_clip_hits` returns a `LiveRayHit` for each contact, with `fluid` set to 0 for a block or 1 for a fluid. A cell can give both hits, nearer first. The block comes first on an exact tie. Disabling fluids leaves the same block hits as before. The line keeps its endpoints and skips unavailable cells.
 
-`Ray.directed` takes a start, a nonzero direction and a finite reach in blocks. `first_block` takes the first accepted contact. `first` also tests the boxes returned by `live_entities` with the requested mask. It reads both lists before running either predicate. A block wins a tie. A start inside an entity box gives the starting point and no face. A zero-length line gives no target. Set `padding` from 0 to 4096 to expand only the entity boxes.
+`Ray.directed` takes a start, a nonzero direction and a finite reach in blocks. `Ray.first_block` passes each block or fluid contact to your predicate as a `LiveRayHit` and returns the first match as `LiveRayHit?`. The `first_water` example ignores blocks, even walls.
+
+`Ray.first` also tests the boxes returned by `live_entities` with the requested mask. It reads both lists before running either predicate. A start inside an entity box gives the starting point and no face. A zero-length line gives no target. Set `padding` from 0 to 4096 to expand only the entity boxes.
+
+The result can be `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` or `RayTarget.Entity`. An entity wins only if it is closer than the accepted block or fluid by more than `1e-7` blocks. When casting from a player’s eyes, exclude that player as `aim` does.
+
+`inside` is 1 when the shape contains the point one thousandth along the original line. That point stays in the result. For ranking only, `Ray.first` counts this contact at distance zero if the start lies in the hit cell. The cell includes its lower bounds and excludes its upper bounds.
 
 ```calx
-import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
-import calcite.rays.{Ray}
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
 
-pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
-    let ray = try Ray.directed(eye, look, 24.0)
-    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
 }
 ```
 
@@ -589,11 +605,12 @@ Add `SpawnRule` entries to `spawn_conditions` for natural spawning. A rule witho
 
 In a live call, functions of the region and global scope that don't go by a region work too: `log`, `id_resolve`, `player_send`, `data_read` and `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` and so on. They work for any player, wherever they are, and need the same capabilities as elsewhere. What they change happens once the call has ended, and not at all if it fails.
 
-These don't work, and have a live function instead:
+These ordinary calls are unavailable in a live callback.
 
 | Instead of | Which gives | Use |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Call it in region or server scope. |
 | `entity_spawn` and other calls on a region's entities | `wrong_phase` or `unsupported` | `live_entity_spawn` and the others |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |

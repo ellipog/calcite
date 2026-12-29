@@ -1949,3 +1949,19 @@ Tilstand, biom og klima for én innlastet blokk. 24 byte, justert til 8 byte.
 | `downfall` | `f32` | 12 | Nedbørsverdien for samme biom, uavhengig av været nå. |
 | `state` | `u32` | 16 | Blokktilstandens ID ved kjøring. |
 | `suffocating` | `u32` | 20 | 1 hvis blokken fører til kvelning her, ellers 0. En shulkerboks må ha lukket lokk. |
+
+### LiveRayHit
+
+Ett treff på en blokk eller en væske langs linjen. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | X-koordinaten til treffpunktet. |
+| `y` | `f64` | 8 | Y-koordinaten til treffpunktet. |
+| `z` | `f64` | 16 | Z-koordinaten til treffpunktet. |
+| `block_x` | `i32` | 24 | X-koordinaten til cellen. |
+| `block_y` | `i32` | 28 | Y-koordinaten til cellen. |
+| `block_z` | `i32` | 32 | Z-koordinaten til cellen. |
+| `side` | `u32` | 36 | Siden den møtte (0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst). |
+| `fluid` | `u32` | 40 | 1 for en væske, 0 for en blokk. |
+| `inside` | `u32` | 44 | 1 hvis punktet en tusendel langs den opprinnelige linjen ligger inne i formen, ellers 0. Ved 1 er dette punktet treffpunktet som returneres. |

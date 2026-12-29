@@ -37,6 +37,7 @@ pub struct BlockHit {
     pub bz: i32
     pub missed: bool
     pub border: bool = false
+    pub inside: bool = false
 }
 
 /// `BlockGetter.clip` with `ClipContext.Block.COLLIDER` and `Fluid.NONE` (CAL-159): the blocks
@@ -274,18 +275,19 @@ const WATER: u8 = 3
 
 /// `BlockGetter.clip` for no entity, by each block's shape as `shape` says, `calcite_v1`'s
 /// `LiveClip`, and the fluids `fluids` says, its `LiveClipFluid` (CAL-2676).
-/// Stop at the first hit accepted by the caller. A rejection continues the same traversal.
-pub fn clip_chosen<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), shape: u32, fluids: u32, accept: FnMut(BlockHit) -> bool) -> BlockHit {
+/// Offer contacts nearest first in each cell, block first on ties. The second argument
+/// is true for a fluid. Rejecting a contact leaves the rest of the line unchanged.
+pub fn clip_chosen<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), shape: u32, fluids: u32, accept: FnMut(BlockHit, bool) -> bool) -> BlockHit {
     return clip_until(f, m, blocks, Mover.empty(), from, to, u8.wrap(shape), u8.wrap(fluids), false, accept)
 }
 
 // The clip from `from` to `to` by each block's shape as `shape` has it, its collision shape for
 // `mover`, its outline or its visual shape, and its fluid's where it's one of `fluids`.
 fn clip_by<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), shape: u8, fluids: u8, holding_scaffolding: bool) -> BlockHit {
-    return clip_until(f, m, blocks, mover, from, to, shape, fluids, holding_scaffolding, |_| true)
+    return clip_until(f, m, blocks, mover, from, to, shape, fluids, holding_scaffolding, |_hit, _fluid| true)
 }
 
-fn clip_until<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), shape: u8, fluids: u8, holding_scaffolding: bool, accept: FnMut(BlockHit) -> bool) -> BlockHit {
+fn clip_until<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), shape: u8, fluids: u8, holding_scaffolding: bool, accept: FnMut(BlockHit, bool) -> bool) -> BlockHit {
     let (ax, ay, az) = from
     let (bx, by, bz) = to
     if from == to {
@@ -309,8 +311,8 @@ fn clip_until<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover:
     if not on_line(from_x, from_y, from_z, dx, dy, dz) or ray_is_air(blocks, x, y, z, to_x, to_y, to_z, sx, sy, sz) {
         return missed_at(from, to)
     }
-    if let hit = block_clip(f, m, blocks, mover, from, to, x, y, z, shape, fluids, holding_scaffolding) {
-        if accept(hit) { return hit }
+    if let hit = block_clip(f, m, blocks, mover, from, to, x, y, z, shape, fluids, holding_scaffolding, accept) {
+        return hit
     }
     let step_x = if sx == 0 { f64.MAX } else { f64(sx) / dx }
     let step_y = if sy == 0 { f64.MAX } else { f64(sy) / dy }
@@ -334,8 +336,8 @@ fn clip_until<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover:
             z += sz
             tz = tz + step_z
         }
-        if let hit = block_clip(f, m, blocks, mover, from, to, x, y, z, shape, fluids, holding_scaffolding) {
-            if accept(hit) { return hit }
+        if let hit = block_clip(f, m, blocks, mover, from, to, x, y, z, shape, fluids, holding_scaffolding, accept) {
+            return hit
         }
     }
     return missed_at(from, to)
@@ -417,10 +419,10 @@ fn missed_at(from: (f64, f64, f64), to: (f64, f64, f64)) -> BlockHit {
 // collision shape for `mover`, a shulker box's outline its lid's, `getShape` (D695), and
 // `scaffolding`'s full cube when `holding_scaffolding` (CAL-1495), met by the line as
 // `shape_clip` meets it. Where its fluid's one of `fluids`, that's too, a box up to its height, and
-// the nearer of the two hits, the block's where they're as near; `SOURCES` is
+// the nearer of the two hits is offered first, the block's where they're as near; `SOURCES` is
 // `ClipContext.Fluid.SOURCE_ONLY`, `isSource` (CAL-214). The block's hit takes the face of its
 // interaction shape's where that's met nearer, `interaction_override`.
-fn block_clip<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32, shape: u8, fluids: u8, holding_scaffolding: bool) -> BlockHit? {
+fn block_clip<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32, shape: u8, fluids: u8, holding_scaffolding: bool, accept: FnMut(BlockHit, bool) -> bool) -> BlockHit? {
     let state = blocks.collision_state(x, y, z) else return none
     if state == 0u32 {
         return none
@@ -439,20 +441,35 @@ fn block_clip<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover:
         m.boxes_at(f, blocks, state, x, y, z, mover)
     }
     let hit: BlockHit? = if boxes.is_empty() { none } else { interaction_override(m, state, shape_clip(boxes, from, to, x, y, z), from, to, x, y, z) }
+    let liquid = fluid_clip(f, blocks, state, from, to, x, y, z, fluids)
+    if let dry = hit {
+        if let wet = liquid {
+            let (ax, ay, az) = from
+            let dry_d = (dry.x - ax) * (dry.x - ax) + (dry.y - ay) * (dry.y - ay) + (dry.z - az) * (dry.z - az)
+            let wet_d = (wet.x - ax) * (wet.x - ax) + (wet.y - ay) * (wet.y - ay) + (wet.z - az) * (wet.z - az)
+            if wet_d < dry_d {
+                if accept(wet, true) { return some(wet) }
+                return if accept(dry, false) { some(dry) } else { none }
+            }
+        }
+        if accept(dry, false) { return some(dry) }
+    }
+    if let wet = liquid {
+        if accept(wet, true) { return some(wet) }
+    }
+    return none
+}
+
+fn fluid_clip<B: CollisionBlocks>(f: Facts, blocks: B, state: u32, from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32, fluids: u8) -> BlockHit? {
     if fluids == NO_FLUIDS {
-        return hit
+        return none
     }
     let l = liquid_of(f, state)
     if l.fluid == EMPTY_FLUID or (fluids == SOURCES and not is_source(l)) or (fluids == WATER and not f.in_water_tag(state)) {
-        return hit
+        return none
     }
     let top = f64(height(f, blocks, l, x, y, z))
-    let wet = shape_clip([Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: top, max_z: 1.0 }], from, to, x, y, z) else return hit
-    let dry = hit else return some(wet)
-    let (ax, ay, az) = from
-    let dry_d = (dry.x - ax) * (dry.x - ax) + (dry.y - ay) * (dry.y - ay) + (dry.z - az) * (dry.z - az)
-    let wet_d = (wet.x - ax) * (wet.x - ax) + (wet.y - ay) * (wet.y - ay) + (wet.z - az) * (wet.z - az)
-    return if dry_d <= wet_d { some(dry) } else { some(wet) }
+    return shape_clip([Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: top, max_z: 1.0 }], from, to, x, y, z)
 }
 
 // `BlockGetter.clipWithInteractionOverride` of the hit `hit` on the block `state` at x, y, z by
@@ -497,7 +514,7 @@ pub fn shape_clip(boxes: List<Aabb>, from: (f64, f64, f64), to: (f64, f64, f64),
     for b in boxes {
         if px >= b.min_x and px < b.max_x and py >= b.min_y and py < b.max_y and pz >= b.min_z and pz < b.max_z {
             let face = opposite_direction(nearest_direction(dx, dy, dz))
-            return some(BlockHit { x: tx, y: ty, z: tz, face: face, bx: x, by: y, bz: z, missed: false })
+            return some(BlockHit { x: tx, y: ty, z: tz, face: face, bx: x, by: y, bz: z, missed: false, inside: true })
         }
     }
     var scale = 1.0

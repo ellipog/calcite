@@ -348,17 +348,33 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
 | `live_collide`, `live_clip`, `live_clip_hits` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
 
-Użyj `live_clip_hits`, aby zajrzeć za blok. Pierwsze trafienie odpowiada `live_clip`. Pominięcie komórki nie przesuwa początku odcinka. Blok i płyn mają wspólny wynik. Niedostępne komórki są pomijane.
+`live_clip` nadal zwraca jeden `LiveHit`. `live_clip_hits` zwraca `LiveRayHit` dla każdego trafienia. Pole `fluid` ma wartość 0 dla bloku lub 1 dla płynu. W jednej komórce mogą wystąpić oba trafienia, zaczynając od bliższego. Przy dokładnie równych odległościach pierwsze jest trafienie bloku. Po wyłączeniu płynów trafienia bloków są takie jak wcześniej. Końce odcinka pozostają bez zmian, a niedostępne komórki są pomijane.
 
-`Ray.directed` przyjmuje początek, niezerowy kierunek i skończony zasięg w blokach. `first_block` wybiera pierwsze zaakceptowane trafienie. `first` sprawdza też bryły zwrócone przez `live_entities` dla podanej maski. Obie listy są odczytywane przed filtrowaniem. Przy remisie wygrywa blok. Początek wewnątrz bryły bytu oznacza trafienie w punkcie początkowym bez ściany. Odcinek zerowej długości nie ma celu. `padding` od 0 do 4096 powiększa tylko bryły bytów.
+`Ray.directed` przyjmuje początek, niezerowy kierunek i skończony zasięg w blokach. `Ray.first_block` przekazuje każde trafienie bloku lub płynu do filtra jako `LiveRayHit` i zwraca pierwsze pasujące trafienie jako `LiveRayHit?`. Przykład `first_water` pomija bloki, nawet ściany.
+
+`Ray.first` sprawdza też bryły zwrócone przez `live_entities` dla podanej maski. Obie listy są odczytywane przed filtrowaniem. Początek wewnątrz bryły bytu oznacza trafienie w punkcie początkowym bez ściany. Odcinek zerowej długości nie ma celu. `padding` od 0 do 4096 powiększa tylko bryły bytów.
+
+Wynikiem może być `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` lub `RayTarget.Entity`. Byt ma pierwszeństwo tylko wtedy, gdy jest bliżej niż zaakceptowane trafienie bloku lub płynu o więcej niż `1e-7` bloku. Jeśli promień wychodzi z oczu gracza, wyklucz tego gracza tak jak w `aim`.
+
+`inside` ma wartość 1, gdy punkt w jednej tysięcznej długości pierwotnego odcinka leży wewnątrz kształtu. Wynik zachowuje ten punkt. Tylko przy porównywaniu odległości `Ray.first` przyjmuje dla takiego trafienia odległość zero, jeśli początek leży w trafionej komórce. Komórka obejmuje dolne granice współrzędnych, ale nie górne.
 
 ```calx
-import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
-import calcite.rays.{Ray}
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
 
-pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
-    let ray = try Ray.directed(eye, look, 24.0)
-    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
 }
 ```
 
@@ -589,11 +605,12 @@ Aby określić naturalne pojawianie się zwierząt, dodaj wpisy `SpawnRule` do `
 
 Podczas wywołania live działają też funkcje zakresu regionalnego i globalnego, które nie zależą od konkretnego regionu. Są to między innymi `log`, `id_resolve`, `player_send`, `data_read` i `data_write`, `task_schedule`, `message_send`, `async_file` oraz `custom_payload_send`. Można ich użyć dla dowolnego gracza niezależnie od jego położenia. Wymagają tych samych uprawnień co w innych zakresach. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. W razie błędu serwer je odrzuca.
 
-Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników w trybie live.
+Te zwykłe funkcje są niedostępne w wywołaniu live.
 
-| Niedostępne funkcje | Zwracany błąd | Odpowiedniki w trybie live |
+| Niedostępne funkcje | Zwracany błąd | Co zrobić |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Wywołaj ją w zakresie regionu lub serwera. |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |

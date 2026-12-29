@@ -348,17 +348,33 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
 | `live_collide`, `live_clip`, `live_clip_hits` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
 
-Mit `live_clip_hits` kannst du hinter einen Block blicken. Der erste Treffer entspricht `live_clip`. Eine übersprungene Zelle verschiebt den Anfang der Linie nicht. Block und Flüssigkeit teilen sich einen Treffer. Nicht verfügbare Zellen werden übersprungen.
+`live_clip` liefert weiterhin einen einzelnen `LiveHit`. `live_clip_hits` liefert für jeden Treffer einen `LiveRayHit` mit `fluid` gleich 0 für einen Block oder 1 für eine Flüssigkeit. Eine Zelle kann beide Treffer liefern, den näheren zuerst. Bei genau gleichem Abstand kommt der Block zuerst. Ohne Flüssigkeiten bleiben die Blocktreffer unverändert. Die Endpunkte bleiben fest, nicht verfügbare Zellen werden übersprungen.
 
-`Ray.directed` nimmt Startpunkt, Richtung ungleich null und eine endliche Reichweite in Blöcken entgegen. `first_block` liefert den ersten akzeptierten Treffer. `first` prüft auch die Boxen, die `live_entities` für die Maske liefert. Beide Listen werden vor den Filtern gelesen. Bei Gleichstand gewinnt der Block. Liegt der Start in einer Entitätsbox, ist der Treffer der Startpunkt ohne Seite. Eine Linie der Länge null hat kein Ziel. Mit `padding` von 0 bis 4096 erweiterst du nur die Entitätsboxen.
+`Ray.directed` nimmt Startpunkt, Richtung ungleich null und eine endliche Reichweite in Blöcken entgegen. `Ray.first_block` übergibt jeden Block- oder Flüssigkeitstreffer als `LiveRayHit` an deinen Filter und liefert den ersten passenden Treffer als `LiveRayHit?`. Das Beispiel `first_water` ignoriert Blöcke, auch Wände.
+
+`Ray.first` prüft auch die Boxen, die `live_entities` für die Maske liefert. Beide Listen werden vor den Filtern gelesen. Liegt der Start in einer Entitätsbox, ist der Treffer der Startpunkt ohne Seite. Eine Linie der Länge null hat kein Ziel. Mit `padding` von 0 bis 4096 erweiterst du nur die Entitätsboxen.
+
+Das Ergebnis kann `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` oder `RayTarget.Entity` sein. Eine Entität hat nur Vorrang, wenn sie um mehr als `1e-7` Blöcke näher liegt als der akzeptierte Block- oder Flüssigkeitstreffer. Schließe bei einem Strahl aus den Augen eines Spielers diesen Spieler aus, wie in `aim`.
+
+`inside` ist 1, wenn die Form den Punkt bei einem Tausendstel der ursprünglichen Strecke enthält. Dieser Punkt bleibt im Ergebnis. Nur für den Vergleich der Entfernungen setzt `Ray.first` diesen Treffer auf Abstand null, wenn der Start in der getroffenen Zelle liegt. Die unteren Grenzen gehören zur Zelle, die oberen nicht.
 
 ```calx
-import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
-import calcite.rays.{Ray}
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
 
-pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
-    let ray = try Ray.directed(eye, look, 24.0)
-    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
 }
 ```
 
@@ -589,11 +605,12 @@ Für das natürliche Spawnen fügst du `SpawnRule`-Einträge zu `spawn_condition
 
 In einem Live-Aufruf kannst du auch Funktionen aus dem regionalen und globalen Gültigkeitsbereich verwenden, die an keine bestimmte Region gebunden sind. Dazu gehören `log`, `id_resolve`, `player_send`, `data_read` und `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` und weitere. Sie funktionieren unabhängig vom Aufenthaltsort des Spielers und erfordern dieselben Berechtigungen wie sonst. Ihre Änderungen werden erst nach Ende des Aufrufs wirksam. Schlägt er fehl, entfallen sie ganz.
 
-Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Variante verwenden.
+Diese regulären Funktionen sind in einem Live-Callback nicht verfügbar.
 
-| Reguläre Funktion | Fehler | Live-Variante |
+| Reguläre Funktion | Fehler | Alternative |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Rufe die Funktion im Regions- oder Serverkontext auf. |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |

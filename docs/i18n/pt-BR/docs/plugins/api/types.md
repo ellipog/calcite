@@ -1949,3 +1949,19 @@ Estado, bioma e clima de um bloco carregado. 24 bytes, com alinhamento de 8.
 | `downfall` | `f32` | 12 | Índice de precipitação do mesmo bioma, independentemente do tempo atual. |
 | `state` | `u32` | 16 | ID do estado do bloco em tempo de execução. |
 | `suffocating` | `u32` | 20 | 1 se o bloco causa sufocamento aqui, 0 caso contrário. Uma caixa de shulker precisa estar com a tampa fechada. |
+
+### LiveRayHit
+
+Um contato do segmento com um bloco ou fluido. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Coordenada X do contato. |
+| `y` | `f64` | 8 | Coordenada Y do contato. |
+| `z` | `f64` | 16 | Coordenada Z do contato. |
+| `block_x` | `i32` | 24 | Coordenada X da célula. |
+| `block_y` | `i32` | 28 | Coordenada Y da célula. |
+| `block_z` | `i32` | 32 | Coordenada Z da célula. |
+| `side` | `u32` | 36 | O lado que encontrou (0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste). |
+| `fluid` | `u32` | 40 | 1 para um fluido, 0 para um bloco. |
+| `inside` | `u32` | 44 | 1 se o ponto a um milésimo do percurso original estiver dentro da forma, ou 0 caso contrário. Com 1, esse ponto é o contato retornado. |
