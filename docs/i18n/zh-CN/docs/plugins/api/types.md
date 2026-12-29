@@ -379,8 +379,8 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `craft` | 45 | 合成网格按插件某个 `recipe_serializer` 的配方能做出什么，该配方序列化器的定义带有 `crafting`，对应 `CustomRecipe` 的 `matches` 和 `assemble`：在工作台、玩家自己的网格或合成器中，早于配方管理器顺序中排在它之后的配方。输入：网格的宽和高（小端序 `u32`），像 `CraftingInput` 一样裁剪到有内容的部分，配方 ID，前面加上其长度（小端序 `u32`），然后以同样方式逐行给出每个槽位的物品堆，数量为 1。回答它做出的物品堆，不匹配则不返回内容。对同一网格，回答会保留到配方重新读取或实例重新开始为止，因此不能依赖其他任何东西。 |
 | `map_mark_check` | 46 | 某人手中的地图在插件标记所在处被重新绘制，`checkBanners`：若标记所代表的东西已不在那里，插件可以用 `live_map_mark` 更改它，或用 `live_map_unmark` 取下它。按标记所在的方块列触发，在该列绘制后不久到来，仅限未锁定的地图和没有天花板的维度。输入：世界句柄（小端序 `u64`），地图 ID（小端序 `i32`），标记的键，前面加上其长度（小端序 `u32`），然后是其数据。无回答。 |
 | `container_fits` | 60 | 针对要放入的物品堆的 `container_may`，对所有槽位只问一次：按 `canPlaceItem` 和 `canPlaceItemThroughFace`，该物品堆可以放进 `container_read` 给出的哪些槽位。输入与 `container_read` 相同，其后是物品堆。回答字节 1，然后是这些槽位的编号（小端序 `u32`），顺序不限，都放不进则不给编号。现在没有空间容纳它的槽位可以省略，反正也放不进去：漏斗会先问这个，有槽位时才读取容器。若方块在该面不是容器，只回答字节 1。插件若不返回内容或回答 0，此后直到实例重新开始，都会改为对每个槽位询问 `container_may`，因此要么为插件的所有容器回答，要么都不回答。 |
-| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
-| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
+| `storage_read` | 61 | 其他插件的实例通过 `live_storage_read` 读取本插件某个方块的资源存储，该方块的定义带有 `storage`。输入：世界句柄（小端序 `u64`），X、Y 和 Z（小端序 `i32`），方块状态（小端序 `u32`），面（小端序 `u32`，未指定时为 6），以及资源类型（小端序 `u32`，`StorageKind`）。该面没有这种存储时不返回内容，否则返回字节 1，然后依次给出各个视图，每个视图前为其长度（小端序 `u32`）：变体的长度（小端序 `u32`）、变体、数量和容量（小端序 `i64`）。没有资源时变体为空，能量的变体始终为空；否则为资源的运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。 |
+| `storage_move` | 62 | 其他插件的实例通过 `live_storage_move` 向本插件某个方块放入资源或从中取出资源，该方块的定义带有 `storage`。输入与 `storage_read` 相同，后接最多移动的数量（小端序 `i64`）、取出为 1 或放入为 0（小端序 `u32`）、仅模拟为 1 或实际移动为 0（小端序 `u32`），以及变体。只移动资源和组件都相同的内容。返回已移动或将会移动的数量（小端序 `i64`）。模拟时不得改变任何内容。请先检查、最后写入：此调用失败时，即使资源已经移动，调用方也会得到 `not_found`。请按 NBT 比较组件，不要按字节比较，因为键的顺序不固定。没有组件时后面不带复合标签，空的复合标签无效。 |
 
 ### LiveWatch
 
@@ -394,13 +394,13 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 
 ### StorageKind
 
-What a storage holds: item, fluid or energy.
+存储中存放的内容，用于 `live_storage_read` 和 `live_storage_move`，以及所有者的 `storage_read` 和 `storage_move` 调用。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `item` | 1 | Items; amounts are counts. |
-| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
-| `energy` | 3 | Energy; variants are empty. |
+| `item` | 1 | 物品：变体为物品的运行时 ID 和可选的组件，数量为个数。 |
+| `fluid` | 2 | 流体：变体为流体的运行时 ID 和可选的组件，数量单位为 droplet，一桶为 81000。 |
+| `energy` | 3 | 能量：变体为空，数量和容量为能量单位。 |
 
 ### LiveUpdate
 

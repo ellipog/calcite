@@ -2409,7 +2409,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_storage_read
 
-Reads another plugin's block storage (`storage: 1b`) behind a side, as Fabric's Transfer API does. Gives views: variant, amount and capacity.
+Leser ressurslageret til andre plugins på en posisjon gjennom en side, slik Fabrics Transfer API leser en `Storage<T>`. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_read`. Gir `not_found` når det ikke er et lager av den typen der, når blokkens instans ikke svarer, når lageret til en tredje plugin ville blitt nådd, når ressurs-ID-ene ikke er kjent, eller når tiden i tikket for andre pluginers lagre er brukt opp. Pluginens eget lager og vanilla-blokker gir også `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2421,18 +2421,18 @@ int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, in
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
-| `side` | `u32` | The side, or 6 for none. |
-| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `side` | `u32` | Siden: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst, eller 6 for ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
 
-Resultat: `bytes`. The views the side reaches, each with its length before it.
+Resultat: `bytes`. Hver visning siden når, i rekkefølge: lengden som `u32`, lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`, alle i little-endian-format.
 
 ## live_storage_move
 
-Moves a resource into or out of another plugin's block storage (`storage: 1b`), as Fabric's Transfer API does. Use `simulate` to change nothing. Gives the amount moved, or that would move.
+Legger en ressurs i lageret til andre plugins på en posisjon, eller tar den ut, slik `Storage.insert` og `Storage.extract` i Fabrics Transfer API gjør. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_move`. Bare samme ressurs med samme komponenter flyttes. Når `simulate` er sann, endres ingenting, og svaret er bare hvor mye som ville blitt flyttet. Gir `bad_argument` for en negativ mengde, en side over 6, en ukjent type eller ressurs, en variant med feil format eller en tom variant for en gjenstand eller væske, `conflict` når det bes om en ekte flytting og en annen plugin beskytter blokken, og `not_found` når det ikke finnes et slikt lager, når blokkens instans feiler, når lageret til en tredje plugin ville blitt nådd, eller når tiden i tikket er brukt opp. En eier kan flytte ressursen og så feile, og ingen transaksjon angrer det. Pluginens eget lager og vanilla-blokker gir `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2444,15 +2444,15 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
-| `side` | `u32` | The side, or 6 for none. |
-| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
-| `variant` | `bytes` | The resource variant; empty for no resource or energy. |
-| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
-| `take` | `bool` | Whether it's taken out, otherwise put in. |
-| `simulate` | `bool` | Whether to only report how much would move. |
+| `side` | `u32` | Siden: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst, eller 6 for ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
+| `variant` | `bytes` | Ressursvarianten: tom for energi. For en gjenstand eller væske er den kjøretids-ID-en som `u32` i little-endian-format og, hvis den har komponenter, et navnløst binært NBT-compound. |
+| `amount` | `i64` | Det meste som skal flyttes: antall gjenstander, droplets av en væske eller energienheter. |
+| `take` | `bool` | Om den tas ut, ellers legges den inn. |
+| `simulate` | `bool` | Om det bare skal oppgis hvor mye som ville blitt flyttet. |
 
-Resultat: `i64`. The amount moved, or that would move with `simulate`.
+Resultat: `i64`. Mengden som ble flyttet, eller ville blitt flyttet med `simulate`: antall gjenstander, droplets av en væske eller energienheter.

@@ -1,6 +1,7 @@
 /// Checks that a live instance reads and moves another plugin's resource storage through the
 /// generic storage calls: item, fluid and energy kinds, views, variants and components, sides,
-/// simulate without changes, limits, guards, owner failures and the shared per-tick time.
+/// simulate without changes, limits, guards, the shared per-tick time, and owners that answer
+/// wrongly, ask on in turn or trap.
 module test.plugin_live_storage
 
 import std.env.{variable}
@@ -191,6 +192,18 @@ impl Probe {
             let take = try move_text(ctx, world, 6, 6, energy_kind, [], i64(20), true, false)
             let put = try move_text(ctx, world, 6, 6, energy_kind, [], i64(30), false, false)
             say(ctx, "energy {read} | sim {sim} | take {take} | put {put} | {try read_text(ctx, world, 6, 6, energy_kind)}")
+        } else if n == 23 {
+            // Longer than the room the SDK gives an answer at first.
+            let long = try ctx.live_storage_read(world, 9, -60, 6, 6, fluid_kind)
+            let more = try move_text(ctx, world, 9, 6, fluid_kind, water.copy(), i64(100), false, false)
+            let less = try move_text(ctx, world, 9, 6, fluid_kind, water.copy(), i64(100), true, false)
+            say(ctx, "long {long.len()} | too much {more} | below none {less}")
+        } else if n == 24 {
+            say(ctx, "nested {try read_text(ctx, world, 10, 6, fluid_kind)} | unknown {try read_text(ctx, world, 11, 6, fluid_kind)}")
+        } else if n == 25 {
+            self.starts += 1
+            let trapped = try move_text(ctx, world, 11, 6, fluid_kind, water.copy(), i64(100), false, false)
+            say(ctx, "trap {trapped} | goes on {self.starts}")
         }
     }
 }
@@ -271,6 +284,18 @@ fn put_plain_view(out: mut List<u8>, variant: List<u8>, amount: i32, capacity: i
     out.extend(one)
 }
 
+fn world_in(input: List<u8>) -> u64 {
+    return u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32)
+}
+
+// More than was asked for, or for `below` less than nothing.
+fn put_long_at_odds(ctx: LiveCtx, below: bool, asked: i64) {
+    var out = List<u8>()
+    put_u32_le(mut out, if below { 0xFFFF_FFFF } else { u32.wrap(asked + 1) })
+    put_u32_le(mut out, if below { 0xFFFF_FFFF } else { 0 })
+    _ = abi.invocation_output(ctx.token, out)
+}
+
 fn tell(ctx: LiveCtx, moved: i64) {
     var out = List<u8>()
     put_u32_le(mut out, u32.wrap(moved))
@@ -292,9 +317,31 @@ impl Probe {
         if x == 8 { return false }
         let water = u32.wrap((try ctx.id_resolve(REGISTRY_FLUID, "minecraft:water")).raw)
         let stone = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone")).raw)
+        if what == LIVE_CALL_STORAGE_MOVE and x == 9 {
+            put_long_at_odds(ctx, u32_le(input, 40) == 1, long_le(input, 32))
+            return false
+        }
+        if what == LIVE_CALL_STORAGE_MOVE and x == 11 { panic("broke") }
         if what == LIVE_CALL_STORAGE_READ {
             var out = List<u8>()
             out.push(1)
+            if x == 9 {
+                for _ in 0..40 { put_view(mut out, Slot { filled: true, amount: 1 }, water) }
+                _ = abi.invocation_output(ctx.token, out)
+                return false
+            }
+            if x == 10 {
+                let back = match ctx.live_storage_read(World { raw: world_in(input) }, 12, -60, 6, 6, kind) {
+                    ok(_) => String("found"),
+                    err(e) => String(e.name()),
+                }
+                say(ctx, "back {back}")
+            }
+            if x == 11 {
+                put_view(mut out, Slot { filled: true, amount: 1 }, 4000000)
+                _ = abi.invocation_output(ctx.token, out)
+                return false
+            }
             if kind == STORAGE_KIND_FLUID {
                 for i in 0usize..2 {
                     if side_has(side, i) { put_view(mut out, self.slots[i], water) }
@@ -425,13 +472,13 @@ pub fn main() {
     var rig = server_on(settings, ID, ["twin"])
     var got = List<String>()
     let alex = joined(mut rig, "Alex")
-    for c in ["setblock 6 -60 6 twin:storage", "setblock 7 -60 6 twin:closed", "setblock 8 -60 6 twin:broken", "setblock 12 -60 6 probe:own_storage"] {
+    for c in ["setblock 6 -60 6 twin:storage", "setblock 7 -60 6 twin:closed", "setblock 8 -60 6 twin:broken", "setblock 9 -60 6 twin:storage", "setblock 10 -60 6 twin:storage", "setblock 11 -60 6 twin:storage", "setblock 12 -60 6 probe:own_storage"] {
         rig.console(String(c))
     }
     rig.tick_n(1)
     _ = lines(mut rig)
     var world = 0u64
-    for n in [18, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 22] {
+    for n in [18, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 22, 23, 24] {
         let out = step(mut rig, alex, n)
         if n == 18 {
             assert(out.len() == 1 and out[0].starts_with("world "), "step 18 said {out}")
@@ -455,6 +502,7 @@ pub fn main() {
     got.push(step(mut rig, alex, 19).join(" "))
     if let d = mut rig.server.driver.value { d.host.ask_panics_for_test = false }
     got.push(step(mut rig, alex, 20).join(" "))
+    got.push(step(mut rig, alex, 25).join(" "))
     stopped(mut rig)
     went(got, [
         "read [water 100/1000][empty 0/1000]",
@@ -467,17 +515,20 @@ pub fn main() {
         "take 300 | [water 500/1000][water 700/1000 \{grade:1\}]",
         "lava 0 | [water 500/1000][water 700/1000 \{grade:1\}]",
         "take all 500 | [empty 0/1000][water 700/1000 \{grade:1\}]",
-        "empty not_found",
+        "empty bad_argument",
         "closed not_found not_found",
         "broken not_found not_found",
         "own not_found not_found",
         "bad bad_argument bad_argument bad_argument bad_argument",
         "item [stone 5/64] | sim 10 | put 10 | take 4 | [stone 11/64]",
         "energy [energy 40/100] | sim 40 | take 20 | put 30 | [energy 50/100]",
+        "long 1120 | too much not_found | below none not_found",
+        "back not_found nested [empty 0/1000][water 700/1000 \{grade:1\}] | unknown not_found",
         "guard conflict 100",
         "budget [[empty 0/1000][water 700/1000 \{grade:1\}]][[empty 0/1000][water 700/1000 \{grade:1\}]][not_found]",
         "after budget [empty 0/1000][water 700/1000 \{grade:1\}]",
         "panic not_found",
         "after panic [empty 0/1000][water 700/1000 \{grade:1\}]",
+        "fault in live: broke trap not_found | goes on 1",
     ])
 }

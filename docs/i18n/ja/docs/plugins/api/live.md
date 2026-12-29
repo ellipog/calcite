@@ -2409,7 +2409,7 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 
 ## live_storage_read
 
-Reads another plugin's block storage (`storage: 1b`) behind a side, as Fabric's Transfer API does. Gives views: variant, amount and capacity.
+ある位置にあるほかのプラグインのリソースストレージを、面を通して読み取ります。Fabric の Transfer API が `Storage<T>` を読むのと同じ形です。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_read` に応答します。その種類のストレージがない、ブロックのインスタンスが応答しない、3 つ目のプラグインのストレージに届いてしまう、リソース ID が不明、またはほかのプラグインのストレージに使えるティック内の時間を使い切った場合は `not_found` を返します。プラグイン自身のストレージとバニラのブロックも `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2421,18 +2421,18 @@ int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, in
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
-| `side` | `u32` | The side, or 6 for none. |
-| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `side` | `u32` | 面。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東、6 は指定なし。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
 
-結果: `bytes`. The views the side reaches, each with its length before it.
+結果: `bytes`. その面から届く各ビューを順に並べたもの。ビューの長さ（リトルエンディアンの `u32`）、バリアントの長さ（リトルエンディアンの `u32`）、バリアント、量と容量（リトルエンディアンの `i64`）です。
 
 ## live_storage_move
 
-Moves a resource into or out of another plugin's block storage (`storage: 1b`), as Fabric's Transfer API does. Use `simulate` to change nothing. Gives the amount moved, or that would move.
+ある位置にあるほかのプラグインのストレージにリソースを入れるか、そこから取り出します。Fabric の Transfer API の `Storage.insert` と `Storage.extract` と同じです。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_move` に応答します。リソースとコンポーネントが同じものだけが移動します。`simulate` が true なら何も変更せず、移動するはずの量だけを返します。量が負、面が 6 より大きい、種類やリソースが不明、バリアントの形式が不正、またはアイテムや液体のバリアントが空の場合は `bad_argument`、実際の移動でブロックがほかのプラグインに保護されている場合は `conflict`、そのストレージがない、ブロックのインスタンスが失敗した、3 つ目のプラグインのストレージに届いてしまう、またはティック内で使える時間を使い切った場合は `not_found` を返します。オーナーがリソースを移動してから失敗することがあり、それを取り消すトランザクションはありません。プラグイン自身のストレージとバニラのブロックは `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2444,15 +2444,15 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
-| `side` | `u32` | The side, or 6 for none. |
-| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
-| `variant` | `bytes` | The resource variant; empty for no resource or energy. |
-| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
-| `take` | `bool` | Whether it's taken out, otherwise put in. |
-| `simulate` | `bool` | Whether to only report how much would move. |
+| `side` | `u32` | 面。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東、6 は指定なし。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
+| `variant` | `bytes` | リソースのバリアント。エネルギーでは空で、アイテムと液体ではランタイム ID（リトルエンディアンの `u32`）に、コンポーネントがあれば名前のないバイナリ NBT の compound が続きます。 |
+| `amount` | `i64` | 移動する量の上限。アイテムの個数、液体の droplet 数、またはエネルギー単位。 |
+| `take` | `bool` | 取り出すかどうか。そうでなければ入れます。 |
+| `simulate` | `bool` | 移動するはずの量だけを返すかどうか。 |
 
-結果: `i64`. The amount moved, or that would move with `simulate`.
+結果: `i64`. 移動した量。`simulate` のときは移動するはずの量。アイテムの個数、液体の droplet 数、またはエネルギー単位。

@@ -4647,20 +4647,20 @@ CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint
 /* Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's
  * Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only
  * when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is
- * what the storage holds. `variant` is a variant: empty for no resource, and always for energy;
- * otherwise the resource's runtime ID as a little-endian `u32` followed, where it has components,
- * by a nameless binary NBT compound. Only the same resource and components move. `amount` is the
- * most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true
- * takes out, false puts in. With `simulate` true nothing changes and the answer is only how much
- * would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or
- * that would move. Gives `bad_argument` for a negative amount, an unknown kind or a malformed
- * variant, `conflict` where another plugin guards the block and a real move is asked, and
- * `not_found` where there is no such storage, the block's instance fails, a third plugin's storage
- * would be reached, or the time allowed in the tick was used up. An owner may move the resource
- * and then fail; there is no transaction to undo it. A plugin's own storage and vanilla blocks
- * give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that
- * supports older servers should check first that `abi_version()` is at least `0x10045` (1.69). (ID
- * 452)
+ * what the storage holds. `variant` is empty for energy; for an item or a fluid it's the
+ * resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless
+ * binary NBT compound. Only the same resource and components move. `amount` is the most to move:
+ * item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false
+ * puts in. With `simulate` true nothing changes and the answer is only how much would move, as
+ * `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would
+ * move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a
+ * malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards
+ * the block and a real move is asked, and `not_found` where there is no such storage, the block's
+ * instance fails, a third plugin's storage would be reached, or the time allowed in the tick was
+ * used up. An owner may move the resource and then fail; there is no transaction to undo it. A
+ * plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is
+ * from plugin API 1.69; a caller that supports older servers should check first that
+ * `abi_version()` is at least `0x10045` (1.69). (ID 452)
  */
 CALCITE_V1_IMPORT("live_storage_move") int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 

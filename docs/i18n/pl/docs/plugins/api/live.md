@@ -2409,7 +2409,7 @@ W razie powodzenia zwraca 0.
 
 ## live_storage_read
 
-Reads another plugin's block storage (`storage: 1b`) behind a side, as Fabric's Transfer API does. Gives views: variant, amount and capacity.
+Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju, instancja bloku nie odpowiada, wywołanie sięgnęłoby do magazynu trzeciej wtyczki, identyfikatory zasobów są nieznane lub wyczerpał się czas w ticku na magazyny innych wtyczek. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2421,18 +2421,18 @@ int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, in
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
-| `side` | `u32` | The side, or 6 for none. |
-| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
 
-Wynik: `bytes`. The views the side reaches, each with its length before it.
+Wynik: `bytes`. Kolejne widoki dostępne przez tę stronę: długość widoku jako `u32`, długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`, wszystkie w formacie little-endian.
 
 ## live_storage_move
 
-Moves a resource into or out of another plugin's block storage (`storage: 1b`), as Fabric's Transfer API does. Use `simulate` to change nothing. Gives the amount moved, or that would move.
+Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, oraz `not_found`, gdy nie ma takiego magazynu, instancja bloku zawiedzie, wywołanie sięgnęłoby do magazynu trzeciej wtyczki lub wyczerpał się czas w ticku. Właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2444,15 +2444,15 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
 | `x` | `i32` | X. |
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
-| `side` | `u32` | The side, or 6 for none. |
-| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
-| `variant` | `bytes` | The resource variant; empty for no resource or energy. |
-| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
-| `take` | `bool` | Whether it's taken out, otherwise put in. |
-| `simulate` | `bool` | Whether to only report how much would move. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+| `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
 
-Wynik: `i64`. The amount moved, or that would move with `simulate`.
+Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.

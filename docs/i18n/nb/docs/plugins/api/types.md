@@ -379,8 +379,8 @@ Det serveren kaller en live-instans for, ved siden av kallene alle plugins får.
 | `craft` | 45 | Det et craftingrutenett lager etter en oppskrift av en av pluginens `recipe_serializer`-typer som har `crafting` i definisjonen, `matches` og `assemble` i `CustomRecipe`: på en craftingbenk, i spillerens eget rutenett eller i en crafter, før oppskriftene etter den i oppskriftsbehandlerens rekkefølge. Inndata: bredden og høyden på rutenettet som `u32` i little-endian-format, beskåret til innholdet slik `CraftingInput` er, oppskriftens ID med lengden foran som en `u32` i little-endian-format, og deretter på samme måte stabelen i hver plass, rad for rad, med antallet 1. Svar med stabelen den lager, eller ingenting når den ikke passer. Svaret beholdes for det samme rutenettet til oppskriftene leses på nytt eller instansen starter på nytt, så det kan ikke avhenge av noe annet. |
 | `map_mark_check` | 46 | Et kart noen har i hånden, ble tegnet på nytt der et av pluginens merker er, `checkBanners`. Pluginen kan endre merket med `live_map_mark` eller fjerne det med `live_map_unmark` når det merket sto for, ikke er der lenger. Kallet følger kolonnen av blokker merket ble satt på, og kommer like etter at den er tegnet, for et kart som ikke er låst, i en dimensjon uten tak. Inndata: verdenens handle som en `u64` i little-endian-format, kartets ID som en `i32` i little-endian-format, merkets nøkkel med lengden foran som en `u32` i little-endian-format, og deretter dataene. Ingen svar. |
 | `container_fits` | 60 | `container_may` for en stabel som skal legges inn, spurt én gang for alle plassene: hvilke av dem `container_read` gir, kan stabelen legges i, etter `canPlaceItem` og `canPlaceItemThroughFace`. Inndata er som for `container_read`, og deretter stabelen. Svar med byten 1, og deretter numrene på de plassene som `u32` i little-endian-format i valgfri rekkefølge, eller ingen hvis den ikke kan legges noe sted. Utelat en plass som ikke har rom for den nå, siden ingenting ville gått dit uansett. En hopper spør om dette først, og leser bare beholderen når det finnes en plass. Der blokken ikke er en beholder på den siden, svarer du bare med byten 1. En plugin som svarer med ingenting eller 0, blir fra da av spurt med `container_may` for hver plass i stedet, til instansen starter på nytt. Svar derfor for alle beholderne til pluginen eller for ingen av dem. |
-| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
-| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
+| `storage_read` | 61 | Instansen til en annen plugin leser ressurslageret til en av pluginens blokker, der definisjonen har `storage`, med `live_storage_read`. Inndata: verdenens handle som `u64`, X, Y og Z som `i32`, blokktilstanden som `u32`, siden som `u32` (6 når ingen er oppgitt) og ressurstypen som `u32` (`StorageKind`), alle i little-endian-format. Svar ingenting når blokken ikke har et lager av den typen på den siden, ellers byten 1 og deretter hver visning med lengden foran som `u32`: lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`. En variant er tom når det ikke er noen ressurs, og alltid for energi. Ellers er den ressursens kjøretids-ID som `u32`, etterfulgt av et navnløst binært NBT-compound hvis den har komponenter. |
+| `storage_move` | 62 | Instansen til en annen plugin legger en ressurs i, eller tar den ut av, en av pluginens blokker der definisjonen har `storage`, med `live_storage_move`. Inndata som for `storage_read`, deretter det meste som skal flyttes som `i64`, 1 for å ta ut eller 0 for å legge inn som `u32`, 1 for bare å simulere eller 0 for å flytte som `u32`, og varianten, alle tall i little-endian-format. Bare samme ressurs med samme komponenter flyttes. Svar mengden som ble flyttet, eller ville blitt flyttet, som `i64`. Endre ingenting når det simuleres. Sjekk først og skriv sist: Kalleren får `not_found` når dette kallet feiler, selv om ressursen alt er flyttet. Sammenlign komponenter som NBT, ikke byte for byte, fordi nøklene kan komme i hvilken som helst rekkefølge. Uten komponenter er det ikke noe compound, og et tomt compound er ugyldig. |
 
 ### LiveWatch
 
@@ -394,13 +394,13 @@ Det `live_entity_watch` ber om, biter som kan kombineres.
 
 ### StorageKind
 
-What a storage holds: item, fluid or energy.
+Hva et lager inneholder, for `live_storage_read` og `live_storage_move`, og for eierens kall `storage_read` og `storage_move`.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `item` | 1 | Items; amounts are counts. |
-| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
-| `energy` | 3 | Energy; variants are empty. |
+| `item` | 1 | Gjenstander: En variant er gjenstandens kjøretids-ID med valgfrie komponenter, og mengder er antall. |
+| `fluid` | 2 | Væsker: En variant er væskens kjøretids-ID med valgfrie komponenter, og mengder er droplets, 81000 i en bøtte. |
+| `energy` | 3 | Energi: Varianter er tomme, og mengder og kapasiteter er energienheter. |
 
 ### LiveUpdate
 
