@@ -436,6 +436,7 @@ En spiller eller en mob er i ferd med å få tilbake helse.
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `amount` | `f32` | ja | Helsepoeng, endelig og minst 0. |
 | `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nei | Det som gir helse tilbake. Siden 1.111. Eldre verter oppgir årsaken bare i `reason`. Valgfritt. |
 
 ## effect_apply
 

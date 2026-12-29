@@ -436,6 +436,7 @@ Gracz lub mob ma odzyskać zdrowie.
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `amount` | `f32` | tak | Liczba punktów zdrowia. Musi być skończona i wynosić co najmniej 0. |
 | `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic` lub `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nie | Co przywraca zdrowie. Od wersji 1.111. Starsze hosty podają przyczynę tylko w polu `reason`. Opcjonalne. |
 
 ## effect_apply
 

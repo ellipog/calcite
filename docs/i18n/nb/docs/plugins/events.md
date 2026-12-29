@@ -694,7 +694,7 @@ Sett `inventory_events_actor_only = true` i `plugin.toml` bare hvis `container_o
 | `"entity_remove"` | nei | `entity`, `reason` |
 | `"entity_damage"` | ja | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | nei | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
-| `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
+| `"entity_heal"` | ja | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | ja | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"entity_effect_tick"` | ja | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -753,6 +753,8 @@ Bruk `BlockIdentity` for å lagre et serienummer i en egen blokkenhet. Velg hels
 Bruk `progression.Track` med en stabil nøkkel og stigende kumulative grenser for lagret spillerprogresjon. Send revisjonen fra `read` til `change`. Gjentatte revisjoner og overtrekk avvises. `unlocked` viser bare nye nivåer. Unngå doble belønninger ved nye forsøk.
 
 `"entity_heal"` utløses når en skadet spiller eller mob er i ferd med å få tilbake helse. `reason` er `eating` for mat, metthet og det en spiller gir en mob, for eksempel jernbarren til en jerngolem, `peaceful` for vanskelighetsgraden Fredelig, `regen` for Regenerering og for en mob som får tilbake helse av seg selv, for eksempel en wither, en allay, en hest eller en happy ghast, `magic` for øyeblikkelig helse, eller `wither` når en witherskalle den skjøt, dreper noe. Sett `amount` til et endelig antall helsepoeng, minst 0. Helsen stopper fortsatt ved maksimum. Avbryter du, stoppes bare helbredelsen: Drikken eller maten brukes likevel opp, og naturlig helbredelse koster fortsatt metthet eller mat. Endringer en behandler ber om, gjennomføres etter det pågående steget. En plugins eget kall til `entity_heal` og spillere og mober med full helse utløser den ikke. Det gjør heller ikke rustningsstativer eller en enderdrage som krystallene helbreder.
+
+Fra 1.111 kan du lese `HealSource` med `e.get<u32>("source")`. Verdien kan ikke endres. Når `reason` er `regen`, skiller den mellom regenereringseffekten (`regeneration`), en mob som får helse tilbake av seg selv (`passive`), og en wither som dukker opp (`wither_spawn`). For `eating` betyr `food` at spilleren selv får helse tilbake, og `interaction` at spilleren mater eller reparerer en mob. Eldre verter utelater `source`. Senere versjoner kan legge til flere, så gå etter `reason` for verdier du ikke kjenner.
 
 `"entity_land"` kjøres én gang ved positiv fallavstand før blokken reagerer, også på egne blokker. Endre `distance` for å justere avstanden blokken og fallskaden bruker. Ved null kan blokken fortsatt reagere. Avbryt for å hindre reaksjonen og skaden. Landingen, bevegelsen, støvet og vibrasjonen i bakken blir som før. En passasjer som bare deler skaden, utløser ingen ny hendelse. Andre endringer behandleren ber om, skjer etter landingen, så avbryt for å stoppe reaksjonen. Behandleren kan ikke lese NBT-en til en mobb: `entity_nbt_read` returnerer `unsupported`. Uten et entitetsfilter får den alle levende typer. Hver mobbtype den får, holder mobber på hovedtråden til serveren, så ta bare med typene du trenger. Et filter med bare spillere koster ikke mobbene noe.
 

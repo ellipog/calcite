@@ -1127,6 +1127,21 @@ En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til fler
 | `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
 | `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
 
+### HealSource
+
+Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
+| `passive` | 1 | En mob får helse tilbake av seg selv. |
+| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
+| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
+| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
+| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
+| `interaction` | 6 | En spiller mater eller reparerer en mob. |
+| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

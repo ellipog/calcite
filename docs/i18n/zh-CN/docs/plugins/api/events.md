@@ -436,6 +436,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `amount` | `f32` | 是 | 生命值点数，须为不小于 0 的有限值。 |
 | `reason` | `str` | 否 | 恢复原因：`eating`、`peaceful`、`regen`、`magic` 或 `wither`。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | 否 | 使生命值恢复的具体原因。自 1.111 起提供。旧版宿主仅通过 `reason` 表明原因。 可选。 |
 
 ## effect_apply
 

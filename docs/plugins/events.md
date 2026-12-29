@@ -694,7 +694,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"entity_remove"` | no | `entity`, `reason` |
 | `"entity_damage"` | yes | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | no | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
-| `"entity_heal"` | yes | `entity`, `amount`*, `reason` |
+| `"entity_heal"` | yes | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | yes | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"entity_effect_tick"` | yes | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | yes | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -753,6 +753,8 @@ Use `BlockIdentity` for a serial saved on your own custom block entity. Prefer a
 For a saved player track, give `progression.Track` a stable key and increasing cumulative thresholds. Call `read`, then pass its revision to `change`. A repeated revision fails. Spending cannot overdraw the balance. `unlocked` reports only first-time gains. Keep external rewards separate and retry-safe.
 
 `"entity_heal"` runs when a hurt player or mob is about to heal. `reason` is `eating` for food, saturation and what a player gives a mob, such as an iron golem's ingot, `peaceful` for the Peaceful difficulty, `regen` for Regeneration and for a mob that heals by itself, such as a wither, an allay, a horse or a happy ghast, `magic` for instant health, or `wither` when a wither skull they shot kills something. Set `amount` to a finite number of health points, at least 0. Health still stops at the maximum. Cancelling stops only the healing: the drink or food is still used up and natural healing still costs saturation or food. Changes a handler asks for apply after the current step. A plugin's own `entity_heal` call and players and mobs at full health don't fire it. Armor stands and an ender dragon healed by its crystals don't fire it either.
+
+Since 1.111, `e.get<u32>("source")` gives you the read-only `HealSource`. When `reason` is `regen`, the source distinguishes the Regeneration effect (`regeneration`), a mob healing on its own (`passive`) and a wither spawning (`wither_spawn`). For `eating`, `food` means the player recovers health and `interaction` means the player feeds or repairs a mob. Older hosts omit `source`. Later versions may add sources, so handle a value you don't know as `reason` says.
 
 `"entity_land"` runs once for a positive fall before the block reacts, including on a custom block. Set `distance` to change the fall damage and how far the block counts the fall. A distance of zero still lets the block react. Cancel to skip the reaction and damage. The landing itself, movement, dust and the ground vibration still happen. It does not fire again for a rider who only shares the damage. Other changes the handler asks for apply after the landing, so cancel to stop the reaction. The handler can't read a mob's NBT: `entity_nbt_read` returns `unsupported`. Without an entity filter it hears every living type. Any mob type it hears keeps mobs on the server's main thread, so name only the types you need. A filter with only players costs mobs nothing.
 

@@ -436,6 +436,7 @@ Un jugador o una criatura está a punto de recuperar salud.
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `amount` | `f32` | sí | Puntos de salud, finitos y como mínimo 0. |
 | `reason` | `str` | no | El motivo: `eating`, `peaceful`, `regen`, `magic` o `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | La acción que restaura la salud. Desde la versión 1.111. Los servidores anteriores solo indican la causa en `reason`. Opcional. |
 
 ## effect_apply
 
