@@ -1676,3 +1676,16 @@ Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utw
 | `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
 | `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
 | `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |
+
+## player_spin_contact
+
+Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego się gracza. Anulowanie pomija ten cel. W tym samym ticku można trafić następny. Dozwolone trafienie jak zwykle kończy obrót i odwraca ruch gracza. Klient może nadal przewidzieć odbicie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |

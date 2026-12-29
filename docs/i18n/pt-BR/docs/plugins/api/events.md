@@ -1676,3 +1676,16 @@ O gerador de fantasmas por insônia encontrou um lugar para um grupo. Antes de c
 | `index` | `i32` | não | A posição do membro no grupo original, a partir de zero. |
 | `count` | `i32` | não | O número de fantasmas sorteado antes dos cancelamentos. |
 | `abort_group` | `bool` | sim | Defina como true e cancele para pular o restante do grupo desse jogador. O padrão é false. Os outros jogadores mantêm sua vez. |
+
+## player_spin_contact
+
+Antes que um jogador em rotação atinja outro jogador, uma criatura ou um suporte de armaduras. Cancele para pular esse alvo. A rotação pode atingir o próximo no mesmo tick. Um golpe permitido encerra a rotação e inverte o movimento como de costume. O cliente ainda pode prever um rebote.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |

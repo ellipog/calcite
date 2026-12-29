@@ -1676,3 +1676,16 @@ Spilleren har gått lenge uten søvn. Spawneren har funnet et sted for en gruppe
 | `index` | `i32` | nei | Plassen i den opprinnelige gruppen, regnet fra null. |
 | `count` | `i32` | nei | Antall fantomer som ble trukket før eventuelle avbrudd. |
 | `abort_group` | `bool` | ja | Sett til true og avbryt for å hoppe over resten av denne spillerens gruppe. Standardverdien er false. De andre spillerne får fortsatt sin tur. |
+
+## player_spin_contact
+
+Før en spiller i spinn treffer en annen spiller, en skapning eller et rustningsstativ. Avbryt for å hoppe over dette målet. Spinnet kan treffe neste mål i samme tikk. Et tillatt treff avslutter spinnet og snur bevegelsen som vanlig. Klienten kan fortsatt forutsi et tilbakesprett.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |

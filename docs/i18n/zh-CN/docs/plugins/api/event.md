@@ -152,7 +152,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 ## event_subscribe_filtered
 
-只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`entity_land`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`projectile_hit`、`projectile_enter_liquid` 和 `portal_use`，其他事件返回 `bad_argument`。对于这两个弹射物事件，过滤器都检查弹射物本身。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
+只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`entity_land`、`player_attack_entity`、`player_spin_contact`、`player_interact_entity`、`effect_apply`、`projectile_hit`、`projectile_enter_liquid` 和 `portal_use`，其他事件返回 `bad_argument`。对于这两个弹射物事件，过滤器都检查弹射物本身。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -1676,3 +1676,16 @@ Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor 
 | `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
 | `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
 | `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |
+
+## player_spin_contact
+
+Bevor ein Spieler beim Drehen einen Spieler, eine Kreatur oder einen Rüstungsständer trifft. Abbrechen überspringt dieses Ziel. Die Drehung kann im selben Tick das nächste Ziel erreichen. Ein zugelassener Treffer beendet die Drehung und kehrt die Bewegung wie gewohnt um. Der Client kann trotzdem einen Rückstoß vorhersagen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |

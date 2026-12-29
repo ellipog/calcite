@@ -1676,3 +1676,16 @@ El generador de fantasmas por insomnio ha encontrado un sitio para un grupo. Con
 | `index` | `i32` | no | La posición del miembro en el grupo original, a partir de cero. |
 | `count` | `i32` | no | El número de fantasmas elegido al azar antes de las cancelaciones. |
 | `abort_group` | `bool` | sí | Ponlo en true y cancela para omitir el resto del grupo de este jugador. Por defecto vale false. Los demás jugadores conservan su turno. |
+
+## player_spin_contact
+
+Antes de que un jugador que gira golpee a otro jugador, una criatura o un soporte para armaduras. Cancela para omitir ese objetivo. El giro puede alcanzar al siguiente en el mismo tick. Un golpe permitido termina el giro e invierte el movimiento como de costumbre. El cliente aún puede predecir un rebote.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
