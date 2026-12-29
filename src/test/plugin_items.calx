@@ -36,7 +36,7 @@ import world.digging.{can_destroy, correct_for_drops, damage_per_block, mining_s
 import world.states.{StateCodec}
 
 const SMITH: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE, Uuid}
 import calcite.equipment.{Bonuses, Piece, Slot, equipped, set_count}
 import calcite.item_cooldowns.{Cooldown, Cooldowns}
 import calcite.item_stats.{Stat, StatOp}
@@ -44,11 +44,12 @@ import calcite.progression.{Track}
 import calcite.item_instances.{acknowledge_instance, advance_instance, instance_of, issue_instance, pending_instance, register_item_instances, retire_instance}
 import calcite.item_models.{Animation, Condition, EquipmentLayer, EquipmentLayers, ModelCase, ModelPack, RangeSource, Selector, Threshold, Tint, composite, condition, model_ref, range_model, select_model}
 import std.json.{parse as parse_json}
-import calcite.attrs.{on, plugin}
+import calcite.attrs.{Owner, on, plugin, save}
 import calcite.item_types.{ItemType, register_private_component, retire_item}
 import calcite.item_nbt.{item_bytes}
 import calcite.items.{Change, ItemEffect, ModelData, Modifier, Tool, ToolRule, ViewerLore, edit_item, new_item}
-import calcite.kit.{Event, Part, from_bytes, to_bytes}
+import calcite.kit.{Event, Part, Per, decode_record, encode_record, from_bytes, to_bytes}
+import calcite.persistent_data.{DataKind, PersistentData}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 @plugin(id: "smith", api: "1.7")
@@ -93,6 +94,10 @@ impl Part for Content {
         var blade = ItemType { base: "minecraft:iron_sword", max_stack: 1, reloadable: true }
         blade.components.insert("minecraft:max_damage", Tag.Int(150))
         blade.components.insert("minecraft:damage", Tag.Int(0))
+        var defaults = LinkedMap<String, Tag>()
+        defaults.insert("smith:rank", Tag.Int(4))
+        defaults.insert("other:mark", Tag.String("kept"))
+        blade.components.insert("minecraft:custom_data", Tag.Compound(defaults))
         _ = try blade.register(ctx, "blade")
         try ctx.log(LOG_LEVEL_INFO, "item definitions ok")
     }
@@ -239,7 +244,15 @@ fn malformed(ctx: RegionCtx, edge: List<u8>) ! AbiError {
         let half = long.copy()
         long.push_str(half)
     }
+    var data = PersistentData.new()
+    if let ok = data.set_string("large", long) { fail bad }
     if let ok(_) = item_bytes(Tag.String(long)) { fail bad }
+    var nested = Tag.Int(1)
+    for _ in 0..65 { nested = Tag.List([nested]) }
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("deep", nested)
+    if let ok = data.read_bytes(to_bytes(Tag.Compound(fields))) { fail bad }
+    assert(data.is_empty())
     var extra = edge.copy()
     extra.push(0)
     if let ok(_) = edit_item(ctx, extra) { fail bad }
@@ -259,6 +272,14 @@ fn exercise_instances(ctx: GlobalCtx) ! AbiError {
     let marker = "InstanceFixtureSession"
     let done = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String(marker))
     if not done.is_empty() { return }
+    let offline = Uuid { most: 70, least: 90 }
+    var record = try PersistentData.load_player(ctx, offline)
+    if record.is_empty() {
+        try record.set_string("station", "forge")
+        try record.save_player(ctx, offline)
+    }
+    let stored = try PersistentData.load_player(ctx, offline)
+    assert((try stored.get_string("station")) == some(String("forge")))
     try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String(marker), nbt("\{ran:1b\}"))
     let fresh = try new_item("smith:charm")
     if let pending = try pending_instance(ctx, 1) {
@@ -351,6 +372,125 @@ fn exercise_models() ! AbiError {
     }
 }
 
+@save(per: Owner.Global)
+pub struct Satchel {
+    coins: i32 = 0
+    extra: PersistentData = PersistentData {}
+}
+
+// A saved record is read back whatever its container's limits are for bytes and items, and an item
+// that can't hold the data is left as it was.
+fn exercise_limits(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var nested = Tag.Int(1)
+    for _ in 0..63 { nested = Tag.List([nested]) }
+    var data = PersistentData.new()
+    try data.set_tag("deep", nested.copy())
+    _ = try data.bytes()
+    var item = try new_item("stone")
+    try item.put_data(ctx, "uses", 1i32)
+    if let ok = data.write_item(ctx, mut item) { fail bad }
+    assert((try item.data<RegionCtx, i32>(ctx, "uses")) == some(1i32))
+
+    var satchel = Satchel { coins: 3, extra: data }
+    try satchel.extra.set_tag("deeper", Tag.List([nested]))
+    var flags = List<bool>()
+    for i in 0..90000 { flags.push(i % 3 == 0) }
+    try satchel.extra.set("left", flags)
+    try satchel.extra.set("right", flags)
+    if let ok(_) = satchel.extra.bytes() { fail bad }
+    let ok(back) = decode_record<Satchel>(encode_record(satchel)) else fail bad
+    assert(back.coins == 3 and back.extra.keys() == satchel.extra.keys())
+    let right = try back.extra.get<List<bool>>("right") else fail bad
+    assert(right == flags)
+}
+
+fn exercise_data(ctx: RegionCtx, stack: List<u8>) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var inherited = try new_item("smith:blade")
+    let defaults = try PersistentData.from_item(ctx, inherited)
+    assert((try defaults.get_or("rank", 0i32)) == 4)
+    try defaults.write_item(ctx, mut inherited)
+    let Change.Inherit = try inherited.change("custom_data") else fail bad
+    var item = try edit_item(ctx, stack)
+    var data = try PersistentData.from_item(ctx, item)
+    let keys = data.keys()
+    assert(data.len() == 1 and (try data.has_type("uses", DataKind.Int)))
+    assert((try data.get_or("uses", 0i32)) == 12 and (try data.get_or("missing", 7i32)) == 7)
+    assert((try data.get<i32>("missing")) == none and not (try data.has("missing")))
+    let err(wrong) = data.get_or("uses", 0i64) else fail bad
+    assert(wrong.code == STATUS_BAD_LAYOUT)
+    for path in ["", "bad key", "A", "other:owner", "calcite:soulbound"] {
+        if let ok = data.set(String(path), 1i32) { fail bad }
+        if let ok = data.remove(String(path)) { fail bad }
+    }
+    if let ok = data.set_tag("uses", Tag.End) { fail bad }
+    assert((try data.get<i32>("uses")) == some(12i32))
+
+    var child = PersistentData.new()
+    try child.set_string("name", "Ember")
+    let initial: List<i16> = [1, 2]
+    try child.set("levels", initial)
+    if let ok(_) = child.get<List<i32>>("levels") { fail bad }
+    let past: List<PersistentData> = [child.copy()]
+    try data.set("craft/history", past)
+    try data.set("craft/last", child)
+    try data.set("lit", true)
+    try data.set("cost", 9i64)
+    try data.set("scale", 1.25f32)
+    try data.set("factor", 0.25f64)
+    try data.set_tag("raw", Tag.ByteArray([-1, 0, 1]))
+    try data.set_tag("ids", Tag.IntArray([12]))
+    try data.set_tag("times", Tag.LongArray([3, 8]))
+    assert((try data.has_type("ids", DataKind.IntArray)) and (try data.has_type("lit", DataKind.Byte)))
+    if let ok(_) = data.get<Uuid>("ids") { fail bad }
+    assert(keys == [String("uses")])
+    child.clear()
+    try child.set("uses", 99i32)
+    try child.set("keep", true)
+    try data.copy_to(mut child, false)
+    assert((try child.get_or("uses", 0i32)) == 99)
+    try data.copy_to(mut child, true)
+    assert((try child.get_or("uses", 0i32)) == 12 and (try child.has("keep")))
+    try data.remove("uses")
+    try data.remove("uses")
+    let bytes = try data.bytes()
+    try child.read_bytes(bytes, false)
+    assert(try child.has("keep"))
+    try child.read_bytes(bytes)
+    assert(not (try child.has("keep")) and (try child.bytes()) == bytes)
+    let history = try child.get<List<PersistentData>>("craft/history") else fail bad
+    let last = try child.get<PersistentData>("craft/last") else fail bad
+    assert(history.len() == 1 and (try history[0].get_string("name")) == some(String("Ember")))
+    let levels = try last.get<List<i16>>("levels") else fail bad
+    assert(levels == [1i16, 2i16] and (try child.get_or("lit", false)))
+    var trailing = bytes.copy()
+    trailing.push(0)
+    if let ok = child.read_bytes(trailing) { fail bad }
+    if let ok = child.read_bytes(nbt("\{'other:x':1\}"), false) { fail bad }
+    if let ok = child.read_bytes([]) { fail bad }
+    if let ok = child.read_bytes([10, 9, 0, 1, 97, 9, 127, 255, 255, 255, 0]) { fail bad }
+    if let ok = child.read_bytes([10, 12, 0, 1, 97, 255, 255, 255, 255, 0]) { fail bad }
+    assert((try child.bytes()) == bytes)
+
+    // Preserve changes made after the snapshot, including the binding
+    // and a legacy key that is outside the data path alphabet.
+    let owner = Uuid { most: 7, least: 9 }
+    try item.bind_to(ctx, owner)
+    try item.put_tag(ctx, "Legacy", Tag.Int(8))
+    try child.write_item(ctx, mut item)
+    let result = try edit_item(ctx, try item.build(ctx))
+    assert((try result.data_tag(ctx, "uses")) == none)
+    let reread = try PersistentData.from_item(ctx, result)
+    assert((try reread.get_or("cost", 0i64)) == 9 and reread.len() == data.len())
+    child.clear()
+    try child.write_item(ctx, mut item)
+    let Tag.Compound(fields) = try item.component(ctx, "custom_data") else fail bad
+    assert(fields.len() == 3 and fields["other:owner"] == Tag.String("Sam"))
+    assert(fields["smith:Legacy"] == Tag.Int(8) and (try item.bound_to(ctx)) == some(owner))
+    assert((try PersistentData.from_item(ctx, item)).is_empty())
+}
+
 fn exercise_editor(ctx: RegionCtx, edge: List<u8>) ! AbiError {
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }
     var plain = try new_item("stone")
@@ -400,6 +540,8 @@ fn exercise_editor(ctx: RegionCtx, edge: List<u8>) ! AbiError {
     try blade.set("custom_data", Tag.Compound(shared))
     try blade.put_data(ctx, "uses", 12i32)
     let finished = try blade.build(ctx)
+    try exercise_data(ctx, finished)
+    try exercise_limits(ctx)
     var reread = try edit_item(ctx, finished)
     let uses = try reread.data<RegionCtx, i32>(ctx, "uses") else fail bad
     if uses != 12 or reread.amount() != 1 { fail bad }
@@ -574,9 +716,14 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     if wrong_phase.code != STATUS_WRONG_PHASE { fail bad }
     let track = Track { key: "artisan", thresholds: [5, 12, 30] }
     let previous = try track.read(ctx, player)
+    var saved = try PersistentData.load(ctx, Per.Player(player))
     if who == "Alex" {
         assert(previous.revision == 0 and previous.points == 0)
+        assert(saved.is_empty())
     } else if previous.revision == 0 {
+        assert(saved.is_empty())
+        try saved.set_string("station", who)
+        try saved.save(ctx, Per.Player(player))
         assert(previous.next == some(5i64))
         let gained = try track.change(ctx, player, 0, 13)
         assert(gained.unlocked(1) and gained.unlocked(2) and not gained.unlocked(3))
@@ -591,6 +738,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "progress created")
     } else {
         assert(previous.points == 30 and previous.revision == 3 and previous.highest == 3)
+        assert((try saved.get_string("station")) == some(who.copy()))
         try ctx.log(LOG_LEVEL_INFO, "progress restored")
     }
     let invalid = Track { key: "bad", thresholds: [2, 2] }

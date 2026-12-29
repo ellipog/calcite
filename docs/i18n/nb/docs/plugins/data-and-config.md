@@ -95,6 +95,31 @@ Metodene pakker inn SDK-funksjonene `load`, `save` og `forget`. De tar en hvilke
 
 Øk `version` når feltene endres, for eksempel `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Før en eldre post leses, sendes den til `@migrate`-funksjonen `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Med `@was("old")` kan et felt som har fått nytt navn, fortsatt lese det gamle. En post med nyere versjon enn pluginen kan ikke leses. `of` logger årsaken og gir feilen `bad_layout`.
 
+## Varige data etter nøkkel {#persistent-data-by-key}
+
+Bruk `calcite.persistent_data` når nøklene varierer under kjøring. `PersistentData.new()` lager en tom beholder. `load(ctx, per)` og `save(ctx, per)` bruker én lagret post per programtillegg og eier, adskilt fra `@save`. Send inn en `Per` fra `calcite.kit`. Dette krever `persistence` og har en grense på 1 MiB per post. I den globale instansen bruker `load_player` og `save_player` en UUID og fungerer også for frakoblede spillere.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Bruk stier som `craft/rank` med små ASCII-bokstaver, sifre, `_`, `-`, `.` eller `/`. På gjenstander erstatter `write_item` de gyldige stiene i navnerommet til programtillegget ditt i `custom_data`. Andre nøkler beholdes. Nøkler programtillegget ditt satte på gjenstanden etter `from_item`, også med `put_data`, blir fjernet. Bygg den [redigerte gjenstanden](inventories.md) før du skriver den til en plass. Klienter kan se disse dataene. Behold verdiene som avgjør utfallet, på serveren.
+
+`set` og `get<T>` bruker `Nbt`, også for lister og nøstede beholdere. Bruk `set_string` og `get_string` for strenger, `set_tag` og `tag` for tabeller og andre rå tagger. `keys()` gir et øyeblikksbilde. `has` sjekker om stien finnes, og `has_type` sjekker lagret `DataKind`. Mangler stien, får du `none` eller standardverdien du ga til `get_or`. Feil type, selv om bare bredden på et heltall er forskjellig, gir `bad_layout`. Inne i en `@nbt`-post utvides et mindre heltall, som ellers.
+
+`copy_to(mut target, false)` beholder eksisterende verdier. Send inn `true` for å overskrive verdier med samme nøkkel. `bytes()` koder én navnløs NBT-sammensetning med relative stier. `read_bytes(bytes)` erstatter innholdet, og `read_bytes(bytes, false)` slår sammen dataene og bruker de innleste verdiene ved konflikt. Grensen er 64 nøstede beholdere og 2 MiB for både kodede data og beregnet minnebruk. Hvis importen mislykkes, er innholdet uendret.
+
 ## Datakall {#data-calls}
 
 Disse virker i en region og i den globale instansen og krever `persistence`.
