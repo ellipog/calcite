@@ -7,24 +7,27 @@ import plugin.abi_v1.{STATUS_OK, STATUS_WRONG_PHASE}
 import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
-import test.support.hostile.{Rig, stopped}
+import test.support.hostile.{Rig, answer, stopped}
 import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED"
 
 const CODE: str = #"
 import calcite.sent_chunks.{SentChunks}
+import calcite.statistics.{StatisticKind}
 import std.bytes.{u64_le}
 import calcite.clocks.{TimeMarker, Timeline, WorldClock}
 import calcite.pack_entries.{bad_entry, pack_keys}
 import std.json.{Json, parse}
 
-// The first of the pipe's states, once it's looked.
 struct Probe {
+    // The first of the pipe's states, once it's looked.
     pipe: u32 = 0
+    played: i32 = 0
+    other_player: u64 = 0
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
@@ -108,6 +111,60 @@ fn test_timelines() ! AbiError {
         let ok(value) = parse(String(broken)) else fail bad
         if let ok(_) = Timeline.read(value) { fail bad }
     }
+}
+
+// Check both directions against the raw calls. In particular, used:stick
+// already counted earlier in this instance.
+fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
+    for (kind, id, name) in [
+        (StatisticKind.Mined, "mined", "stone"),
+        (StatisticKind.Crafted, "crafted", "stick"),
+        (StatisticKind.Used, "used", "stick"),
+        (StatisticKind.Broken, "broken", "wooden_pickaxe"),
+        (StatisticKind.PickedUp, "picked_up", "diamond"),
+        (StatisticKind.Dropped, "dropped", "minecraft:potato"),
+        (StatisticKind.Killed, "killed", "pig"),
+        (StatisticKind.KilledBy, "killed_by", "cow"),
+        (StatisticKind.Custom, "custom", "fish_caught"),
+    ] {
+        let stat = kind.named(String(name))
+        let before = try ctx.live_player_stat_value(player, String(id), String(name))
+        try stat.award(ctx, player, 2)
+        assert((try ctx.live_player_stat_value(player, String(id), String(name))) == before + 2)
+        try ctx.live_player_stat_add(player, String(id), String(name), 1)
+        assert((try stat.value(ctx, player)) == before + 3)
+        if let registry = kind.registry() {
+            let entry = try ctx.id_resolve(registry, if name.contains(":") { String(name) } else { "minecraft:{name}" })
+            let selected = try kind.from_entry(ctx, entry)
+            assert((try selected.value(ctx, player)) == before + 3)
+        }
+    }
+
+    // A block is never an item handle, even if the two share a name.
+    let stone = try ctx.id_resolve(REGISTRY_BLOCK, "minecraft:stone")
+    let err(wrong) = StatisticKind.Used.from_entry(ctx, stone) else fail AbiError { code: -1 }
+    let err(custom) = StatisticKind.Custom.from_entry(ctx, stone) else fail AbiError { code: -1 }
+    assert(wrong.code == STATUS_BAD_ARGUMENT and custom.code == STATUS_UNSUPPORTED)
+    for stat in [StatisticKind.Mined.named("stick"), StatisticKind.Killed.named("stick"), StatisticKind.Custom.named("probe:missing")] {
+        let err(read) = stat.value(ctx, player) else fail AbiError { code: -1 }
+        let err(write) = stat.award(ctx, player) else fail AbiError { code: -1 }
+        assert(read.code == STATUS_NOT_FOUND and write.code == STATUS_NOT_FOUND)
+    }
+
+    let rim = try StatisticKind.Mined.from_entry(ctx, try ctx.id_resolve(REGISTRY_BLOCK, "probe:rim"))
+    assert((try rim.value(ctx, player)) == 0)
+    try rim.award(ctx, player)
+    assert((try ctx.live_player_stat_value(player, "mined", "probe:rim")) == 1)
+    let crafted = StatisticKind.Crafted.named("minecraft:stick")
+    for amount in [0, -1] {
+        let err(e) = crafted.award(ctx, player, amount) else fail AbiError { code: -1 }
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    assert((try crafted.value(ctx, player)) == 3)
+    let jumps = StatisticKind.Custom.named("jump")
+    try jumps.award(ctx, player, 2147483647)
+    try jumps.award(ctx, player)
+    assert((try jumps.value(ctx, player)) == 2147483647)
 }
 
 impl Probe {
@@ -214,6 +271,26 @@ impl Probe {
                 if (try WorldClock.live(ctx, id)).id == id and id.starts_with("minecraft:") { clocks += 1 }
             }
             say(ctx, "vanilla {same} {clocks}")
+        } else if n == 10 {
+            let play = StatisticKind.Custom.named("play_time")
+            let now = try play.value(ctx, player)
+            assert(now > self.played and now == (try ctx.live_player_stat_value(player, "custom", "play_time")))
+            self.played = now
+            say(ctx, "playing")
+        } else if n == 11 {
+            try check_statistics(ctx, player)
+            let alex = try ctx.player_by_name("Alex")
+            assert((try StatisticKind.Custom.named("play_time").value(ctx, alex)) > 0)
+            self.other_player = alex.raw
+            say(ctx, "awarded")
+        } else if n == 12 {
+            let gone = Player { raw: self.other_player }
+            let crafted = StatisticKind.Crafted.named("stick")
+            let err(read) = crafted.value(ctx, gone) else fail AbiError { code: -1 }
+            let err(write) = crafted.award(ctx, gone) else fail AbiError { code: -1 }
+            assert(read.code == STATUS_STALE_HANDLE and write.code == STATUS_STALE_HANDLE)
+            assert((try crafted.value(ctx, player)) == 3)
+            say(ctx, "gone")
         }
     }
 }
@@ -298,6 +375,22 @@ pub fn main() {
         rig.tick()
     }
     assert(sent(mut rig, alex, other) == (STATUS_OK, true))
+
+    // Counts kept between ticks are visible without a scoreboard. Once an
+    // objective tracks a statistic, the same award must reach it exactly once.
+    run(mut rig, ["scoreboard objectives remove turns", "scoreboard objectives remove hearts"], 3)
+    _ = lines(mut rig)
+    says(mut rig, steve, 10, ["playing"])
+    rig.tick_n(2)
+    says(mut rig, steve, 10, ["playing"])
+    run(mut rig, ["scoreboard objectives add crafts minecraft.crafted:minecraft.stick"], 1)
+    says(mut rig, steve, 11, ["awarded"])
+    rig.tick_n(2)
+    let score = answer(mut rig, "execute if score Steve crafts matches 3")
+    assert(score.contains("Test passed"), "tracked crafts: {score}")
+    run(mut rig, ["kick Alex"], 2)
+    assert(rig.closes(alex))
+    says(mut rig, steve, 12, ["gone"])
     stopped(mut rig)
     went(got, [
         "command [a command, worlds 3]",

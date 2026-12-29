@@ -541,6 +541,22 @@ Varför en spelare rörde sig. `player_move_block` rapporterar bara `walk` i dag
 | `vehicle` | 2 | Ett fordon som spelaren åker i. |
 | `pushed` | 3 | Knuffad av en entitet, en kolv eller vatten. |
 
+### TeleportRelative
+
+Vilka delar av teleporteringen som är relativa när händelsen börjar. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `x` | 1 | Flytta i förhållande till spelarens nuvarande X-koordinat. |
+| `y` | 2 | Flytta i förhållande till spelarens nuvarande Y-koordinat. |
+| `z` | 4 | Flytta i förhållande till spelarens nuvarande Z-koordinat. |
+| `yaw` | 8 | Vrid i förhållande till spelarens nuvarande blickvinkel i sidled. |
+| `pitch` | 16 | Vrid i förhållande till spelarens nuvarande blickvinkel i höjdled. |
+| `velocity_x` | 32 | Behåll hastigheten längs X-axeln. |
+| `velocity_y` | 64 | Behåll hastigheten längs Y-axeln. |
+| `velocity_z` | 128 | Behåll hastigheten längs Z-axeln. |
+| `rotate_velocity` | 256 | Rotera hastighetsvektorn efter ändringen av blickvinkeln i sidled och höjdled innan hastigheten förs över. |
+
 ### TeleportCause
 
 Varför en spelare teleporteras utanför återuppståndelse.
@@ -996,7 +1012,7 @@ Var en entitet har en stack.
 | `head` | 5 | Huvudet. |
 | `body` | 6 | Kroppen, till exempel en hästs rustning. |
 | `saddle` | 7 | Sadeln. |
-| `item` | 8 | Stacken som en föremålsentitet är, eller den första `item` i `data` för en av pluginens typer. |
+| `item` | 8 | Ett släppt föremål, föremålet i en visning eller ram, stapeln som plockas upp från en pil eller treudd, stapeln för ett litet eller stort eldklot eller det första `item`-fältet i en plugintyp. Före 1.93 bara det släppta föremålet och plugintypen: de andra gav `bad_argument`. |
 
 ### LiveActKind
 
@@ -1086,9 +1102,34 @@ Hur det står till med en angripares räd.
 | `loss` | 3 | Angriparna vann. |
 | `stopped` | 4 | Avbruten. |
 
+### QuitCause
+
+Varför en spelare lämnade servern.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andra änden stängde anslutningen eller den exakta orsaken är okänd. |
+| `kicked` | 1 | Spelaren blev utsparkad, avstängd eller borttagen från listan över tillåtna spelare. |
+| `timed_out` | 2 | Tidsgränsen för läsning eller svar på ett keep-alive-meddelande gick ut. |
+| `fault` | 3 | Det gick inte att läsa, hantera eller koda ett paket. |
+| `server` | 4 | Servern avslutade sessionen av något annat skäl, till exempel för många meddelanden. |
+| `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
+| `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
+| `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
+
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
 ### HealSource
 
-Vad som återställer hälsan i `entity_heal`.
+Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |

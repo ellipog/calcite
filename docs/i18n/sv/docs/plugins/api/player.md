@@ -420,7 +420,7 @@ Returnerar 0 vid framgång.
 
 ## player_entity
 
-Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove` och `entity_nbt_merge`, som returnerar `denied` för en spelare.
+Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove`, `entity_nbt_merge` och `entity_nbt_remove`, som returnerar `denied` för en spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Det absoluta målet. |
 
 Resultat: `i64`. Ett positivt begäransnummer. Det bekräftar ännu ingen ankomst.
+
+## player_reconfigure
+
+Begär en ny konfiguration för en spelare i spelet. Kräver även `modded_clients`. Vid nästa tickbarriär gäller den första begäran för varje spelare. Efter registersynkroniseringen körs bara den valda uppgiften från detta plugin. Använd `config_task_finish` i uppgiftens nätverksåteranrop för att återuppta spelet eller avvisa klienten. Vid framgång har begäran köats. Returnerar `conflict` för en upptagen spelare, `unsupported` för en översatt eller gatewayansluten klient och under inspelning, `denied` för en annan plugins uppgift och `wrong_phase` för en spelare som är död eller redan konfigureras.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `task` | [`handle:config_task`](README.md#handles) | En konfigurationsuppgift registrerad av detta plugin. |
+
+Returnerar 0 vid framgång.

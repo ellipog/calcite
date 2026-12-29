@@ -78,6 +78,7 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
 
@@ -229,7 +230,11 @@ pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 ## コンフィグレーションタスク {#configuration-tasks}
 
-`config_task_register(name)` は読み込み時にタスクを登録します。各接続は、コンフィグレーションに入るときにプラグインのタスクをキューに入れ、サーバーのレジストリがクライアントと同期された後に登録順に実行し、すべてが完了するまでコンフィグレーションを終えません。
+`config_task_register(name)` は読み込み時にタスクを登録します。ログイン時にはレジストリ同期後にすべてのタスクを登録順に実行し、それぞれの完了を待ちます。
+
+プレイ中のプレイヤーにタスクを 1 つ再実行するには、そのプレイヤーのリージョンまたはサーバースコープで `player_reconfigure(player, task)` を呼びます。`player_admin` と `modded_clients` の両方が必要です。自分のプラグインが登録したタスクを指定します。成功は要求がキューに入ったことを示し、実行されたことはタスク自身の呼び出しでわかります。プレイヤーが手を離せないときは `conflict` を返します。就寝中、メニューを開いている間、カーソル上やクラフトグリッドにアイテムがある間、参加やテレポートの直後が該当します。少し待ってからもう一度呼んでください。プラグインがプロトコルを変換しているクライアントやゲート経由のクライアントには `unsupported` を返し、サーバーが記録中または再生中の場合も同じです。同じティックでプレイヤーが手を離せなくなった場合、別のプラグインが先に要求した場合、サーバーが停止、再起動、レジストリの切り替え中の場合は、ティックの同期点で要求が取り消されることがあります。
+
+プレイヤーはワールドに残り、他のクライアントも参加できます。クライアントが切り替えを確認してレジストリを同期すると、指定したタスクだけが実行されます。`connection_state_write` と `connection_state_read` で以前の実行を記録できます。タスクのコールバックで `config_task_finish` を使って応答します。許可するとクライアントとの最終ハンドシェイクが始まります。拒否、失敗、所有プラグインの無効化や入れ替え、通信全体で 30 秒を超過した場合は切断されます。通常のクライアント確認期限も適用されます。その間プレイヤーは操作できませんがダメージは受けるため、安全なときに実行してください。
 
 タスクは net スコープの `CALL_KIND_CONFIG_TASK` 呼び出しとして始まります。そのターゲットはタスクのハンドルで、入力はクライアントがそれまでに通知したチャンネルを NUL バイトでつないだものです。タスクはその呼び出しの中で完了することも、クライアントを待つこともできます：待っている間、クライアントがプラグインのチャンネルのいずれかで送った各ペイロードは、別の呼び出しとしてタスクに届きます。その入力は、プロトコル文字列としてのチャンネル名（VarInt の長さに続く UTF-8）と、それに続くペイロードです。
 
