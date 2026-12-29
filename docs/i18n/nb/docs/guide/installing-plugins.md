@@ -46,6 +46,8 @@ Bare en rollback starter serveren på nytt av seg selv. Ellers bruker du `/resta
 
 Alt kommer fra den offisielle butikken. Serveren sjekker signaturen til butikken og SHA-256 for filen før den legger inn en plugin, og sjekken kan ikke hoppes over. Har du satt opp en egen [pluginkatalog](configuration.md#the-plugin-directory), installerer ikke `/plugin` fra den. Bruk `/update --plugins` i stedet.
 
+Tar nedlastingen tid, viser konsollen hvor langt den er kommet hvert 10. sekund, og spilleren som kjørte kommandoen, ser det over hotbaren. Bruker du `/restart` imens, sier serveren at den venter på pluginen, og starter på nytt når endringen er ferdig.
+
 ## Fjerne en plugin {#removing-a-plugin}
 
 Du kan ikke fjerne en plugin som en annen trenger, før den andre er fjernet.
