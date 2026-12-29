@@ -1189,6 +1189,7 @@ const WORKER_CHUNK_CACHE_SHARD_SLOTS: usize = 128
 
 struct ChunkDedupTable {
     slots: List<(i64, u64, i32, Shared<List<u8>>)?> = List<(i64, u64, i32, Shared<List<u8>>)?>()
+    touched: bool = false
 }
 
 /// Cross-worker sharded direct-mapped cache of recently compressed `ChunkShared` bodies so
@@ -1203,9 +1204,14 @@ impl SharedChunkDedup {
         var shards = List<Receiver<ChunkDedupTable>>()
         shards.reserve(WORKER_CHUNK_CACHE_SHARDS)
         for _ in 0usize..WORKER_CHUNK_CACHE_SHARDS {
+            var slots = List<(i64, u64, i32, Shared<List<u8>>)?>()
+            slots.reserve(WORKER_CHUNK_CACHE_SHARD_SLOTS)
+            for _ in 0usize..WORKER_CHUNK_CACHE_SHARD_SLOTS {
+                slots.push(none)
+            }
             let rx = Receiver<ChunkDedupTable>()
             var tx = rx.sender()
-            tx.send(ChunkDedupTable {})
+            tx.send(ChunkDedupTable { slots: slots, touched: false })
             shards.push(rx)
         }
         return SharedChunkDedup { shards: Shared(shards) }
@@ -1226,13 +1232,12 @@ impl SharedChunkDedup {
         let slot = (h >> 4) & (WORKER_CHUNK_CACHE_SHARD_SLOTS - 1usize)
         var rx = self.shards.value[shard].share()
         let hold = rx.sender()
-        let table = rx.wait() else return none
+        var table = rx.wait() else return none
+        table.touched = true
         var hit: Shared<List<u8>>? = none
-        if not table.slots.is_empty() {
-            if let entry = table.slots[slot] {
-                if entry.0 == key and entry.1 == version and entry.2 == threshold {
-                    hit = some(entry.3.copy())
-                }
+        if let entry = table.slots[slot] {
+            if entry.0 == key and entry.1 == version and entry.2 == threshold {
+                hit = some(entry.3.copy())
             }
         }
         var back = hold
@@ -1247,15 +1252,29 @@ impl SharedChunkDedup {
         var rx = self.shards.value[shard].share()
         let hold = rx.sender()
         var table = rx.wait() else return
-        if table.slots.is_empty() {
-            table.slots.reserve(WORKER_CHUNK_CACHE_SHARD_SLOTS)
-            for _ in 0usize..WORKER_CHUNK_CACHE_SHARD_SLOTS {
-                table.slots.push(none)
-            }
-        }
+        table.touched = true
         table.slots[slot] = some((key, version, threshold, body))
         var back = hold
         back.send(table)
+    }
+
+    /// Two-pass idle sweep: marks active shards untouched on the first idle reset and releases
+    /// cached chunk bodies from any shard that remained untouched across a full idle window.
+    fn evict_idle(self) {
+        for shard in 0usize..WORKER_CHUNK_CACHE_SHARDS {
+            var rx = self.shards.value[shard].share()
+            let hold = rx.sender()
+            var table = rx.wait() else continue
+            if table.touched {
+                table.touched = false
+            } else {
+                for i in 0usize..WORKER_CHUNK_CACHE_SHARD_SLOTS {
+                    table.slots[i] = none
+                }
+            }
+            var back = hold
+            back.send(table)
+        }
     }
 }
 
@@ -1285,6 +1304,9 @@ impl WorkerScratch {
         self.pkt_buf = some(List<u8>())
         self.hide = HideScratch()
         self.reveals = List<ChunkReveal>()
+        if let d = self.dedup {
+            d.evict_idle()
+        }
     }
 }
 

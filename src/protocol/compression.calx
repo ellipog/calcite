@@ -387,6 +387,12 @@ unsafe fn emit_stored_blocks(ip: *const u8, start: usize, len: usize, is_final: 
     var pos = start
     var rem = len
     unsafe {
+        if nbits >= 8u32 {
+            store_u64_le(op_base.add(op_off), bits)
+            op_off += usize(nbits >> 3)
+            bits >>= nbits & 0x38u32
+            nbits = nbits & 7u32
+        }
         loop {
             let chunk = if rem > 65535usize { 65535usize } else { rem }
             let last = (rem == chunk) and is_final
@@ -1479,6 +1485,7 @@ fn deflate_raw_with_state(packet: List<u8>, out: mut List<u8>, state: mut Deflat
 /// for `packet` onto `out`, using reusable `state`.
 pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut DeflateScratch) {
     let n = packet.len()
+    assert(n <= MAX_UNCOMPRESSED, "deflate input exceeds MAX_UNCOMPRESSED")
     let start = out.len()
     out.reserve(deflate_zlib_bound(n))
     unsafe {
@@ -1514,6 +1521,7 @@ pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut Deflate
 /// Stateless variant of `deflate_zlib_into` (byte-for-byte identical to `deflate_zlib_into`).
 pub fn deflate_zlib_into_stateless(packet: List<u8>, out: mut List<u8>) {
     let n = packet.len()
+    assert(n <= MAX_UNCOMPRESSED, "deflate input exceeds MAX_UNCOMPRESSED")
     if n < DYN_MIN {
         let start = out.len()
         out.reserve(deflate_zlib_bound(n))
@@ -1789,12 +1797,12 @@ pub fn decompress_borrowed(body: List<u8>, threshold: i32) -> List<u8> ! DecodeE
         if pos >= total {
             fail DecodeError { message: String("not enough bytes: 1 wanted, 0 left") }
         }
+        if pos == 5usize {
+            fail DecodeError { message: String("VarInt too big") }
+        }
         let b = unsafe { body.as_ptr().add(pos).read() }
         declared |= i32(b & 0x7Fu8) << (i32.wrap(pos) * 7)
         pos += 1usize
-        if pos > 5usize {
-            fail DecodeError { message: String("VarInt too big") }
-        }
         if b < 0x80u8 {
             break
         }
@@ -1934,4 +1942,46 @@ fn fast_deflate_roundtrip_and_determinism() {
     let f3 = compress_with_deflate(fib, 0, mut scratch, mut state)!
     assert(f1 == f3, "fibonacci determinism failed")
     assert(decompress(f1, 0)! == fib, "fibonacci roundtrip failed")
+
+    // Multi-block regression: 131072-byte skewed Block 0 (15-bit dynamic EOB) followed by
+    // incompressible Block 1 (stored block), sweeping bit alignment to hit nbits == 47 pre-EOB.
+    var rnd_tail = List<u8>()
+    rnd_tail.reserve(4096usize)
+    for _ in 0usize..4096usize {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        rnd_tail.push(u8.wrap(rng >> 56))
+    }
+    var base_skew = List<u8>()
+    base_skew.reserve(131072usize)
+    var sa = 1usize
+    var sb = 1usize
+    for sym in 0usize..24usize {
+        var cnt = sa
+        if base_skew.len() + cnt > 131000usize {
+            cnt = 131000usize - base_skew.len()
+        }
+        for _ in 0usize..cnt {
+            base_skew.push(u8.wrap(sym))
+        }
+        if base_skew.len() >= 131000usize {
+            break
+        }
+        let nxt = sa + sb
+        sa = sb
+        sb = nxt
+    }
+    while base_skew.len() < 131072usize {
+        base_skew.push(24u8)
+    }
+    for pad in 0usize..16usize {
+        var two = base_skew.copy()
+        for k in 0usize..pad {
+            two[k] = u8.wrap(100usize + k)
+        }
+        two.extend(rnd_tail)
+        let t1 = compress(two, 0)!
+        let t3 = compress_with_deflate(two, 0, mut scratch, mut state)!
+        assert(t1 == t3, "two-block skewed+stored determinism failed at pad={pad}")
+        assert(decompress_borrowed(t1, 0)! == two, "two-block skewed+stored roundtrip failed at pad={pad}")
+    }
 }
