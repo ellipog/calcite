@@ -87,6 +87,12 @@ Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `r
 
 `id_resolve` finner egendefinerte oppføringer etter navn på samme måte som vanilla-oppføringer.
 
+## Spillhendelser {#game-events}
+
+Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
+
+Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
+
 ## Dette kan du registrere {#what-can-be-registered}
 
 | Register | Nøkler i definisjonen |

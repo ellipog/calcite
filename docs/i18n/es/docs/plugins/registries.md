@@ -87,6 +87,12 @@ Estas llamadas solo funcionan en la instancia global mientras se carga el plugin
 
 `id_resolve` encuentra las entradas personalizadas por nombre, igual que encuentra las de vanilla.
 
+## Eventos de juego {#game-events}
+
+En cualquier ámbito, usa `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obtener el identificador de un paso. Pásalo a `ctx.game_event_info` para leer su alcance (`range`) de 16 bloques y su frecuencia (`frequency`) de 1. La consulta no requiere permisos adicionales. Un plugin en vivo puede enviar el evento con `live_game_event`.
+
+El alcance determina en qué secciones de chunk busca el servidor. Cada receptor también comprueba su propia distancia. Usa `id_in_tag` para consultar las etiquetas actuales de los paquetes de datos. Una frecuencia de 0 indica que el evento carece de frecuencia de vibración. Los eventos propios de los plugins devuelven `unsupported`.
+
 ## Qué se puede registrar {#what-can-be-registered}
 
 | Registro | Claves de la definición |
