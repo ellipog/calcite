@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 98u
-#define CALCITE_V1_ABI_VERSION 0x10062u
-#define CALCITE_V1_FN_COUNT 484u
+#define CALCITE_V1_ABI_MINOR 107u
+#define CALCITE_V1_ABI_VERSION 0x1006bu
+#define CALCITE_V1_FN_COUNT 493u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -714,6 +714,14 @@ extern "C" {
 #define CALCITE_V1_LIVE_RAID_STATUS_VICTORY 2u
 #define CALCITE_V1_LIVE_RAID_STATUS_LOSS 3u
 #define CALCITE_V1_LIVE_RAID_STATUS_STOPPED 4u
+#define CALCITE_V1_QUIT_CAUSE_DISCONNECTED 0u
+#define CALCITE_V1_QUIT_CAUSE_KICKED 1u
+#define CALCITE_V1_QUIT_CAUSE_TIMED_OUT 2u
+#define CALCITE_V1_QUIT_CAUSE_FAULT 3u
+#define CALCITE_V1_QUIT_CAUSE_SERVER 4u
+#define CALCITE_V1_QUIT_CAUSE_TRANSFERRED 5u
+#define CALCITE_V1_QUIT_CAUSE_REPLACED 6u
+#define CALCITE_V1_QUIT_CAUSE_IDLE 7u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2527,6 +2535,15 @@ typedef struct CalciteHostV1 {
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
+    int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_plugins)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*plugin_services)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_potion)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_sign_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_sign_editor_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+    int32_t (*synced_entry_name)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4921,6 +4938,60 @@ CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loa
  * `denied` for a player and for `id`, `UUID` and `Pos`. (ID 483)
  */
 CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+/* Requests another configuration for a player in play. Also requires `modded_clients`. At the next
+ * tick barrier the first request for the player wins. Only this plugin's selected task runs after
+ * registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues
+ * the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated
+ * client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a
+ * player who is dead or already configuring. (ID 484)
+ */
+CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+/* Reads what an item's default components don't say, for vanilla's items and plugins' alike: the
+ * block it places and whether it goes in container items. A shulker box doesn't, nor does a
+ * plugin's item whose definition says so with `can_fit_inside_container` or whose block has a
+ * shulker box as its `template`. `item_crafting_remainder` gives what it leaves behind in
+ * crafting. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and
+ * `unsupported` while the server isn't ready. (ID 485)
+ */
+CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+/* Reads what a fluid is like: water, lava or a plugin's. With `world` it's as the fluid flows
+ * there. Lava is faster and goes further where the dimension has fast lava, as the Nether does,
+ * and game rules say whether two sources of water or lava make a third. With 0 it's as in the
+ * overworld with the rules at their defaults. A plugin's fluid is the same in every world. Gives
+ * `bad_argument` for `minecraft:empty`, `not_found` for an unknown or retired fluid,
+ * `stale_handle` for a world that isn't loaded and `unsupported` while the server isn't ready. (ID
+ * 486)
+ */
+CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+/* Lists the enabled plugins in load order. During a load the new version isn't listed until it
+ * takes over. A list over 1 MiB returns `budget_exceeded`. (ID 487)
+ */
+CALCITE_V1_IMPORT("server_plugins") int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Lists an enabled plugin's services in export order. Reading the list takes no handle and records
+ * no version requirement. During a reload it shows the old services until the replacement takes
+ * over. `bad_argument` for a malformed ID, `not_found` if the plugin isn't enabled. (ID 488)
+ */
+CALCITE_V1_IMPORT("plugin_services") int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+/* Read a stack's potion contents, base effects before delivery and displayed color. This applies
+ * no effects. (ID 489)
+ */
+CALCITE_V1_IMPORT("item_potion") int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+/* The player who has the turn to edit a loaded sign. The server still checks the text they send.
+ * Gives `not_found` for no editor or no loaded sign. (ID 490)
+ */
+CALCITE_V1_IMPORT("live_sign_editor") int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Reserve the sign for a player near enough to click it who may build there, or release it. Both
+ * sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A
+ * refusal gives `denied`. 0 releases the sign whoever has it, so check with `live_sign_editor`
+ * first that it's your player. (ID 491)
+ */
+CALCITE_V1_IMPORT("live_sign_editor_set") int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+/* Looks up one name in a synchronized data pack registry. An omitted or empty namespace means
+ * `minecraft`. Returns `wrong_phase` during plugin load or before the registries are bound,
+ * `bad_argument` for a malformed or oversized ID and `not_found` for an unknown entry or a
+ * registry outside that set. (ID 492)
+ */
+CALCITE_V1_IMPORT("synced_entry_name") int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

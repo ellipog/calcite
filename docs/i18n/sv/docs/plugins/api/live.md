@@ -2671,3 +2671,83 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
 
 Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_item_info
+
+Läser det som ett föremåls standardkomponenter inte säger, både för vanilla och plugins: blocket det placerar och om det kan ligga i behållarföremål. En shulkerlåda kan inte det, och inte heller ett pluginföremål vars definition säger det med `can_fit_inside_container` eller vars block har en shulkerlåda som `template`. `item_crafting_remainder` ger det som lämnas kvar vid tillverkning. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | `u32` | Föremålets körtids-ID. |
+
+Resultat: `bytes`. En namnlös binär NBT-compound: `block` (Long), `registry_entry`-handtaget för blocket det placerar, utelämnat när det inte placerar något, och `can_fit_inside_container` (Byte, 0 eller 1), om det kan ligga i en shulkerlåda eller ett knyte. Senare versioner kan lägga till nycklar.
+
+## live_fluid_info
+
+Läser hur en vätska är: vatten, lava eller en plugins vätska. Med `world` är det så som vätskan rinner i den världen. Lava är snabbare och rinner längre där dimensionen har snabb lava, som i Nether, och spelregler avgör om två källor med vatten eller lava gör en tredje. Med 0 är det som i Overworld med standardreglerna. En plugins vätska är likadan i alla världar. Ger `bad_argument` för `minecraft:empty`, `not_found` för en okänd eller utgången vätska, `stale_handle` för en värld som inte är inläst och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen den rinner i, eller 0 för standardvärdena. Kan vara nollhandtaget. |
+| `fluid` | `u32` | Vätskans runtime-ID. |
+
+Resultat: `bytes`. En namnlös binär sammansatt NBT-tagg: `translation_key` (String), nyckeln som klienten översätter till namnet; `block` och `bucket` (Long), `registry_entry`-handtagen för dess block och hink, utelämnade när den saknar dem; `tick_rate` (Int), tickarna mellan dess steg; `spread` (Int), hur många block den rinner på plan mark; `slope_distance` (Int), hur långt den letar efter en väg ner; `source_conversion` (Byte, 0 eller 1), om två källor gör en tredje; `physics` (String), `none`, `water` eller `lava`; och `fall_distance` (Float), andelen av ett fall som är kvar efter varje rörelse i den. Senare versioner kan lägga till nycklar och sorters `physics`.
+
+## live_sign_editor
+
+Spelaren som har tur att redigera en inläst skylt. Servern kontrollerar fortfarande texten som skickas in. Ger `not_found` om ingen redigerar eller skylten inte är inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). Redigerarens UUID.
+
+## live_sign_editor_set
+
+Reservera skylten för en spelare i närheten med byggrätt eller frigör den. För att reservera måste båda sidorna gå att redigera och vara utan vax. Skydd eller en annan redigerare ger `conflict`. Avslag ger `denied`. 0 frigör skylten oavsett vem som har den, så kontrollera först med `live_sign_editor` att det är din spelare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+| `player` | [`handle:player`](README.md#handles) | En ansluten spelare i den här världen eller 0 för att frigöra skylten. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.

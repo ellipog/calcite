@@ -296,6 +296,7 @@ Po uchwycie świata podaj trzy współrzędne typu `i32`. Większość wywołań
 | `live_signal`, `live_signal_set` | Odczyt sygnału redstone i ustawianie sygnałów emitowanych przez blok wtyczki. |
 | `live_tick_schedule`, `live_fluid_tick` | Planowanie ticka bloku lub płynu we wskazanym miejscu. Tick bloku można zaplanować najwyżej 72 000 ticków naprzód. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Dostęp do zapisanych danych bytu blokowego i danych przekazywanych klientom. |
+| `live_sign_editor`, `live_sign_editor_set` | Odczytaj, ustaw lub usuń rezerwację edycji wczytanej tabliczki. Rezerwacja nie otwiera okna i istnieje tylko w pamięci. Serwer nadal sprawdza przesłany tekst. Edytor otwiera się, gdy gracz kliknie tabliczkę lub gdy wtyczka wyśle pakiet przez `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Sprawdzanie stopnia załadowania chunka i tego, którzy gracze go widzą. |
 | `live_chunk_pause` | Zatrzymuje chunk albo pozwala mu działać dalej. |
 | `live_drops`, `live_tree` | Sprawdzanie, co wypadłoby z bloku i jakie drzewo wyrosłoby z sadzonki. |
@@ -413,7 +414,8 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
 | `live_storage_read`, `live_storage_move` | Dostęp przez podaną stronę do magazynu zasobów innej wtyczki, odczytywanego tak jak `Storage<T>` w Transfer API Fabrica: widoki przedmiotów, płynów lub energii, wkładanie i wyjmowanie do podanej ilości albo samo sprawdzenie, ile zostałoby przeniesione. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
-| `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
+| `live_item`, `live_item_info`, `live_burn_time` | Domyślne komponenty przedmiotu, blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach, oraz czas jego spalania. |
+| `live_fluid_info` | Jaki jest płyn w danym świecie, jako `calcite.fluids.FluidInfo`: klucz tłumaczenia, blok, wiadro, przepływ i fizyka. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
 | `live_craft_preview` | Przekaż stosy live wierszami do `calcite.crafting.preview(ctx, world, width, height, grid)`. Otrzymasz `recipe`, `result`, siatkę `matrix` po jednym wytworzeniu oraz `overflow` na przedmioty, które się nie zmieściły, każdy ze swoim `slot`. Wywołanie nie przenosi przedmiotów i nie wywołuje zdarzeń gracza. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym: wytwarzacz wyrzuca wszystko, co zwraca receptura, i nigdy nie używa receptury oznaczonej `player_only`. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |

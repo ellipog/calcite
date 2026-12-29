@@ -296,6 +296,7 @@ As posições são três `i32` depois do handle do mundo. Os mundos vêm com a m
 | `live_signal`, `live_signal_set` | Leem um sinal de redstone, e definem os que um dos blocos do plugin dá. |
 | `live_tick_schedule`, `live_fluid_tick` | Agendam um tick do bloco ou do fluido de um lugar, o de um bloco com no máximo 72.000 ticks de antecedência. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Os dados salvos de uma entidade de bloco, e o que os clientes recebem dela. |
+| `live_sign_editor`, `live_sign_editor_set` | Consulte, reserve ou libere uma placa carregada para edição. A reserva não abre uma tela e só fica na memória. O servidor continua verificando o texto enviado. O editor abre quando o jogador clica na placa ou quando o plugin envia o pacote com `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Até que ponto um chunk está carregado, e quem o vê. |
 | `live_chunk_pause` | Faz um chunk ficar parado, ou continuar. |
 | `live_drops`, `live_tree` | O que um bloco soltaria, e no que uma muda cresceria. |
@@ -413,7 +414,8 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 | `live_container_side`, `live_container_may` | Os slots que um lado alcança, e se uma pilha pode entrar ou sair. |
 | `live_storage_read`, `live_storage_move` | O armazenamento de recursos de outro plugin por um lado, como o `Storage<T>` da Transfer API do Fabric o lê: visões de itens, fluidos ou energia, e colocar ou retirar até uma quantidade, ou apenas descobrir quanto seria movido. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Uma pilha como os pacotes a escrevem, lida de um pacote, ou lida do JSON de uma receita. |
-| `live_item`, `live_burn_time` | Os componentes padrão de um item, e por quanto tempo ele queima. |
+| `live_item`, `live_item_info`, `live_burn_time` | Os componentes padrão de um item, o bloco que ele coloca e se cabe em itens contêineres, e por quanto tempo ele queima. |
+| `live_fluid_info` | Como é um fluido em um mundo, como `calcite.fluids.FluidInfo`: sua chave de tradução, bloco, balde, fluxo e física. |
 | `live_craft` | O que uma grade de fabricação produz. |
 | `live_craft_preview` | Com as pilhas live organizadas por linha, `calcite.crafting.preview(ctx, world, width, height, grid)` retorna `recipe`, `result`, a grade `matrix` após uma fabricação e as sobras que não couberam em seus slots em `overflow`, cada uma com seu `slot`. Não move itens nem ativa eventos de jogador. É uma fabricação na grade de um jogador ou em uma bancada de trabalho: um fabricador ejeta tudo o que a receita devolve e nunca faz uma receita marcada com `player_only`. |
 | `live_act`, `live_dispense` | Usam uma pilha como um jogador usaria, sem um jogador, ou como um ejetor usaria. |

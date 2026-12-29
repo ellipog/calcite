@@ -296,6 +296,7 @@ Eine Position besteht aus drei `i32`-Werten nach dem Handle der Welt. Die meiste
 | `live_signal`, `live_signal_set` | Lesen ein Redstone-Signal aus und setzen die Signale, die ein Block des Plugins ausgibt. |
 | `live_tick_schedule`, `live_fluid_tick` | Planen einen Tick für den Block oder die Flüssigkeit an einer Position. Blockticks lassen sich bis zu 72000 Ticks im Voraus planen. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Lesen und schreiben die gespeicherten Daten einer Blockentität und die Daten für Clients. |
+| `live_sign_editor`, `live_sign_editor_set` | Die Reservierung eines geladenen Schilds lesen, setzen oder aufheben. Sie öffnet kein Fenster und bleibt nur im Speicher. Der Server prüft eingereichten Text weiterhin. Der Editor öffnet sich, wenn der Spieler das Schild anklickt oder das Plugin das Paket mit `raw_packets` sendet. |
 | `live_chunk_state`, `live_chunk_watchers` | Ermitteln den Ladezustand eines Chunks und die Spieler, die ihn sehen. |
 | `live_chunk_pause` | Lässt einen Chunk stillstehen oder weiterlaufen. |
 | `live_drops`, `live_tree` | Ermitteln, welche Beute ein Block fallen lassen würde und was aus einem Setzling wachsen würde. |
@@ -413,7 +414,8 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | `live_container_side`, `live_container_may` | Ermitteln, welche Slots von einer Seite aus erreichbar sind und ob sich ein Stapel einlegen oder entnehmen lässt. |
 | `live_storage_read`, `live_storage_move` | Greifen über eine Seite auf den Ressourcenspeicher eines anderen Plugins zu, so wie `Storage<T>` der Transfer API von Fabric ihn liest: Ansichten von Gegenständen, Flüssigkeiten oder Energie, Einlegen oder Entnehmen bis zu einer Menge oder nur ermitteln, wie viel bewegt würde. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
-| `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
+| `live_item`, `live_item_info`, `live_burn_time` | Die Standardkomponenten eines Gegenstands, der Block, den er platziert, und ob er in Behältergegenstände passt, sowie seine Brenndauer. |
+| `live_fluid_info` | Wie eine Flüssigkeit in einer Welt ist, als `calcite.fluids.FluidInfo`: Übersetzungsschlüssel, Block, Eimer, Fließverhalten und Physik. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
 | `live_craft_preview` | Übergib die Live-Stapel zeilenweise an `calcite.crafting.preview(ctx, world, width, height, grid)`. Du erhältst `recipe`, `result`, das Feld `matrix` nach einer Herstellung und `overflow` für Rückgaben, die keinen Platz hatten, jeweils mit ihrem `slot`. Der Aufruf bewegt keine Gegenstände und löst keine Spielerereignisse aus. Er steht für eine Herstellung im Feld eines Spielers oder an einer Werkbank: Ein Werker wirft alles aus, was ein Rezept zurückgibt, und stellt nie ein mit `player_only` markiertes Rezept her. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |

@@ -188,6 +188,47 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
 
+用 `get_rgb` 读取 24 位整数颜色。对于含有 `x`、`y` 和 `z` 的表，`get_block_pos` 要求值为 32 位有符号整数，`get_vector` 则接受有限数值。`get_location` 还要求 `world` 字段提供世界名称。角度 `yaw` 和 `pitch` 以度为单位，默认为零。默认值可以补全各个字段。整个设置缺失时返回 `none`。字段不全或类型错误时会报错。
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+在 `world` 中保存完整的维度 ID。查找时名称必须完全匹配。主世界应写作 `minecraft:overworld`，简写 `overworld` 无法解析。用 `NamedLocation.capture(ctx, at)` 记录它，需要位置时用 `resolve(ctx)` 查找已加载的世界。查找操作不会加载世界。对同一份快照调用 `set_rgb`、`set_block_pos`、`set_vector` 和 `set_location` 时，每次都会替换内存中的整个对应设置。
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+物品注册表可用后，`settings.get_item(ctx, "reward")` 从一个 SNBT 字符串中读取完整的物品堆。`settings.set_item(ctx, "reward", item)` 会先确认写出并重新读取后物品堆仍保持原样，再修改快照。两者均使用宿主的物品检查，SNBT 文本上限为 2 MiB，且不会更改物品栏。
+
+物品设置缺失时返回 `none`。发生错误时，`String` 类型的错误信息会指出设置路径以及解析或校验失败的原因。容器最多可嵌套 64 层，计数包括整个物品堆的根标签和组件。
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
+
 ## 服务器的矿石隐藏设置 {#server-ore-settings}
 
 在 `plugin.toml` (`api_version = "1.68"`) 中申请 `commands` 和 `ore_settings`，并请服主[显式授权](../guide/configuration.md#anti-xray)。请将命令限制为仅管理员可用。在区域、全局或服务器作用域的命令处理器中调用 `try ctx.ore_setting("hide-ores", "true")`。每条命令对每个键最多设置一次。

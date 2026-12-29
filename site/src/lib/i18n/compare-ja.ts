@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_JA: CompareDict = {
 	title: 'Minecraft サーバーソフト',
 	full: 'Minecraft サーバーソフトの比較：Paper、Fabric、Calcite など',
-	description: 'Minecraft サーバーソフトの選び方。Vanilla、Paper、Purpur、Folia、Fabric、NeoForge、Pumpkin、Calcite の違いと、それぞれで動くプラグインや MOD をまとめました。',
-	lead: 'どれが合うかは、プラグイン、MOD、純粋なバニラのどれを動かしたいかで決まります。ここでは Minecraft: Java Edition 用の 8 つのサーバーを比べます。そのうち Calcite は私たちが作っています。',
+	description: 'Minecraft サーバーソフトの選び方。Vanilla、Paper、Purpur、Folia、Fabric、NeoForge、Pumpkin、Basalt、Calcite の違いと、それぞれで動くプラグインや MOD をまとめました。',
+	lead: 'どれが合うかは、プラグイン、MOD、純粋なバニラのどれを動かしたいかで決まります。ここでは Minecraft: Java Edition 用の 9 つのサーバーを比べます。そのうち Calcite は私たちが作っています。',
 	checked: '{date}に確認',
 	nav: 'サーバーソフト',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_JA: CompareDict = {
 			{
 				want: 'Java 版と統合版のプレイヤーを同じサーバーで遊ばせたい',
 				pick: '[Paper](https://papermc.io/software/paper) または [Calcite](/plugins/bedrock)',
-				text: 'どちらもプラグインが必要です。Paper には [Geyser](https://geysermc.org/) があります。Calcite には、サーバーの中で Geyser を動かす [Bedrock Bridge](/plugins/bedrock) があります。Bedrock Bridge はプレビュー版で、Java 21 が必要です。また、プレイヤーの接続を保つ再起動はオフにしなければなりません。',
+				text: 'どちらもプラグインが必要です。Paper には [Geyser](https://geysermc.org/) があります。Calcite には、サーバーの中で Geyser を動かす [Bedrock Bridge](/plugins/bedrock) があります。Bedrock Bridge はプレビュー版で、Java 21 が必要です。また、プレイヤーの接続を保つ再起動はオフにしなければなりません。[Basalt](https://basaltmc.org/docs/server/compatibility) は Bedrock 版に標準で対応していますが、Bedrock 版のプレイヤーの本人確認は行いません。`/ban`、`/whitelist`、`max-players` では参加を制限できません。',
 			},
 			{
 				want: '設定項目の多い Paper がほしい',
@@ -63,6 +63,7 @@ export const COMPARE_JA: CompareDict = {
 			['Fabric', '非対応', 'Fabric', 'MOD が変えない限り、はい', '対応', 'Java 25', 'Apache-2.0'],
 			['NeoForge', '非対応', 'NeoForge', 'MOD による', 'ベータ版', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', '独自のものと、一部の Paper 用', '非対応', '未完成', '対応', '不要', 'GPL-3.0'],
+			['Basalt', 'Lua, Wasm, Shim 経由で一部の Bukkit・Spigot・Paper プラグイン', 'Fabric, NeoForge, Forge (サーバー用 MOD)', '未完成', '対応', '不要', 'GPL-3.0'],
 			['Calcite', '独自', '移植版（Create など）', 'はい', '対応', '不要', 'MIT'],
 		],
 	},
@@ -82,7 +83,7 @@ export const COMPARE_JA: CompareDict = {
 			},
 			{
 				q: 'プレイヤーを切断せずに Minecraft サーバーを再起動できますか？',
-				a: 'Calcite なら、Linux と macOS でできます。新しいプロセスが接続を引き継ぐので、プレイヤーはワールドに残ったままで、短い停止を感じるだけです。小さなワールドにプレイヤー 2 人の場合で [0.14 秒](/docs/hosting#how-long-it-takes)でした。保存するデータが多いほど長くかかります。ほかのサーバーでは、[Velocity](https://papermc.io/software/velocity) のようなプロキシを使い、再起動の間だけプレイヤーを別のサーバーに移す方法があります。[それぞれの手順](/docs/restart-without-kicking)はガイドにあります。',
+				a: 'Calcite なら、Linux と macOS でできます。新しいプロセスが接続を引き継ぐので、プレイヤーはワールドに残ったままで、短い停止を感じるだけです。小さなワールドにプレイヤー 2 人の場合で [0.14 秒](/docs/hosting#how-long-it-takes)でした。保存するデータが多いほど長くかかります。[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) でも再起動中に接続を維持できます。[Velocity](https://papermc.io/software/velocity) のようなプロキシを使い、再起動の間だけプレイヤーを別のサーバーに移す方法があります。[それぞれの手順](/docs/restart-without-kicking)はガイドにあります。',
 			},
 			{
 				q: 'Create とプラグインを同じサーバーで使えますか？',
@@ -94,15 +95,15 @@ export const COMPARE_JA: CompareDict = {
 			},
 			{
 				q: 'Java なしで動く Minecraft サーバーはどれですか？',
-				a: 'Calx で書かれた Calcite と、Rust で書かれた Pumpkin です。このページのほかの 6 つは、Minecraft 26.1 以降で Java 25 が必要です。',
+				a: 'Calcite（Calx）、Pumpkin（Rust）、Basalt（C++）です。このページのほかの 6 つは、Minecraft 26.1 以降で Java 25 が必要です。',
 			},
 			{
 				q: '1 つのサーバーで Paper のプラグインと MOD を両方使えますか？',
-				a: 'Paper は MOD を読み込まず、Fabric と NeoForge は Paper のプラグインを読み込みません。[Arclight](https://github.com/IzzelAliz/Arclight) は、MOD ローダーで Bukkit プラグインを使えるようにする別のプロジェクトです。お使いの Minecraft のバージョンに対応しているか確認してください。',
+				a: '[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) では一部の Paper プラグインと Fabric・NeoForge・Forge のサーバー用 MOD を併用できます。移行前にそれぞれの動作を確認してください。Paper は MOD を読み込まず、Fabric と NeoForge は Paper のプラグインを読み込みません。[Arclight](https://github.com/IzzelAliz/Arclight) は、MOD ローダーで Bukkit プラグインを使えるようにする別のプロジェクトです。お使いの Minecraft のバージョンに対応しているか確認してください。',
 			},
 			{
 				q: '統合版のプレイヤーは参加できますか？',
-				a: 'プラグインを入れれば参加できます。Paper では [Geyser](https://geysermc.org/)、Calcite では [Bedrock Bridge](/plugins/bedrock) を使います。Bedrock Bridge には Java 21 が必要で、プレイヤーの接続を保つ再起動はオフにしなければなりません。[Pumpkin](https://pumpkinmc.org/) はプラグインなしで参加できますが、公式サイトによるとまだ完成していません。',
+				a: 'プラグインを入れれば参加できます。Paper では [Geyser](https://geysermc.org/)、Calcite では [Bedrock Bridge](/plugins/bedrock) を使います。Bedrock Bridge には Java 21 が必要で、プレイヤーの接続を保つ再起動はオフにしなければなりません。[Pumpkin](https://pumpkinmc.org/) はプラグインなしで参加できますが、公式サイトによるとまだ完成していません。[Basalt](https://basaltmc.org/docs/server/compatibility) は Bedrock 版に標準で対応していますが、Bedrock 版のプレイヤーの本人確認は行いません。`/ban`、`/whitelist`、`max-players` では参加を制限できません。',
 			},
 		],
 	},

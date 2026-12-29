@@ -296,6 +296,7 @@ Las posiciones son tres `i32` después del handle del mundo. Los mundos vienen c
 | `live_signal`, `live_signal_set` | Leen una señal de redstone, y fijan las que da uno de los bloques del plugin. |
 | `live_tick_schedule`, `live_fluid_tick` | Programan un tick del bloque o del fluido de un lugar, el de un bloque con 72.000 ticks de antelación como mucho. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Los datos guardados de una entidad de bloque, y lo que reciben de ella los clientes. |
+| `live_sign_editor`, `live_sign_editor_set` | Consulta, reserva o libera un cartel cargado para editarlo. La reserva no abre una pantalla y solo se mantiene en memoria. El servidor sigue comprobando el texto enviado. El editor se abre cuando el jugador hace clic en el cartel o cuando el plugin envía el paquete con `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hasta qué punto está cargado un chunk, y quién lo ve. |
 | `live_chunk_pause` | Detiene un chunk, o hace que continúe. |
 | `live_drops`, `live_tree` | Lo que soltaría un bloque, y en qué crecería un brote. |
@@ -413,7 +414,8 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | `live_container_side`, `live_container_may` | Las ranuras a las que llega un lado, y si una pila puede entrar o salir. |
 | `live_storage_read`, `live_storage_move` | El almacenamiento de recursos de otro plugin a través de un lado, como lo lee `Storage<T>` de la Transfer API de Fabric: vistas de objetos, fluidos o energía, y poner o sacar hasta una cantidad, o solo averiguar cuánto se movería. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
-| `live_item`, `live_burn_time` | Los componentes predeterminados de un objeto, y cuánto arde. |
+| `live_item`, `live_item_info`, `live_burn_time` | Los componentes predeterminados de un objeto, el bloque que coloca y si cabe en objetos contenedores, y cuánto arde. |
+| `live_fluid_info` | Cómo es un fluido en un mundo, como `calcite.fluids.FluidInfo`: su clave de traducción, bloque, cubo, flujo y física. |
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
 | `live_craft_preview` | Con las pilas live ordenadas por filas, `calcite.crafting.preview(ctx, world, width, height, grid)` devuelve `recipe`, `result`, la cuadrícula `matrix` tras una fabricación y `overflow` con los objetos que no caben en sus casillas, cada uno con su `slot`. No mueve objetos ni activa eventos de jugador. Es una fabricación en la cuadrícula de un jugador o en una mesa de trabajo: un fabricador expulsa todo lo que devuelve una receta y nunca fabrica una receta marcada con `player_only`. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
