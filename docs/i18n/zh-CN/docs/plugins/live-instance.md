@@ -341,7 +341,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
-| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 |
+| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 `LIVE_SLOT_ITEM` 读取或替换整个物品堆，包括其组件。物品展示框和大小火球只取一个物品。清空后，火球恢复为火焰弹，箭和三叉戟恢复默认的拾取物品。物品展示实体保留其他设置。这个槽位不会打开载具的物品栏。1.93 之前只支持掉落物和插件类型。其他实体返回 `bad_argument`，其他投掷物也是如此。飞行中的三叉戟保留投出时的忠诚和光效。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
