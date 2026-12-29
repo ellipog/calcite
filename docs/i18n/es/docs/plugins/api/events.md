@@ -1934,6 +1934,7 @@ Un jugador está a punto de acostarse en una cama, lo intentó en una que no sir
 | `allows` | `bool` | sí | Si se acuesta. True para `ok` y false para los demás, salvo que un manejador lo cambie. |
 | `explodes` | `bool` | sí | Si la cama explota, o si una cama de paja se rompe. Falta donde no lo haría. Opcional. |
 | `message` | `text` | sí | Lo que se le dice de una cama que no sirve. Opcional. |
+| `may_sleep` | `bool` | no | Con `enter`, si ahora se puede dormir allí en una cama así, sin contar lo que lo impida. Una cama también puede estar demasiado lejos de día. Opcional. |
 
 ## player_hide
 

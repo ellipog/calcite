@@ -313,7 +313,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"recipe_discover"` | Tak | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | Nie | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | Nie | `player`, `uuid`, `hidden` |
-| `"player_bed"` | Tak | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
+| `"player_bed"` | Tak | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
 | `"player_fish"` | Tak | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | Tak | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | Tak | `player`, `why`, `amount`* |

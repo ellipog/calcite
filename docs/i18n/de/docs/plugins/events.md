@@ -313,7 +313,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"recipe_discover"` | Ja | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | Nein | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | Nein | `player`, `uuid`, `hidden` |
-| `"player_bed"` | Ja | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
+| `"player_bed"` | Ja | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
 | `"player_fish"` | Ja | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | Ja | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | Ja | `player`, `why`, `amount`* |

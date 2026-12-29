@@ -1934,6 +1934,7 @@ A player is about to lie down in a bed, tried to in one that won't do, or gets o
 | `allows` | `bool` | yes | Whether they get in. True for `ok` and false for the others, unless a handler changes it. |
 | `explodes` | `bool` | yes | Whether the bed explodes, or a straw bed breaks. Missing where it wouldn't. Optional. |
 | `message` | `text` | yes | What they're told about a bed that won't do. Optional. |
+| `may_sleep` | `bool` | no | With `enter`, whether one may sleep in such a bed there now, whatever is in the way: a bed can be too far away by day too. Optional. |
 
 ## player_hide
 

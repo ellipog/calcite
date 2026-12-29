@@ -1934,6 +1934,7 @@ En spelare ska just lägga sig i en säng, försökte lägga sig i en som inte g
 | `allows` | `bool` | ja | Om de får lägga sig. True för `ok` och false för de andra, om inte en hanterare ändrar det. |
 | `explodes` | `bool` | ja | Om sängen exploderar, eller en halmsäng går sönder. Saknas där den inte skulle göra det. Valfritt. |
 | `message` | `text` | ja | Vad de får veta om en säng som inte går att använda. Valfritt. |
+| `may_sleep` | `bool` | nej | Med `enter`: om det går att sova i en sådan säng där nu, vad som än är i vägen. En säng kan vara för långt bort även på dagen. Valfritt. |
 
 ## player_hide
 

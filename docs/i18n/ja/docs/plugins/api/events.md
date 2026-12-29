@@ -1934,6 +1934,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `allows` | `bool` | はい | 横になれるかどうか。ハンドラーが変えない限り、`ok` では true、ほかでは false です。 |
 | `explodes` | `bool` | はい | ベッドが爆発するか、わらのベッドが壊れるかどうか。そうならない場合はありません。 省略できます。 |
 | `message` | `text` | はい | 使えないベッドについてプレイヤーに伝える内容。 省略できます。 |
+| `may_sleep` | `bool` | いいえ | `enter` の場合、ほかの妨げに関係なく、そのようなベッドで今そこで眠れるかどうか。ベッドは昼でも遠すぎることがあります。 省略できます。 |
 
 ## player_hide
 

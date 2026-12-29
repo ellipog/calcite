@@ -313,7 +313,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"recipe_discover"` | yes | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | no | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | no | `player`, `uuid`, `hidden` |
-| `"player_bed"` | yes | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
+| `"player_bed"` | yes | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
 | `"player_fish"` | yes | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | yes | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | yes | `player`, `why`, `amount`* |

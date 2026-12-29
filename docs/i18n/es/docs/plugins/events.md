@@ -313,7 +313,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"recipe_discover"` | sí | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | no | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | no | `player`, `uuid`, `hidden` |
-| `"player_bed"` | sí | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
+| `"player_bed"` | sí | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
 | `"player_fish"` | sí | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | sí | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | sí | `player`, `why`, `amount`* |

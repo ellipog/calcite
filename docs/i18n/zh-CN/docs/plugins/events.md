@@ -313,7 +313,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"recipe_discover"` | 是 | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | 否 | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | 否 | `player`, `uuid`, `hidden` |
-| `"player_bed"` | 是 | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
+| `"player_bed"` | 是 | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
 | `"player_fish"` | 是 | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | 是 | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | 是 | `player`, `why`, `amount`* |

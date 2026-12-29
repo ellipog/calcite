@@ -1934,6 +1934,7 @@ Ein Spieler legt sich gleich in ein Bett, hat es bei einem ungeeigneten versucht
 | `allows` | `bool` | ja | Ob er hineinkommt. True bei `ok` und sonst false, solange kein Handler es ändert. |
 | `explodes` | `bool` | ja | Ob das Bett explodiert oder ein Strohbett kaputtgeht. Fehlt, wenn das nicht vorkommt. Optional. |
 | `message` | `text` | ja | Was er zu einem ungeeigneten Bett erfährt. Optional. |
+| `may_sleep` | `bool` | nein | Bei `enter`: ob man in einem solchen Bett dort gerade schlafen darf, egal, was sonst im Weg ist. Ein Bett kann auch tagsüber zu weit weg sein. Optional. |
 
 ## player_hide
 
