@@ -415,6 +415,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
 | `parent` | [`handle:entity`](README.md#handles) | nie | Ustawione przy podziale shulkera: pierwotny shulker, który już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Późniejsze wersje mogą ustawiać je także dla innych bytów, więc sprawdź typ bytu. Opcjonalne. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nie | Za co przyznano tę nową kulę doświadczenia, jeśli wiadomo. Od wersji 1.114. Kolejne wersje mogą ustawiać je dla innych kul, więc jego brak traktuj jako nieznane pochodzenie. Opcjonalne. |
 
 ## entity_remove
 
@@ -582,6 +583,7 @@ Gracz lub inny byt ma przejść przez portal. Zdarzenie występuje przed utworze
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
 | `to` | [`handle:world`](README.md#handles) | tak | Świat, do którego byt przechodzi. Można go zmienić dla portalu do Netheru oraz gdy gracz przechodzi przez portal Endu. W innych przypadkach zmiana zwraca `denied`. Tylko gracza można przenieść w obrębie jego obecnego świata, inny byt zostaje na miejscu. |
+| `entry` | `block_pos` | nie | Blok portalu w świecie `from`, który rozpoczął podróż. W przypadku widza jest to kliknięty blok. Od 1.115. |
 | `kind` | `str` | nie | Rodzaj: `nether`, `end` lub `gateway`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `at` | `vec3` | tak | Dokąd prowadzi, zanim zostanie tam wyszukane wyjście. Można to zmienić dla portalu do Netheru oraz gdy gracz przechodzi przez portal Endu, który przenosi go wtedy dokładnie w to miejsce. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `search_radius` | `i32` | tak | Jak daleko szukać tam portalu, w blokach, najwyżej 256. Tylko dla portalu do Netheru, od wersji 1.900. Opcjonalne. |
@@ -907,11 +909,11 @@ Gracz ginie. Nikt jeszcze o tym nie wie i nic nie wypadło. Po anulowaniu zostaj
 
 ## player_swing
 
-Klient zgłosił zamach ręką. Zdarzenie występuje przed obsługą zamachu przez serwer. Pakiet nie określa ręki, więc serwer używa ręki głównej.
+Klient zażądał zamachu główną ręką. Po anulowaniu inni gracze go nie widzą. Siła ataku nadal się zeruje. Można je anulować od 1.113.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nie | `core` |
+| 54 | 1.1 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1822,6 +1824,34 @@ Ryba zaczęła się zbliżać, chwyciła przynętę lub uciekła. Tego powiadomi
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nie | Co właśnie stało się przy haczyku. |
 | `ticks` | `i32` | nie | Nowa wartość licznika zbliżania się ryby lub brania, a po utracie ryby zero. Deszcz i zadaszenie wpływają na tempo zbliżania się ryby. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |
+
+## player_block_contact
+
+Gracz dotyka jednego z wbudowanych bloków wymienionych w przewodniku po zdarzeniach, na przykład ognia lub pajęczyny. Późniejsze wersje mogą dodać kolejne. Anulowanie pomija tylko reakcję tego bloku na ten kontakt. Ten sam blok może zapytać ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok dotknięty przez gracza. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+
+## player_spin_contact
+
+Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego się gracza. Anulowanie pomija ten cel. W tym samym ticku można trafić następny. Dozwolone trafienie jak zwykle kończy obrót i odwraca ruch gracza. Klient może nadal przewidzieć odbicie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
 
 ## entity_change_block
 

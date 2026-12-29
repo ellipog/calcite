@@ -3984,6 +3984,30 @@ int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, 
     return t->synced_entry_name(t->host, ctx, registry_ptr, registry_len, name_ptr, name_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 493u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ally_rules) + sizeof(t->player_ally_rules) || t->player_ally_rules == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ally_rules(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 494u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_ally_rule) + sizeof(t->player_set_ally_rule) || t->player_set_ally_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_ally_rule(t->host, ctx, player, key_ptr, key_len, team_ptr, team_len);
+}
+
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 495u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_remove_ally_rule) + sizeof(t->player_remove_ally_rule) || t->player_remove_ally_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_remove_ally_rule(t->host, ctx, player, key_ptr, key_len);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 1501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

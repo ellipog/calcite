@@ -415,6 +415,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
 | `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nei | Hva som ga den nye erfaringskulen, hvis det er kjent. Fra 1.114. Senere versjoner kan sette det for andre kuler, så regn et manglende felt som ukjent. Valgfritt. |
 
 ## entity_remove
 
@@ -582,6 +583,7 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. Den kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal. Ellers svarer endringen `denied`. Bare en spiller kan ledes innenfor verdenen de er i: en annen entitet blir der den er. |
+| `entry` | `block_pos` | nei | Portalblokken i `from` som startet reisen. For en tilskuer er det blokken de klikket på. Fra 1.115. |
 | `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Sendes av verter fra 1.900. Valgfritt. |
 | `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og når en spiller går gjennom en Ende-portal, som da sender dem til akkurat det stedet. Sendes av verter fra 1.900. Valgfritt. |
 | `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.900. Valgfritt. |
@@ -907,11 +909,11 @@ En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og fø
 
 ## player_swing
 
-En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken angir ingen hånd, så serveren bruker hovedhånden.
+Klienten ba om et sving med hovedhånden. Avbryter du det, ser ikke andre spillere svinget. Angrepsstyrken nullstilles likevel. Kan avbrytes fra 1.113.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nei | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1822,6 +1824,34 @@ En fisk har nærmet seg, bitt på eller sluppet taket. Varselet kan ikke avbryte
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nei | Det som nettopp skjedde ved kroken. |
 | `ticks` | `i32` | nei | Den nye telleren for tilnærmingen eller bittet, null hvis fisken slapp taket. Regn og tak påvirker hvor fort fisken nærmer seg. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fisker, hvis spilleren fortsatt er i denne verdenen. Valgfritt. |
+
+## player_block_contact
+
+En spiller berører en av de innebygde blokkene som står i hendelsesguiden, for eksempel ild eller spindelvev. Senere versjoner kan legge til flere. Avbryt for å hoppe over bare denne blokkens reaksjon på denne kontakten. Samme blokk kan spørre igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken spilleren berørte. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+
+## player_spin_contact
+
+Før en spiller i spinn treffer en annen spiller, en skapning eller et rustningsstativ. Avbryt for å hoppe over dette målet. Spinnet kan treffe neste mål i samme tikk. Et tillatt treff avslutter spinnet og snur bevegelsen som vanlig. Klienten kan fortsatt forutsi et tilbakesprett.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
 
 ## entity_change_block
 

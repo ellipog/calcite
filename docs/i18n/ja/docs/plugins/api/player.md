@@ -1500,6 +1500,63 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 成功時は 0 を返します。
 
+## player_ally_rules
+
+このプラグインがプレイヤーに設定した一時的な同盟ルールを、この呼び出し中の変更も含めて読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. ネットワーク形式の NBT コンパウンド。ルールのキーごとに `team` を持つコンパウンドが入ります。今後のバージョンでフィールドが増えることがあります。
+
+## player_set_ally_rule
+
+プレイヤーのルールを追加または置換します。指定したチームが存在する間、そのチームのモブと防具立てを味方と判定します。所属チームと PvP は変わりません。全プラグインで 5 個目のキーを追加すると `budget_exceeded` を返します。今後のバージョンで上限が増えることがあります。切断、プラグインの無効化や再読み込み、サーバーの再起動で失効します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `key` | `str` | このプラグインの名前空間に属する 128 バイト以内のキー。 |
+| `team` | `str` | 128 バイト以内のチーム名。`/team add` と同じく、ASCII の英字、数字、ドット、アンダースコア、ハイフン、プラス記号を使えます。 |
+
+成功時は 0 を返します。
+
+## player_remove_ally_rule
+
+プレイヤーに対してこのプラグインが設定したルールを 1 件削除します。存在しないキーは無視します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `key` | `str` | このプラグインの名前空間に属する 128 バイト以内のキー。 |
+
+成功時は 0 を返します。
+
 ## players_known
 
 オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。

@@ -415,6 +415,7 @@ En entitet är på väg in i en värld, vad den än kommer av. Att avbryta håll
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
 | `parent` | [`handle:entity`](README.md#handles) | nej | Satt när en shulker delar sig: den ursprungliga shulkern, som redan har teleporterat sig. Om du avbryter skapas ingen kopia och originalet stannar på målplatsen. Senare versioner kan ta med det för andra entiteter också, så kontrollera entitetens typ. Valfritt. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nej | Vad som gav det nya erfarenhetsklotet, om det är känt. Sedan 1.114. Senare versioner kan sätta det för andra klot, så behandla ett fält som saknas som okänt. Valfritt. |
 
 ## entity_remove
 
@@ -582,6 +583,7 @@ En spelare eller en annan entitet ska just gå genom en portal, innan utgången 
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
 | `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. Den kan ändras för en Netherportal, och när en spelare går genom en Endportal. Annars svarar ändringen `denied`. Bara en spelare kan ledas inom världen de är i: en annan entitet blir kvar där den är. |
+| `entry` | `block_pos` | nej | Portalblocket i `from` som startade resan. För en åskådare är det blocket som åskådaren klickade på. Från 1.115. |
 | `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Skickas av värdar från 1.900. Valfritt. |
 | `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal, och när en spelare går genom en Endportal, som då skickar dem till exakt den platsen. Skickas av värdar från 1.900. Valfritt. |
 | `search_radius` | `i32` | ja | Hur långt bort den letar efter en portal där, i block, högst 256. Bara för en Netherportal, sedan 1.900. Valfritt. |
@@ -907,11 +909,11 @@ En spelare håller på att dö, innan någon får veta det och innan något slä
 
 ## player_swing
 
-En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen hand; servern använder huvudhanden.
+Klienten bad om en sving med huvudhanden. Om du avbryter den ser andra spelare den inte. Attackstyrkan nollställs ändå. Kan avbrytas från 1.113.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nej | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1822,6 +1824,34 @@ En fisk har börjat närma sig, nappat eller släppt taget. Meddelandet kan inte
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nej | Det som just hände vid kroken. |
 | `ticks` | `i32` | nej | Den nya räknaren för närmandet eller nappet, noll om fisken släppte taget. Regn och tak påverkar hur fort fisken närmar sig. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |
+
+## player_block_contact
+
+En spelare vidrör ett av de inbyggda block som står i händelseguiden, till exempel eld eller spindelväv. Senare versioner kan lägga till fler. Avbryt för att hoppa över just det blockets reaktion på den kontakten. Samma block kan fråga igen vid nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som spelaren vidrörde. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning. |
+
+## player_spin_contact
+
+Innan en snurrande spelare träffar en annan spelare, en varelse eller ett rustningsställ. Avbryt för att hoppa över det målet. Snurren kan träffa nästa mål under samma tick. En tillåten träff avslutar snurren och vänder rörelsen som vanligt. Klienten kan fortfarande förutse en studs.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
 
 ## entity_change_block
 

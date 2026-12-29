@@ -415,6 +415,7 @@ Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
 | `parent` | [`handle:entity`](README.md#handles) | não | Presente quando um shulker se duplica: o shulker original, que já se teleportou. Cancelar impede a criação da cópia e mantém o original no destino. Versões futuras podem incluí-lo em outros surgimentos, então confira o tipo da entidade. Opcional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | não | O que gerou este novo orbe de experiência, quando conhecido. Desde a versão 1.114. Versões futuras podem incluí-lo em outros orbes, então trate a ausência como origem desconhecida. Opcional. |
 
 ## entity_remove
 
@@ -582,6 +583,7 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
 | `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End. Nos outros casos a mudança retorna `denied`. Só um jogador pode ser levado dentro do mundo em que está: outra entidade fica onde está. |
+| `entry` | `block_pos` | não | O bloco do portal em `from` que iniciou a viagem. Para um espectador, é o bloco em que ele clicou. Desde a versão 1.115. |
 | `kind` | `str` | não | De que tipo: `nether`, `end` ou `gateway`. Enviado por hosts a partir da 1.900. Opcional. |
 | `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End, que então o leva a esse lugar exato. Enviado por hosts a partir da 1.900. Opcional. |
 | `search_radius` | `i32` | sim | A que distância procura um portal lá, em blocos, no máximo 256. Só para um portal do Nether, desde a 1.900. Opcional. |
@@ -907,11 +909,11 @@ Um jogador está prestes a morrer, antes que alguém seja avisado e antes que al
 
 ## player_swing
 
-O cliente pediu para balançar o braço, antes de o servidor processar o pedido. O pacote não indica a mão; o servidor usa a principal.
+O cliente pediu uma animação da mão principal. Ao cancelar, os outros jogadores não a veem. A força do ataque é reiniciada mesmo assim. Pode ser cancelado desde a versão 1.113.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | não | `core` |
+| 54 | 1.1 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1822,6 +1824,34 @@ Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
 | `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## player_block_contact
+
+Um jogador toca um dos blocos nativos listados no guia de eventos, como fogo ou uma teia. Versões posteriores podem adicionar outros. Cancelar ignora apenas a reação desse bloco a esse contato. O mesmo bloco pode perguntar de novo no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco tocado pelo jogador. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |
+
+## player_spin_contact
+
+Antes que um jogador em rotação atinja outro jogador, uma criatura ou um suporte de armaduras. Cancele para pular esse alvo. A rotação pode atingir o próximo no mesmo tick. Um golpe permitido encerra a rotação e inverte o movimento como de costume. O cliente ainda pode prever um rebote.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
 
 ## entity_change_block
 

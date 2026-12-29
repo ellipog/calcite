@@ -415,6 +415,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
 | `parent` | [`handle:entity`](README.md#handles) | no | Set for a shulker duplicate: the original shulker, which has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Later versions may set it for other spawns, so check the entity's type. Optional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | no | What awarded this new experience orb, when known. Since 1.114. Later versions may set it for other orbs, so treat a missing one as unknown. Optional. |
 
 ## entity_remove
 
@@ -582,6 +583,7 @@ A player or another entity is about to go through a portal, before the way out i
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. It can be changed for a Nether portal, and where a player goes through an end portal. Elsewhere the change gives `denied`. Only a player can be led within the world they're in: another entity stays where it is. |
+| `entry` | `block_pos` | no | The portal block in `from` that started the trip. For a spectator, the block they clicked. Since 1.115. |
 | `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Hosts from 1.900 on send it. Optional. |
 | `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal, and where a player goes through an end portal, which then takes them to that very place. Hosts from 1.900 on send it. Optional. |
 | `search_radius` | `i32` | yes | How far it looks for a portal there, in blocks, 256 at most. Only for a Nether portal, since 1.900. Optional. |
@@ -907,11 +909,11 @@ A player is dying, before anybody's told and before anything drops. Cancelling k
 
 ## player_swing
 
-A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+The client requested a main-hand swing. Cancelling hides it from other players. Attack strength still resets. Cancellable since 1.113.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1822,6 +1824,34 @@ A fish has started approaching, bitten or escaped. This notice cannot be cancell
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
 | `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
 | `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
+## player_block_contact
+
+A player touches one of the built-in blocks listed in the events guide, such as fire or a cobweb. Later versions may add more. Cancel to skip just this block's reaction for this contact. The same block can ask again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the player touched. |
+| `state` | `u32` | no | The block state's runtime ID. |
+
+## player_spin_contact
+
+Before a spinning player strikes a player, mob or armor stand. Cancel to skip that target. The spin can reach the next one in the same tick. An accepted hit ends the spin and reverses the player's motion as usual. A client can still predict a bounce.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
 
 ## entity_change_block
 

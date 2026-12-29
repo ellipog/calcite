@@ -415,6 +415,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
 | `parent` | [`handle:entity`](README.md#handles) | 否 | 潜影贝复制自身时设置，指向已经传送的原潜影贝。取消后不会生成新的潜影贝，原来的潜影贝仍在传送目的地。以后的版本可能会为其他生成设置它，因此请检查实体的类型。 可选。 |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | 否 | 若已知，表示这个新经验球来自何种奖励。自 1.114 起可用。以后的版本可能会为其他经验球设置它，因此缺失时请视为来源未知。 可选。 |
 
 ## entity_remove
 
@@ -582,6 +583,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。下界传送门可以修改，玩家通过末地传送门时也可以；其他情况会返回 `denied`。只有玩家能在所在的世界内被带往别处：其他实体会留在原地。 |
+| `entry` | `block_pos` | 否 | 在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。自 1.115 起可用。 |
 | `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.900 起的宿主会发送。 可选。 |
 | `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改；玩家通过末地传送门时也可以，此时玩家会被送到该确切位置。1.900 起的宿主会发送。 可选。 |
 | `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.900 起。 可选。 |
@@ -907,11 +909,11 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_swing
 
-客户端请求挥手，服务器尚未处理。数据包不指定手，服务器使用主手。
+客户端请求挥动主手。取消后，其他玩家看不到挥手动画。攻击强度仍会重置。自 1.113 起可取消。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | 否 | `core` |
+| 54 | 1.1 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1822,6 +1824,34 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | 否 | 鱼钩处刚刚发生的变化。 |
 | `ticks` | `i32` | 否 | 鱼靠近或咬钩时的计时器初值。鱼脱钩时为零。降雨和上方的遮挡会影响鱼靠近的速度。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
+## player_block_contact
+
+玩家接触到事件指南中列出的某种内置方块，例如火或蜘蛛网。后续版本可能会增加更多方块。取消只会跳过该方块对本次接触的反应。同一方块可能在下一刻再次触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 玩家接触的方块。 |
+| `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+
+## player_spin_contact
+
+在旋转中的玩家即将击中其他玩家、生物或盔甲架时触发。取消会跳过这个目标，旋转仍可在同一刻击中下一个目标。允许击中则照常结束旋转并使玩家反向移动。客户端仍可能预测回弹。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
 
 ## entity_change_block
 

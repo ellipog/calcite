@@ -1500,6 +1500,63 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 Returnerar 0 vid framgång.
 
+## player_ally_rules
+
+Läser den här pluginens tillfälliga alliansregler för en spelare, inklusive ändringar i anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg i nätverksformat med en sammansatt tagg för varje regelnyckel, som har `team`. Senare versioner kan lägga till fält.
+
+## player_set_ally_rule
+
+Lägger till eller ersätter en regel för en spelare. Så länge laget finns räknas dess varelser och rustningsställ som allierade. Lagtillhörighet och PvP ändras inte. En femte nyckel totalt för alla plugins ger `budget_exceeded`. Senare versioner kan tillåta fler. Reglerna upphör när spelaren kopplar från, pluginen inaktiveras eller läses in på nytt eller servern startas om.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
+| `team` | `str` | Lagets namn på högst 128 byte: ASCII-bokstäver, siffror, punkter, understreck, bindestreck eller plustecken, som i `/team add`. |
+
+Returnerar 0 vid framgång.
+
+## player_remove_ally_rule
+
+Tar bort en av pluginens regler för spelaren. En nyckel som saknas har ingen effekt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
+
+Returnerar 0 vid framgång.
+
 ## players_known
 
 Alla med sparade data på den här servern, inloggade eller inte. Anropet läser filernas namn, så det är för en lista som någon bett om och inte för varje tick. En spelare som är här för första gången är inte med förrän spelaren har sparats.

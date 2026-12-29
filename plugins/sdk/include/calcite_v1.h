@@ -512,6 +512,10 @@ extern "C" {
 #define CALCITE_V1_SPAWN_REASON_STRUCTURE 7u
 #define CALCITE_V1_SPAWN_REASON_CONVERSION 8u
 #define CALCITE_V1_SPAWN_REASON_OTHER 9u
+#define CALCITE_V1_ORB_SOURCE_BOTTLE 0u
+#define CALCITE_V1_ORB_SOURCE_TRADE 1u
+#define CALCITE_V1_ORB_SOURCE_BREEDING 2u
+#define CALCITE_V1_ORB_SOURCE_FISHING 3u
 #define CALCITE_V1_WORLDGEN_STAGE_STRUCTURE_STARTS 0u
 #define CALCITE_V1_WORLDGEN_STAGE_BIOMES 1u
 #define CALCITE_V1_WORLDGEN_STAGE_TERRAIN 2u
@@ -871,6 +875,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PHANTOM_SPAWN 105u
 #define CALCITE_V1_EVENT_ENTITY_EFFECT_TICK 106u
 #define CALCITE_V1_EVENT_FISHING_HOOK_PROGRESS 107u
+#define CALCITE_V1_EVENT_PLAYER_BLOCK_CONTACT 108u
+#define CALCITE_V1_EVENT_PLAYER_SPIN_CONTACT 109u
 #define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 501u
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 502u
 #define CALCITE_V1_EVENT_PLAYER_TOGGLE 503u
@@ -2825,7 +2831,10 @@ typedef struct CalciteHostV1 {
     int32_t (*live_sign_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_sign_editor_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
     int32_t (*synced_entry_name)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_493[1008];
+    int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+    int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+    void* reserved_496[1005];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -5119,11 +5128,11 @@ CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint
 CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
- * `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`,
- * `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For
- * both projectile events the filter looks at the projectile, not at what it hits. A plugin can
- * subscribe to an event once at each priority, with a filter or without: a second time returns
- * `conflict`. (ID 439)
+ * `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`,
+ * `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for
+ * other events. For both projectile events the filter looks at the projectile, not at what it
+ * hits. A plugin can subscribe to an event once at each priority, with a filter or without: a
+ * second time returns `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
@@ -5440,6 +5449,16 @@ CALCITE_V1_IMPORT("live_sign_editor_set") int32_t calcite_v1_live_sign_editor_se
  * registry outside that set. (ID 492)
  */
 CALCITE_V1_IMPORT("synced_entry_name") int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads this plugin's temporary ally rules for a player, including edits in this call. (ID 493) */
+CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Adds or replaces a rule for a player. Alliance checks include mobs and armor stands on the named
+ * team while it exists. Membership and PvP stay the same. A fifth key across all plugins gives
+ * `budget_exceeded`. Later versions may allow more. Rules expire on disconnect, plugin disable or
+ * reload, or server restart. (ID 494)
+ */
+CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+/* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
+CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

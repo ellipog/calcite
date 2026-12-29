@@ -695,6 +695,17 @@ Por que uma entidade foi gerada.
 | `conversion` | 8 | A conversão de outra entidade, como ao curar um aldeão zumbi. |
 | `other` | 9 | Qualquer outro caso, como um item solto, um projétil, um bloco que cai, um golem construído ou uma invasão. |
 
+### OrbSource
+
+A recompensa que criou um orbe de experiência. Versões futuras podem acrescentar outras.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Um frasco de experiência se quebrou. |
+| `trade` | 1 | Um comerciante recompensou uma troca. |
+| `breeding` | 2 | Animais se reproduziram. |
+| `fishing` | 3 | Um jogador recolheu uma captura na pesca. |
+
 ### WorldgenStage
 
 As etapas da geração de chunks que um provedor de geração do mundo pode substituir ou envolver.

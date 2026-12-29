@@ -1500,6 +1500,63 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 W razie powodzenia zwraca 0.
 
+## player_ally_rules
+
+Odczytuje tymczasowe reguły sojuszu tej wtyczki dla gracza, uwzględniając zmiany w bieżącym wywołaniu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Tag złożony NBT w formacie sieciowym z tagiem złożonym dla każdego klucza reguły, który zawiera `team`. Kolejne wersje mogą dodać pola.
+
+## player_set_ally_rule
+
+Dodaje lub zastępuje regułę gracza. Dopóki wskazana drużyna istnieje, jej moby i stojaki na zbroję są uznawane za sojuszników. Przynależność do drużyny i PvP pozostają bez zmian. Piąty klucz łącznie dla wszystkich wtyczek zwraca `budget_exceeded`. Kolejne wersje mogą pozwolić na więcej. Reguły wygasają po rozłączeniu gracza, wyłączeniu lub przeładowaniu wtyczki albo ponownym uruchomieniu serwera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `key` | `str` | Klucz w przestrzeni nazw tej wtyczki, do 128 bajtów. |
+| `team` | `str` | Nazwa drużyny do 128 bajtów: litery ASCII, cyfry, kropki, podkreślenia, łączniki lub plusy, tak jak w `/team add`. |
+
+W razie powodzenia zwraca 0.
+
+## player_remove_ally_rule
+
+Usuwa jedną regułę tej wtyczki dla gracza. Jeśli klucz nie istnieje, nic się nie zmienia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `key` | `str` | Klucz w przestrzeni nazw tej wtyczki, do 128 bajtów. |
+
+W razie powodzenia zwraca 0.
+
 ## players_known
 
 Wszyscy, którzy mają zapisane dane na tym serwerze, niezależnie od tego, czy są online. Funkcja odczytuje nazwy plików, więc służy do list, o które ktoś poprosił, a nie do użycia w każdym ticku. Gracza, który jest tu po raz pierwszy, nie ma na liście, dopóki nie zostanie zapisany.

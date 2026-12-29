@@ -695,6 +695,17 @@ Por qué apareció una entidad.
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
 | `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
+### OrbSource
+
+La recompensa que creó un orbe de experiencia. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Se rompió una botella de experiencia. |
+| `trade` | 1 | Un comerciante recompensó un intercambio. |
+| `breeding` | 2 | Se reprodujeron animales. |
+| `fishing` | 3 | Un jugador recogió una captura al pescar. |
+
 ### WorldgenStage
 
 Las etapas de generación de chunks que un proveedor de generación del mundo puede reemplazar o envolver.
