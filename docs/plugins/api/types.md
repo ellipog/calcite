@@ -1064,6 +1064,18 @@ What the player is about to do with the item.
 | `load` | 0 | Load a crossbow. |
 | `launch` | 1 | Fire a volley or launch a single projectile. |
 
+### LiveRaidStatus
+
+What has become of a raider's raid.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | In no raid. |
+| `ongoing` | 1 | Still going. |
+| `victory` | 2 | The players won. |
+| `loss` | 3 | The raiders won. |
+| `stopped` | 4 | Called off. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -1870,3 +1882,17 @@ How the server notifies listeners of a built-in game event. 8 bytes, aligned to 
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | The radius in blocks used to find sections with listeners. Each listener also checks its own range. |
 | `frequency` | `i32` | 4 | The vibration frequency, 1 through 15, or 0 for an event with no vibration frequency. |
+
+### LiveRaider
+
+A raider's membership in its world's raids. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world handle in which the raid ID is meaningful. |
+| `raid` | `i32` | 8 | The raid ID. Check `raid_status` first since zero can be an ID. |
+| `wave` | `i32` | 12 | The wave the raider joined, or zero outside a raid. |
+| `raid_status` | `u32` | 16 | A `LiveRaidStatus`. It's `none` if no raid counts this raider. |
+| `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
+| `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
+| `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |

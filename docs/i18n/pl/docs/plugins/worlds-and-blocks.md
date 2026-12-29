@@ -914,6 +914,12 @@ Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_wr
 
 Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania regionalnego i w pełni wczytanego chunka w danym regionie. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. Odczyty zwracają zatwierdzone dane. Uchwyt zwrócony przez `chunk_at` możesz zachować między wywołaniami. Uchwyt przekazany w zdarzeniu dotyczącym chunka jest ważny tylko w trakcie obsługi tego zdarzenia. Przy każdym odczycie serwer sprawdza, czy chunk jest nadal w pełni wczytany w regionie wywołania. Odczytaj nieskompresowane dane NBT w formacie Anvil za pomocą `scratch_read`, a następnie zwolnij bufor za pomocą `scratch_free`.
 
+W wywołaniu regionu lub `whole_world` moduł `calcite.chunk_view.ChunkView` zachowuje kopię wczytanego chunka. Aby odczytać jedną sekcję, użyj `ChunkView.section(ctx, world, cx, sy, cz)`, gdzie `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` odczytuje kolejno wszystkie sekcje. Żadne z tych wywołań nie wczytuje terenu. Błąd odczytu przerywa kopiowanie.
+
+`state(x, y, z)` i `biome(x, y, z)` przyjmują lokalne współrzędne X i Z od 0 do 15 oraz współrzędną Y świata. Poza zakresem kopii zwracają `none`. `section_non_air(sy)` zlicza w sekcji bloki inne niż powietrze. `contains_state` i `contains_biome` przeszukują kopię. Te zapytania nie odczytują ponownie danych świata.
+
+Aby pobrać wysokości kolumn, przekaż `some(HEIGHTMAP_WORLD_SURFACE)` jako ostatni argument `capture`. Wymaga to 256 dodatkowych odczytów. `top_y(x, z)` zwraca współrzędną Y tuż nad najwyższym pasującym blokiem lub `none`, jeśli nie ma mapy wysokości albo kolumna leży poza chunkiem.
+
 ## Odbicie lustrzane i obracanie zaznaczenia {#mirror-and-rotate-a-selection}
 
 Funkcja `blocks_transform(box, states, mirror, rotation)` przyjmuje bajty zwrócone przez `blocks_read` dla danego obszaru, wykonuje odbicie lustrzane, a potem obrót i zwraca bajty gotowe do przekazania do `blocks_write`. Schody, drzwi i podobne bloki obracają się wraz z całym obszarem, tak jak w strukturach standardowego Minecrafta. Sama funkcja nie zmienia żadnych bloków. Dane nie zawierają bytów blokowych ani innych bytów, więc skopiowana skrzynia będzie pusta.

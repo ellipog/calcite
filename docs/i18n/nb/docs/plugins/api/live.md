@@ -2518,3 +2518,80 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_minecart_explode
+
+Sprenger en TNT-gruvevogn med én gang. Gir true hvis den eksploderer. Vognen bestemmer styrken. En vogn med tent lunte skåner skinnene og blokkene under dem. Når `tnt_explodes` er slått av, skjer det ingen eksplosjon, og bare vogner med tent lunte fjernes. Gir `conflict` hvis en beskyttelsesregel avviser det, vognen allerede eksploderer, en annen region eier den i dette tikket, eller vognens egen fart eller styrke ikke er endelig. Gir `not_found` i en chunk som ikke er helt lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvevogn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Hvem skaden tilskrives, eller 0 for den som tente lunten. Nullhandlet er tillatt. |
+| `speed` | `f64` | Farten i blokker per tikk. Mer fart gir en kraftigere eksplosjon, opp til 5. Oppgi -1 for vognens egen vannrette fart. En annen negativ verdi, eller en som ikke er endelig, gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_raider
+
+Leser hvilket raid en innlastet angriper deltar i. En ventende endring kan gi `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En heks, en illager eller en herjer. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriperens verden og deltakelse i raidet.
+
+## live_raider_join
+
+Setter en angriper i den siste bølgen i et raid, slik spillet gjør når det rekrutterer. Den blir aldri leder for bølgen. Gir false hvis raidet allerede regner med den. Gir `not_found` hvis raidet ikke finnes, eller hvis chunken til angriperen eller sentrum av raidet ikke er helt lastet inn. Gir `conflict` hvis en beskyttelsesregel avviser det, et annet raid regner med angriperen, raidet er over, ikke er aktivt eller ikke er det nærmeste innenfor 96 blokker, spillregelen `raids` er slått av, angriperen er i en annen verden, ikke kan rekrutteres eller har vært uten aktivitet i over 2400 tikk, eller en region holder på med den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende angriper. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som både angriperen og raidet tilhører. |
+| `raid` | `i32` | Raidets ID. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_raider_leave
+
+Tar en angriper ut av raidet sitt uten at noen får æren for det. Gir false hvis ingen raid regnet med den. Gir `not_found` hvis chunken dens ikke er helt lastet inn, og `conflict` hvis en beskyttelsesregel ved angriperen eller i sentrum av raidet avviser det, eller en region holder på med den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende angriper. |
+| `may_rejoin` | `bool` | Om den kan rekrutteres igjen. Med true kan et raid i nærheten ta den tilbake innen et sekund. Gjelder også en angriper utenfor et raid. |
+
+Returnerer 1 for ja og 0 for nei.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 82u
-#define CALCITE_V1_ABI_VERSION 0x10052u
-#define CALCITE_V1_FN_COUNT 470u
+#define CALCITE_V1_ABI_MINOR 84u
+#define CALCITE_V1_ABI_VERSION 0x10054u
+#define CALCITE_V1_FN_COUNT 474u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -697,6 +697,11 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
 #define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
 #define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
+#define CALCITE_V1_LIVE_RAID_STATUS_NONE 0u
+#define CALCITE_V1_LIVE_RAID_STATUS_ONGOING 1u
+#define CALCITE_V1_LIVE_RAID_STATUS_VICTORY 2u
+#define CALCITE_V1_LIVE_RAID_STATUS_LOSS 3u
+#define CALCITE_V1_LIVE_RAID_STATUS_STOPPED 4u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -1991,6 +1996,25 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1GameEventInfo) == 8, "CalciteV1GameEven
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, range) == 0, "CalciteV1GameEventInfo.range is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, frequency) == 4, "CalciteV1GameEventInfo.frequency is at 4");
 
+/* A raider's membership in its world's raids. */
+typedef struct CalciteV1LiveRaider {
+    uint64_t world;
+    int32_t raid;
+    int32_t wave;
+    uint32_t raid_status;
+    uint32_t leader;
+    uint32_t active;
+    uint32_t can_join;
+} CalciteV1LiveRaider;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveRaider) == 32, "CalciteV1LiveRaider is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, world) == 0, "CalciteV1LiveRaider.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, raid) == 8, "CalciteV1LiveRaider.raid is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, wave) == 12, "CalciteV1LiveRaider.wave is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, raid_status) == 16, "CalciteV1LiveRaider.raid_status is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, leader) == 20, "CalciteV1LiveRaider.leader is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, active) == 24, "CalciteV1LiveRaider.active is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, can_join) == 28, "CalciteV1LiveRaider.can_join is at 28");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2472,6 +2496,10 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
     int32_t (*permission_list)(void* host, uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_minecart_explode)(void* host, uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+    int32_t (*live_raider)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_raider_join)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+    int32_t (*live_raider_leave)(void* host, uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4792,6 +4820,29 @@ CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t
  * the list has only what has been registered so far. (ID 469)
  */
 CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+/* Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast
+ * power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed
+ * cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already
+ * going off, another region owns it this tick, or its own motion or power isn't finite. Gives
+ * `not_found` in a chunk that isn't fully loaded. (ID 470)
+ */
+CALCITE_V1_IMPORT("live_minecart_explode") int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+/* Reads the current raid of a loaded raider. A pending change can give `conflict`. (ID 471) */
+CALCITE_V1_IMPORT("live_raider") int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Puts a raider in the last wave of a raid, as the game does when it recruits one. It never
+ * becomes the wave's leader. Returns false if the raid already counts it. Gives `not_found` if
+ * there is no such raid, or if the chunk of the raider or of the raid's center isn't fully loaded.
+ * Gives `conflict` if a guard refuses, another raid counts the raider, the raid is over, inactive
+ * or not the nearest within 96 blocks, the `raids` rule is off, the raider is in another world,
+ * may not be recruited or has been idle for over 2,400 ticks, or a region turn is using it. (ID
+ * 472)
+ */
+CALCITE_V1_IMPORT("live_raider_join") int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+/* Takes a raider out of its raid, with credit to nobody. Returns false if no raid counted it.
+ * Gives `not_found` if its chunk isn't fully loaded, and `conflict` if a guard at the raider or
+ * the raid's center refuses or a region turn is using it. (ID 473)
+ */
+CALCITE_V1_IMPORT("live_raider_leave") int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

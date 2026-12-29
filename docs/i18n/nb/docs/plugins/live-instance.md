@@ -338,6 +338,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
 | `live_entity_hurt_animation` | Viser treffet med en gang uten å gi skade. Tar de samme argumentene som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Å ri, hvem som rir, hvor en rytter sitter. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Sjekk `raid_status` før du bruker raidets ID. Forlat gjeldende raid før du blir med i et annet. Oppgi false til `live_raider_leave` for at et raid i nærheten ikke skal ta angriperen tilbake. En beskyttelsesregel ved angriperen eller i sentrum av raidet kan hindre endringen. |
 | `live_entity_stack`, `live_entity_stack_set` | Det den holder, har på seg eller er, etter en `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det klientene får vite om den: synkroniserte verdier, data når de begynner å se den, en egen spawn-pakke fra moden, synkroniserte verdier på entiteter som ikke er pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Boksen dens, en blokk den går gjennom, og det blokkene den er i, gjør med den. |
@@ -459,6 +460,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_light`, `live_biome` | Lys og biom på en posisjon. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
+| `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |
 | `live_loot` | Trekker fra en loot table. |
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
