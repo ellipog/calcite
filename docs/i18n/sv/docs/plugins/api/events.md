@@ -127,6 +127,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nej | De ursprungliga flaggorna för relativa värden. Koordinaterna i `to` är alltid absoluta. |
 
 ## player_change_world
 
@@ -1676,3 +1677,20 @@ Servern har hittat en plats för en grupp fantomer på grund av sömnbrist. Den 
 | `index` | `i32` | nej | Medlemmens plats i den ursprungliga gruppen, räknat från noll. |
 | `count` | `i32` | nej | Antalet fantomer som lottades fram före eventuella avbrott. |
 | `abort_group` | `bool` | ja | Sätt till true och avbryt för att hoppa över resten av den här spelarens grupp. Standardvärdet är false. Övriga spelare får fortfarande sin tur. |
+
+## entity_effect_tick
+
+En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången över. Tiden fortsätter att gå.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Spelaren, varelsen eller rustningsstället som påverkas. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Den aktiva statuseffekten. |
+| `duration` | `i32` | nej | Återstående tick före den här verkan, eller -1 för en effekt utan tidsgräns. |
+| `amplifier` | `i32` | nej | Effektens nivå minus ett. |
+| `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |

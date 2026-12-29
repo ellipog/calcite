@@ -541,6 +541,22 @@ Why a player moved. `player_move_block` only reports `walk` today.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportRelative
+
+Which parts of a teleport are relative when the event starts. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `x` | 1 | Move relative to the player's current X coordinate. |
+| `y` | 2 | Move relative to the player's current Y coordinate. |
+| `z` | 4 | Move relative to the player's current Z coordinate. |
+| `yaw` | 8 | Turn relative to the player's current yaw. |
+| `pitch` | 16 | Turn relative to the player's current pitch. |
+| `velocity_x` | 32 | Carry over velocity along X. |
+| `velocity_y` | 64 | Carry over velocity along Y. |
+| `velocity_z` | 128 | Carry over velocity along Z. |
+| `rotate_velocity` | 256 | Rotate the velocity with the change in yaw and pitch before carrying it over. |
+
 ### TeleportCause
 
 Why a player is being teleported outside respawn.
@@ -996,7 +1012,7 @@ Where an entity has a stack.
 | `head` | 5 | Its head. |
 | `body` | 6 | Its body, such as a horse's armor. |
 | `saddle` | 7 | Its saddle. |
-| `item` | 8 | The stack an item entity is, or the first `item` in the `data` of one of the plugin's types. |
+| `item` | 8 | A dropped item, the item in a display or frame, the pickup stack of an arrow or trident, the stack of a small or large fireball, or the first `item` field of a plugin type. Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`. |
 
 ### LiveActKind
 

@@ -14,15 +14,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 92
+pub const ABI_MINOR: u32 = 98
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x1005c
+pub const ABI_VERSION: u32 = 0x10062
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 482
+pub const FN_COUNT: u32 = 484
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 106
+pub const EVENT_COUNT: u32 = 107
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -1136,6 +1136,25 @@ pub const MOVE_CAUSE_TELEPORT: u32 = 1
 pub const MOVE_CAUSE_VEHICLE: u32 = 2
 /// `MoveCause.pushed`: Pushed by an entity, a piston or water.
 pub const MOVE_CAUSE_PUSHED: u32 = 3
+/// `TeleportRelative.x`: Move relative to the player's current X coordinate.
+pub const TELEPORT_RELATIVE_X: u32 = 1
+/// `TeleportRelative.y`: Move relative to the player's current Y coordinate.
+pub const TELEPORT_RELATIVE_Y: u32 = 2
+/// `TeleportRelative.z`: Move relative to the player's current Z coordinate.
+pub const TELEPORT_RELATIVE_Z: u32 = 4
+/// `TeleportRelative.yaw`: Turn relative to the player's current yaw.
+pub const TELEPORT_RELATIVE_YAW: u32 = 8
+/// `TeleportRelative.pitch`: Turn relative to the player's current pitch.
+pub const TELEPORT_RELATIVE_PITCH: u32 = 16
+/// `TeleportRelative.velocity_x`: Carry over velocity along X.
+pub const TELEPORT_RELATIVE_VELOCITY_X: u32 = 32
+/// `TeleportRelative.velocity_y`: Carry over velocity along Y.
+pub const TELEPORT_RELATIVE_VELOCITY_Y: u32 = 64
+/// `TeleportRelative.velocity_z`: Carry over velocity along Z.
+pub const TELEPORT_RELATIVE_VELOCITY_Z: u32 = 128
+/// `TeleportRelative.rotate_velocity`: Rotate the velocity with the change in yaw and pitch before
+/// carrying it over.
+pub const TELEPORT_RELATIVE_ROTATE_VELOCITY: u32 = 256
 /// `TeleportCause.command`: A server command.
 pub const TELEPORT_CAUSE_COMMAND: u32 = 0
 /// `TeleportCause.plugin`: A plugin's player teleport call.
@@ -1632,8 +1651,9 @@ pub const LIVE_SLOT_HEAD: u32 = 5
 pub const LIVE_SLOT_BODY: u32 = 6
 /// `LiveSlot.saddle`: Its saddle.
 pub const LIVE_SLOT_SADDLE: u32 = 7
-/// `LiveSlot.item`: The stack an item entity is, or the first `item` in the `data` of one of the
-/// plugin's types.
+/// `LiveSlot.item`: A dropped item, the item in a display or frame, the pickup stack of an arrow or
+/// trident, the stack of a small or large fireball, or the first `item` field of a plugin type.
+/// Before 1.93 only the dropped item and the plugin type: the others gave `bad_argument`.
 pub const LIVE_SLOT_ITEM: u32 = 8
 /// `LiveActKind.use_item_on`: Uses the block at the position, then the stack on it, as a right
 /// click does.
@@ -2096,6 +2116,9 @@ pub const EVENT_PLAYER_TELEPORT_RESULT: u32 = 104
 /// member before making the group. Cancel to skip one member. The usual entity_spawn still follows
 /// for each phantom made.
 pub const EVENT_PHANTOM_SPAWN: u32 = 105
+/// The `entity_effect_tick` event. An active effect is about to act. Cancelling skips just this
+/// action. Its timer still advances.
+pub const EVENT_ENTITY_EFFECT_TICK: u32 = 106
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -11208,6 +11231,23 @@ fn do_item_crafting_remainder(token: u64, item: RegistryEntry) -> RegistryEntry 
     return RegistryEntry { raw: out }
 }
 
+fn do_live_craft_preview(token: u64, world: World, width: u32, height: u32, grid: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.live_craft_preview(token, world.raw, width, height, grid, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_chunk_entities_loaded(token: u64, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+    let status = abi.chunk_entities_loaded(token, world.raw, chunk_x, chunk_z)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return status != 0
+}
+
 fn do_entity_nbt_remove(token: u64, entity: Entity, name: String) ! AbiError {
     let status = abi.entity_nbt_remove(token, entity.raw, name)
     if status < 0 {
@@ -12998,6 +13038,14 @@ impl RegionCtx {
         return try do_item_crafting_remainder(self.token, item)
     }
 
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
+    }
+
     /// Removes one top-level NBT field when the change runs. A missing field does nothing.
     pub fn entity_nbt_remove(self, entity: Entity, name: String) ! AbiError {
         try do_entity_nbt_remove(self.token, entity, name)
@@ -14352,10 +14400,11 @@ impl GlobalCtx {
 
     /// Subscribes the plugin to an event for the entities a filter takes, so its handler isn't
     /// called for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
-    /// `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and
-    /// `portal_use`, and returns `bad_argument` for other events. For both projectile events the
-    /// filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once
-    /// at each priority, with a filter or without: a second time returns `conflict`.
+    /// `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`,
+    /// `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For
+    /// both projectile events the filter looks at the projectile, not at what it hits. A plugin can
+    /// subscribe to an event once at each priority, with a filter or without: a second time returns
+    /// `conflict`.
     pub fn event_subscribe_filtered(self, event: u32, priority: u32, filter: Filter) -> Subscription ! AbiError {
         return try do_event_subscribe_filtered(self.token, event, priority, filter)
     }
@@ -14432,6 +14481,14 @@ impl GlobalCtx {
     /// load or before the item registries are ready.
     pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
         return try do_item_crafting_remainder(self.token, item)
+    }
+
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
     }
 }
 
@@ -17658,6 +17715,14 @@ impl ServerCtx {
         return try do_item_crafting_remainder(self.token, item)
     }
 
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
+    }
+
     /// Removes one top-level NBT field when the change runs. A missing field does nothing.
     pub fn entity_nbt_remove(self, entity: Entity, name: String) ! AbiError {
         try do_entity_nbt_remove(self.token, entity, name)
@@ -20521,6 +20586,21 @@ impl LiveCtx {
     /// load or before the item registries are ready.
     pub fn item_crafting_remainder(self, item: RegistryEntry) -> RegistryEntry ! AbiError {
         return try do_item_crafting_remainder(self.token, item)
+    }
+
+    /// Previews one craft in recipe order without changing an inventory. Returns `not_found` for no
+    /// result or `pending` if an earlier recipe still needs its owner's answer. No callback is
+    /// made. It's a craft in a player's grid or a crafting table, not in a crafter.
+    pub fn live_craft_preview(self, world: World, width: u32, height: u32, grid: List<u8>) -> List<u8> ! AbiError {
+        return try do_live_craft_preview(self.token, world, width, height, grid)
+    }
+
+    /// Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready.
+    /// An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays
+    /// false for a chunk whose saved entities can't be read. A chunk's entities can also go and be
+    /// read again while it stays loaded, so check and search in the same call.
+    pub fn chunk_entities_loaded(self, world: World, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_chunk_entities_loaded(self.token, world, chunk_x, chunk_z)
     }
 
     /// Removes one top-level NBT field when the change runs. A missing field does nothing.

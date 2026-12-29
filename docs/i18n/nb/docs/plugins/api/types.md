@@ -541,6 +541,22 @@ Hvorfor en spiller flyttet seg. Foreløpig melder `player_move_block` bare `walk
 | `vehicle` | 2 | Et kjøretøy eller ridedyr spilleren sitter på. |
 | `pushed` | 3 | Skyvet av en entitet, et stempel eller vann. |
 
+### TeleportRelative
+
+Hvilke deler av teleporteringen som er relative når hendelsen starter. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `x` | 1 | Flytt i forhold til spillerens nåværende X-koordinat. |
+| `y` | 2 | Flytt i forhold til spillerens nåværende Y-koordinat. |
+| `z` | 4 | Flytt i forhold til spillerens nåværende Z-koordinat. |
+| `yaw` | 8 | Snu i forhold til retningen spilleren ser i vannrett. |
+| `pitch` | 16 | Vipp i forhold til vinkelen spilleren ser i loddrett. |
+| `velocity_x` | 32 | Behold hastigheten langs X-aksen. |
+| `velocity_y` | 64 | Behold hastigheten langs Y-aksen. |
+| `velocity_z` | 128 | Behold hastigheten langs Z-aksen. |
+| `rotate_velocity` | 256 | Roter hastighetsvektoren etter endringen i vannrett og loddrett synsvinkel før hastigheten videreføres. |
+
 ### TeleportCause
 
 Hvorfor spilleren teleporteres utenom respawn.
@@ -996,7 +1012,7 @@ Hvor en entitet har en stabel.
 | `head` | 5 | Hodet. |
 | `body` | 6 | Kroppen, for eksempel rustningen til en hest. |
 | `saddle` | 7 | Salen. |
-| `item` | 8 | Stabelen en item-entitet er, eller den første `item` i `data` for en av pluginens typer. |
+| `item` | 8 | En sluppet gjenstand, gjenstanden i en visning eller ramme, stabelen som plukkes opp fra en pil eller trefork, stabelen til en liten eller stor ildkule eller det første `item`-feltet i en plugintype. Før 1.93 bare den slupne gjenstanden og plugintypen: de andre ga `bad_argument`. |
 
 ### LiveActKind
 
