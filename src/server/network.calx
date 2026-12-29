@@ -13298,6 +13298,9 @@ pub struct Network {
     agent_names: List<String> = List<String>()
     // The thread with the clients of the agents' players, once one has joined (CAL-3710).
     agent_players: AgentPlayers? = none
+    // The agents' calls of `leave_game` that aren't answered yet, the connections their players had
+    // then, and what their clients said to them.
+    agent_leaves: List<(u64, List<Conn>, AgentAnswer?)> = []
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -22117,6 +22120,8 @@ impl Network {
         }
         // Agents' calls that had no time left are run at the loop's next turn (CAL-3676).
         if not self.agent_jobs.is_empty() or not self.agent_runs.is_empty() { return false }
+        // A tick sees the player out before its agent hears that it left (CAL-3881).
+        if not self.agent_leaves.is_empty() { return false }
         // What a command asked of the updater is handed on at the loop's next turn.
         if not self.hot.update_asked.is_empty() or not self.hot.upgrade_asked.is_empty() { return false }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
@@ -185124,6 +185129,7 @@ impl Network {
         self.agents_waker = none
         if let players = mut self.agent_players { players.stop() }
         self.agent_players = none
+        self.agent_leaves = []
     }
 
     // --- AI agents (CAL-3518) ---
@@ -185165,7 +185171,41 @@ impl Network {
             if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
         self.answer_agents()
-        while let (number, a) = self.agent_played() { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        while let (number, a) = self.agent_played() {
+            if let at = self.agent_leaves.position(|l| l.0 == number) { self.agent_leaves[at].2 = some(a.copy()) } else { self.tell_agents(ToManagement.Answered(number, a.copy())) }
+        }
+        self.answer_leaves()
+    }
+
+    // Answers each `leave_game` once the player is out of the game. Its client closes its own end of
+    // the connection first, and an agent that joined again before the server saw that was told that its
+    // player is in the game already (CAL-3881). It's the tick that sees a player out, so `calcite.calx`
+    // calls this after each as well.
+    pub fn answer_leaves(mut self) {
+        if self.agent_leaves.is_empty() { return }
+        var left: List<(u64, List<Conn>, AgentAnswer?)> = []
+        let leaves = self.agent_leaves.copy()
+        for (number, conns, said) in leaves {
+            if let a = said {
+                if not conns.any(|c| self.owns(c)) {
+                    self.tell_agents(ToManagement.Answered(number, a.copy()))
+                    continue
+                }
+            }
+            left.push((number, conns.copy(), said.copy()))
+        }
+        self.agent_leaves = left
+    }
+
+    // The connections the agent `name`'s player has, each till a tick has seen it out.
+    fn agent_connections(self, name: String) -> List<Conn> {
+        var all: List<Conn> = []
+        for held in self.connections {
+            let kept = held else continue
+            let c = kept.value else continue
+            if c.agent == some(name.copy()) { all.push(c.conn) }
+        }
+        return all
     }
 
     fn agent_played(mut self) -> (u64, AgentAnswer)? {
@@ -185185,8 +185225,10 @@ impl Network {
     // One of the tools of an agent's player (CAL-3710), or none where its client answers it.
     fn agent_plays(mut self, call: AgentCall) -> AgentAnswer? {
         if call.tool != "join_game" {
+            let conns = if call.tool == "leave_game" { self.agent_connections(call.agent) } else { [] }
             if let players = mut self.agent_players {
                 players.ask(call)
+                if call.tool == "leave_game" { self.agent_leaves.push((call.number, conns, none)) }
                 return none
             }
             return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
