@@ -17,7 +17,7 @@ import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
-import std.bytes.{put_u32_le, put_u64_le, u64_be}
+import std.bytes.{put_u32_le, put_u64_le}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
 import storage.section_delta.{SectionState}
@@ -1385,6 +1385,7 @@ pub struct RestStore {
     next_serial: u64 = 0
     comp_buf: List<u8> = List<u8>()
     comp_tab: List<u32> = List<u32>()
+    comp_gen: u32 = 0u32
 }
 
 // The least that moves the rests up, so a small store isn't copied over and over.
@@ -1404,10 +1405,39 @@ unsafe fn rd_u32_raw(p: *const u8) -> u32 {
     return v[0]
 }
 
+@inline
+unsafe fn copy_disjoint(dst: *u8, src: *const u8, len: usize) {
+    unsafe {
+        if len <= 16usize {
+            if len >= 8usize {
+                _ = memcpy(dst, src, 8usize)
+                _ = memcpy(dst.add(len - 8usize), src.add(len - 8usize), 8usize)
+            } else if len >= 4usize {
+                _ = memcpy(dst, src, 4usize)
+                _ = memcpy(dst.add(len - 4usize), src.add(len - 4usize), 4usize)
+            } else if len >= 2usize {
+                _ = memcpy(dst, src, 2usize)
+                dst.add(len - 1usize).write(src.add(len - 1usize).read())
+            } else if len == 1usize {
+                dst.write(src.read())
+            }
+            return
+        }
+        if len <= 32usize {
+            _ = memcpy(dst, src, 16usize)
+            _ = memcpy(dst.add(len - 16usize), src.add(len - 16usize), 16usize)
+            return
+        }
+        _ = memcpy(dst, src, len)
+    }
+}
+
 // Checksum-free raw LZ4 block compressor for in-memory `RestStore` entries.
 // Layout: 4-byte LE uncompressed length followed by raw LZ4 block sequences.
+// Uses a generation-tagged 2048-entry hash table for <= 64 KiB inputs to avoid a `memset`
+// on every `RestStore.put()`.
 // Returns `true` when compressed output fits strictly inside `max_out` bytes.
-fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_out: usize) -> bool {
+fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, gen: mut u32, max_out: usize) -> bool {
     let n = src.len()
     if n < 16usize or max_out <= 8usize {
         return false
@@ -1415,9 +1445,28 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
     if tab.len() != REST_LZ4_HASH_SIZE {
         tab.clear()
         tab.reserve(REST_LZ4_HASH_SIZE)
-        unsafe { tab.set_len(REST_LZ4_HASH_SIZE) }
+        unsafe {
+            tab.set_len(REST_LZ4_HASH_SIZE)
+            _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize)
+        }
+        gen = 0u32
+    }
+    if n <= 65535usize {
+        gen = (gen + 1u32) & 0xFFFFu32
+        if gen == 0u32 {
+            unsafe { _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize) }
+            gen = 1u32
+        }
+        return rest_lz4_compress_core(src, mut out, mut tab, gen << 16u32, true, max_out)
     }
     unsafe { _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize) }
+    gen = 0u32
+    return rest_lz4_compress_core(src, mut out, mut tab, 0u32, false, max_out)
+}
+
+@inline
+fn rest_lz4_compress_core(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, gbits: u32, small: bool, max_out: usize) -> bool {
+    let n = src.len()
     out.clear()
     out.reserve(max_out + 16usize)
     unsafe {
@@ -1438,15 +1487,28 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
         while ip < mflimit {
             let v = rd_u32_raw(sp.add(ip))
             let h = usize((v.wrapping_mul(2654435761u32)) >> (32u32 - REST_LZ4_HASH_BITS))
-            let cand = usize(tp.add(h).read())
-            tp.add(h).write(u32.wrap(ip))
-            let dist = ip - cand
-            if dist == 0usize or dist > 65535usize or rd_u32_raw(sp.add(cand)) != v {
+            let raw_cand = tp.add(h).read()
+            var cand = 0usize
+            if small {
+                tp.add(h).write(gbits | u32.wrap(ip))
+                if (raw_cand & 0xFFFF0000u32) != gbits {
+                    let step = step_miss >> 6usize
+                    step_miss += 1usize
+                    ip += step
+                    continue
+                }
+                cand = usize(raw_cand & 0xFFFFu32)
+            } else {
+                tp.add(h).write(u32.wrap(ip))
+                cand = usize(raw_cand)
+            }
+            if cand >= ip or ip - cand > 65535usize or rd_u32_raw(sp.add(cand)) != v {
                 let step = step_miss >> 6usize
                 step_miss += 1usize
                 ip += step
                 continue
             }
+            let dist = ip - cand
             // Extend match forward.
             var mlen = 4usize
             while ip + mlen + 8usize <= matchlimit {
@@ -1491,7 +1553,7 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
                 op += 1usize
             }
             if lit_len > 0usize {
-                _ = memcpy(dp.add(op), sp.add(anchor), lit_len)
+                copy_disjoint(dp.add(op), sp.add(anchor), lit_len)
                 op += lit_len
             }
             dp.add(op).write(u8.wrap(dist))
@@ -1513,7 +1575,11 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
             if ip < mflimit {
                 let prev_v = rd_u32_raw(sp.add(ip - 2usize))
                 let prev_h = usize((prev_v.wrapping_mul(2654435761u32)) >> (32u32 - REST_LZ4_HASH_BITS))
-                tp.add(prev_h).write(u32.wrap(ip - 2usize))
+                if small {
+                    tp.add(prev_h).write(gbits | u32.wrap(ip - 2usize))
+                } else {
+                    tp.add(prev_h).write(u32.wrap(ip - 2usize))
+                }
             }
         }
         // Final literal run.
@@ -1536,12 +1602,157 @@ fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, max_o
             op += 1usize
         }
         if last_lit > 0usize {
-            _ = memcpy(dp.add(op), sp.add(anchor), last_lit)
+            copy_disjoint(dp.add(op), sp.add(anchor), last_lit)
             op += last_lit
         }
         out.set_len(op)
     }
     return out.len() < max_out
+}
+
+fn rest_lz4_first_two_zero(src: List<u8>, from: usize, to: usize) -> bool {
+    if to < from or to - from < 7usize {
+        return false
+    }
+    let raw_len = usize(u32(src[from]) | (u32(src[from + 1usize]) << 8u32) | (u32(src[from + 2usize]) << 16u32) | (u32(src[from + 3usize]) << 24u32))
+    if raw_len < 2usize or raw_len > REST_DECOMPRESS_LIMIT {
+        return false
+    }
+    let tok = usize(src[from + 4usize])
+    var ip = from + 5usize
+    var lit_len = tok >> 4usize
+    if lit_len == 15usize {
+        var done = false
+        while ip < to {
+            let b = usize(src[ip])
+            ip += 1usize
+            lit_len += b
+            if b != 255usize {
+                done = true
+                break
+            }
+        }
+        if not done {
+            return false
+        }
+    }
+    if lit_len >= 2usize {
+        return to - ip >= 2usize and src[ip] == 0u8 and src[ip + 1usize] == 0u8
+    }
+    if lit_len == 1usize {
+        return to - ip >= 3usize and src[ip] == 0u8 and src[ip + 1usize] == 1u8 and src[ip + 2usize] == 0u8
+    }
+    return false
+}
+
+fn rest_lz4_decompress_prefix(src: List<u8>, from: usize, to: usize, want: usize) -> List<u8> {
+    if to < from or to - from < 4usize or want == 0usize {
+        return List<u8>()
+    }
+    let raw_len = usize(u32(src[from]) | (u32(src[from + 1usize]) << 8u32) | (u32(src[from + 2usize]) << 16u32) | (u32(src[from + 3usize]) << 24u32))
+    if raw_len == 0usize or raw_len > REST_DECOMPRESS_LIMIT {
+        return List<u8>()
+    }
+    let limit = if want < raw_len { want } else { raw_len }
+    var out = List<u8>()
+    out.reserve(limit)
+    unsafe {
+        let sp = src.as_ptr()
+        let dp = out.as_mut_ptr()
+        var ip = from + 4usize
+        var op = 0usize
+        while ip < to and op < limit {
+            let tok = usize(sp.add(ip).read())
+            ip += 1usize
+            var lit_len = tok >> 4usize
+            if lit_len == 15usize {
+                var lit_done = false
+                while ip < to {
+                    let b = usize(sp.add(ip).read())
+                    ip += 1usize
+                    lit_len += b
+                    if b != 255usize {
+                        lit_done = true
+                        break
+                    }
+                }
+                if not lit_done {
+                    return List<u8>()
+                }
+            }
+            if lit_len > to - ip or lit_len > raw_len - op {
+                return List<u8>()
+            }
+            if lit_len > 0usize {
+                let take = if lit_len <= limit - op { lit_len } else { limit - op }
+                copy_disjoint(dp.add(op), sp.add(ip), take)
+                ip += lit_len
+                op += take
+                if op >= limit {
+                    break
+                }
+            }
+            if ip >= to {
+                break
+            }
+            if to - ip < 2usize {
+                return List<u8>()
+            }
+            let dist = usize(sp.add(ip).read()) | (usize(sp.add(ip + 1usize).read()) << 8usize)
+            ip += 2usize
+            if dist == 0usize or dist > op {
+                return List<u8>()
+            }
+            var mlen = (tok & 15usize) + 4usize
+            if (tok & 15usize) == 15usize {
+                var m_done = false
+                while ip < to {
+                    let b = usize(sp.add(ip).read())
+                    ip += 1usize
+                    mlen += b
+                    if b != 255usize {
+                        m_done = true
+                        break
+                    }
+                }
+                if not m_done {
+                    return List<u8>()
+                }
+            }
+            if mlen > raw_len - op {
+                return List<u8>()
+            }
+            let take = if mlen <= limit - op { mlen } else { limit - op }
+            if dist >= take {
+                copy_disjoint(dp.add(op), dp.add(op - dist), take)
+                op += take
+            } else if dist == 1usize {
+                _ = memset(dp.add(op), i32(dp.add(op - 1usize).read()), take)
+                op += take
+            } else if dist >= 8usize {
+                var rem = take
+                while rem >= dist {
+                    copy_disjoint(dp.add(op), dp.add(op - dist), dist)
+                    op += dist
+                    rem -= dist
+                }
+                if rem > 0usize {
+                    copy_disjoint(dp.add(op), dp.add(op - dist), rem)
+                    op += rem
+                }
+            } else {
+                for _ in 0usize..take {
+                    dp.add(op).write(dp.add(op - dist).read())
+                    op += 1usize
+                }
+            }
+        }
+        if op != limit {
+            return List<u8>()
+        }
+        out.set_len(limit)
+    }
+    return out
 }
 
 fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
@@ -1582,7 +1793,7 @@ fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
                 return List<u8>()
             }
             if lit_len > 0usize {
-                _ = memcpy(dp.add(op), sp.add(ip), lit_len)
+                copy_disjoint(dp.add(op), sp.add(ip), lit_len)
                 ip += lit_len
                 op += lit_len
             }
@@ -1617,17 +1828,20 @@ fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
                 return List<u8>()
             }
             if dist >= mlen {
-                _ = memcpy(dp.add(op), dp.add(op - dist), mlen)
+                copy_disjoint(dp.add(op), dp.add(op - dist), mlen)
+                op += mlen
+            } else if dist == 1usize {
+                _ = memset(dp.add(op), i32(dp.add(op - 1usize).read()), mlen)
                 op += mlen
             } else if dist >= 8usize {
                 var rem = mlen
                 while rem >= dist {
-                    _ = memcpy(dp.add(op), dp.add(op - dist), dist)
+                    copy_disjoint(dp.add(op), dp.add(op - dist), dist)
                     op += dist
                     rem -= dist
                 }
                 if rem > 0usize {
-                    _ = memcpy(dp.add(op), dp.add(op - dist), rem)
+                    copy_disjoint(dp.add(op), dp.add(op - dist), rem)
                     op += rem
                 }
             } else {
@@ -1649,22 +1863,35 @@ fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
 fn rest_lz4_roundtrip_edge_cases() {
     var comp = List<u8>()
     var tab = List<u32>()
-    // Repeating patterns with periods 1, 2, 3, 5, 7, 8, 17 and lengths up to 70 KiB.
+    var gen = 65533u32
+    // Repeating patterns with periods 1, 2, 3, 5, 7, 8, 17, crossing 16-bit gen wraparound.
     for period in [1usize, 2usize, 3usize, 5usize, 7usize, 8usize, 17usize] {
         var data = List<u8>()
         for i in 0usize..2048usize {
             data.push(u8.wrap((i % period) * 19usize + 3usize))
         }
-        assert(rest_lz4_compress(data, mut comp, mut tab, data.len() - 16usize), "expected compression for period {period}")
+        assert(rest_lz4_compress(data, mut comp, mut tab, mut gen, data.len() - 16usize), "expected compression for period {period}")
         let back = rest_lz4_decompress(comp, 0usize, comp.len())
         assert(back == data, "roundtrip mismatch for period {period}")
+        let pref = rest_lz4_decompress_prefix(comp, 0usize, comp.len(), 73usize)
+        assert(pref == data[0..73], "prefix mismatch for period {period}")
     }
+    // Zero-prefixed buffer must trigger rest_lz4_first_two_zero.
+    var zbuf = List<u8>()
+    zbuf.push(0u8)
+    zbuf.push(0u8)
+    for i in 2usize..512usize {
+        zbuf.push(u8.wrap((i & 7usize) + 1usize))
+    }
+    assert(rest_lz4_compress(zbuf, mut comp, mut tab, mut gen, zbuf.len() - 16usize), "expected compression for zero-prefixed buffer")
+    assert(rest_lz4_first_two_zero(comp, 0usize, comp.len()), "first two zero bytes should be detected")
+    assert(rest_lz4_decompress(comp, 0usize, comp.len()) == zbuf, "zero-prefixed roundtrip mismatch")
     // Large >64 KiB buffer with distant and overlapping matches.
     var big = List<u8>()
     for i in 0usize..70000usize {
         big.push(u8.wrap((i * 7usize + (i >> 6usize)) & 31usize))
     }
-    assert(rest_lz4_compress(big, mut comp, mut tab, big.len() - 16usize), "expected compression for 70KB buffer")
+    assert(rest_lz4_compress(big, mut comp, mut tab, mut gen, big.len() - 16usize), "expected compression for 70KB buffer")
     let big_back = rest_lz4_decompress(comp, 0usize, comp.len())
     assert(big_back == big, "70KB roundtrip mismatch")
     // Incompressible pseudo-random bytes should cleanly return false.
@@ -1674,7 +1901,7 @@ fn rest_lz4_roundtrip_edge_cases() {
         st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
         rnd.push(u8.wrap(st >> 56u64))
     }
-    assert(not rest_lz4_compress(rnd, mut comp, mut tab, rnd.len() - 16usize), "random bytes should not claim savings")
+    assert(not rest_lz4_compress(rnd, mut comp, mut tab, mut gen, rnd.len() - 16usize), "random bytes should not claim savings")
     // Truncated 0xFF match-length extension must be rejected even if op + mlen == raw_len.
     let trunc_match: List<u8> = [20u8, 0u8, 0u8, 0u8, 0x1Fu8, 65u8, 1u8, 0u8, 255u8]
     assert(rest_lz4_decompress(trunc_match, 0usize, trunc_match.len()).is_empty(), "truncated match extension must fail")
@@ -1742,7 +1969,8 @@ impl RestStore {
     fn append_rest(mut self, k: i64, raw: List<u8>, serial: u64) {
         let start = self.bytes.len()
         if raw.len() >= REST_COMPRESS_MIN and raw.len() <= REST_DECOMPRESS_LIMIT {
-            if rest_lz4_compress(raw, mut self.comp_buf, mut self.comp_tab, raw.len() - 16usize) {
+            let min_save = (raw.len() >> 3usize).max(32usize)
+            if raw.len() > min_save and rest_lz4_compress(raw, mut self.comp_buf, mut self.comp_tab, mut self.comp_gen, raw.len() - min_save) {
                 let len = self.comp_buf.len()
                 self.bytes.reserve(len)
                 unsafe {
@@ -1861,6 +2089,7 @@ impl RestStore {
         self.index = OpenHashMap<i64, StructureIndex>()
         self.comp_buf = List<u8>()
         self.comp_tab = List<u32>()
+        self.comp_gen = 0u32
         self.index_gen += 1
         if self.index_log {
             self.index_changes.clear()
@@ -1960,14 +2189,32 @@ impl RestStore {
     /// it (D322).
     pub fn ticks(self, k: i64) -> (List<SavedTick>, List<SavedTick>)? {
         let (span, _) = self.spans.get(k) else return none
+        let start = usize.wrap(span >> 32)
+        let len = usize.wrap(span & SPAN_LEN_MASK)
         if span & SPAN_COMPRESSED != 0 {
-            let raw = self.raw_span(span)
+            if rest_lz4_first_two_zero(self.bytes, start, start + len) {
+                return some((List<SavedTick>(), List<SavedTick>()))
+            }
+            let raw = if let be_off = self.be_offs.get(k) {
+                let want = usize(be_off)
+                if want > 0usize {
+                    let pref = rest_lz4_decompress_prefix(self.bytes, start, start + len, want)
+                    if not pref.is_empty() { pref } else { self.raw_span(span) }
+                } else {
+                    self.raw_span(span)
+                }
+            } else {
+                self.raw_span(span)
+            }
             var at = 0usize
             let block = ticks_at(raw, mut at)
             let fluid = ticks_at(raw, mut at)
             return some((block, fluid))
         }
-        var at = usize.wrap(span >> 32)
+        if len >= 2usize and self.bytes[start] == 0u8 and self.bytes[start + 1usize] == 0u8 {
+            return some((List<SavedTick>(), List<SavedTick>()))
+        }
+        var at = start
         let block = ticks_at(self.bytes, mut at)
         let fluid = ticks_at(self.bytes, mut at)
         return some((block, fluid))
@@ -3528,7 +3775,15 @@ impl ChunkData {
         var pos_x: i32 = 0
         var pos_z: i32 = 0
         var structures: Tag? = none
-        var secs_off: usize? = none
+        let count = usize.wrap(sections)
+        var listed: List<bool> = [false; count]
+        var placed = List<Section?>()
+        placed.reserve(count)
+        for _ in 0..count {
+            placed.push(none)
+        }
+        let empty_sec = Section.new(table, format.plains)
+        let bcount = table.biome_count()
         let n = bytes.len()
         loop {
             if at >= n {
@@ -3623,9 +3878,146 @@ impl ChunkData {
                     return none
                 }
                 seen |= 32u32
-                secs_off = some(at)
-                if not fast_skip_payload(9u8, bytes, mut at, 1) {
+                if n - at < 5 {
                     return none
+                }
+                let elem_kind = bytes[at]
+                let elem_count = rd_i32_at(bytes, at + 1)
+                at += 5
+                if elem_count < 0 {
+                    return none
+                }
+                if elem_count > 0 and (elem_kind != 10u8 or usize.wrap(elem_count) > n - at) {
+                    return none
+                }
+                for _ in 0..usize.wrap(elem_count) {
+                    var sseen: u32 = 0u32
+                    var sy: i32 = 0
+                    var bs_off: usize? = none
+                    var bs_pal_len: usize = 0usize
+                    var bs_has_poi = false
+                    var bs_data_span: (usize, usize)? = none
+                    loop {
+                        if at >= n {
+                            return none
+                        }
+                        let sk = bytes[at]
+                        at += 1
+                        if sk == 0u8 {
+                            break
+                        }
+                        let sklen = rd_u16_safe(bytes, mut at) else return none
+                        if n - at < sklen {
+                            return none
+                        }
+                        let skstart = at
+                        at += sklen
+                        // Reject `""` wrapper keys (heterogeneous sections list) and non-ASCII/overlong keys.
+                        if sklen == 0usize or not is_plain_ascii(bytes, skstart, sklen) {
+                            return none
+                        }
+                        if eq_key(bytes, skstart, sklen, "Y") {
+                            if (sseen & 1u32) != 0u32 or sk != 1u8 or at >= n {
+                                return none
+                            }
+                            sseen |= 1u32
+                            sy = i32(i8.wrap(bytes[at]))
+                            at += 1
+                        } else if eq_key(bytes, skstart, sklen, "BlockLight") {
+                            if (sseen & 2u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 2u32
+                            if sk == 7u8 {
+                                let blen = rd_i32_safe(bytes, mut at) else return none
+                                if blen != 2048 or n - at < 2048 {
+                                    return none
+                                }
+                                at += 2048
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "SkyLight") {
+                            if (sseen & 4u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 4u32
+                            if sk == 7u8 {
+                                let slen = rd_i32_safe(bytes, mut at) else return none
+                                if slen != 2048 or n - at < 2048 {
+                                    return none
+                                }
+                                at += 2048
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "biomes") {
+                            if (sseen & 8u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 8u32
+                            if sk == 10u8 {
+                                if not validate_biome_container_bytes_at(format, bytes, mut at, 4096usize, mut cache) {
+                                    return none
+                                }
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "noise_biomes") {
+                            if (sseen & 64u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 64u32
+                            if sk == 10u8 {
+                                if not validate_biome_container_bytes_at(format, bytes, mut at, 64usize, mut cache) {
+                                    return none
+                                }
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "block_states") {
+                            if (sseen & 16u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 16u32
+                            if sk == 10u8 {
+                                bs_off = some(at)
+                                let (pl, hp, ds) = scan_proto_block_states_at(format, table, bytes, mut at, mut cache) else return none
+                                bs_pal_len = pl
+                                bs_has_poi = hp
+                                bs_data_span = ds
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else {
+                            if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        }
+                    }
+                    let idx = sy - min_section
+                    if idx < 0 or usize.wrap(idx) >= count {
+                        continue
+                    }
+                    let iu = usize.wrap(idx)
+                    listed[iu] = true
+                    let bso = bs_off else {
+                        placed[iu] = some(empty_sec.copy())
+                        continue
+                    }
+                    if not bs_has_poi {
+                        if bs_pal_len > 1usize {
+                            let bits = if bs_pal_len <= 16usize { 4 } else if bs_pal_len <= 32usize { 5 } else if bs_pal_len <= 64usize { 6 } else if bs_pal_len <= 128usize { 7 } else { 8 }
+                            let (data_off, data_len) = bs_data_span else return none
+                            if not validate_packed_indices_bytes(bytes, data_off, data_len, bits, 4096usize, bs_pal_len) {
+                                return none
+                            }
+                        }
+                        placed[iu] = some(empty_sec.copy())
+                    } else {
+                        let blocks = read_container_bytes(format, true, bytes, bso, mut cache) else return none
+                        placed[iu] = some(Section.from(table, blocks, BiomeContainer.new(format.plains, bcount)))
+                    }
                 }
             } else {
                 if not safe_skip_payload(kind, bytes, mut at, 1) {
@@ -3633,182 +4025,8 @@ impl ChunkData {
                 }
             }
         }
-        if data_version != DATA_VERSION or not has_status or pos_x != expected.x or pos_z != expected.z {
+        if data_version != DATA_VERSION or not has_status or pos_x != expected.x or pos_z != expected.z or (seen & 32u32) == 0u32 {
             return none
-        }
-        let sec_list_at = secs_off else return none
-        let count = usize.wrap(sections)
-        var listed: List<bool> = [false; count]
-        var placed = List<Section?>()
-        for _ in 0..count {
-            placed.push(none)
-        }
-        let empty_sec = Section.new(table, format.plains)
-        let bcount = table.biome_count()
-        var sat = sec_list_at
-        if n - sat < 5 {
-            return none
-        }
-        let elem_kind = bytes[sat]
-        let elem_count = rd_i32_at(bytes, sat + 1)
-        sat += 5
-        if elem_count < 0 {
-            return none
-        }
-        if elem_count > 0 and (elem_kind != 10u8 or usize.wrap(elem_count) > n - sat) {
-            return none
-        }
-        for _ in 0..usize.wrap(elem_count) {
-            var sseen: u32 = 0u32
-            var sy: i32 = 0
-            var bs_off: usize? = none
-            var bi_off: usize? = none
-            var nb_off: usize? = none
-            loop {
-                if sat >= n {
-                    return none
-                }
-                let sk = bytes[sat]
-                sat += 1
-                if sk == 0u8 {
-                    break
-                }
-                let sklen = rd_u16_safe(bytes, mut sat) else return none
-                if n - sat < sklen {
-                    return none
-                }
-                let skstart = sat
-                sat += sklen
-                // Reject `""` wrapper keys (heterogeneous sections list) and non-ASCII/overlong keys.
-                if sklen == 0usize or not is_plain_ascii(bytes, skstart, sklen) {
-                    return none
-                }
-                if eq_key(bytes, skstart, sklen, "Y") {
-                    if (sseen & 1u32) != 0u32 or sk != 1u8 or sat >= n {
-                        return none
-                    }
-                    sseen |= 1u32
-                    sy = i32(i8.wrap(bytes[sat]))
-                    sat += 1
-                } else if eq_key(bytes, skstart, sklen, "BlockLight") {
-                    if (sseen & 2u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 2u32
-                    if sk == 7u8 {
-                        let blen = rd_i32_safe(bytes, mut sat) else return none
-                        if blen != 2048 or n - sat < 2048 {
-                            return none
-                        }
-                        sat += 2048
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "SkyLight") {
-                    if (sseen & 4u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 4u32
-                    if sk == 7u8 {
-                        let slen = rd_i32_safe(bytes, mut sat) else return none
-                        if slen != 2048 or n - sat < 2048 {
-                            return none
-                        }
-                        sat += 2048
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "biomes") {
-                    if (sseen & 8u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 8u32
-                    if sk == 10u8 {
-                        bi_off = some(sat)
-                        if not fast_skip_payload(10u8, bytes, mut sat, 3) {
-                            return none
-                        }
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "noise_biomes") {
-                    if (sseen & 64u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 64u32
-                    if sk == 10u8 {
-                        nb_off = some(sat)
-                        if not fast_skip_payload(10u8, bytes, mut sat, 3) {
-                            return none
-                        }
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "block_states") {
-                    if (sseen & 16u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 16u32
-                    if sk == 10u8 {
-                        bs_off = some(sat)
-                        if not fast_skip_payload(10u8, bytes, mut sat, 3) {
-                            return none
-                        }
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else {
-                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                }
-            }
-            let idx = sy - min_section
-            if idx < 0 or usize.wrap(idx) >= count {
-                if let bio = bi_off {
-                    var vo = bio
-                    if not safe_skip_payload(10u8, bytes, mut vo, 3) { return none }
-                }
-                if let nb = nb_off {
-                    var vo = nb
-                    if not safe_skip_payload(10u8, bytes, mut vo, 3) { return none }
-                }
-                if let bso = bs_off {
-                    var vo = bso
-                    if not safe_skip_payload(10u8, bytes, mut vo, 3) { return none }
-                }
-                continue
-            }
-            let iu = usize.wrap(idx)
-            listed[iu] = true
-            if let bio = bi_off {
-                if not validate_biome_container_bytes(format, bytes, bio, 4096usize, mut cache) {
-                    return none
-                }
-            }
-            if let nb = nb_off {
-                if not validate_biome_container_bytes(format, bytes, nb, 64usize, mut cache) {
-                    return none
-                }
-            }
-            let bso = bs_off else {
-                placed[iu] = some(empty_sec.copy())
-                continue
-            }
-            let (pal_len, has_poi, data_span) = scan_proto_block_states(format, table, bytes, bso, mut cache) else return none
-            if not has_poi {
-                if pal_len > 1usize {
-                    let bits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
-                    let (data_off, data_len) = data_span else return none
-                    if not validate_packed_indices_bytes(bytes, data_off, data_len, bits, 4096usize, pal_len) {
-                        return none
-                    }
-                }
-                placed[iu] = some(empty_sec.copy())
-            } else {
-                let blocks = read_container_bytes(format, true, bytes, bso, mut cache) else return none
-                placed[iu] = some(Section.from(table, blocks, BiomeContainer.new(format.plains, bcount)))
-            }
         }
         var out_secs = List<Section>()
         out_secs.reserve(count)
@@ -6409,6 +6627,65 @@ fn read_heightmaps_bytes(b: List<u8>, at: mut usize, heightmaps: mut List<List<i
     }
 }
 
+// Fast structural skip for block/biome palette compound entries (`{"Name": ..., "Properties": {...}}`).
+// Every cache hit in `LoadCache` matches a slice already validated by `read_payload`, and cache misses
+// validate via `read_payload` (or `block_state_str`/`biome_str`).
+fn fast_skip_palette_compound(b: List<u8>, at: mut usize) -> bool {
+    let n = b.len()
+    unsafe {
+        let bp = b.as_ptr()
+        var p = at
+        loop {
+            if p >= n { return false }
+            let k = bp.add(p).read()
+            p += 1usize
+            if k == 0u8 {
+                at = p
+                return true
+            }
+            if n - p < 2usize { return false }
+            let klen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+            p += 2usize
+            if n - p < klen { return false }
+            p += klen
+            if k == 8u8 {
+                if n - p < 2usize { return false }
+                let slen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+                p += 2usize
+                if n - p < slen { return false }
+                p += slen
+            } else if k == 10u8 {
+                loop {
+                    if p >= n { return false }
+                    let pk = bp.add(p).read()
+                    p += 1usize
+                    if pk == 0u8 { break }
+                    if n - p < 2usize { return false }
+                    let pklen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+                    p += 2usize
+                    if n - p < pklen { return false }
+                    p += pklen
+                    if pk == 8u8 {
+                        if n - p < 2usize { return false }
+                        let pslen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+                        p += 2usize
+                        if n - p < pslen { return false }
+                        p += pslen
+                    } else {
+                        at = p
+                        if not fast_skip_payload(pk, b, mut at, 6) { return false }
+                        p = at
+                    }
+                }
+            } else {
+                at = p
+                if not fast_skip_payload(k, b, mut at, 5) { return false }
+                p = at
+            }
+        }
+    }
+}
+
 fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut usize, cache: mut LoadCache) -> List<u32>? {
     let n = b.len()
     if n - at < 5 {
@@ -6448,7 +6725,7 @@ fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut 
     if ek == 10u8 {
         for _ in 0..count {
             let cstart = at
-            if not safe_skip_payload(10u8, b, mut at, 5) {
+            if not fast_skip_palette_compound(b, mut at) {
                 return none
             }
             let clen = at - cstart
@@ -6468,6 +6745,10 @@ fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut 
 
 fn read_container_bytes(format: ChunkFormat, blocks: bool, b: List<u8>, start: usize, cache: mut LoadCache) -> PalettedContainer? {
     var at = start
+    return read_container_bytes_at(format, blocks, b, mut at, mut cache)
+}
+
+fn read_container_bytes_at(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut usize, cache: mut LoadCache) -> PalettedContainer? {
     let n = b.len()
     var seen: u32 = 0u32
     var entries: List<u32>? = none
@@ -6513,8 +6794,7 @@ fn read_container_bytes(format: ChunkFormat, blocks: bool, b: List<u8>, start: u
     }
 }
 
-fn read_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, cache: mut LoadCache) -> BiomeContainer? {
-    var at = start
+fn read_biome_container_bytes_at(format: ChunkFormat, b: List<u8>, at: mut usize, cache: mut LoadCache) -> BiomeContainer? {
     let n = b.len()
     var seen: u32 = 0u32
     var entries: List<u32>? = none
@@ -6563,9 +6843,9 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
     let n = b.len()
     var seen: u32 = 0u32
     var y: i32 = 0
-    var bs_off: usize? = none
-    var bi_off: usize? = none
-    var nb_off: usize? = none
+    var blocks: PalettedContainer? = none
+    var biomes: BiomeContainer? = none
+    var noise_biomes: PalettedContainer? = none
     var bl_off: usize? = none
     var sl_off: usize? = none
     loop {
@@ -6597,10 +6877,8 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             }
             seen |= 2u32
             if k == 10u8 {
-                bs_off = some(at)
-                if not fast_skip_payload(10u8, b, mut at, 3) {
-                    return none
-                }
+                let c = read_container_bytes_at(format, true, b, mut at, mut cache) else return none
+                blocks = some(c)
             } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
@@ -6610,10 +6888,8 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             }
             seen |= 4u32
             if k == 10u8 {
-                bi_off = some(at)
-                if not fast_skip_payload(10u8, b, mut at, 3) {
-                    return none
-                }
+                let c = read_biome_container_bytes_at(format, b, mut at, mut cache) else return none
+                biomes = some(c)
             } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
@@ -6623,10 +6899,8 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             }
             seen |= 8u32
             if k == 10u8 {
-                nb_off = some(at)
-                if not fast_skip_payload(10u8, b, mut at, 3) {
-                    return none
-                }
+                let c = read_container_bytes_at(format, false, b, mut at, mut cache) else return none
+                noise_biomes = some(c)
             } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
@@ -6664,41 +6938,17 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             return none
         }
     }
-    var blocks: PalettedContainer? = none
-    var biomes: BiomeContainer? = none
-    var noise_biomes: PalettedContainer? = none
     if y >= min_section and y < min_section + sections {
-        let bv = if let off = bs_off {
-            let c = read_container_bytes(format, true, b, off, mut cache) else return none
-            c
-        } else {
-            PalettedContainer.new(AIR_STATE, format.block_strategy())
+        if blocks == none {
+            blocks = some(PalettedContainer.new(AIR_STATE, format.block_strategy()))
         }
-        let bm = if let off = bi_off {
-            let c = read_biome_container_bytes(format, b, off, mut cache) else return none
-            c
-        } else {
-            BiomeContainer.new(format.plains, format.biomes.len())
+        if biomes == none {
+            biomes = some(BiomeContainer.new(format.plains, format.biomes.len()))
         }
-        if let off = nb_off {
-            let nb = read_container_bytes(format, false, b, off, mut cache) else return none
-            noise_biomes = some(nb)
-        }
-        blocks = some(bv)
-        biomes = some(bm)
     } else {
-        if let off = bs_off {
-            var vo = off
-            if not safe_skip_payload(10u8, b, mut vo, 3) { return none }
-        }
-        if let off = bi_off {
-            var vo = off
-            if not safe_skip_payload(10u8, b, mut vo, 3) { return none }
-        }
-        if let off = nb_off {
-            var vo = off
-            if not safe_skip_payload(10u8, b, mut vo, 3) { return none }
-        }
+        blocks = none
+        biomes = none
+        noise_biomes = none
     }
     let block_light: List<i8>? = if let off = bl_off {
         let layer = read_light_layer_fast(b, off) else return none
@@ -6779,12 +7029,67 @@ fn validate_packed_indices_longs(ls: List<i64>, bits: i32, entries: usize, pal_l
 
 fn validate_packed_indices_bytes(b: List<u8>, data_off: usize, data_len: usize, bits: i32, entries: usize, pal_len: usize) -> bool {
     let limit = PackedLimit.new(data_len, bits, entries, pal_len) else return false
-    var p = data_off
-    for _ in 0..limit.whole {
-        if not limit.accepts(u64_be(b, p)) { return false }
-        p += 8
+    if limit.whole == 0usize and limit.tail == 0u64 {
+        return true
     }
-    return limit.tail == 0 or limit.accepts(u64_be(b, p) & limit.tail)
+    if data_off > b.len() or (b.len() - data_off) / 8usize < data_len {
+        return false
+    }
+    let whole = limit.whole
+    let low = limit.low
+    let high = limit.high
+    let bias = limit.bias
+    let upper = limit.upper
+    unsafe {
+        let bp = b.as_ptr().add(data_off)
+        var i = 0usize
+        if host_is_le() {
+            var tmp: [u64; 4] = [0u64; 4]
+            let tp = tmp.as_mut_ptr().cast<u8>()
+            while i + 4usize <= whole {
+                let v = u8x32.load(bp.add(i << 3usize))
+                let swapped = u8x32.shuffle(
+                    v, v,
+                    7, 6, 5, 4, 3, 2, 1, 0,
+                    15, 14, 13, 12, 11, 10, 9, 8,
+                    23, 22, 21, 20, 19, 18, 17, 16,
+                    31, 30, 29, 28, 27, 26, 25, 24
+                )
+                swapped.store(tp)
+                let w0 = tmp[0]
+                let w1 = tmp[1]
+                let w2 = tmp[2]
+                let w3 = tmp[3]
+                let s0 = (w0 & low) + bias
+                let s1 = (w1 & low) + bias
+                let s2 = (w2 & low) + bias
+                let s3 = (w3 & low) + bias
+                let bad = if upper {
+                    (w0 & s0) | (w1 & s1) | (w2 & s2) | (w3 & s3)
+                } else {
+                    (w0 | s0) | (w1 | s1) | (w2 | s2) | (w3 | s3)
+                }
+                if (bad & high) != 0u64 {
+                    return false
+                }
+                i += 4usize
+            }
+        }
+        while i < whole {
+            let off = i << 3usize
+            let hi = (u64(bp.add(off).read()) << 56) | (u64(bp.add(off + 1usize).read()) << 48) | (u64(bp.add(off + 2usize).read()) << 40) | (u64(bp.add(off + 3usize).read()) << 32)
+            let lo = (u64(bp.add(off + 4usize).read()) << 24) | (u64(bp.add(off + 5usize).read()) << 16) | (u64(bp.add(off + 6usize).read()) << 8) | u64(bp.add(off + 7usize).read())
+            if not limit.accepts(hi | lo) { return false }
+            i += 1usize
+        }
+        if limit.tail == 0u64 {
+            return true
+        }
+        let off = whole << 3usize
+        let hi = (u64(bp.add(off).read()) << 56) | (u64(bp.add(off + 1usize).read()) << 48) | (u64(bp.add(off + 2usize).read()) << 40) | (u64(bp.add(off + 3usize).read()) << 32)
+        let lo = (u64(bp.add(off + 4usize).read()) << 24) | (u64(bp.add(off + 5usize).read()) << 16) | (u64(bp.add(off + 6usize).read()) << 8) | u64(bp.add(off + 7usize).read())
+        return limit.accepts((hi | lo) & limit.tail)
+    }
 }
 
 fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String, Tag>, entries: usize) -> bool {
@@ -6822,8 +7127,7 @@ fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String,
     return true
 }
 
-fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, entries: usize, cache: mut LoadCache) -> bool {
-    var at = start
+fn validate_biome_container_bytes_at(format: ChunkFormat, b: List<u8>, at: mut usize, entries: usize, cache: mut LoadCache) -> bool {
     let n = b.len()
     var seen: u32 = 0u32
     var pal_len: usize = 0
@@ -6873,7 +7177,7 @@ fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize
             } else if ek == 10u8 {
                 for _ in 0..pal_len {
                     let cstart = at
-                    if not safe_skip_payload(10u8, b, mut at, 5) {
+                    if not fast_skip_palette_compound(b, mut at) {
                         return false
                     }
                     if cache.biome_compound(format, b, cstart, at - cstart) == none {
@@ -6908,8 +7212,7 @@ fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize
     return validate_packed_indices_bytes(b, data_off, data_len, ceil_log2_proto(pal_len), entries, pal_len)
 }
 
-fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>, start: usize, cache: mut LoadCache) -> (usize, bool, (usize, usize)?)? {
-    var at = start
+fn scan_proto_block_states_at(format: ChunkFormat, table: BlockStates, b: List<u8>, at: mut usize, cache: mut LoadCache) -> (usize, bool, (usize, usize)?)? {
     let n = b.len()
     var seen: u32 = 0u32
     var pal_len: usize = 0
@@ -6964,7 +7267,7 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
             } else if ek == 10u8 {
                 for _ in 0..pal_len {
                     let cstart = at
-                    if not safe_skip_payload(10u8, b, mut at, 5) {
+                    if not fast_skip_palette_compound(b, mut at) {
                         return none
                     }
                     if not has_poi {
