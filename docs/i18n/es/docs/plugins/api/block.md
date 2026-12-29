@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qué forma. |
 
 Resultado: `bytes`. 48 bytes por caja: X, Y y Z de su esquina menor y luego de la mayor, como `f64` en little-endian, en bloques desde la esquina menor del bloque. Nada para una forma vacía. Una caja puede salirse del bloque, como la colisión de una valla.
+
+## block_conditions
+
+Lee un chunk completamente cargado sin cargar ni generar terreno. Devuelve `bad_argument` fuera de los límites de altura, `not_found` si faltan datos del bloque, del bioma o del clima, `out_of_region` fuera de la región que llama y `conflict` si la llamada de servidor ve un cambio de bloque pendiente. Una consulta de permisos o una llamada de `mob_ai` recibe `wrong_phase`. Sin acceso a los mundos devuelve `unsupported`. Un identificador de mundo no válido devuelve `stale_handle`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo que se consulta. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición del bloque en ese mundo. |
+
+Resultado: [`layout:BlockConditions`](types.md#blockconditions). Las condiciones en este bloque.

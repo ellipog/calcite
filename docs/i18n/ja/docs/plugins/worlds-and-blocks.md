@@ -235,6 +235,7 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `block_get(world, pos)` | 位置にあるブロックステート。呼び出しが実行されている間のワールドから読み取ります。`mob_ai` の `sense` ではこのティックでどのエンティティも動く前の状態、`act` ではモブの番が始まった時点の状態で、それまでの番による変更を含みます。`combat` の呼び出しでは攻撃の時点の状態です。ワールドの上下は `minecraft:void_air` です。 | 別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
+| `block_conditions(world, pos)` | この位置のブロック状態、バイオーム、気温、降水量、窒息判定。 | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | 呼び出しが成功した後、バニラの `setBlock` が `flags` で行うのと同じように、位置のブロックステートを設定します。[ブロックが設定されるタイミング](#when-blocks-are-set)を参照してください。 | ワールドの上下の位置、存在しないステート、不明なフラグには `bad_argument`。別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。1 回の呼び出しで、そのサービスの分も含めて 32,768 ブロックを超えると `budget_exceeded`。読み込まれていないワールドには `stale_handle`。`mob_ai`、`combat`、`block_rules` の呼び出し、権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `block_decay_leaves(world, pos, state)` | 距離 7 の永続化されていない葉に自然なティックを予約します。検査、上限、順序は `block_set` と同じです。成功は予約のみを示します。実行時に状態が変わっていた場合、他のブロック、支えのある葉、永続化された葉、保護された位置は対象外です。通常のティックとドロップの規則に従います。チャンクのランダムティック中に要求した場合は、それが終わった後に実行されます。 | `block_set` と同じです。 |
 | `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
@@ -242,6 +243,21 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
+
+### ブロックのバイオーム、気候、窒息判定 {#biome-climate-and-suffocation-at-a-block}
+
+API 1.100 以降では、`RegionCtx` と `ServerCtx` から読み込み済みのチャンクの [`BlockConditions`](api/types.md#blockconditions) を取得できます。`ChunkView.biome` は各軸で 4 ブロックおきに値を取得します。`block_conditions` は指定した座標で確定したバイオームを読み取り、`fillbiome` による変更も反映します。リージョン側の呼び出しでは、保留中の書き込みが反映されるまで現在のブロックが見えます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` はこのワールドの海面を基準にします。取得に成功しても `downfall` は 0 の場合があります。気候データがない場合は `not_found` です。`suffocating` はシュルカーボックスのふたの開閉を含め、現在のブロックの窒息判定に従います。実際にダメージを受けるかはエンティティの位置や耐性にもよります。書き込み後にサーバー側の呼び出しが `conflict` を返したら、変更の反映後にもう一度読み取ってください。
 
 ### 設置済みの旗 {#placed-banners}
 

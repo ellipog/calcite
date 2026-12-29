@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
 
 结果： `bytes`. 每个框 48 字节：依次为最小角的 X、Y、Z 和最大角的 X、Y、Z，均为小端序 `f64`，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。框可能超出方块，例如栅栏的碰撞箱。
+
+## block_conditions
+
+读取已完整加载的区块，不会加载或生成地形。超出建筑高度范围时返回 `bad_argument`，缺少方块、生物群系或气候数据时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`。如果服务器调用能看到待生效的方块写入，则返回 `conflict`。权限判定和 `mob_ai` 调用会收到 `wrong_phase`，无法访问世界的调用会收到 `unsupported`。世界句柄无效时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 要读取的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块在该世界中的位置。 |
+
+结果： [`layout:BlockConditions`](types.md#blockconditions). 此方块的状态与环境。

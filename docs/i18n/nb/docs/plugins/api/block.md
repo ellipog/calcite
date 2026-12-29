@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
 
 Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## block_conditions
+
+Leser en helt innlastet chunk uten å laste inn eller generere terreng. Gir `bad_argument` utenfor byggehøyden, `not_found` når blokk-, biom- eller klimadata mangler, `out_of_region` utenfor regionen som kaller, og `conflict` når serverkallet ser en ventende blokkendring. En tilgangssjekk eller et `mob_ai`-kall får `wrong_phase`. Kall uten tilgang til verdener får `unsupported`. Et ugyldig verdenshåndtak gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som skal leses. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkens posisjon i denne verdenen. |
+
+Resultat: [`layout:BlockConditions`](types.md#blockconditions). Forholdene ved denne blokken.

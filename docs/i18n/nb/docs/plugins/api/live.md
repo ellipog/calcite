@@ -2671,3 +2671,25 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
 
 Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
+
+## live_clip_hits
+
+Alle treff i samme rekkefølge som `live_clip`. Hver celle gir det nærmeste treffet på en blokk eller væske. Begge endepunktene ligger fast. Høyst 4096 blokker langs hver akse.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.100 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Hvor den begynner. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Hvor den slutter. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Hvilken form av hver blokk som teller. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Hvilke væsker som teller. |
+
+Resultat: [`layouts:LiveHit`](types.md#livehit). Én `LiveHit` per truffet celle. Listen er tom ved bom eller en linje uten lengde.

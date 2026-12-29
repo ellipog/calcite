@@ -2671,3 +2671,25 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Die Stapel zeilenweise, jeweils mit vorangestellter Länge als `u32` in Little-Endian-Reihenfolge. |
 
 Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel pro ursprünglichem Feld nach der Herstellung. Danach die Zahl der Rückgaben ohne Platz als `u32` in Little-Endian-Reihenfolge und für jede ihr Platz als `u32` in Little-Endian-Reihenfolge und ihr Stapel, in Platzreihenfolge. Vor der ID und jedem Stapel steht die Länge in Bytes als `u32` in Little-Endian-Reihenfolge. Spätere Versionen können am Ende etwas anfügen, ignoriere daher alles Weitere.
+
+## live_clip_hits
+
+Alle Treffer entlang der Linie in der Reihenfolge von `live_clip`. Pro Zelle zählt der nähere Treffer mit Block oder Flüssigkeit. Beide Endpunkte bleiben gleich. Höchstens 4096 Blöcke je Achse.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.100 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Der Startpunkt. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Der Endpunkt. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Welche Form jedes Blocks zählt. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Welche Flüssigkeiten zählen. |
+
+Ergebnis: [`layouts:LiveHit`](types.md#livehit). Ein `LiveHit` je getroffener Zelle. Leer ohne Treffer oder bei einer Linie der Länge null.

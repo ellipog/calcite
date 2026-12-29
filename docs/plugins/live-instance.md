@@ -346,7 +346,21 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
-| `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
+| `live_collide`, `live_clip`, `live_clip_hits` | How far a box can move, and what a line meets. |
+
+To look past a block, use `live_clip_hits`. The first contact matches `live_clip`. A rejected cell does not move the start of the line. The block and its fluid share one result. Unavailable cells are skipped.
+
+`Ray.directed` takes a start, a nonzero direction and a finite reach in blocks. `first_block` takes the first accepted contact. `first` also tests the boxes returned by `live_entities` with the requested mask. It reads both lists before running either predicate. A block wins a tie. A start inside an entity box gives the starting point and no face. A zero-length line gives no target. Set `padding` from 0 to 4096 to expand only the entity boxes.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 For a swing of your choice, `live_entity_swing_animation(entity, hand, kind, duration, to_self)` takes the same arguments as `entity_swing` and acts immediately. The first half of a swing blocks another one. An item that disables swinging in a player's hand also blocks it. `live_entity_swing` still uses a six-tick whack.
 
@@ -625,7 +639,7 @@ impl Notes {
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |
-| `live_clip` | 4,096 blocks along each axis. |
+| `live_clip`, `live_clip_hits` | 4,096 blocks along each axis. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33,554,432 blocks that the box and its way go over, and a way of 1,000 along each axis. |
 | `live_tick_schedule` | 72,000 ticks. |
 | Positions | 30,000,000 blocks from the middle along x and z, and 20,000,000 along y. |

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 99u
-#define CALCITE_V1_ABI_VERSION 0x10063u
-#define CALCITE_V1_FN_COUNT 484u
+#define CALCITE_V1_ABI_MINOR 100u
+#define CALCITE_V1_ABI_VERSION 0x10064u
+#define CALCITE_V1_FN_COUNT 486u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2040,6 +2040,21 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, leader) == 20, "CalciteV1
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, active) == 24, "CalciteV1LiveRaider.active is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, can_join) == 28, "CalciteV1LiveRaider.can_join is at 28");
 
+/* The state, biome and climate at one loaded block. */
+typedef struct CalciteV1BlockConditions {
+    uint64_t biome;
+    float temperature;
+    float downfall;
+    uint32_t state;
+    uint32_t suffocating;
+} CalciteV1BlockConditions;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockConditions) == 24, "CalciteV1BlockConditions is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, biome) == 0, "CalciteV1BlockConditions.biome is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, temperature) == 8, "CalciteV1BlockConditions.temperature is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, downfall) == 12, "CalciteV1BlockConditions.downfall is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, state) == 16, "CalciteV1BlockConditions.state is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, suffocating) == 20, "CalciteV1BlockConditions.suffocating is at 20");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2535,6 +2550,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*block_conditions)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_clip_hits)(void* host, uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4929,6 +4946,17 @@ CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loa
  * `denied` for a player and for `id`, `UUID` and `Pos`. (ID 483)
  */
 CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+/* Reads a full chunk without loading or generating terrain. Returns `bad_argument` outside build
+ * height, `not_found` for missing blocks, biomes or climate data, `out_of_region` beyond the
+ * calling region and `conflict` for a pending block write visible to a server call. A permission
+ * vote or `mob_ai` call gets `wrong_phase`. Calls without access to levels get `unsupported`. An
+ * invalid world handle gives `stale_handle`. (ID 484)
+ */
+CALCITE_V1_IMPORT("block_conditions") int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+/* All contacts along the line in `live_clip` order. Keeps the nearer block or fluid hit in each
+ * cell and uses the original endpoints. At most 4,096 blocks along each axis. (ID 485)
+ */
+CALCITE_V1_IMPORT("live_clip_hits") int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

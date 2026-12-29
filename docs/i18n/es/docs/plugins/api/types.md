@@ -1937,3 +1937,15 @@ Participación de un asaltante en las incursiones de su mundo. 32 bytes, con ali
 | `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
 | `active` | `u32` | 24 | 1 si su incursión está en marcha. Sigue siendo 1 un rato después de terminar, y es 0 mientras el centro de la incursión no está cargado. |
 | `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |
+
+### BlockConditions
+
+Estado, bioma y clima de un bloque cargado. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Identificador de la entrada del registro del bioma determinado para este bloque exacto. |
+| `temperature` | `f32` | 8 | Temperatura tras aplicar el modificador del bioma y el ajuste de altura según el nivel del mar de este mundo. |
+| `downfall` | `f32` | 12 | Precipitación propia del mismo bioma, independiente del tiempo actual. |
+| `state` | `u32` | 16 | El ID del estado del bloque en tiempo de ejecución. |
+| `suffocating` | `u32` | 20 | 1 si el bloque causa asfixia aquí, 0 en caso contrario. Una caja de shulker debe tener la tapa cerrada. |

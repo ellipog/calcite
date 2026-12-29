@@ -346,7 +346,21 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
-| `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+ブロックの奥を調べるには `live_clip_hits` を使います。最初の交点は `live_clip` と一致します。マスを飛ばしても始点は変わりません。同じマスのブロックと液体は 1 件にまとめられます。利用できないマスは飛ばします。
+
+`Ray.directed` には始点、ゼロでない方向、ブロック単位の有限の射程を渡します。`first_block` は条件を満たす最初の交点を選びます。`first` は指定したマスクで `live_entities` が返す当たり判定も調べます。両方のリストを読み取ってから条件を評価します。同距離ならブロックを優先します。始点がエンティティの箱の中なら、始点が交点で面はありません。長さ 0 の線分に対象はありません。`padding` を 0 から 4096 に設定するとエンティティの箱だけを広げられます。
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
 
@@ -625,7 +639,7 @@ impl Notes {
 | メモリ | `plugin-heap-mb`、既定値 256 MiB。または `plugins/capabilities.toml` にあるプラグイン自身の `heap-mb` で、最大 1024 です。実行している間にインスタンスが持つすべてのものが入ります。 |
 | ログ | 1 回の呼び出しで 128 行または 64 KiB。 |
 | `live_blocks_read` | 4,096 ブロック。 |
-| `live_clip` | 各軸 4,096 ブロック。 |
+| `live_clip`、`live_clip_hits` | 各軸 4,096 ブロック。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 箱とその経路が通る 33,554,432 ブロックと、各軸 1,000 の経路。 |
 | `live_tick_schedule` | 72,000 ティック。 |
 | 位置 | 中心から x と z で 30,000,000 ブロック、y で 20,000,000 ブロック。 |

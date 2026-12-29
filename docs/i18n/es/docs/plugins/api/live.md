@@ -2671,3 +2671,25 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Sus pilas fila a fila, cada una precedida de su longitud como `u32` little-endian. |
 
 Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante y una pila por cada casilla original tras la fabricación. Después, cuántas devoluciones no cupieron, como `u32` little-endian, y para cada una su ranura como `u32` little-endian y su pila, en orden de ranura. El ID y cada pila empiezan por su longitud en bytes como `u32` little-endian. Es posible que versiones posteriores añadan datos al final, así que ignora lo que siga.
+
+## live_clip_hits
+
+Todos los impactos en el orden de `live_clip`. En cada celda se conserva el impacto más cercano entre el bloque y el fluido, sin cambiar los extremos de la línea. Máximo de 4096 bloques por eje.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.100 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Dónde empieza. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Dónde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Qué forma de cada bloque cuenta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Qué fluidos cuentan. |
+
+Resultado: [`layouts:LiveHit`](types.md#livehit). Un `LiveHit` por celda alcanzada. La lista está vacía si no hay impacto o la línea tiene longitud cero.

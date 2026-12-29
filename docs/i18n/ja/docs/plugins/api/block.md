@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
 
 結果: `bytes`. ボックスごとに 48 バイト。最小の角の X、Y、Z、続いて最大の角の X、Y、Z を、ブロックの最小の角からのブロック単位で、リトルエンディアンの `f64` で表します。形が空なら何も返しません。フェンスの当たり判定のように、ボックスがブロックの外に出ることもあります。
+
+## block_conditions
+
+地形の読み込みや生成を行わず、読み込みが完了したチャンクを参照する。建築可能な高さの範囲外では `bad_argument`、ブロック、バイオーム、気候のデータが欠けている場合は `not_found`、呼び出し元のリージョン外では `out_of_region`、サーバー側の呼び出しから未反映のブロック変更が見える場合は `conflict` を返す。権限の判定中や `mob_ai` の呼び出しでは `wrong_phase`、ワールドにアクセスできない呼び出しでは `unsupported` を返す。ワールドのハンドルが無効な場合は `stale_handle` を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 参照するワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内のブロックの位置。 |
+
+結果: [`layout:BlockConditions`](types.md#blockconditions). このブロックの状態と環境。

@@ -235,6 +235,7 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
 | `block_get(world, pos)` | Liefert den Blockzustand an der angegebenen Position zum Zeitpunkt des Aufrufs. Bei `mob_ai` sieht `sense` die Welt vor der ersten Bewegung einer Entität in diesem Tick. `act` sieht den Stand zu Beginn des Zugs dieses Mobs einschließlich der Änderungen aus früheren Zügen. Bei `combat` zählt der Zeitpunkt des Treffers. Oberhalb und unterhalb der Welt erhältst du `minecraft:void_air`. | `out_of_region` für eine andere Welt oder eine Position außerhalb der aufrufenden Region. `not_found`, wenn der Chunk nicht vollständig geladen ist. `stale_handle`, wenn die Welt nicht geladen ist. `wrong_phase` in einem Provider für Berechtigungsprüfungen. |
+| `block_conditions(world, pos)` | Blockzustand, Biom, Temperatur, Niederschlagswert und Erstickungsregel an dieser Position. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Setzt nach erfolgreichem Aufruf den Blockzustand an der angegebenen Position wie `setBlock` in Vanilla mit den angegebenen `flags`. Siehe [Wann der Server Blöcke setzt](#when-blocks-are-set). | `bad_argument` für eine Position oberhalb oder unterhalb der Welt, einen ungültigen Zustand oder ein unbekanntes Flag. `out_of_region` für eine andere Welt oder eine Position außerhalb der aufrufenden Region. `not_found`, wenn der Chunk nicht vollständig geladen ist. `budget_exceeded` bei mehr als 32.768 Blöcken pro Aufruf einschließlich aller Dienstaufrufe. `stale_handle`, wenn die Welt nicht geladen ist. `wrong_phase` bei Aufrufen von `mob_ai`, `combat`, `block_rules` oder einem Provider für Berechtigungsprüfungen. |
 | `block_decay_leaves(world, pos, state)` | Plant einen natürlichen Tick für nicht dauerhaftes Laub mit Abstand 7 ein. Beim Ausführen muss der Zustand noch übereinstimmen. Es gelten die üblichen Schutzregeln, Tick-Regeln und Drops. Geht die Anfrage während der Zufallsticks der Chunks ein, wird sie danach ausgeführt. | Wie bei `block_set`. |
 | `blocks_read(world, box)` | Alle Zustände in einer `BlockBox` einschließlich beider Eckpunkte als `u32`-Werte im Little-Endian-Format. Die Reihenfolge ist Y, Z, X. X ändert sich also am schnellsten. Zulässig sind höchstens 4096 Blöcke, etwa ein Würfel aus 16 × 16 × 16 Blöcken. Jeder Zustand entspricht dem Ergebnis von `block_get`. | `bad_argument` bei mehr als 4096 Blöcken oder vertauschten Grenzen einer Achse. `out_of_region` für eine andere Welt oder wenn der Quader einen Chunk außerhalb der aufrufenden Region berührt. `not_found`, wenn ein betroffener Chunk nicht vollständig geladen ist. Dann wird nichts gelesen. `stale_handle`, wenn die Welt nicht geladen ist. `wrong_phase` in einem Provider für Berechtigungsprüfungen. |
@@ -242,6 +243,21 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_read(world, pos)` | Die NBT-Daten einer Blockentität, wie sie `/data get block` anzeigt. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
+
+### Biom, Klima und Ersticken an einem Block {#biome-climate-and-suffocation-at-a-block}
+
+Seit API 1.100 können `RegionCtx` und `ServerCtx` [`BlockConditions`](api/types.md#blockconditions) aus einem vollständig geladenen Chunk lesen. `ChunkView.biome` prüft auf jeder Achse jeden vierten Block. `block_conditions` liest das an den genauen Koordinaten ermittelte Biom einschließlich Änderungen durch `fillbiome`. Ein Regionsaufruf sieht den bisherigen Block, bis die vorgemerkten Änderungen wirksam sind.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` berücksichtigt den Meeresspiegel dieser Welt. `downfall` kann auch bei erfolgreicher Abfrage null sein. Fehlende Klimadaten ergeben `not_found`. Für `suffocating` gilt die aktuelle Regel des Blocks, bei einer Shulkerkiste zählt also auch die Deckelstellung. Ob ein Wesen Schaden nimmt, hängt auch von seiner Position und Immunität ab. Meldet ein Serveraufruf nach einer Änderung `conflict`, wiederhole die Abfrage, sobald die Änderung wirksam ist.
 
 ### Platzierte Banner {#placed-banners}
 

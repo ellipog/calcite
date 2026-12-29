@@ -346,7 +346,21 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
-| `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+使用 `live_clip_hits` 可以查看方块后面的目标。第一次命中与 `live_clip` 一致。跳过一个格子不会移动起点。同格的方块和流体共用一个结果。无法读取的格子会被跳过。
+
+`Ray.directed` 接受起点、非零方向和以方块为单位的有限距离。`first_block` 选择第一个满足条件的命中。`first` 还会检查 `live_entities` 按指定掩码返回的包围盒。两份列表都读完后才执行筛选。距离相同时优先选择方块。若起点位于实体包围盒内，命中点就是起点，没有命中面。零长度线段没有目标。将 `padding` 设为 0 到 4096，只扩大实体的包围盒。
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` 接受与 `entity_swing` 相同的参数并立即生效。一次挥臂的前半段不能开始下一次挥臂。玩家手中的物品也可能禁止挥臂。`live_entity_swing` 仍使用持续 6 游戏刻的挥击。
 
@@ -625,7 +639,7 @@ impl Notes {
 | 内存 | `plugin-heap-mb`，默认 256 MiB，或 `plugins/capabilities.toml` 中该插件自己的 `heap-mb`，最高 1024。实例运行期间保存的所有内容都在其中。 |
 | 日志 | 一次调用 128 行或 64 KiB。 |
 | `live_blocks_read` | 4,096 个方块。 |
-| `live_clip` | 每个轴 4,096 个方块。 |
+| `live_clip`、`live_clip_hits` | 每个轴 4,096 个方块。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 盒子及其路径覆盖 33,554,432 个方块，且路径在每个轴上为 1,000。 |
 | `live_tick_schedule` | 72,000 刻。 |
 | 位置 | x 和 z 距中心 30,000,000 个方块，y 为 20,000,000。 |

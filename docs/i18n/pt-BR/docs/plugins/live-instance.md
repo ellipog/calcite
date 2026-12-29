@@ -346,7 +346,21 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | A caixa dela, um bloco que ela atravessa, e o que os blocos em que ela está fazem com ela. |
 | `live_entity_watch` | Pede `entity_load`, `entity_unload` e `entity_tick` das entidades do vanilla de um tipo, ou `item_come`. |
 | `live_watchers` | Os jogadores que a veem. |
-| `live_collide`, `live_clip` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+
+Use `live_clip_hits` para enxergar atrás de um bloco. O primeiro contato corresponde a `live_clip`. Ignorar uma célula não move o início da linha. O bloco e seu fluido compartilham um resultado. Células indisponíveis são ignoradas.
+
+`Ray.directed` recebe o início, uma direção não nula e um alcance finito em blocos. `first_block` escolhe o primeiro contato aceito. `first` também testa as caixas que `live_entities` retorna para a máscara indicada. Lê as duas listas antes de aplicar os filtros. O bloco vence em caso de empate. Se a linha começar dentro de uma caixa de entidade, retorna o início sem face. Uma linha de comprimento zero não tem alvo. Use `padding` de 0 a 4096 para ampliar apenas as caixas das entidades.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` recebe os mesmos argumentos de `entity_swing` e age na hora. A primeira metade do movimento impede outro. O item na mão do jogador também pode impedi-lo. `live_entity_swing` continua a usar um golpe de seis ticks.
 
@@ -625,7 +639,7 @@ Para isso, `part_call` precisa passar `CALL_KIND_ASYNC` adiante, e um plugin que
 | Memória | `plugin-heap-mb`, 256 MiB por padrão, ou o `heap-mb` do próprio plugin em `plugins/capabilities.toml`, até 1024. Ela contém tudo o que a instância guarda, enquanto ela roda. |
 | Log | 128 linhas ou 64 KiB em uma chamada. |
 | `live_blocks_read` | 4.096 blocos. |
-| `live_clip` | 4.096 blocos ao longo de cada eixo. |
+| `live_clip`, `live_clip_hits` | 4.096 blocos ao longo de cada eixo. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 blocos por onde a caixa e o caminho dela passam, e um caminho de 1.000 ao longo de cada eixo. |
 | `live_tick_schedule` | 72.000 ticks. |
 | Posições | 30.000.000 de blocos do centro em x e z, e 20.000.000 em y. |

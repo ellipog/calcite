@@ -2671,3 +2671,25 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
 
 Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_clip_hits
+
+Alla träffar i samma ordning som `live_clip`. I varje cell räknas den närmaste träffen på ett block eller en vätska. Båda ändpunkterna ligger fast. Högst 4096 block längs varje axel.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.100 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Var den börjar. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Var den slutar. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Vilken form av varje block som räknas. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Vilka vätskor som räknas. |
+
+Resultat: [`layouts:LiveHit`](types.md#livehit). En `LiveHit` per träffad cell. Listan är tom om linjen missar eller har längden noll.

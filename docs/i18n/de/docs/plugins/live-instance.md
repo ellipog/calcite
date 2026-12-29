@@ -346,7 +346,21 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Betreffen den Begrenzungsquader, einen Block, den die Entität durchquert, und die Wirkung der Blöcke, in denen sie sich befindet. |
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
-| `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+
+Mit `live_clip_hits` kannst du hinter einen Block blicken. Der erste Treffer entspricht `live_clip`. Eine übersprungene Zelle verschiebt den Anfang der Linie nicht. Block und Flüssigkeit teilen sich einen Treffer. Nicht verfügbare Zellen werden übersprungen.
+
+`Ray.directed` nimmt Startpunkt, Richtung ungleich null und eine endliche Reichweite in Blöcken entgegen. `first_block` liefert den ersten akzeptierten Treffer. `first` prüft auch die Boxen, die `live_entities` für die Maske liefert. Beide Listen werden vor den Filtern gelesen. Bei Gleichstand gewinnt der Block. Liegt der Start in einer Entitätsbox, ist der Treffer der Startpunkt ohne Seite. Eine Linie der Länge null hat kein Ziel. Mit `padding` von 0 bis 4096 erweiterst du nur die Entitätsboxen.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` hat dieselben Argumente wie `entity_swing` und wirkt sofort. In der ersten Hälfte eines Schwungs ist kein weiterer möglich. Auch der Gegenstand in der Hand des Spielers kann ihn verhindern. `live_entity_swing` führt weiterhin einen Schlag von sechs Ticks aus.
 
@@ -625,7 +639,7 @@ Dafür muss `part_call` den Aufruftyp `CALL_KIND_ASYNC` weiterleiten. Verwendet 
 | Arbeitsspeicher | `plugin-heap-mb` (standardmäßig 256 MiB) oder der pluginspezifische Wert `heap-mb` in `plugins/capabilities.toml`, maximal 1024 MiB. Darin liegt alles, was die Instanz während ihrer Laufzeit im Speicher hält. |
 | Protokoll | 128 Zeilen oder 64 KiB pro Aufruf. |
 | `live_blocks_read` | 4096 Blöcke. |
-| `live_clip` | 4096 Blöcke pro Achse. |
+| `live_clip`, `live_clip_hits` | 4096 Blöcke pro Achse. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | Der Quader und sein Bewegungsweg dürfen zusammen höchstens 33.554.432 Blöcke abdecken. Pro Achse darf der Weg höchstens 1000 Blöcke lang sein. |
 | `live_tick_schedule` | 72000 Ticks. |
 | Positionen | Vom Mittelpunkt aus 30.000.000 Blöcke entlang der x- und z-Achse und 20.000.000 entlang der y-Achse. |

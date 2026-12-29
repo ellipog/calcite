@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Die gewünschte Form. |
 
 Ergebnis: `bytes`. 48 Byte pro Quader. Auf X, Y und Z der Ecke mit den kleinsten Koordinaten folgen die der Ecke mit den größten als Little-Endian-`f64`-Werte, gemessen in Blöcken ab der kleinsten Ecke des Blocks. Bei einer leeren Form ist das Ergebnis leer. Ein Quader kann über den Block hinausragen, etwa bei der Kollisionsform eines Zauns.
+
+## block_conditions
+
+Liest einen vollständig geladenen Chunk, ohne Gelände zu laden oder zu erzeugen. Gibt außerhalb der Bauhöhe `bad_argument` zurück, bei fehlendem Block, Biom oder Klima `not_found`, außerhalb der aufrufenden Region `out_of_region` und bei einer für den Serveraufruf sichtbaren, noch ausstehenden Blockänderung `conflict`. Eine Berechtigungsprüfung oder ein `mob_ai`-Aufruf erhält `wrong_phase`. Ohne Zugriff auf die Welten gilt `unsupported`. Ein ungültiges Welthandle ergibt `stale_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die abzufragende Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Blockposition in dieser Welt. |
+
+Ergebnis: [`layout:BlockConditions`](types.md#blockconditions). Die Bedingungen an diesem Block.

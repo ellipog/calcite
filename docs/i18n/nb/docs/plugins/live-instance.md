@@ -346,7 +346,21 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Boksen dens, en blokk den går gjennom, og det blokkene den er i, gjør med den. |
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` og `entity_tick` for vanilla-entiteter av en type, eller om `item_come`. |
 | `live_watchers` | Spillerne som ser den. |
-| `live_collide`, `live_clip` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
+
+Bruk `live_clip_hits` for å se forbi en blokk. Første treff svarer til `live_clip`. Å hoppe over en celle flytter ikke starten på linjen. Blokken og væsken deler ett treff. Utilgjengelige celler hoppes over.
+
+`Ray.directed` tar et startpunkt, en retning ulik null og en endelig rekkevidde i blokker. `first_block` velger første godkjente treff. `first` sjekker også boksene som `live_entities` gir for masken. Begge listene leses før filtrene kjøres. Blokken vinner ved lik avstand. Starter linjen i en enhetsboks, får du startpunktet uten side. En linje uten lengde har ikke noe mål. Sett `padding` fra 0 til 4096 for å utvide bare enhetsboksene.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar de samme argumentene som `entity_swing` og virker straks. Den første halvdelen av en bevegelse hindrer en ny. Gjenstanden i spillerens hånd kan også hindre den. `live_entity_swing` bruker fortsatt et slag på seks tikk.
 
@@ -625,7 +639,7 @@ impl Notes {
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, opptil 1024. Det rommer alt instansen beholder så lenge den kjører. |
 | Logg | 128 linjer eller 64 KiB i ett kall. |
 | `live_blocks_read` | 4 096 blokker. |
-| `live_clip` | 4 096 blokker langs hver akse. |
+| `live_clip`, `live_clip_hits` | 4 096 blokker langs hver akse. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 blokker som boksen og veien dens går over, og en vei på 1 000 langs hver akse. |
 | `live_tick_schedule` | 72 000 tick. |
 | Posisjoner | 30 000 000 blokker fra midten langs x og z, og 20 000 000 langs y. |

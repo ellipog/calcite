@@ -346,7 +346,21 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
-| `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+Usa `live_clip_hits` para ver detrás de un bloque. El primer impacto coincide con `live_clip`. Descartar una celda no mueve el inicio de la línea. El bloque y su fluido comparten un resultado. Se omiten las celdas no disponibles.
+
+`Ray.directed` recibe un inicio, una dirección no nula y un alcance finito en bloques. `first_block` elige el primer impacto aceptado. `first` también prueba las cajas que devuelve `live_entities` para la máscara indicada. Lee ambas listas antes de aplicar los filtros. En caso de empate gana el bloque. Si la línea empieza dentro de una caja de entidad, devuelve el inicio sin cara. Una línea de longitud cero no tiene objetivo. Usa `padding` de 0 a 4096 para ampliar solo las cajas de las entidades.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
 
@@ -625,7 +639,7 @@ Para esto `part_call` tiene que pasar `CALL_KIND_ASYNC`, y un plugin que tambié
 | Memoria | `plugin-heap-mb`, 256 MiB por defecto, o el `heap-mb` propio del plugin en `plugins/capabilities.toml`, hasta 1024. Contiene todo lo que guarda la instancia, mientras esté en marcha. |
 | Registro | 128 líneas o 64 KiB en una llamada. |
 | `live_blocks_read` | 4.096 bloques. |
-| `live_clip` | 4.096 bloques en cada eje. |
+| `live_clip`, `live_clip_hits` | 4.096 bloques en cada eje. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 bloques que abarquen la caja y su recorrido, y un recorrido de 1.000 en cada eje. |
 | `live_tick_schedule` | 72.000 ticks. |
 | Posiciones | 30.000.000 de bloques desde el centro en x y z, y 20.000.000 en y. |

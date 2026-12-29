@@ -115,7 +115,7 @@ import plugin.host.{Fare, PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
-import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
+import plugin.abi_v1.{BlockBox, BlockConditions, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, tick_cutoff_ns}
@@ -3122,6 +3122,28 @@ impl LentLevels {
     }
 }
 
+// read_block checks that the chunk is full before we consult its 16 × 16 × 16 biome
+// container. Neither lookup asks the chunk cache. The climate uses the same sea level
+// as rain in this dimension (D2859).
+fn block_conditions_at(level: Level, pos: PluginBlockPos) -> BlockConditions? {
+    let state = level.read_block(pos.x, pos.y, pos.z) else return none
+    let env = level.shared_env() else return none
+    if state >= env.value.facts.codec.total() { return none }
+    let biome = level.noise_biome_at(pos.x, pos.y, pos.z)
+    if biome < 0 or u32.wrap(biome) >= level.plugin_biome_count() { return none }
+    let climate = level.shared_climate() else return none
+    let (temperature, downfall) = climate.value.climate_at(biome, pos.x, pos.y, pos.z, env.value.ctx.sea) else return none
+    let causes = env.value.facts.tag_or_empty(String("minecraft:causes_suffocation"))
+    let suffocates = suffocating_at(env.value.facts, level, state, pos.x, pos.y, pos.z, causes)
+    return some(BlockConditions {
+        biome: entry_handle(REGISTRY_BIOME, u32.wrap(biome)).raw,
+        temperature: temperature,
+        downfall: downfall,
+        state: state,
+        suffocating: if suffocates { 1u32 } else { 0u32 },
+    })
+}
+
 impl LentWorlds for LentLevels {
     fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32? {
         let lent = self.level(dim) else return none
@@ -3182,6 +3204,14 @@ impl LentWorlds for LentLevels {
         let f = self.state_facts(dim) else return false
         let kind = f.block_entity_kind(f.block(state)) else return false
         return loot_container_kind(kind)
+    }
+
+    fn block_conditions(self, dim: usize, pos: PluginBlockPos) -> BlockConditions? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let found = block_conditions_at(level.value, pos)
+        unsafe { _ = level.into_ptr() }
+        return found
     }
 
     fn block_entity(self, dim: usize, pos: PluginBlockPos) -> Tag? {
@@ -192924,6 +192954,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_clip_hits(mut self, ctx: CtxToken, world: AbiHandle, from: AbiVec3, to: AbiVec3, blocks: u32, fluids: u32, out: mut List<LiveHit>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_clip_hits(world, from, to, blocks, fluids, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_collide(mut self, ctx: CtxToken, world: AbiHandle, box: AbiAabb, motion: AbiVec3, entity: AbiHandle, out: mut AbiVec3) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_collide(world, box, motion, entity, mut out)
@@ -193719,6 +193756,22 @@ fn off_world(x: i32, y: i32, z: i32) -> bool {
 // The same of a point, one that isn't finite too, the other way round.
 fn near_world(at: AbiVec3) -> bool {
     return at.x.abs() <= 30000000.0 and at.y.abs() <= 20000000.0 and at.z.abs() <= 30000000.0
+}
+
+fn live_hit(from: AbiVec3, to: AbiVec3, hit: BlockHit) -> LiveHit {
+    var out = LiveHit {}
+    out.x = hit.x
+    out.y = hit.y
+    out.z = hit.z
+    out.block_x = hit.bx
+    out.block_y = hit.by
+    out.block_z = hit.bz
+    out.side = u32.wrap(hit.face)
+    out.hit = if hit.missed { 0 } else { 1 }
+    // A line that starts inside a shape meets it a thousandth along, `VoxelShape.clip`.
+    let start = (from.x + (to.x - from.x) * 0.001, from.y + (to.y - from.y) * 0.001, from.z + (to.z - from.z) * 0.001)
+    out.inside = if not hit.missed and (hit.x, hit.y, hit.z) == start { 1 } else { 0 }
+    return out
 }
 
 // The most blocks along an axis a line of `live_clip`'s goes.
@@ -195484,26 +195537,33 @@ impl Network {
         return STATUS_OK
     }
 
-    fn on_live_clip(mut self, world: AbiHandle, from: AbiVec3, to: AbiVec3, blocks: u32, fluids: u32, out: mut LiveHit) -> i32 {
-        let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
-        if blocks > LIVE_CLIP_FALL_DAMAGE or fluids > LIVE_CLIP_FLUID_WATER or not near_world(from) or not near_world(to) { return STATUS_BAD_ARGUMENT }
-        if (to.x - from.x).abs().max((to.y - from.y).abs()).max((to.z - from.z).abs()) > LIVE_CLIP_LENGTH { return STATUS_BAD_ARGUMENT }
-        let f = self.block_facts(d) else return STATUS_UNSUPPORTED
+    fn live_clip_until(mut self, world: AbiHandle, from: AbiVec3, to: AbiVec3, blocks: u32, fluids: u32, accept: FnMut(BlockHit) -> bool) -> BlockHit ! i32 {
+        let d = self.live_world(world.raw) else fail STATUS_STALE_HANDLE
+        if blocks > LIVE_CLIP_FALL_DAMAGE or fluids > LIVE_CLIP_FLUID_WATER or not near_world(from) or not near_world(to) { fail STATUS_BAD_ARGUMENT }
+        if (to.x - from.x).abs().max((to.y - from.y).abs()).max((to.z - from.z).abs()) > LIVE_CLIP_LENGTH { fail STATUS_BAD_ARGUMENT }
+        let f = self.block_facts(d) else fail STATUS_UNSUPPORTED
         if self.movement == none { self.movement = some(MovementStates.new(f)) }
-        let m = self.movement.take() else return STATUS_INTERNAL
-        let hit = clip_chosen(f, m, self.levels[d], (from.x, from.y, from.z), (to.x, to.y, to.z), blocks, fluids)
+        let m = self.movement.take() else fail STATUS_INTERNAL
+        let hit = clip_chosen(f, m, self.levels[d], (from.x, from.y, from.z), (to.x, to.y, to.z), blocks, fluids, accept)
         self.movement = some(m)
-        out.x = hit.x
-        out.y = hit.y
-        out.z = hit.z
-        out.block_x = hit.bx
-        out.block_y = hit.by
-        out.block_z = hit.bz
-        out.side = u32.wrap(hit.face)
-        out.hit = if hit.missed { 0 } else { 1 }
-        // A line that starts inside a shape meets it a thousandth along, `VoxelShape.clip`.
-        let start = (from.x + (to.x - from.x) * 0.001, from.y + (to.y - from.y) * 0.001, from.z + (to.z - from.z) * 0.001)
-        out.inside = if not hit.missed and (hit.x, hit.y, hit.z) == start { 1 } else { 0 }
+        return hit
+    }
+
+    fn on_live_clip(mut self, world: AbiHandle, from: AbiVec3, to: AbiVec3, blocks: u32, fluids: u32, out: mut LiveHit) -> i32 {
+        let hit = match self.live_clip_until(world, from, to, blocks, fluids, |_| true) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        out = live_hit(from, to, hit)
+        return STATUS_OK
+    }
+
+    fn on_live_clip_hits(mut self, world: AbiHandle, from: AbiVec3, to: AbiVec3, blocks: u32, fluids: u32, out: mut List<LiveHit>) -> i32 {
+        out.clear()
+        if let err(status) = self.live_clip_until(world, from, to, blocks, fluids, |hit| {
+            out.push(live_hit(from, to, hit))
+            false
+        }) { return status }
         return STATUS_OK
     }
 

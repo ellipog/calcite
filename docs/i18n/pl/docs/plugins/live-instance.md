@@ -346,7 +346,21 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
-| `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+Użyj `live_clip_hits`, aby zajrzeć za blok. Pierwsze trafienie odpowiada `live_clip`. Pominięcie komórki nie przesuwa początku odcinka. Blok i płyn mają wspólny wynik. Niedostępne komórki są pomijane.
+
+`Ray.directed` przyjmuje początek, niezerowy kierunek i skończony zasięg w blokach. `first_block` wybiera pierwsze zaakceptowane trafienie. `first` sprawdza też bryły zwrócone przez `live_entities` dla podanej maski. Obie listy są odczytywane przed filtrowaniem. Przy remisie wygrywa blok. Początek wewnątrz bryły bytu oznacza trafienie w punkcie początkowym bez ściany. Odcinek zerowej długości nie ma celu. `padding` od 0 do 4096 powiększa tylko bryły bytów.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveHit, Vec3, World}
+import calcite.rays.{Ray}
+
+pub fn beyond(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3, skip_y: i32) -> LiveHit? ! AbiError {
+    let ray = try Ray.directed(eye, look, 24.0)
+    return try ray.first_block(ctx, world, |hit| hit.block_y != skip_y)
+}
+```
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` przyjmuje te same argumenty co `entity_swing` i działa od razu. W pierwszej połowie wymachu nie można rozpocząć kolejnego. Może go też zablokować przedmiot w ręce gracza. `live_entity_swing` nadal stosuje uderzenie trwające sześć ticków.
 
@@ -625,7 +639,7 @@ Aby ten przykład działał, metoda `part_call` musi przekazywać wywołania `CA
 | Pamięć | Obowiązuje wartość `plugin-heap-mb` (domyślnie 256 MiB) lub ustawienie `heap-mb` danej wtyczki w pliku `plugins/capabilities.toml`, maksymalnie 1024 MiB. Limit obejmuje wszystkie dane, które instancja przechowuje w pamięci przez cały czas działania. |
 | Dziennik | 128 wierszy lub 64 KiB na wywołanie. |
 | `live_blocks_read` | 4096 bloków. |
-| `live_clip` | 4096 bloków wzdłuż każdej osi. |
+| `live_clip`, `live_clip_hits` | 4096 bloków wzdłuż każdej osi. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 bloki w obszarze zajmowanym przez bryłę na całej trasie ruchu oraz przesunięcie do 1000 bloków wzdłuż każdej osi. |
 | `live_tick_schedule` | 72 000 ticków. |
 | Współrzędne | Od środka świata do 30 000 000 bloków wzdłuż osi x i z oraz do 20 000 000 wzdłuż osi y. |

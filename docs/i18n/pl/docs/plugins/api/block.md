@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
 
 Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.
+
+## block_conditions
+
+Odczytuje w pełni wczytany chunk bez wczytywania ani generowania terenu. Zwraca `bad_argument` poza zakresem wysokości budowania, `not_found` przy braku danych bloku, biomu lub klimatu, `out_of_region` poza regionem wywołującym oraz `conflict`, gdy wywołanie serwerowe widzi oczekującą zmianę bloku. Sprawdzanie uprawnień lub wywołanie `mob_ai` zwraca `wrong_phase`. Wywołania bez dostępu do światów zwracają `unsupported`. Nieprawidłowy uchwyt świata daje `stale_handle`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat do odczytu. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja bloku w tym świecie. |
+
+Wynik: [`layout:BlockConditions`](types.md#blockconditions). Warunki w miejscu tego bloku.

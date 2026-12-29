@@ -390,3 +390,22 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
 
 Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
+## block_conditions
+
+Reads a full chunk without loading or generating terrain. Returns `bad_argument` outside build height, `not_found` for missing blocks, biomes or climate data, `out_of_region` beyond the calling region and `conflict` for a pending block write visible to a server call. A permission vote or `mob_ai` call gets `wrong_phase`. Calls without access to levels get `unsupported`. An invalid world handle gives `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world to read. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block position in that world. |
+
+Result: [`layout:BlockConditions`](types.md#blockconditions). The conditions at this block.
