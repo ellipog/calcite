@@ -66,7 +66,7 @@ import pack.data.{Data}
 import pack.resources.{Resource, Resources, folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE, event_info}
-import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.net_hooks.{AskedChunk, ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, Notice as PluginNotice, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings, Trip}
@@ -36727,8 +36727,15 @@ impl Network {
         self.flush()
     }
 
+    // Whether what entities' trackers send can be framed once for all who see them, `Sent`'s packets
+    // among them: no plugin intercepts one.
     fn can_frame_entities(self) -> bool {
-        return self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
+        return self.can_frame() and self.world.scoreboard.objectives.is_empty() and not intercepts_tracked(self.net_hooks)
+    }
+
+    // Whether packets can be framed once for all they're sent to, where no plugin intercepts them.
+    fn can_frame(self) -> bool {
+        return self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test
     }
 
     // Decide before framing. An unbatchable viewer still takes the regular viewer path,
@@ -96946,7 +96953,7 @@ impl Network {
         let hooks_active = self.net_hooks.active()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
-        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, intercepting: self.net_hooks.intercepts_sends(), threshold: threshold, framed: framed, compressed: none, shared: none, replay_check: replay_check }
+        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, intercepting: self.net_hooks.intercepts_play(pid), threshold: threshold, framed: framed, compressed: none, shared: none, replay_check: replay_check }
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
@@ -97265,7 +97272,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if tr.seen_slots.len() == tr.seen_by.len() and self.can_frame_entities() {
+        if tr.seen_slots.len() == tr.seen_by.len() and self.can_frame() and self.world.scoreboard.objectives.is_empty() {
             let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             var f = self.fanout_buf.take() ?? List<u8>()
             f.clear()
@@ -97274,7 +97281,7 @@ impl Network {
             var last_pid: i32 = -1
             for packet in packets {
                 let pid = leading_varint(packet)
-                if (self.mining_clock != 0 and mining_packet(pid)) or pid == ClientboundBossEvent.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) or unwritable(packet) != none or filter_metadata(self.packet_items, State.Play, pid) {
+                if self.net_hooks.intercepts_play(pid) or (self.mining_clock != 0 and mining_packet(pid)) or pid == ClientboundBossEvent.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) or unwritable(packet) != none or filter_metadata(self.packet_items, State.Play, pid) {
                     all_ok = false
                     break
                 }
@@ -97339,9 +97346,9 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test {
+        if self.can_frame() {
             let pid = leading_varint(packet)
-            if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
+            if not self.net_hooks.intercepts_play(pid) and (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
                 var f = self.fanout_buf.take() ?? List<u8>()
                 f.clear()
@@ -97430,9 +97437,9 @@ impl Network {
         if seen.is_empty() {
             return
         }
-        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.intercepts_sends() and not self.sending.contain_test {
+        if self.can_frame() {
             let pid = leading_varint(packet)
-            if (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
+            if not self.net_hooks.intercepts_play(pid) and (self.mining_clock == 0 or not mining_packet(pid)) and pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
                 let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
                 var f = self.fanout_buf.take() ?? List<u8>()
                 f.clear()
@@ -159225,7 +159232,7 @@ impl Network {
             // Zero-alloc direct wire framing when below compression threshold on plain `fast_play` connections.
             let chat_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             let chat_plain_cap = pid_len + 5usize + pass_tail.len()
-            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.net_hooks.intercepts_sends() and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
+            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.net_hooks.intercepts_play(pid) and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
             let fast_len_chat = self.fast_send.len()
             var fast_wire = List<u8>()
             if chat_fast_global {
@@ -188167,6 +188174,19 @@ fn takes_framed(con: Connection) -> bool {
     return con.hooks.translator == none and not con.registry_configuring and not con.registry_join_waiting
 }
 
+// Whether a plugin may intercept a packet an entity's tracker sends, one of `Sent`'s.
+fn intercepts_tracked(hooks: NetHooks) -> bool {
+    if not hooks.intercepts_sends() {
+        return false
+    }
+    for pid in [ClientboundSetEntityMotion.id(State.Play), ClientboundMoveEntityPos.id(State.Play), ClientboundMoveEntityPosRot.id(State.Play), ClientboundMoveEntityRot.id(State.Play), ClientboundEntityPositionSync.id(State.Play), ClientboundRotateHead.id(State.Play), ClientboundMoveEntitySteps.id(State.Play), ClientboundMoveEntityStepsRot.id(State.Play), ClientboundEntityPathSync.id(State.Play), ClientboundSetEntityData.id(State.Play), ClientboundSetPassengers.id(State.Play), ClientboundMoveMinecartAlongTrack.id(State.Play), ClientboundUpdateAttributes.id(State.Play)] {
+        if hooks.intercepts_play(pid) {
+            return true
+        }
+    }
+    return false
+}
+
 // Whether a plugin's interception on for `con` intercepts the packet `pid` it's sent now, which
 // `send_bytes` runs it on (CAL-2072). With no clientbound interception, one test.
 fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
@@ -190341,8 +190361,8 @@ fn plugin_channels_keep_framed_packets() {
     }
 
     var intercepting = NetHooks()
-    let chat = u32.wrap(ClientboundSystemChat.id(State.Play))
-    assert(intercepting.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, chat, PRIORITY_NORMAL) == 0)
+    let event = u32.wrap(ClientboundEntityEvent.id(State.Play))
+    assert(intercepting.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, event, PRIORITY_NORMAL) == 0)
     server.set_net_hooks(intercepting)
     assert(server.net_hooks.intercepts_sends())
     server.send_to_viewers(tr, numbered_event(12))
@@ -190350,6 +190370,102 @@ fn plugin_channels_keep_framed_packets() {
     server.flush()
     client.read(mut server, 12)
     assert(client.got.len() == 12 and client.got[11] == numbered_event(12), "the packet after the interception")
+    end_server(server)
+}
+
+// Makes every entity event it's given the one numbered 77.
+struct ReplaceEvents {}
+
+impl NetPlugins for ReplaceEvents {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        var body = numbered_event(77)
+        _ = body.remove(0)
+        return NetActions { replacement: some(body) }
+    }
+}
+
+// A plugin that intercepts one packet has every one of those, whichever way it's sent, while others
+// are still framed once for everyone, and the client reads them all in the order they were sent.
+@test
+fn an_interception_leaves_other_packets_framed() {
+    let net = Net.new()!
+    let (network, slot, reader) = encrypted_server(net, false)
+    var server = network
+    var client = reader
+    var tr = Tracker.of_player(tracked_body(server.connections[slot]!.value!), 0.0f32, none)
+    tr.add_viewer(2, slot)
+    var hooks = NetHooks()
+    hooks.plugins = ReplaceEvents {}
+    let event = ClientboundEntityEvent.id(State.Play)
+    assert(hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(event), PRIORITY_NORMAL) == 0)
+    server.set_net_hooks(hooks)
+    let swing = |n: i32| encode_play(ClientboundAnimate { entity_id: n, action: 0u8 })
+    var expected = List<List<u8>>()
+    for way in 0..5 {
+        let n = way * 10
+        for (hooked, packet) in [(false, swing(n)), (true, numbered_event(n)), (false, swing(n + 1))] {
+            match way {
+                0 => server.send_to_viewers(tr, packet),
+                1 => server.send_to_viewers_batch(tr, [swing(n + 2), packet.copy()]),
+                2 => server.send_to_seen([2], packet),
+                3 => server.broadcast(packet),
+                _ => {
+                    var held = server.take_conn(slot)!
+                    server.send_to_seen_with([2], packet, mut held)
+                    server.put_conn(slot, held)
+                },
+            }
+            if way < 3 {
+                assert(server.fast_send[slot].raw_buf.is_empty() == hooked, "way {way}: framed is {not hooked}, wrongly")
+            }
+            if way == 1 { expected.push(swing(n + 2)) }
+            expected.push(if hooked { numbered_event(77) } else { packet.copy() })
+        }
+    }
+    server.flush()
+    client.read(mut server, expected.len())
+    assert(client.got == expected, "the client read other packets, or in another order")
+    end_server(server)
+}
+
+// What an entity's tracker sends is framed past every plugin, so not while one intercepts any packet
+// it may be: each of `Sent`'s, and attributes. Another's interception doesn't matter, nor one of the
+// same number outside play.
+@test
+fn tracked_packets_are_framed_unless_one_is_intercepted() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    let delta = DeltaStep { ticks: 2, xa: -4096, ya: 0, za: 17 }
+    let sent: List<Sent> = [
+        Sent.Motion(0.1, 0.0, -0.5),
+        Sent.Velocity(0.1, 0.0, -0.5),
+        Sent.Pos(1, 2, 3, true),
+        Sent.PosRot(1, 2, 3, 4, 5, true),
+        Sent.Rot(4, 5, true),
+        Sent.Sync(0.5, 64.0, 0.5, 0.0f32, 0.0f32, 0.0f32, true),
+        Sent.Data(some(1i8), [], none, none, none),
+        Sent.Head(4),
+        Sent.StepsPos([delta], true, false),
+        Sent.StepsPosRot([delta], false, -100, 91, true),
+        Sent.StepsSync([PathStep { x: 0.5, y: 66.0, z: 8.5, ticks: 3 }], true, 10.0f32, 0.0f32, -40.0f32, false),
+        Sent.Passengers([3]),
+        Sent.CartSteps([]),
+    ]
+    var pids: List<(i32, bool)> = [(ClientboundUpdateAttributes.id(State.Play), false), (ClientboundSystemChat.id(State.Play), true)]
+    for s in sent { pids.push((leading_varint(server.sent_packet(1, s)), false)) }
+    for (pid, framed) in pids {
+        var hooks = NetHooks()
+        assert(hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(pid), PRIORITY_OBSERVE) == 0)
+        assert(server.can_frame_entities())
+        server.set_net_hooks(hooks)
+        assert(server.can_frame_entities() == framed, "with packet {pid} intercepted")
+        for other in 0..256 { assert(server.net_hooks.intercepts_play(other) == (other == pid), "packet {other} with {pid} intercepted") }
+        server.set_net_hooks(NetHooks())
+    }
+    var configuring = NetHooks()
+    assert(configuring.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_CONFIGURATION, DIRECTION_CLIENTBOUND, 1, PRIORITY_OBSERVE) == 0)
+    server.set_net_hooks(configuring)
+    assert(server.net_hooks.intercepts_sends() and server.can_frame_entities() and not server.net_hooks.intercepts_play(1))
     end_server(server)
 }
 
