@@ -368,6 +368,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
+| `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
 
 ## entity_remove
 
@@ -1658,3 +1659,20 @@ Bare plugininstansen som kalte `player_teleport_request` får resultatet. Krever
 | `position` | `vec3` | nei | Føttenes posisjon etter omdirigeringer. Valgfritt. |
 | `yaw` | `f32` | nei | Den endelige horisontale vinkelen i grader. Valgfritt. |
 | `pitch` | `f32` | nei | Den endelige vertikale vinkelen i grader. Valgfritt. |
+
+## phantom_spawn
+
+Spilleren har gått lenge uten søvn. Spawneren har funnet et sted for en gruppe og spør én gang per medlem før gruppen opprettes. Avbryt for å hoppe over ett medlem. Hvert fantom som opprettes, utløser fortsatt entity_spawn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som utløste gruppen fordi det var lenge siden sist vedkommende sov. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Den foreslåtte blokken, felles for hele gruppen. |
+| `index` | `i32` | nei | Plassen i den opprinnelige gruppen, regnet fra null. |
+| `count` | `i32` | nei | Antall fantomer som ble trukket før eventuelle avbrudd. |
+| `abort_group` | `bool` | ja | Sett til true og avbryt for å hoppe over resten av denne spillerens gruppe. Standardverdien er false. De andre spillerne får fortsatt sin tur. |
