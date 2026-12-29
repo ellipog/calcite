@@ -1064,6 +1064,18 @@ Hva spilleren skal gjøre med gjenstanden.
 | `load` | 0 | Lade en armbrøst. |
 | `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
 
+### LiveRaidStatus
+
+Hvordan det står til med raidet til en angriper.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ikke med i noe raid. |
+| `ongoing` | 1 | Pågår fortsatt. |
+| `victory` | 2 | Spillerne vant. |
+| `loss` | 3 | Angriperne vant. |
+| `stopped` | 4 | Avlyst. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -1870,3 +1882,17 @@ Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert t
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radiusen i blokker som serveren bruker for å finne seksjoner med lyttere. Hver lytter sjekker også sin egen rekkevidde. |
 | `frequency` | `i32` | 4 | Vibrasjonsfrekvensen fra 1 til 15, eller 0 for en hendelse uten vibrasjonsfrekvens. |
+
+### LiveRaider
+
+En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Håndtaket til verdenen der raidets ID gjelder. |
+| `raid` | `i32` | 8 | Raidets ID. Sjekk `raid_status` først, siden null også kan være en ID. |
+| `wave` | `i32` | 12 | Bølgen angriperen ble med i, eller null utenfor et raid. |
+| `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Er `none` hvis ingen raid regner med denne angriperen. |
+| `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
+| `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
+| `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |

@@ -2518,3 +2518,80 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_minecart_explode
+
+Lässt eine TNT-Lore sofort explodieren. Gibt bei einer Explosion true zurück. Die Lore bestimmt die Stärke. Eine gezündete Lore verschont Schienen und die Blöcke darunter. Ist `tnt_explodes` aus, explodiert die Lore nicht und wird nur entfernt, wenn sie bereits gezündet ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, die Lore bereits explodiert, sie in diesem Tick zu einer anderen Region gehört oder ihre eigene Bewegung oder Stärke nicht endlich ist. In einem nicht vollständig geladenen Chunk ergibt sich `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Eine TNT-Lore. |
+| `igniter` | [`handle:entity`](README.md#handles) | Wem der Schaden zugerechnet wird, oder 0 für den, der die Lore gezündet hat. Kann das Null-Handle sein. |
+| `speed` | `f64` | Die Geschwindigkeit in Blöcken pro Tick. Mehr Geschwindigkeit verstärkt die Explosion, bis zu einem Wert von 5. Mit -1 gilt die eigene horizontale Geschwindigkeit der Lore. Andere negative oder nicht endliche Werte ergeben `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_raider
+
+Liest den aktuellen Überfall eines geladenen Angreifers. Eine ausstehende Änderung kann `conflict` ergeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Hexe, ein Illager oder ein Verwüster. |
+
+Ergebnis: [`layout:LiveRaider`](types.md#liveraider). Welt und Zugehörigkeit des Angreifers.
+
+## live_raider_join
+
+Nimmt einen Angreifer in die letzte Welle eines Überfalls auf, wie es das Spiel beim Rekrutieren tut. Er führt die Welle nie an. Gibt false zurück, wenn der Überfall ihn bereits mitzählt. Ergibt `not_found`, wenn es den Überfall nicht gibt oder der Chunk des Angreifers oder des Zentrums nicht vollständig geladen ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, ein anderer Überfall den Angreifer mitzählt, der Überfall vorbei, nicht aktiv oder nicht der nächste im Umkreis von 96 Blöcken ist, die Spielregel `raids` aus ist, der Angreifer in einer anderen Welt ist, nicht rekrutiert werden darf oder seit über 2.400 Ticks untätig ist, oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `world` | [`handle:world`](README.md#handles) | Die gemeinsame Welt von Angreifer und Überfall. |
+| `raid` | `i32` | ID des Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_raider_leave
+
+Nimmt einen Angreifer aus seinem Überfall, ohne dass es jemandem angerechnet wird. Gibt false zurück, wenn kein Überfall ihn mitzählte. Ergibt `not_found`, wenn sein Chunk nicht vollständig geladen ist, und `conflict`, wenn eine Schutzregel beim Angreifer oder im Zentrum des Überfalls ablehnt oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `may_rejoin` | `bool` | Ob er wieder rekrutiert werden darf. Mit true kann ihn ein naher Überfall innerhalb einer Sekunde zurückholen. Gilt auch für einen Angreifer außerhalb eines Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.

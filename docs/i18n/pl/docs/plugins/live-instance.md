@@ -338,6 +338,7 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
 | `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Przed użyciem identyfikatora najazdu sprawdź `raid_status`. Przed dołączeniem do innego najazdu opuść obecny. Przekaż false do `live_raider_leave`, aby pobliski najazd nie odzyskał najeźdźcy. Ochrona na pozycji najeźdźcy lub w centrum najazdu może zablokować zmianę. |
 | `live_entity_stack`, `live_entity_stack_set` | Dostęp do stosu, który byt trzyma, nosi lub sam reprezentuje. Slot wskazuje `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Przekazywanie klientom synchronizowanych wartości, danych potrzebnych, gdy byt staje się widoczny, własnego pakietu moda tworzącego byt oraz synchronizowanych wartości dla bytów spoza wtyczki. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
@@ -459,6 +460,7 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_light`, `live_biome` | Odczyt poziomu oświetlenia i biomu w danym miejscu. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Wysyłanie pobliskim graczom dźwięków, cząsteczek, zdarzeń świata i pęknięć na blokach. |
 | `live_game_event`, `live_explode` | Powiadamianie czujników sculku i wywoływanie eksplozji. |
+| `live_minecart_explode` | Detonuje wagonik z TNT. Obrażenia przypisuje się `igniter`, a przy `none` temu, kto podpalił lont. `speed` podaje się w blokach na tick, a `-1.0` oznacza własną prędkość poziomą wagonika. Przy wyłączonym `tnt_explodes` wywołanie zwraca false i usuwa tylko wagoniki z zapalonym lontem. Obsługa obrażeń może się wykonać, ale nie wystąpi zagnieżdżone zdarzenie `explosion`. |
 | `live_loot` | Losuje łup z tabeli łupów. |
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |

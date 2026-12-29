@@ -170,6 +170,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
 
+## 盔甲架 {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` 返回六个部位的旋转角度，包括手臂和腿部的非零默认值，以及 `small`、`arms`、`base_plate`、`visible` 和 `marker` 标志。使用 `RegionCtx` 或拥有 `whole_world` 权限的 `ServerCtx`。修改需要 `world_write` 权限。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+角度以度为单位，必须是有限值。每个指定的部位都会设置三个轴的角度，省略的轴默认为零。其他部位和装备保持原样。使用 `edit.spawn(ctx, world, at)` 创建盔甲架，在后续调用中读取或编辑它。整圈会被去掉，因此 405 读回时为 45。
+
+`state.locked(slot, lock)` 检查手部或盔甲槽位上明确设置的锁。`Disabled` 让游戏在选择物品放置位置时跳过该槽位。`Add` 禁止向空槽位放入物品，`RemoveOrReplace` 保护已有物品的槽位。隐藏手臂和标记模式也会影响玩家交互。命令仍然可以更换装备。发射器只检查 `Disabled`，而它无法保护主手中的物品：请为此使用 `RemoveOrReplace`。向 `set_lock` 传入 `false` 即可解除锁定。所有锁都保存在同一个整数中，请在一次编辑中完成所有锁定更改。同一回调中的第二次编辑以原来的锁为基础，会撤销第一次编辑对锁的更改。
+
 ## 自定义实体类型 {#custom-entity-types}
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。
