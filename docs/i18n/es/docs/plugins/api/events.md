@@ -368,6 +368,7 @@ Una entidad está a punto de llegar a un mundo, sea cual sea su origen. Cancelar
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | El motivo por el que aparece la entidad. |
+| `parent` | [`handle:entity`](README.md#handles) | no | Presente al duplicarse un shulker: el shulker original, que ya se ha teletransportado. Cancelar impide la aparición del duplicado y deja al original en su destino. Es posible que versiones posteriores lo incluyan en otras apariciones, así que comprueba el tipo de la entidad. Opcional. |
 
 ## entity_remove
 
@@ -1610,13 +1611,79 @@ Se llama como máximo una vez por tick para cada jugador que no sea espectador, 
 | `world` | [`handle:world`](README.md#handles) | no | El mundo del jugador. |
 | `radius` | `i32` | sí | El radio en chunks, inicialmente 8. Admite enteros de 0 a 8. Con 0 no se aporta ningún chunk. Un grupo solo puede comenzar en un chunk apto cuyo centro esté a una distancia horizontal en bloques estrictamente inferior a 16 veces el radio. |
 
+## fishing_hook_state
+
+Un anzuelo está a punto de cambiar de estado. El cambio no se puede cancelar. Lanzar o retirar el anzuelo no provoca este aviso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del anzuelo. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado actual. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado siguiente. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |
+
+## entity_land
+
+Un jugador o una entidad viva ha caído sobre un bloque. Cancelar evita la reacción del bloque a la caída y el daño.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que aterrizó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque bajo la entidad. |
+| `state` | `u32` | no | El identificador de ejecución del estado del bloque. |
+| `distance` | `f64` | sí | La distancia de caída en bloques, finita y no negativa. |
+
+## player_teleport_result
+
+Solo la instancia del plugin que llamó a `player_teleport_request` recibe el resultado. Requiere `world_write`. Solo incluye el destino si se completó el movimiento.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número que devolvió la llamada. |
+| `reason` | `str` | no | `moved` si se completó, `unavailable` si el jugador se ha ido, está muerto o está reapareciendo, o si falta el mundo, `unloaded` si faltan chunks o `denied` si se rechazó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo tras el viaje. Opcional. |
+| `position` | `vec3` | no | La posición de los pies tras las redirecciones. Opcional. |
+| `yaw` | `f32` | no | El giro horizontal final en grados. Opcional. |
+| `pitch` | `f32` | no | La inclinación final en grados. Opcional. |
+
+## phantom_spawn
+
+El generador de fantasmas por insomnio ha encontrado un sitio para un grupo. Consulta una vez por miembro antes de crear el grupo. Cancelar omite un miembro. Cada fantasma creado sigue pasando por entity_spawn.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador cuya falta de descanso provocó la aparición del grupo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque propuesto para todo el grupo. |
+| `index` | `i32` | no | La posición del miembro en el grupo original, a partir de cero. |
+| `count` | `i32` | no | El número de fantasmas elegido al azar antes de las cancelaciones. |
+| `abort_group` | `bool` | sí | Ponlo en true y cancela para omitir el resto del grupo de este jugador. Por defecto vale false. Los demás jugadores conservan su turno. |
+
 ## entity_effect_tick
 
 Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción. El tiempo sigue corriendo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 102 | 1.83 | region | sí | `core` |
+| 106 | 1.95 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

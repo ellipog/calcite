@@ -329,6 +329,8 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | --- | --- |
 | `live_entities`, `live_entity` | Las entidades de una caja, por tipos `LIVE_ENTITIES_*`, o una sola, como `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Encuentran una por su UUID, o por el ID de red que nombra el paquete de un cliente. |
+| `live_player_hook`, `live_hook_pull` | Busca el anzuelo del jugador y tira del sedal sin recogerlo. Si no hay captura, devuelve false. |
+| `live_hook_retrieve` | Recoge este lance con la caña de la mano 0 o 1. La llamada procesa la captura y devuelve el coste en durabilidad. Aplica tú el desgaste si hace falta. Nunca vuelve a lanzar la caña. No reproduce ningún sonido. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
@@ -338,7 +340,8 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
 | `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
-| `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |
+| `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` lee o sustituye la pila completa con sus componentes. Los marcos y las bolas de fuego pequeñas o grandes toman una unidad. Al vaciar una bola de fuego se restablece la carga ígnea. Al borrar la pila que se recoge de una flecha o tridente se recupera la predeterminada. El visualizador de objetos conserva sus demás ajustes. Esta ranura nunca abre el inventario de un vehículo. Antes de 1.93 solo llegaba a los objetos tirados y a los tipos de plugin. Los demás dan `bad_argument`, también otros objetos lanzados. Un tridente en vuelo conserva la lealtad y el brillo con los que se lanzó. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
@@ -393,6 +396,7 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
 | `live_item`, `live_burn_time` | Los componentes predeterminados de un objeto, y cuánto arde. |
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
+| `live_craft_preview` | Con las pilas live ordenadas por filas, `calcite.crafting.preview(ctx, world, width, height, grid)` devuelve `recipe`, `result`, la cuadrícula `matrix` tras una fabricación y `overflow` con los objetos que no caben en sus casillas, cada uno con su `slot`. No mueve objetos ni activa eventos de jugador. Es una fabricación en la cuadrícula de un jugador o en una mesa de trabajo: un fabricador expulsa todo lo que devuelve una receta y nunca fabrica una receta marcada con `player_only`. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
 
 Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno. La instancia live de otro plugin también llega a él solo si la definición tiene además `container_shared: 1b`; sin esa clave sus llamadas dan `not_found` y su instancia no se consulta, mientras las tolvas siguen funcionando.
@@ -459,6 +463,7 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_light`, `live_biome` | La luz y el bioma en una posición. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sonidos, partículas, eventos de nivel y grietas, para los jugadores cercanos. |
 | `live_game_event`, `live_explode` | Avisan a los sensores de sculk, provocan una explosión. |
+| `live_minecart_explode` | Hace explotar una vagoneta con TNT. El daño se atribuye a `igniter` o, con `none`, a quien encendió la mecha. `speed` se da en bloques por tick, y `-1.0` usa la velocidad horizontal de la propia vagoneta. Con `tnt_explodes` desactivado, devuelve false y solo retira las vagonetas con la mecha encendida. Los controladores de daño pueden ejecutarse, pero no se emite un evento `explosion` anidado. |
 | `live_loot` | Tira una tabla de botín. |
 | `live_portal_exit` | Adónde lleva un portal del Nether. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
@@ -466,6 +471,23 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | El lugar y la escala de un mapa, y las marcas del plugin en él. |
 
 `live_portal_exit` puede tener que cargar chunks, y eso no puede ocurrir durante una llamada. La primera vez da `conflict`, y la misma llamada da la respuesta desde el final de ese tick, durante 100 ticks. Así que guarda lo que querías y vuelve a preguntar en el tick siguiente.
+
+### Efectos de bloques {#block-effects}
+
+Un `BlockCue` usa `live_level_event` para mostrar un efecto sin cambiar el mundo. Su `BlockData` puede ser distinto del bloque que hay en `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Los jugadores del mismo mundo a menos de 64 bloques de distancia ven las partículas de rotura, salvo `player`. Omite `silent` para incluir el sonido. Omite `some(player)` para incluir a todos los jugadores cercanos. Envía `BlockCue.brush_complete(state)` y `BlockCue.bone_meal()` de la misma forma. Ambos incluyen también un sonido. Las partículas del polvo de hueso dependen del bloque que el cliente tiene en `pos`: debe ser agua o un bloque en el que funcione el polvo de hueso. El paquete admite valores de `pos.y` de -2048 a 2047.
 
 ### Marcas en los mapas {#marks-on-maps}
 
@@ -538,6 +560,7 @@ Estas no funcionan, y tienen en su lugar una función live:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` y otras llamadas sobre las entidades de una región | `wrong_phase` o `unsupported` | `live_entity_spawn` y las demás |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Un comando que ejecuta `command_run_console` también llega después de la llamada, así que su efecto no se puede leer en la misma llamada.
 
@@ -614,7 +637,7 @@ La mayoría de estos salieron al convertir el mod Create en un plugin.
 - **Lo que los clientes pueden hacer que recuerde el plugin.** Una carga útil puede nombrar cualquier posición, jugador o número. Limita cuánto se guarda por cada jugador, y descártalo en `player_leave`.
 - **Un handle antiguo.** Una entidad en otro mundo tiene otro handle. Guarda los UUID para lo que tiene que durar, y búscalos con `live_entity_by_uuid`.
 - **Una respuesta a `craft` que depende de algo más que la cuadrícula.** El servidor guarda cada respuesta.
-- **`live_craft` para una receta del código del propio plugin.** No se puede hacer una llamada live dentro de otra, así que `live_craft` no pregunta a `craft` y no encuentra ninguna de las recetas cuyo `recipe_serializer` tiene `crafting`. Un plugin que fabrica por sí mismo tiene que probarlas también. Por la misma razón, `entity_save` y `block_entity_read` no llegan durante una llamada: `live_entity_read` da lo último que se conservó.
+- **Recetas con un manejador `craft`.** Ambas llamadas usan las respuestas guardadas por el servidor. `live_craft` omite las recetas sin respuesta. `live_craft_preview` se detiene en la primera y devuelve `pending`. La fabricación normal aporta la respuesta, así que puede seguir en `pending` hasta que alguien pruebe esa cuadrícula. No se pueden anidar llamadas live. Por la misma razón, `entity_save` y `block_entity_read` no llegan durante una llamada: `live_entity_read` da lo último que se conservó.
 - **Una compilación de depuración en uso.** Consulta [límites](#limits).
 
 ## Pruebas {#testing}

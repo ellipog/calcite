@@ -46,9 +46,10 @@ const ID: str = "builder"
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\""
 
 const BUILDER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, TASK_OWNER_CHUNK, World}
+import calcite.{AbiError, BlockBox, BlockPos, Chunk, ChunkSection, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, TASK_OWNER_CHUNK, World}
 import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
 import calcite.attrs.{command, on, plugin, task}
+import calcite.chunk_view.{ChunkView}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
@@ -91,6 +92,28 @@ fn overworld(ctx: RegionCtx) -> World ! AbiError {
     return try ctx.world_by_name(String("minecraft:overworld"))
 }
 
+fn check_section(ctx: RegionCtx, world: World, foreign_world: World, part: ChunkSection) ! AbiError {
+    let view = try ChunkView.section(ctx, world, 0, 0, 0)
+    assert(view.min_y() == 0 and view.height() == 16 and view.section_non_air(0) == some(part.non_air))
+    assert(view.state(0, 0, 0) == some(part.states[0]) and view.state(15, 15, 15) == some(part.states[4095]))
+    assert(view.contains_state(part.states[0]) and view.contains_biome(part.biomes[0]))
+    assert(not view.contains_state(0xffffffffu32) and not view.contains_biome(0xffffffffu32))
+    // The command changes only the first cell between two reads.
+    assert(view.biome(3, 3, 3) == some(part.biomes[0]) and view.biome(4, 3, 3) == some(part.biomes[1]))
+    assert(view.biome(3, 4, 3) == some(part.biomes[16]) and view.biome(3, 3, 4) == some(part.biomes[4]))
+    assert(view.biome(15, 15, 15) == some(part.biomes[63]) and view.biome(15, 16, 15) == none)
+    assert(view.heightmap() == none and view.top_y(0, 0) == none)
+    let low = try ChunkView.section(ctx, world, 0, -4, 0)
+    let at = BlockPos { x: 3, y: -60, z: 3 }
+    assert(low.min_y() == -64 and low.position(3, -60, 3) == some(at))
+    assert(low.state(3, -60, 3) == some(try ctx.block_get(world, at)))
+    assert(low.state(0, -65, 0) == none and low.position(15, -48, 15) == none)
+    let err(foreign) = ChunkView.section(ctx, foreign_world, 0, 0, 0) else panic("captured a foreign chunk")
+    assert(foreign.code == STATUS_OUT_OF_REGION)
+    let err(below) = ChunkView.section(ctx, world, 0, -5, 0) else panic("captured below the world")
+    assert(below.code == STATUS_BAD_ARGUMENT)
+}
+
 fn section_data(ctx: RegionCtx, mode: i32, state: u32) -> String ! AbiError {
     let world = try overworld(ctx)
     let banner = BlockPos { x: 3, y: -60, z: 3 }
@@ -117,7 +140,10 @@ fn section_data(ctx: RegionCtx, mode: i32, state: u32) -> String ! AbiError {
     if let err(e) = ctx.chunk_at(foreign_world, 0, 0) { assert(e.code == -11, "foreign chunk: {e.code}") } else { panic("foreign chunk resolved") }
     var section = try ctx.chunk_section_read(world, 0, 0, 0)
     assert(section.states.len() == 4096 and section.biomes.len() == 64)
-    if mode == 0 { return "chunk data {section.states[0]} {section.biomes[0]}." }
+    if mode == 0 {
+        try check_section(ctx, world, foreign_world, section)
+        return "chunk data {section.states[0]} {section.biomes[0]}."
+    }
     let text = if mode == 2 { "discarded banner" } else { "merged banner" }
     var patch = List<u8>()
     encode_any(parse_snbt("\{CustomName:\"{text}\"\}")!, mut patch)
@@ -666,9 +692,9 @@ impl LentWorlds for StubWorlds {
         return none
     }
 
-    fn full(self, dim: usize, cx: i32, cz: i32) -> bool {
+    fn chunk_ready(self, dim: usize, cx: i32, cz: i32, with_entities: bool) -> bool {
         _ = dim
-        return not (cx == 3 and cz == 0)
+        return not (cx == 3 and cz == 0) and not (with_entities and cx == -1 and cz == 0)
     }
 
     fn states(self, dim: usize) -> u32 {
@@ -736,6 +762,7 @@ fn statuses() {
     // The call state the effects are kept on, the same for each call.
     let state = h.attach(b.copy())
     var ctx = h.begin(SCOPE_REGION, false, [])
+    check(host.chunk_entities_loaded(ctx, overworld, 0, 0) == STATUS_UNSUPPORTED, String("no levels to ask"))
     check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_UNSUPPORTED, String("a write with no world lent"))
     check(host.blocks_transform(ctx, cube, states_of(4096, 1u32), 0u32, 0u32, mut out) == STATUS_WRONG_PHASE and out.is_empty(), String("no registry to transform with"))
     check(host.block_get(ctx, overworld, floor, mut got) == STATUS_UNSUPPORTED, String("a read with no world lent"))
@@ -744,6 +771,11 @@ fn statuses() {
     b.levels = some(StubWorlds {})
     _ = h.attach(b.copy())
     ctx = h.begin(SCOPE_REGION, false, [])
+    check(host.chunk_loaded(ctx, overworld, -1, 0) == 1 and host.chunk_entities_loaded(ctx, overworld, -1, 0) == 0, String("still loading entities"))
+    check(host.chunk_entities_loaded(ctx, overworld, 3, 0) == 0, String("not full"))
+    check(host.chunk_entities_loaded(ctx, nether, 30, -1) == 1, String("ready in another world"))
+    check(host.chunk_entities_loaded(ctx, overworld, -134217729, 0) == STATUS_BAD_ARGUMENT, String("too far west"))
+    check(host.chunk_entities_loaded(ctx, overworld, 0, 134217728) == STATUS_BAD_ARGUMENT, String("too far south"))
     check(host.block_get(ctx, overworld, floor, mut got) == STATUS_OK and got == 1u32, "the floor read {got}")
     check(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_OK and out.len() == 16384, "the cube read {out.len()} bytes")
     check(host.world_top_y(ctx, overworld, 1, 2, 1, mut top) == STATUS_OK and top == -60, "the top read {top}")

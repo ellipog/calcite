@@ -187,4 +187,6 @@ Jede Region speichert die Ergebnisse bis zum Ende des Ticks zwischen. Eine erneu
 
 Treffen mehrere Regeln zu, hat die Entscheidung des Berechtigungsanbieters Vorrang. Danach folgen die Registrierung des Knotens selbst und schließlich das längste passende Präfix.
 
+Um die Deklaration für `homes.edit` zu finden, importiere `PermissionLookup` aus `calcite.permissions` und beginne mit `var lookup = try PermissionLookup.new("homes.edit")`. Ungültige Namen, etwa mit Großbuchstaben, führen zu `bad_argument`. Rufe im selben Callback für jede Seite der Registrierungen `lookup.add(page)` auf. Nach der letzten Seite liefert `lookup.found()` die passende Registrierung oder `none`. Ein Namensraum gilt nur für Namen, bei denen nach dem Präfix ein Punkt folgt. Die deklarierte Voreinstellung kann von der tatsächlichen Berechtigung eines Spielers abweichen. Prüfe den Zugriff mit `permission_check`.
+
 Die API-Referenz findest du unter [command](api/command.md) und [permission](api/permission.md).

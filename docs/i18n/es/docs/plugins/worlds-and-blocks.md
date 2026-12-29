@@ -296,6 +296,25 @@ La forma es la del propio bloque, sin contar nada de lo que lo rodea. En el mund
 
 La primera de estas llamadas hace que el servidor calcule todos los estados, una sola vez. Ese tiempo no cuenta para el presupuesto de tick de ningún plugin.
 
+### Altura del fluido {#fluid-height}
+
+`FluidState.of(info)` lee un `BlockInfo` sin llamar al servidor. En un bloque seco, `entry` vale `none` y `amount` vale 0. Tanto una fuente (`source`) como un fluido que cae tienen una cantidad de 8. Usa `is_falling()` para comprobar si el fluido cae.
+
+`own_height()` expresa la cantidad en novenos de bloque. `height(above)` devuelve 1 si el bloque justo encima contiene el mismo fluido. En los demás casos devuelve la altura propia del fluido en el bloque. La fuente y sus estados en movimiento comparten una entrada del registro. El agua de un bloque anegado también cuenta como agua.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## Cuándo se fijan los bloques {#when-blocks-are-set}
 
 Las escrituras de una llamada no se fijan mientras corre. El host comprueba cada una cuando la llamada la hace y la guarda con la llamada. Solo una llamada que tiene éxito fija sus bloques: una que devuelve un error, falla o se queda sin tiempo no fija ninguno, mientras que una llamada anterior en el mismo paso sigue fijando los suyos.
@@ -894,6 +913,12 @@ Pide `commands`, `permissions`, `persistence` y `world_write`.
 | `chunk_nbt_read(chunk)` | El NBT del chunk tal como lo guarda Anvil, en un búfer temporal para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para un handle de chunk que ya no sirve. `budget_exceeded` con demasiados búferes temporales. |
 
 Las llamadas de datos de entidades de bloque y chunks requieren una llamada normal de región y un chunk completo en ella. Las escrituras se aplican si la llamada termina bien; las lecturas ven los datos confirmados. El identificador devuelto por `chunk_at` se puede conservar entre llamadas. El de un evento de chunk solo es válido durante su callback. Cada lectura comprueba que el chunk siga completamente cargado en la región de quien llama. Lee el NBT de Anvil sin comprimir con `scratch_read` y libéralo con `scratch_free`.
+
+En una llamada de región o de `whole_world`, `calcite.chunk_view.ChunkView` guarda una copia de un chunk cargado. Usa `ChunkView.section(ctx, world, cx, sy, cz)` para una sección con `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` lee todas las secciones en orden. Ninguna de las dos llamadas carga terreno. Si falla una lectura, se cancela la captura.
+
+`state(x, y, z)` y `biome(x, y, z)` usan X y Z locales de 0 a 15 y la Y del mundo. Devuelven `none` fuera de la copia. `section_non_air(sy)` cuenta los bloques que no son aire en la sección. `contains_state` y `contains_biome` buscan en la copia. Estas consultas no vuelven a leer el mundo.
+
+Para obtener las alturas de las columnas, pasa `some(HEIGHTMAP_WORLD_SURFACE)` como último argumento de `capture`. Esto añade 256 lecturas. `top_y(x, z)` devuelve la Y justo encima del bloque más alto que cumple la condición, o `none` si falta el mapa o la columna queda fuera del chunk.
 
 ## Reflejar y girar una selección {#mirror-and-rotate-a-selection}
 

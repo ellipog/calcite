@@ -296,6 +296,25 @@ Formen är blockets egen, utan hänsyn till det som finns runt om. I världen st
 
 Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
 
+### Vätskehöjd {#fluid-height}
+
+`FluidState.of(info)` läser ett `BlockInfo` utan att anropa servern. I ett torrt block är `entry` lika med `none` och `amount` lika med 0. Både en källa (`source`) och en fallande vätska har mängden 8. Använd `is_falling()` för att se om vätskan faller.
+
+`own_height()` anger mängden i niondelar av ett block. `height(above)` ger 1 om blocket direkt ovanför innehåller samma vätska, annars vätskans egen höjd i blocket. Källan och vätskans flödande tillstånd delar en post i registret. Vatten i ett vattenfyllt block räknas också som vatten.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.
@@ -894,6 +913,12 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 | `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
+
+I ett regionanrop eller ett `whole_world`-anrop sparar `calcite.chunk_view.ChunkView` en kopia av en inläst chunk. Använd `ChunkView.section(ctx, world, cx, sy, cz)` för en sektion där `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` läser alla sektioner i tur och ordning. Inget av anropen läser in terräng. Om en läsning misslyckas avbryts kopieringen.
+
+`state(x, y, z)` och `biome(x, y, z)` tar lokala X- och Z-koordinater från 0 till 15 och världens Y-koordinat. De ger `none` utanför kopian. `section_non_air(sy)` räknar block i sektionen som inte är luft. `contains_state` och `contains_biome` söker i kopian. Dessa anrop läser aldrig från världen igen.
+
+För att få kolumnhöjder anger du `some(HEIGHTMAP_WORLD_SURFACE)` som sista argument till `capture`. Det ger 256 extra läsningar. `top_y(x, z)` ger Y-koordinaten precis ovanför det högsta matchande blocket, eller `none` om höjdkartan saknas eller kolumnen ligger utanför chunken.
 
 ## Spegla och vrida ett urval {#mirror-and-rotate-a-selection}
 
