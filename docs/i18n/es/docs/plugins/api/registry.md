@@ -106,7 +106,7 @@ Resultado: `bytes`. Cantidad de tipos e identificadores numéricos de tipo en Va
 
 ## data_pack_file
 
-Añade un archivo al paquete de datos de este plugin, `plugin/<id>`, como si el plugin lo trajera. Úsalo para archivos que dependen de la configuración del plugin. Gana a un archivo que el plugin traiga en la misma ruta, y una segunda llamada para una ruta reemplaza a la primera. Los archivos valen solo para este arranque, así que añádelos cada vez que el plugin carga. Con `require-trusted-plugins=true` se omiten salvo que el plugin sea de confianza. Un plugin que añade archivos no se puede recargar en vivo.
+Añade un archivo al paquete de datos de este plugin, `plugin/<id>`, como si el plugin lo trajera. Úsalo para archivos que dependen de la configuración del plugin. Gana a un archivo que el plugin traiga en la misma ruta, y una segunda llamada para una ruta reemplaza a la primera. Los archivos valen solo para este arranque, así que añádelos cada vez que el plugin carga. Solo para un plugin que se ejecuta de forma nativa, como el `data/` de un paquete. Un plugin WASM recibe `unsupported`. Con `require-trusted-plugins=true` se omiten salvo que el plugin sea de confianza. Un plugin que añade archivos no se puede recargar en vivo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,7 +118,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `path` | `str` | La ruta del archivo en el paquete, como `data/kettle/recipe/infusion.json`. Cada parte tiene solo letras minúsculas, dígitos, `_`, `-` y `.`; si no, `bad_argument`. |
+| `path` | `str` | La ruta del archivo en el paquete, `data/<namespace>/` y más, como `data/kettle/recipe/infusion.json`, de hasta 200 bytes. Cada parte tiene solo letras minúsculas, dígitos, `_`, `-` y `.`, hasta 100, no empieza ni termina con `.` y no es un nombre que Windows abra como dispositivo, como `con`. Cualquier otra cosa devuelve `bad_argument`, igual que un archivo donde otro añadido necesita una carpeta. |
 | `contents` | `bytes` | Los bytes del archivo. |
 
 Devuelve 0 si la operación se completa correctamente.

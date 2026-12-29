@@ -4910,7 +4910,8 @@ CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loa
 /* Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use
  * it for files that depend on the plugin's config. It wins over a file the plugin ships at the
  * same path, and a second call for a path replaces the first. The files are for this start only,
- * so add them each time the plugin loads. With `require-trusted-plugins=true` they're left out
+ * so add them each time the plugin loads. Only for a plugin running native, as with a bundle's
+ * `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out
  * unless the plugin is trusted. A plugin that adds files can't be reloaded live. (ID 483)
  */
 CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);

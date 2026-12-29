@@ -108,6 +108,6 @@ Serveren åpner det delte biblioteket Wasmtime når den første WASM-pluginen la
 - Få direkte tilgang til systemet. Et `wasm32`-bygg avviser `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.sqlite`, `std.c` og de andre systemmodulene i Calx ved kompilering (se [WebAssembly som målplattform](https://calxlang.com/reference/command/#webassembly-wasm32) i Calx). Bruk i stedet funksjonene til hosten med tilhørende rettigheter, som [data og konfigurasjon](data-and-config.md) og [asynkron I/O](async-io.md).
 - Kjøre parallelt. `parallel for` kjører iterasjonene etter hverandre.
 - Importere annet enn funksjoner fra hosten. Serveren avviser moduler som importerer fra andre moduler enn `calcite_v1`, med unntak av krokene Calx legger til under bygging.
-- Laste inn en datapack. En datapack i `data/` i pakken lastes bare inn for en plugin som kjører native. Med `require-trusted-plugins=true` må pluginen også være klarert.
+- Laste inn en datapack. En datapack i `data/` i pakken lastes bare inn for en plugin som kjører native. Med `require-trusted-plugins=true` må pluginen også være klarert. `data_pack_file` returnerer `unsupported`.
 
 Det er også forskjeller under kjøring. `usize` er på 32 bit, `plugin-heap-mb` begrenser minnet til hver instans og et kall som overskrider tidsbudsjettet, stoppes der det er. Når et kall stoppes eller får panikk, går det modulen hadde i minnet mellom kall, tapt ([Feil](capabilities-and-budgets.md#faults)). Se [konfigurasjonsguiden](../guide/configuration.md#plugins) for detaljer.

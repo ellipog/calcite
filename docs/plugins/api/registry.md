@@ -106,7 +106,7 @@ Result: `bytes`. A VarInt count of recipe types followed by their VarInt registr
 
 ## data_pack_file
 
-Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use it for files that depend on the plugin's config. It wins over a file the plugin ships at the same path, and a second call for a path replaces the first. The files are for this start only, so add them each time the plugin loads. With `require-trusted-plugins=true` they're left out unless the plugin is trusted. A plugin that adds files can't be reloaded live.
+Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use it for files that depend on the plugin's config. It wins over a file the plugin ships at the same path, and a second call for a path replaces the first. The files are for this start only, so add them each time the plugin loads. Only for a plugin running native, as with a bundle's `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out unless the plugin is trusted. A plugin that adds files can't be reloaded live.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,7 +118,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `path` | `str` | The file's path in the pack, such as `data/kettle/recipe/infusion.json`. Every part has only lowercase letters, digits, `_`, `-` and `.`, else `bad_argument`. |
+| `path` | `str` | The file's path in the pack, `data/<namespace>/` and more, such as `data/kettle/recipe/infusion.json`, up to 200 bytes. Each part has only lowercase letters, digits, `_`, `-` and `.`, up to 100 of them, doesn't start or end with `.` and isn't a name Windows opens as a device, such as `con`. Anything else returns `bad_argument`, and so does a file where another added one needs a folder. |
 | `contents` | `bytes` | The file's bytes. |
 
 Returns 0 on success.

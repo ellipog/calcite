@@ -106,7 +106,7 @@ Ergebnis: `bytes`. Die Anzahl der Rezepttypen als VarInt und ihre Registry-IDs a
 
 ## data_pack_file
 
-Fügt dem eigenen Datenpaket dieses Plugins, `plugin/<id>`, eine Datei hinzu, als hätte das Plugin sie mitgeliefert. Gedacht für Dateien, die von der Konfiguration des Plugins abhängen. Sie hat Vorrang vor einer mitgelieferten Datei unter demselben Pfad, und ein zweiter Aufruf für einen Pfad ersetzt den ersten. Die Dateien gelten nur für diesen Start, füge sie also bei jedem Laden des Plugins hinzu. Mit `require-trusted-plugins=true` werden sie ausgelassen, außer das Plugin ist vertrauenswürdig. Ein Plugin, das Dateien hinzufügt, lässt sich nicht im laufenden Betrieb neu laden.
+Fügt dem eigenen Datenpaket dieses Plugins, `plugin/<id>`, eine Datei hinzu, als hätte das Plugin sie mitgeliefert. Gedacht für Dateien, die von der Konfiguration des Plugins abhängen. Sie hat Vorrang vor einer mitgelieferten Datei unter demselben Pfad, und ein zweiter Aufruf für einen Pfad ersetzt den ersten. Die Dateien gelten nur für diesen Start, füge sie also bei jedem Laden des Plugins hinzu. Nur für nativ laufende Plugins, wie beim `data/` eines Bundles. Ein WASM-Plugin erhält `unsupported`. Mit `require-trusted-plugins=true` werden sie ausgelassen, außer das Plugin ist vertrauenswürdig. Ein Plugin, das Dateien hinzufügt, lässt sich nicht im laufenden Betrieb neu laden.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,7 +118,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `path` | `str` | Der Pfad der Datei im Paket, etwa `data/kettle/recipe/infusion.json`. Jeder Teil enthält nur Kleinbuchstaben, Ziffern, `_`, `-` und `.`, sonst `bad_argument`. |
+| `path` | `str` | Der Pfad der Datei im Paket, `data/<namespace>/` und mehr, etwa `data/kettle/recipe/infusion.json`, bis zu 200 Bytes. Jeder Teil enthält nur Kleinbuchstaben, Ziffern, `_`, `-` und `.`, höchstens 100 davon, beginnt und endet nicht mit `.` und ist kein Name, den Windows als Gerät öffnet, etwa `con`. Alles andere gibt `bad_argument` zurück, ebenso eine Datei, wo eine andere hinzugefügte einen Ordner braucht. |
 | `contents` | `bytes` | Die Bytes der Datei. |
 
 Gibt bei Erfolg 0 zurück.

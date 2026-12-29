@@ -106,7 +106,7 @@ Wynik: `bytes`. Liczba typów receptur jako VarInt i ich ID w rejestrze jako Var
 
 ## data_pack_file
 
-Dodaje plik do własnej paczki danych tej wtyczki, `plugin/<id>`, tak jakby wtyczka go dostarczała. Służy do plików zależnych od konfiguracji wtyczki. Ma pierwszeństwo przed plikiem dostarczanym przez wtyczkę pod tą samą ścieżką, a drugie wywołanie dla danej ścieżki zastępuje pierwsze. Pliki obowiązują tylko podczas tego uruchomienia, więc dodawaj je przy każdym ładowaniu wtyczki. Przy `require-trusted-plugins=true` są pomijane, chyba że wtyczka jest zaufana. Wtyczki dodającej pliki nie można przeładować w trakcie działania serwera.
+Dodaje plik do własnej paczki danych tej wtyczki, `plugin/<id>`, tak jakby wtyczka go dostarczała. Służy do plików zależnych od konfiguracji wtyczki. Ma pierwszeństwo przed plikiem dostarczanym przez wtyczkę pod tą samą ścieżką, a drugie wywołanie dla danej ścieżki zastępuje pierwsze. Pliki obowiązują tylko podczas tego uruchomienia, więc dodawaj je przy każdym ładowaniu wtyczki. Tylko dla wtyczki działającej w trybie natywnym, tak jak `data/` w pakiecie. Wtyczka WASM otrzymuje `unsupported`. Przy `require-trusted-plugins=true` są pomijane, chyba że wtyczka jest zaufana. Wtyczki dodającej pliki nie można przeładować w trakcie działania serwera.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,7 +118,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `path` | `str` | Ścieżka pliku w paczce, na przykład `data/kettle/recipe/infusion.json`. Każda część zawiera tylko małe litery, cyfry, `_`, `-` i `.`, w przeciwnym razie `bad_argument`. |
+| `path` | `str` | Ścieżka pliku w paczce, `data/<namespace>/` i dalej, na przykład `data/kettle/recipe/infusion.json`, do 200 bajtów. Każda część zawiera tylko małe litery, cyfry, `_`, `-` i `.`, najwyżej 100 znaków, nie zaczyna się ani nie kończy znakiem `.` i nie jest nazwą, którą Windows otwiera jako urządzenie, na przykład `con`. Wszystko inne zwraca `bad_argument`, podobnie jak plik w miejscu, w którym inny dodany plik potrzebuje folderu. |
 | `contents` | `bytes` | Bajty pliku. |
 
 W razie powodzenia zwraca 0.
