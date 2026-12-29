@@ -82,6 +82,7 @@ description: 插件可以替换的所有游戏系统，例如世界生成、战�
 | `trial_spawner` | 3 | 试炼刷怪笼每次到期尝试调用一次。服务器保留效果、延时与 UUID 跟踪。跳过计为尝试失败。 | 同 `spawner_block`，另含 `ominous`（byte）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本次尝试。 |
 | `caps` | 4 | 每个维度每 tick 在筛选区块前设定所声明类别的上限。维度分为多个区域时，`regional` 为 1。只有此时区域上限才适用，分别限制每个区域内该类别的生物。相距很远的玩家处于不同的区域；远离所有玩家但仍在运算的地方（例如由 `/forceload` 保持加载的区块）也自成一个区域。需用 `provider_claim_ops` 显式选择此操作。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`category`（带命名空间的字符串）、`count`、`global`、`region`、`local`（int）及 `regional`（byte）。 | 字节 `0` 表示原版，也可返回无名 NBT 复合标签，包含可选的 `global`、`region`、`local` int 上限（0 至 1024）。省略的上限维持原版。 |
 | `raid_wave` | 5 | 认领 `minecraft:raid`。每波在抽取组成前调用一次。委托返回原版标记。跳过计作一波，并保留正常倒计时。服务器验证整个列表（含它添加的骑手），并保留袭击状态和队长。 | 小端操作 ID 后跟无名 NBT 复合标签：`world`（long）、`raid`、从 1 开始的 `wave`、`difficulty`、`omen`（int）、`bonus`（byte）、`pos`（XYZ int 数组）及 `limits`（按卫道士、唤魔者、掠夺者、女巫、劫掠兽排序的 int 数组，包含骑手）。 | 字节 `0` 表示原版，`1` 表示跳过，`2` 后跟九字节记录：类型下标和相对方块的小端 f32 X、Z 偏移，范围为 [0, 1)。高度保持不变。 |
+| `spawner_minecart` | 6 | 单独声明 `minecraft:spawner_minecart`。每个到期周期在刷怪尝试前调用一次。跳过后矿车仍可立即重试。替换只对本周期有效。 | 小端序操作 ID，后跟一个无名二进制 NBT 复合标签，包含 `world` 和 `cart`（long 句柄）、`pos`（方块 XYZ 坐标的 int 数组）和 `spawn_data`（复合标签）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本周期。 |
 
 ## combat
 
