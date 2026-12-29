@@ -16653,6 +16653,7 @@ impl Network {
                         _ = con.carried.kept.add(c.pack())
                     }
                 }
+                self.levels[d].set_ready_view(con.player.entity_id, cx, cz, view, con.carried.kept.len() > 0)
             }
             con.player.session = p.session.copy()
             con.player.chain = Chain.from_handed(p.chain.copy()) ?? Chain()
@@ -63060,6 +63061,9 @@ impl Network {
             }
             con.player.sender.ready_again(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
         }
+        if con.carried.kept.len() == 0 {
+            self.levels[con.player.dim].set_ready_view(con.player.entity_id, con.player.center_x, con.player.center_z, con.player.view, false)
+        }
     }
 
     // Puts the player at a place, their motion none (D420), which the client is to accept before
@@ -63159,6 +63163,7 @@ impl Network {
         con.player.center_x = center.x
         con.player.center_z = center.z
         con.player.view = view
+        self.levels[con.player.dim].set_ready_view(con.player.entity_id, center.x, center.z, view, con.carried.kept.len() > 0)
         self.expand_waypoint_bounds(con.player.dim, con)
         if con.player.dim < self.entities.len() {
             if let cx_eb_39402 = mut self.entities[con.player.dim] {
@@ -124776,7 +124781,20 @@ impl Network {
     // Whether any player in `waiters` (collected once per `send_chunks` batch from other
     // in-world connections in the same dimension with unsent chunks) is still waiting for `pos`.
     fn wanted_by(self, waiters: List<usize>, pos: ChunkPos) -> bool {
+        let hot_len = self.player_hot.len()
         for i in waiters {
+            if i < hot_len {
+                let h = self.player_hot[i]
+                if h.valid {
+                    if h.sender_all_sent {
+                        continue
+                    }
+                    let reach = h.sender_view + 2
+                    if (pos.x - h.sender_cx).abs() > reach or (pos.z - h.sender_cz).abs() > reach {
+                        continue
+                    }
+                }
+            }
             if let cx_cb_90907 = self.connections[i] {
                 let other = cx_cb_90907.value else panic("empty conn")
                 if other.player.sender.waiting(pos) {
@@ -177433,25 +177451,56 @@ impl Network {
         }
         let fast_len = self.fast_send.len()
         if self.rider_pending.is_empty() and not self.sending.contain_test {
+            var all_known = true
             var all_fast = true
-            var fast_order = List<(u64, usize)>()
+            var seen: [u64; 4] = [0u64; 4]
+            var fast_order = List<(u64, usize, bool)>()
             fast_order.reserve(self.to_flush.len())
             for c in self.to_flush {
                 let s = c.slot()
-                if s < fast_len and self.fast_send[s].fast_only and self.fast_send[s].conn == some(c) {
-                    if self.fast_send[s].listed {
-                        self.fast_send[s].listed = false
-                        fast_order.push((self.fast_send[s].joined, s))
+                if s < 256usize and s < fast_len and self.fast_send[s].conn == some(c) and self.fast_send[s].joined != u64.MAX {
+                    let word = s >> 6usize
+                    let bit = 1u64 << u64(s & 63usize)
+                    if (seen[word] & bit) == 0u64 {
+                        seen[word] = seen[word] | bit
+                        let is_fast = self.fast_send[s].fast_only
+                        if not is_fast {
+                            all_fast = false
+                            fast_order.push((self.fast_send[s].joined, s, false))
+                        } else if self.fast_send[s].listed {
+                            fast_order.push((self.fast_send[s].joined, s, true))
+                        }
                     }
                 } else {
-                    all_fast = false
+                    all_known = false
                     break
                 }
             }
-            if all_fast {
-                fast_order.sort()
-                for (_, s) in fast_order {
-                    if let fc = self.fast_send[s].conn {
+            if all_known {
+                fast_order.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) })
+                if all_fast {
+                    for (_, s, _) in fast_order {
+                        self.fast_send[s].listed = false
+                        if let fc = self.fast_send[s].conn {
+                            if not self.fast_send[s].raw_buf.is_empty() {
+                                self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
+                                if self.fast_send[s].raw_buf.capacity() > 131072usize {
+                                    self.fast_send[s].raw_buf = List<u8>()
+                                } else {
+                                    self.fast_send[s].raw_buf.clear()
+                                }
+                            }
+                        }
+                    }
+                    self.to_flush.clear()
+                    self.keep_compressed()
+                    return
+                }
+                var problems = List<String>()
+                for (_, s, is_fast) in fast_order {
+                    let fc = self.fast_send[s].conn else continue
+                    if is_fast {
+                        self.fast_send[s].listed = false
                         if not self.fast_send[s].raw_buf.is_empty() {
                             self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
                             if self.fast_send[s].raw_buf.capacity() > 131072usize {
@@ -177460,14 +177509,42 @@ impl Network {
                                 self.fast_send[s].raw_buf.clear()
                             }
                         }
+                        continue
+                    }
+                    if not self.owns(fc) {
+                        continue
+                    }
+                    self.drain_fast_send_slot_keep_play(s)
+                    problems.clear()
+                    var panicked = false
+                    var do_resync = false
+                    var was_listed = false
+                    if let cx_cb_137243 = mut self.connections[s] {
+                        if let con = mut cx_cb_137243.value {
+                            if con.listed {
+                                was_listed = true
+                                con.listed = false
+                                self.sending.dispatch(fc, mut con.out, mut problems, self.link)
+                                panicked = con.out.panicked != none
+                                do_resync = not panicked and problems.is_empty()
+                            }
+                        }
+                    }
+                    if not was_listed {
+                        if s < self.fast_send.len() {
+                            self.fast_send[s].listed = false
+                        }
+                    } else if do_resync {
+                        self.sync_fast_send_slot(s)
+                    } else if panicked or not problems.is_empty() {
+                        var con = self.take_conn(s) else continue
+                        self.failed(mut con, problems.copy())
+                        self.put_conn(s, con)
                     }
                 }
                 self.to_flush.clear()
                 self.keep_compressed()
                 return
-            }
-            for (_, s) in fast_order {
-                self.fast_send[s].listed = true
             }
         }
         var by_slot = OpenHashMap<usize, Conn>()

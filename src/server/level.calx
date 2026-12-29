@@ -4436,6 +4436,15 @@ struct WideSpawning {
     near: List<ChunkPos> = []
 }
 
+struct ReadySlot {
+    player: i32
+    cx: i32 = 0
+    cz: i32 = 0
+    reach: i32 = -1
+    always: bool = true
+    chunks: List<i64> = List<i64>()
+}
+
 pub struct Level {
     env_owner: Shared<u8> = Shared(0u8)
     pub custom_block_entities: Shared<PluginRegistries>? = none
@@ -5142,7 +5151,8 @@ pub struct Level {
     // For each player by entity ID, the chunks that came to be ready to send since their sender
     // last took them, in the order they came, for it to keep waiting as `onChunkReadyToSend`
     // marks them for each player (CAL-501).
-    ready_for: OpenHashMap<i32, List<i64>> = OpenHashMap<i32, List<i64>>()
+    ready_index: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
+    ready_slots: List<ReadySlot> = List<ReadySlot>()
     // The chunks whose entities are in the tick list, `Visibility.TICKING`: those whose holder's
     // chunk ticks its entities, from the main-thread pass after it came to, as
     // `scheduleFullChunkPromotion` tells the entity manager on vanilla's main-thread executor,
@@ -12394,24 +12404,24 @@ impl Level {
         self.track_vis_gen += 1
         let cx = i32.wrap(k)
         let cz = i32.wrap(k >> 32)
-        if self.track_vis_ring.len() < 256usize {
-            while self.track_vis_ring.len() < 256usize {
+        if self.track_vis_ring.len() < 4096usize {
+            while self.track_vis_ring.len() < 4096usize {
                 self.track_vis_ring.push((0, 0))
             }
         }
-        self.track_vis_ring[usize.wrap(self.track_vis_gen & 255u64)] = (cx, cz)
+        self.track_vis_ring[usize.wrap(self.track_vis_gen & 4095u64)] = (cx, cz)
     }
 
     pub fn track_vis_changed_near(self, since: u64, cx: i32, cz: i32, radius: i32) -> bool {
         if self.track_vis_gen == since {
             return false
         }
-        if self.track_vis_gen < since or self.track_vis_gen - since > 256u64 or self.track_vis_ring.len() < 256usize {
+        if self.track_vis_gen < since or self.track_vis_gen - since > 4096u64 or self.track_vis_ring.len() < 4096usize {
             return true
         }
         var g = since + 1
         while g <= self.track_vis_gen {
-            let (x, z) = self.track_vis_ring[usize.wrap(g & 255u64)]
+            let (x, z) = self.track_vis_ring[usize.wrap(g & 4095u64)]
             if (x - cx).abs() <= radius and (z - cz).abs() <= radius {
                 return true
             }
@@ -12426,12 +12436,12 @@ impl Level {
         if self.track_vis_gen == since {
             return true
         }
-        if self.track_vis_gen < since or self.track_vis_gen - since > 256u64 or self.track_vis_ring.len() < 256usize {
+        if self.track_vis_gen < since or self.track_vis_gen - since > 4096u64 or self.track_vis_ring.len() < 4096usize {
             return false
         }
         var g = since + 1
         while g <= self.track_vis_gen {
-            let (x, z) = self.track_vis_ring[usize.wrap(g & 255u64)]
+            let (x, z) = self.track_vis_ring[usize.wrap(g & 4095u64)]
             if (x - cx).abs() <= radius and (z - cz).abs() <= radius {
                 let k = pack_chunk(x, z)
                 if not out.contains(k) {
@@ -12705,21 +12715,58 @@ impl Level {
             return
         }
         var keys = List<i64>()
+        keys.reserve(self.light_owed.len())
+        var min_kx = i32.MAX
+        var max_kx = i32.MIN
+        var min_kz = i32.MAX
+        var max_kz = i32.MIN
         for k in self.light_owed {
-            keys.push(k)
-        }
-        self.light_owed.clear()
-        for k in keys {
             if not self.ticking.contains(k) {
                 continue
             }
+            keys.push(k)
+            let kx = i32.wrap(k)
+            let kz = i32.wrap(k >> 32)
+            if kx < min_kx { min_kx = kx }
+            if kx > max_kx { max_kx = kx }
+            if kz < min_kz { min_kz = kz }
+            if kz > max_kz { max_kz = kz }
+        }
+        self.light_owed.clear()
+        if keys.is_empty() {
+            return
+        }
+        for k in keys {
             self.send_ready.insert(k)
             self.bump_track_vis(k)
-            for ready in mut self.ready_for.values() {
-                ready.push(k)
-            }
             self.on_chunk_ready_to_broadcast(k)
             self.debug_chunk_ready(k)
+        }
+        let n_slots = self.ready_slots.len()
+        for si in 0usize..n_slots {
+            let always = self.ready_slots[si].always
+            if always {
+                for k in keys {
+                    self.ready_slots[si].chunks.push(k)
+                }
+                continue
+            }
+            let reach = self.ready_slots[si].reach
+            if reach < 0 {
+                continue
+            }
+            let px = self.ready_slots[si].cx
+            let pz = self.ready_slots[si].cz
+            if max_kx < px - reach or min_kx > px + reach or max_kz < pz - reach or min_kz > pz + reach {
+                continue
+            }
+            for k in keys {
+                let kx = i32.wrap(k)
+                let kz = i32.wrap(k >> 32)
+                if (kx - px).abs() <= reach and (kz - pz).abs() <= reach {
+                    self.ready_slots[si].chunks.push(k)
+                }
+            }
         }
     }
 
@@ -12753,32 +12800,60 @@ impl Level {
     /// order they came, which `onChunkReadyToSend` marks to be sent to each player who sees them;
     /// from now on, those that come in are kept for them (CAL-501).
     pub fn has_ready(self, player: i32) -> bool {
-        if let ready = self.ready_for.find(player) {
-            return not ready.is_empty()
+        if let idx = self.ready_index.get(player) {
+            return not self.ready_slots[idx].chunks.is_empty()
         }
         return true
     }
 
     pub fn has_ready_chunks(self, player: i32) -> bool {
-        if let ready = self.ready_for.find(player) {
-            return not ready.is_empty()
+        if let idx = self.ready_index.get(player) {
+            return not self.ready_slots[idx].chunks.is_empty()
         }
         return false
     }
 
+    pub fn set_ready_view(mut self, player: i32, cx: i32, cz: i32, view: i32, always: bool) {
+        let reach = if view < 0 { -1 } else { view + 2 }
+        if let idx = self.ready_index.get(player) {
+            self.ready_slots[idx].cx = cx
+            self.ready_slots[idx].cz = cz
+            self.ready_slots[idx].reach = reach
+            self.ready_slots[idx].always = always
+        } else {
+            let idx = self.ready_slots.len()
+            self.ready_slots.push(ReadySlot { player: player, cx: cx, cz: cz, reach: reach, always: always })
+            self.ready_index.insert(player, idx)
+        }
+    }
+
     pub fn take_ready(mut self, player: i32) -> List<i64> {
-        if let ready = mut self.ready_for.find(player) {
-            let out = ready.copy()
-            ready.clear()
+        if let idx = self.ready_index.get(player) {
+            if self.ready_slots[idx].chunks.is_empty() {
+                return List<i64>()
+            }
+            let out = self.ready_slots[idx].chunks.copy()
+            self.ready_slots[idx].chunks.clear()
             return out
         }
-        self.ready_for.insert(player, List<i64>())
+        let idx = self.ready_slots.len()
+        self.ready_slots.push(ReadySlot { player: player })
+        self.ready_index.insert(player, idx)
         return List<i64>()
     }
 
     /// The chunks that come in are no longer kept for the player `player`, who's out of the level.
     pub fn stop_ready(mut self, player: i32) {
-        _ = self.ready_for.remove(player)
+        let idx = self.ready_index.remove(player) else return
+        let last = self.ready_slots.len() - 1usize
+        if idx != last {
+            let moved = self.ready_slots.pop()!
+            let moved_id = moved.player
+            self.ready_slots[idx] = moved
+            self.ready_index.insert(moved_id, idx)
+        } else {
+            _ = self.ready_slots.pop()
+        }
     }
 
     /// Lets players' tickets load `most` chunks at once, rather than `PLAYER_LOADS`, before any
