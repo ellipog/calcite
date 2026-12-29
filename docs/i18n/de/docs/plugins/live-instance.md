@@ -467,6 +467,7 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_loot` | Ermittelt zufällige Beute anhand einer Beutetabelle. |
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Prüfe oder erlaube die einmalige Nutzung von `/trigger`. Beim Sperren oder Freigeben wird ein fehlender Punktestand mit 0 angelegt. Wert, Anzeigename und Zahlenformat eines bestehenden Punktestands bleiben erhalten. Ein erfolgreicher Befehl sperrt ihn wieder. |
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 

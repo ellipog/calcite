@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
 
 結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。
+
+## live_score_triggerable
+
+スコアの保持者が `/trigger` を使えるか確認します。スコアがない場合、ロック中の場合、基準が異なる場合は false を返します。目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_set_triggerable
+
+ロック状態を変更したか、スコアを作成した場合に true を返します。どちらの設定でもスコアがなければ 0 で作成します。基準が `trigger` 以外なら `conflict`、目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+| `triggerable` | `bool` | true で `/trigger` を 1 回許可し、false でスコアをロックします。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

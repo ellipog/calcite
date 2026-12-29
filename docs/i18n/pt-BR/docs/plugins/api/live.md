@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
 
 Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.
+
+## live_score_triggerable
+
+Verifica se o titular pode usar `/trigger`. Retorna false se a pontuação não existir, estiver bloqueada ou o critério for outro. Retorna `not_found` se o objetivo não existir e `bad_argument` se o nome do titular estiver vazio ou for longo demais para enviar ou salvar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `holder` | `str` | O nome de um jogador ou de outro titular da pontuação. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_score_set_triggerable
+
+Retorna true se o bloqueio mudou ou uma pontuação foi criada. Ambas as opções criam a pontuação com valor zero se ela não existir. Retorna `conflict` se o critério não for `trigger`, `not_found` se o objetivo não existir e `bad_argument` se o nome do titular estiver vazio ou for longo demais para enviar ou salvar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `holder` | `str` | O nome de um jogador ou de outro titular da pontuação. |
+| `triggerable` | `bool` | Use true para permitir um uso de `/trigger` ou false para bloquear a pontuação. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

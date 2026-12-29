@@ -467,6 +467,7 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_loot` | Losuje łup z tabeli łupów. |
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Sprawdź lub zezwól na jednorazowe użycie `/trigger`. Zarówno zablokowanie, jak i odblokowanie tworzy brakujący wynik o wartości 0. Istniejący wynik zachowuje wartość, wyświetlaną nazwę i format liczby. Po pomyślnym wykonaniu polecenia wynik znów jest zablokowany. |
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
 

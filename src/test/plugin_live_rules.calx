@@ -8,8 +8,8 @@ import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
 import test.support.hostile.{Rig, stopped}
-import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
-import test.support.plugin_fixture.{live_fixture, run_child}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child, typed}
 
 const ID: str = "probe"
 
@@ -214,6 +214,27 @@ impl Probe {
                 if (try WorldClock.live(ctx, id)).id == id and id.starts_with("minecraft:") { clocks += 1 }
             }
             say(ctx, "vanilla {same} {clocks}")
+        } else if n == 10 {
+            _ = try ctx.live_objective_add("choice", "trigger", [])
+            say(ctx, "missing {try ctx.live_score_triggerable("choice", "Steve")}, dummy {try ctx.live_score_triggerable("turns", "Steve")}")
+            if let err(e) = ctx.live_score_triggerable("absent", "Steve") { say(ctx, "query: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("absent", "Steve", false) { say(ctx, "set: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("turns", "Steve", true) { say(ctx, "dummy: {e.name()}") }
+            if let err(e) = ctx.live_score_triggerable("choice", "") { say(ctx, "empty: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "", true) { say(ctx, "holder: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "x".repeat(32768), false) { say(ctx, "packet: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "🎆".repeat(10923), true) { say(ctx, "save: {e.name()}") }
+            let scores = try ctx.live_scores("choice")
+            say(ctx, "no scores {scores.len() == 4 + usize(u32_le(scores, 0))}")
+        } else if n == 11 or n == 12 or n == 13 {
+            let who = if n == 13 { String("Guest") } else { String("Steve") }
+            let was = try ctx.live_score_triggerable("choice", who)
+            let changed = try ctx.live_score_set_triggerable("choice", who, n != 11)
+            let again = try ctx.live_score_set_triggerable("choice", who, n != 11)
+            say(ctx, "{who} {was} -> {try ctx.live_score_triggerable("choice", who)}, changed {changed} {again}")
+        } else if n == 14 {
+            let score = try ctx.live_text_resolve(world, nbt("\{score:\{name:'Steve',objective:'choice'\}\}"), 0, -60, 0)
+            say(ctx, "{text(score)} usable {try ctx.live_score_triggerable("choice", "Steve")}")
         }
     }
 }
@@ -228,6 +249,44 @@ fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
 fn sent(rig: mut Rig, slot: usize, d: usize) -> (i32, bool) {
     var data = List<u8>()
     return rig.server.sent_chunks_for_test(rig.clients[slot].id, d, 0, 0, mut data)
+}
+
+// A new tracked score is sent once. The trigger lock is only on the server.
+fn score_packets(rig: mut Rig, player: usize, expected: usize) {
+    let got = hears(mut rig, player)
+    assert(got.filter(|p| p == "set_score").len() == expected and not got.contains("reset_score"), "expected {expected} score updates in {got}")
+}
+
+fn triggers(rig: mut Rig, steve: usize) {
+    _ = lines(mut rig)
+    says(mut rig, steve, 10, [
+        "missing false, dummy false", "query: not_found", "set: not_found", "dummy: conflict",
+        "empty: bad_argument", "holder: bad_argument", "packet: bad_argument", "save: bad_argument", "no scores true",
+    ])
+    rig.console("scoreboard objectives setdisplay sidebar choice")
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 11, ["Steve false -> false, changed true false"])
+    score_packets(mut rig, steve, 1)
+    says(mut rig, steve, 12, ["Steve false -> true, changed true false"])
+    says(mut rig, steve, 11, ["Steve true -> false, changed true false"])
+    score_packets(mut rig, steve, 0)
+    let command = String("trigger choice add 3")
+    let denied = typed(mut rig, steve, command)
+    assert(denied.contains("commands.trigger.failed.unprimed"), "{denied}")
+    says(mut rig, steve, 14, ["\"0\" usable false"])
+    says(mut rig, steve, 12, ["Steve false -> true, changed true false"])
+    score_packets(mut rig, steve, 0)
+    let accepted = typed(mut rig, steve, command)
+    assert(accepted.contains("commands.trigger.add.success"), "{accepted}")
+    score_packets(mut rig, steve, 1)
+    let twice = typed(mut rig, steve, command)
+    assert(twice.contains("commands.trigger.failed.unprimed"), "{twice}")
+    says(mut rig, steve, 14, ["\"3\" usable false"])
+    score_packets(mut rig, steve, 0)
+    says(mut rig, steve, 13, ["Guest false -> true, changed true false"])
+    score_packets(mut rig, steve, 1)
+    rig.clients[steve].listening = false
 }
 
 pub fn main() {
@@ -298,6 +357,7 @@ pub fn main() {
         rig.tick()
     }
     assert(sent(mut rig, alex, other) == (STATUS_OK, true))
+    triggers(mut rig, steve)
     stopped(mut rig)
     went(got, [
         "command [a command, worlds 3]",

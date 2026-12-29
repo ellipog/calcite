@@ -3904,4 +3904,20 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
     return t->chunk_entities_loaded(t->host, ctx, world, chunk_x, chunk_z);
 }
 
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 483u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_score_triggerable) + sizeof(t->live_score_triggerable) || t->live_score_triggerable == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_score_triggerable(t->host, ctx, objective_ptr, objective_len, holder_ptr, holder_len);
+}
+
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 484u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_score_set_triggerable) + sizeof(t->live_score_set_triggerable) || t->live_score_set_triggerable == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_score_set_triggerable(t->host, ctx, objective_ptr, objective_len, holder_ptr, holder_len, triggerable);
+}
+
 #endif

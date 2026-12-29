@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
 
 Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per original cell after crafting. Then how many returns didn't fit, as a little-endian `u32`, and for each its slot as a little-endian `u32` and its stack, in slot order. The ID and each stack start with their byte length as a little-endian `u32`. Later versions may add to the end, so ignore what follows.
+
+## live_score_triggerable
+
+Checks whether the holder can use `/trigger`. Returns false for a missing or locked score or another criterion. Returns `not_found` for a missing objective and `bad_argument` for an empty holder or one too long to send or save.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `holder` | `str` | A player's name or another score holder. |
+
+Returns 1 for yes and 0 for no.
+
+## live_score_set_triggerable
+
+Returns true if it changed the lock or created a score. Either setting creates a missing score at zero. Returns `conflict` unless the criterion is `trigger`, `not_found` for a missing objective and `bad_argument` for an empty holder or one too long to send or save.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `holder` | `str` | A player's name or another score holder. |
+| `triggerable` | `bool` | True to allow one use of `/trigger`, false to lock the score. |
+
+Returns 1 for yes and 0 for no.

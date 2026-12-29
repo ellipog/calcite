@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
 
 Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.
+
+## live_score_triggerable
+
+Sprawdza, czy właściciel wyniku może użyć `/trigger`. Zwraca false, gdy wynik nie istnieje, jest zablokowany lub kryterium jest inne. Zwraca `not_found`, gdy brakuje celu, oraz `bad_argument`, gdy nazwa właściciela jest pusta albo za długa, by ją wysłać lub zapisać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Nazwa gracza lub innego właściciela wyniku. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_set_triggerable
+
+Zwraca true, jeśli zmieniono blokadę lub utworzono wynik. Oba ustawienia tworzą brakujący wynik o wartości 0. Zwraca `conflict`, jeśli kryterium jest inne niż `trigger`, `not_found`, gdy brakuje celu, oraz `bad_argument`, gdy nazwa właściciela jest pusta albo za długa, by ją wysłać lub zapisać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Nazwa gracza lub innego właściciela wyniku. |
+| `triggerable` | `bool` | Ustaw true, aby pozwolić na jednorazowe użycie `/trigger`, lub false, aby zablokować wynik. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

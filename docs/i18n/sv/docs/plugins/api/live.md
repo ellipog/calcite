@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
 
 Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_score_triggerable
+
+Kontrollerar om innehavaren kan använda `/trigger`. Ger false om poängposten saknas, är låst eller har ett annat kriterium. Ger `not_found` om målet saknas och `bad_argument` om innehavarens namn är tomt eller för långt för att skickas eller sparas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `holder` | `str` | Namnet på en spelare eller en annan poänginnehavare. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score_set_triggerable
+
+Ger true om låsningen ändrades eller en poängpost skapades. Båda inställningarna skapar en post med värdet 0 om den saknas. Ger `conflict` om kriteriet inte är `trigger`, `not_found` om målet saknas och `bad_argument` om innehavarens namn är tomt eller för långt för att skickas eller sparas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `holder` | `str` | Namnet på en spelare eller en annan poänginnehavare. |
+| `triggerable` | `bool` | Välj true för att tillåta en användning av `/trigger` eller false för att låsa poängposten. |
+
+Returnerar 1 för ja och 0 för nej.

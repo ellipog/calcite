@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
 
 结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_score_triggerable
+
+检查分数持有者能否使用 `/trigger`。如果分数不存在、已锁定或目标采用其他准则，则返回 false。目标不存在时返回 `not_found`。持有者名称为空或过长而无法发送或保存时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `holder` | `str` | 玩家或其他分数持有者的名称。 |
+
+是则返回 1，否则返回 0。
+
+## live_score_set_triggerable
+
+更改了锁定状态或创建了分数时返回 true。无论采用哪种设置，如果分数不存在，就会创建一条值为 0 的记录。目标准则不是 `trigger` 时返回 `conflict`，目标不存在时返回 `not_found`，持有者名称为空或过长而无法发送或保存时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `holder` | `str` | 玩家或其他分数持有者的名称。 |
+| `triggerable` | `bool` | 设为 true 允许使用一次 `/trigger`，设为 false 锁定该分数。 |
+
+是则返回 1，否则返回 0。

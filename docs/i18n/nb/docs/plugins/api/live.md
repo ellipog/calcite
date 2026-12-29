@@ -2671,3 +2671,42 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
 
 Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
+
+## live_score_triggerable
+
+Sjekker om innehaveren kan bruke `/trigger`. Gir false hvis poengsummen mangler eller er låst, eller hvis kriteriet er et annet. Gir `not_found` hvis målet mangler og `bad_argument` hvis navnet på innehaveren er tomt eller for langt til å sendes eller lagres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Navnet på en spiller eller en annen innehaver av poengsummen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score_set_triggerable
+
+Gir true hvis låsen ble endret eller en poengsum ble opprettet. Begge innstillingene oppretter en manglende poengsum med verdien 0. Gir `conflict` hvis kriteriet ikke er `trigger`, `not_found` hvis målet mangler og `bad_argument` hvis navnet på innehaveren er tomt eller for langt til å sendes eller lagres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.95 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Navnet på en spiller eller en annen innehaver av poengsummen. |
+| `triggerable` | `bool` | Bruk true for å tillate én bruk av `/trigger` eller false for å låse poengsummen. |
+
+Returnerer 1 for ja og 0 for nei.

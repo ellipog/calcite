@@ -467,6 +467,7 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_loot` | Rolls a loot table. |
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Check or allow one use of `/trigger`. Both lock settings create a missing score at zero. The value, display name and number format of an existing score stay the same. A successful command locks the score again. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
