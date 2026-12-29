@@ -243,6 +243,23 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+### 設置済みの旗 {#placed-banners}
+
+`placed_banner_layers` は地面や壁に設置した旗の `BannerLayer` のリストを順番に読み取ります。無地の旗では空のリストを返します。`set_placed_banner_layers` には `world_write` が必要で、模様だけを置き換えます。`[]` を渡すと模様を消せます。名前、地の色、向きは変わりません。
+
+リストが空でなければ、SDK は `block_entity_nbt_merge` をキューに入れる前に、アイテムのコーデックでリスト全体を検証します。データパック内の名前付き模様も検証の対象です。インベントリは変わりません。変更後の旗のデータ全体が読み取り上限の 1 MiB に収まる必要があります。リージョン呼び出しが正常に終了するまでは、同じ呼び出し内で読み取れるのは変更前の模様です。後から別の置き換えで上書きされることがあります。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## ブロックのデータと面 {#block-data-and-faces}
 
 `BlockFace.relative` はブロック単位で位置をずらし、座標が範囲を超えると `none` を返します。`axis()` と `id()` に値があるのはブロックの 6 面だけです。この例では、指定したブロックの真上にあるオークの階段を、形や向きを保ったまま水没させます。

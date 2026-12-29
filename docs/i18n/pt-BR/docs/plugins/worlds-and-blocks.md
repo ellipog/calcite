@@ -243,6 +243,23 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
+### Estandartes colocados {#placed-banners}
+
+`placed_banner_layers` lê em ordem a lista de `BannerLayer` de um estandarte no chão ou na parede. Um estandarte sem padrões retorna uma lista vazia. `set_placed_banner_layers` requer `world_write` e substitui apenas os padrões. Passe `[]` para removê-los. O nome, a cor de fundo e a orientação permanecem iguais.
+
+Antes de colocar `block_entity_nbt_merge` na fila, o SDK verifica a lista inteira com o codec de itens se houver camadas, inclusive os padrões nomeados dos pacotes de dados. O inventário permanece intacto. O estandarte inteiro deve caber no limite de leitura de 1 MiB. Em uma chamada de região, as leituras ainda mostram as camadas anteriores até a chamada terminar com sucesso. Outra substituição pode sobrescrever a sua.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Dados e faces dos blocos {#block-data-and-faces}
 
 `BlockFace.relative` conta passos na grade de blocos e retorna `none` se uma coordenada sair do intervalo permitido. Apenas as seis faces do bloco têm eixo (`axis()`) e identificador (`id()`). Este exemplo enche de água a escada de carvalho acima de um bloco sem mudar a forma nem a orientação dela.

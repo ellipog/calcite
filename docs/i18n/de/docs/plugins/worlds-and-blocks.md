@@ -243,6 +243,23 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
 
+### Platzierte Banner {#placed-banners}
+
+`placed_banner_layers` liest die `BannerLayer` eines stehenden oder an der Wand hängenden Banners der Reihe nach. Bei einem einfarbigen Banner ist die Liste leer. `set_placed_banner_layers` erfordert `world_write` und ersetzt nur die Muster. Mit `[]` entfernst du sie. Name, Grundfarbe und Ausrichtung bleiben erhalten.
+
+Vor dem Einreihen von `block_entity_nbt_merge` prüft das SDK die gesamte nicht leere Liste mit dem Gegenstands-Codec, einschließlich benannter Muster aus Datenpaketen. Das Inventar bleibt unverändert. Das gesamte Banner muss weiterhin in das Leselimit von 1 MiB passen. In einem Regionsaufruf liest du bis zu dessen erfolgreichem Abschluss noch die alten Muster. Eine spätere Ersetzung kann deine Änderung überschreiben.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blockdaten und Seiten {#block-data-and-faces}
 
 `BlockFace.relative` zählt Schritte im Blockraster und liefert bei einem Koordinatenüberlauf `none`. Nur die sechs Seiten eines Blocks haben eine Achse (`axis()`) und eine ID (`id()`). Dieses Beispiel füllt die Eichentreppe über einem Block mit Wasser. Form und Ausrichtung bleiben erhalten.
