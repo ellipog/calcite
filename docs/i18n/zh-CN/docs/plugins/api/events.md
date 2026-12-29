@@ -83,6 +83,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | 否 | 本次会话结束的原因。自 1.99 起可用。 |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | 否 | 初始的相对标志。`to` 中始终使用绝对坐标。 |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `drop_leads` | `bool` | 是 | 本次点击解开的拴绳是否会作为物品掉落。默认为 `true`。设为 `false` 可阻止掉落，同时保留点击操作。自 1.110 起可用。 |
 
 ## block_break
 
@@ -272,6 +275,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
 | `item` | `item` | 否 | 其物品堆叠。 |
+| `remaining` | `i32` | 否 | 按首个处理器运行前的物品栏状态，预计会留在地上的物品数量。自 1.108 起可用。 |
+| `show_pickup` | `bool` | 是 | 拾取整堆物品时，是否向追踪该物品的玩家发送拾取动画。初始值为 true。客户端会同时播放拾取音效。自 1.108 起可用。 |
 
 ## item_consumed
 
@@ -431,6 +436,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `amount` | `f32` | 是 | 生命值点数，须为不小于 0 的有限值。 |
 | `reason` | `str` | 否 | 恢复原因：`eating`、`peaceful`、`regen`、`magic` 或 `wither`。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | 否 | 使生命值恢复的具体原因。自 1.111 起提供。旧版宿主仅通过 `reason` 表明原因。 可选。 |
 
 ## effect_apply
 
@@ -1676,3 +1682,36 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `index` | `i32` | 否 | 这只幻翼在原始群体中的序号，从零开始。 |
 | `count` | `i32` | 否 | 取消任何一次尝试之前随机选出的幻翼数量。 |
 | `abort_group` | `bool` | 是 | 设为 true 并取消事件可跳过这名玩家这群幻翼的其余成员。默认为 false。其他玩家仍会轮到各自的生成尝试。 |
+
+## entity_effect_tick
+
+一个生效中的状态效果即将起作用。取消只会跳过本次作用，计时仍会继续。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受影响的玩家、生物或盔甲架。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 当前生效的状态效果。 |
+| `duration` | `i32` | 否 | 本次作用前的剩余刻数，-1 表示无限。 |
+| `amplifier` | `i32` | 否 | 效果等级减一。 |
+| `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## fishing_hook_progress
+
+鱼开始靠近、咬钩或脱钩。此通知无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | 否 | 鱼钩处刚刚发生的变化。 |
+| `ticks` | `i32` | 否 | 鱼靠近或咬钩时的计时器初值。鱼脱钩时为零。降雨和上方的遮挡会影响鱼靠近的速度。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |

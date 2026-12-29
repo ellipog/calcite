@@ -420,7 +420,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 ## player_entity
 
-返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用也接受该句柄，但 `entity_remove` 和 `entity_nbt_merge` 除外，它们对玩家返回 `denied`。
+返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用也接受该句柄，但 `entity_remove`、`entity_nbt_merge` 和 `entity_nbt_remove` 除外，它们对玩家返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1481,13 +1481,32 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 
 结果： `i64`. 正数请求编号。此时尚未确认到达。
 
+## player_reconfigure
+
+请求让一名正在游戏中的玩家重新进入配置阶段。还需要 `modded_clients`。在下一个服务器刻的同步点，每名玩家只处理第一个请求。注册表同步后，仅执行本插件选定的任务。在该任务的网络回调中调用 `config_task_finish` 以恢复游戏或拒绝客户端。成功仅表示请求已排队。玩家忙碌时返回 `conflict`；客户端经过协议转换或网关以及录制期间返回 `unsupported`；任务属于其他插件时返回 `denied`；玩家已死亡或已在配置中时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `task` | [`handle:config_task`](README.md#handles) | 由本插件注册的配置任务。 |
+
+成功时返回 0。
+
 ## player_ally_rules
 
 读取本插件为该玩家设置的临时盟友规则，包括本次调用内的更改。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 482 | 1.93 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1497,15 +1516,15 @@ int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
 
-结果： `bytes`. 网络格式的 NBT 复合标签，将每条规则的键映射到一个队伍名称。
+结果： `bytes`. 网络格式的 NBT 复合标签。每条规则的键对应一个包含 `team` 的复合标签。以后的版本可能会增加字段。
 
 ## player_set_ally_rule
 
-为玩家添加或替换一条规则。指定的队伍存在时，盟友判定会包含该队伍的生物和盔甲架。队伍归属和 PvP 不变。所有插件合计添加第五个键时会返回 `budget_exceeded`。玩家断开连接、插件禁用或重载、服务器重启时规则失效。
+为玩家添加或替换一条规则。指定的队伍存在时，盟友判定会包含该队伍的生物和盔甲架。队伍归属和 PvP 不变。所有插件合计添加第五个键时会返回 `budget_exceeded`。以后的版本可能会放宽。玩家断开连接、插件禁用或重载、服务器重启时规则失效。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.93 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
@@ -1515,7 +1534,7 @@ int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uin
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
 | `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
-| `team` | `str` | 队伍名称，由 1 至 16 个 ASCII 字母、数字、点、下划线或连字符组成。 |
+| `team` | `str` | 队伍名称，最长 128 字节。与 `/team add` 相同，可用 ASCII 字母、数字、点、下划线、连字符和加号。 |
 
 成功时返回 0。
 
@@ -1525,7 +1544,7 @@ int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.93 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);

@@ -66,8 +66,23 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
+| `server_plugins` | Aktivierte Plugins in Ladereihenfolge, pro Zeile ein Paar `id version` ohne Build-Metadaten. Außerhalb der Weltgenerierung. Benötigt `messaging`. | `budget_exceeded` bei mehr als 1 MiB. |
 | `random_u64` | 64 Bit aus dem eigenen Zufallsdatenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Im Netzwerk-Scope nicht verfügbar. | |
 | `random_bytes` | `len` Bytes aus demselben Zufallsdatenstrom. Im Netzwerk-Scope nicht verfügbar. | `bad_argument` bei mehr als 65.536 Bytes. |
+
+`PluginList` aus `calcite.plugins` liest eine Momentaufnahme. `entries` behält die Reihenfolge bei, `enabled` prüft die genaue ID und `version` liefert für ein fehlendes Plugin `none`. In `on_load` gibt es zur eigenen ID aus `plugin_id` noch keine Version, beim Neuladen noch die alte. Scheitert der Austausch, bleibt die alte Version aktiv. Nach `plugin_enabled` oder `plugin_disabled` erneut lesen.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` legt die Reihenfolge für vorhandene kompatible Plugins fest. Ein aufgeführtes Plugin muss keinen Dienst anbieten. `plugin_services` zeigt die Versionen. Zum Aufrufen eines Dienstes holst du dir das Handle mit `service_lookup`.
 
 ## IDs und Text {#ids-and-text}
 
@@ -97,6 +112,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 ```
 
 `contains` schließt die Flächen an den kleineren Koordinaten ein und die an den größeren aus. `ray_trace` liefert die erste Fläche in Reichweite, bei einem Start im Inneren die Austrittsfläche. Bei einem Fehlschuss oder einem Nullvektor als Richtung ist das Ergebnis `none`. Geprüft wird nur der angegebene Quader. Blöcke im Weg halten den Strahl nicht auf. `player_location` liegt an den Füßen des Spielers. Erhöhe `y` vor dem Zielen also auf Augenhöhe, bei einem stehenden Spieler um 1,62 Blöcke.
+
+`block_path(start, end, limit)` durchläuft ganze Blöcke einschließlich der beiden Endpunkte. Bei einer ungültigen Koordinate oder mehr als `limit` Blöcken erhältst du `none`. Durchlaufe das Ergebnis mit `for` oder rufe für jede Position `next()` auf. `remaining()` liefert die Anzahl der übrigen. Trifft die Linie mehrere Flächen zugleich, folgt sie erst Z, dann Y und zuletzt X. Ein Punkt auf einer Fläche gehört zum Block auf der Seite mit der höheren Koordinate. Endet die Linie dort, wo `live_clip` eine Ost-, Süd- oder Oberseite getroffen hat, fehlt deshalb der getroffene Block. Dabei werden weder Blöcke gelesen noch Chunks geladen.
 
 ## Zugriff auf die gesamte Welt {#the-whole-world}
 
@@ -136,6 +153,7 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | --- | --- | --- |
 | `server_worlds` | Ein `WorldInfo` pro geladener Welt mit Handle, niedrigster Y-Koordinate und Höhe. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
 | `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `stale_handle`, wenn die Welt nicht geladen ist. |
+| `chunk_entities_loaded` | Prüft, ob der Chunk vollständig geladen ist und seine Entitäten bereitstehen. Auch ein pausierter oder leerer Chunk kann bereit sein. Die Abfrage lädt keinen Chunk und stößt keinen Lesevorgang an. Sie gilt für jede Welt und ist auch im regionalen und globalen Scope verfügbar. Sie bleibt falsch, wenn die gespeicherten Entitäten eines Chunks nicht gelesen werden können. Entitäten können auch verschwinden und neu gelesen werden, während der Chunk geladen bleibt. Prüfe und suche daher im selben Aufruf. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_world` | Die Welt, in der sich eine Entität befindet. Auch im regionalen Scope verfügbar. | `stale_handle` |
 | `entity_by_uuid` | Die geladene Entität oder die Entität eines angemeldeten Spielers zur angegebenen UUID. Nur im Server-Scope verfügbar. | `not_found` |
 | `player_has_played` | Ob ein Spieler schon einmal auf diesem Server war. Nur im Server-Scope verfügbar. | |

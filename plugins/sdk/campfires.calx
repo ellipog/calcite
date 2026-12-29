@@ -1,0 +1,77 @@
+/// Contents and cooking timers from one saved campfire, in placement order.
+module campfires
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import item_nbt.{item_bytes}
+import items.{ItemEdit, edit_item}
+import kit.{Ctx, one_tag}
+import std.nbt.{Tag}
+
+/// A position can keep its timers even after the cooked item drops.
+pub struct CampfireSlot {
+    pub item: ItemEdit? = none
+    pub elapsed: i32 = 0
+    pub total: i32 = 0
+}
+
+fn timers(data: LinkedMap<String, Tag>, key: str) -> [i32; 4] ! AbiError {
+    var ticks: [i32; 4] = [0; 4]
+    let field = data.find(String(key)) else return ticks
+    let Tag.IntArray(values) = field else fail AbiError { code: STATUS_BAD_LAYOUT }
+    for i in 0..values.len().min(4) {
+        ticks[i] = values[i]
+    }
+    return ticks
+}
+
+/// A detached snapshot. Changing an item here never writes it back to the block.
+pub struct Campfire {
+    pub slots: [CampfireSlot; 4]
+}
+
+impl Campfire {
+    /// Read a regular or soul campfire in the region, or on the server with whole_world.
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> Campfire ! AbiError {
+        let region = ctx.blocks_ctx()
+        return try Campfire.decode(region, try region.block_entity_nbt_read(world, pos))
+    }
+
+    /// Decode a complete saved tag. As on first load, missing timers start at zero
+    /// and only the first four values count. Reject ambiguous slots and bad stacks.
+    pub fn decode<C: Ctx>(ctx: C, bytes: List<u8>) -> Campfire ! AbiError {
+        if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(data) = try one_tag(bytes) else fail bad
+        let Tag.String(id) = data.find("id") else fail bad
+        if id != "minecraft:campfire" { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let elapsed = try timers(data, "CookingTimes")
+        let total = try timers(data, "CookingTotalTimes")
+        var slots: [CampfireSlot; 4] = [CampfireSlot {}; 4]
+        for i in 0..4usize {
+            slots[i].elapsed = elapsed[i]
+            slots[i].total = total[i]
+        }
+        if let field = data.find("Items") {
+            let Tag.List(items) = field else fail bad
+            if items.len() > 4 { fail bad }
+            for record in items {
+                let Tag.Compound(fields) = record else fail bad
+                let Tag.Byte(slot) = fields.find("Slot") else fail bad
+                if slot < 0 or slot > 3 { fail bad }
+                let i = usize.wrap(slot)
+                if slots[i].item != none { fail bad }
+                var stack = fields.copy()
+                _ = stack.remove("Slot")
+                slots[i].item = some(try edit_item(ctx, try item_bytes(Tag.Compound(stack))))
+            }
+        }
+        return Campfire { slots: slots }
+    }
+
+    /// Checked access for a slot number supplied by a player.
+    pub fn slot(self, index: i32) -> CampfireSlot ! AbiError {
+        if index < 0 or index > 3 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return self.slots[usize.wrap(index)].copy()
+    }
+}
