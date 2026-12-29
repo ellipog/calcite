@@ -1517,3 +1517,21 @@ A bancada de ferraria encontrou um resultado para os itens atuais. Os manipulado
 | `result` | `item` | sim | O resultado que o jogador receberá, omitido quando não há resultado. Para removê-lo, defina uma sequência vazia de bytes. Opcional. |
 | `template_cost` | `i32` | sim | Quantos moldes usar, de zero à quantidade no espaço. |
 | `addition_cost` | `i32` | sim | Quantas adições usar, de zero à quantidade no espaço. |
+
+## jukebox_playlist_advance
+
+Uma jukebox está prestes a trocar um disco com o recipiente acima dela. Cancelar mantém as duas pilhas no lugar. O cursor fica no espaço escolhido. Se o disco anterior ia tocar de novo, ele toca. Uma jukebox vazia pode tentar novamente no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A jukebox. |
+| `playlist` | `block_pos` | não | O recipiente acima dela. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | Uma cópia da lista de reprodução somente para leitura, válida apenas neste manipulador. |
+| `slot` | `i32` | não | O espaço escolhido na lista, contado a partir de zero. |
+| `next_disc` | `item` | não | O disco nesse espaço. |
+| `current_disc` | `item` | não | O disco na jukebox, omitido quando vazia. Opcional. |

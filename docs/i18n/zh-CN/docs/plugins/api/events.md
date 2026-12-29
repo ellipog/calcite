@@ -1517,3 +1517,21 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `result` | `item` | 是 | 玩家将得到的产物，没有时省略。设为空字节序列可清空产物。 可选。 |
 | `template_cost` | `i32` | 是 | 消耗的模板数量，从零到该槽位内的数量。 |
 | `addition_cost` | `i32` | 是 | 消耗的附加材料数量，从零到该槽位内的数量。 |
+
+## jukebox_playlist_advance
+
+唱片机即将与上方的容器交换唱片。取消后两个物品堆都留在原处，游标停在所选槽位。如果原本应重播旧唱片，就会继续重播。空唱片机可以在下一刻重试。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 唱片机。 |
+| `playlist` | `block_pos` | 否 | 上方的容器。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 播放列表的只读快照，仅在当前处理器中有效。 |
+| `slot` | `i32` | 否 | 所选槽位，从零开始计数。 |
+| `next_disc` | `item` | 否 | 该槽位中的唱片。 |
+| `current_disc` | `item` | 否 | 唱片机中的唱片，空时省略。 可选。 |

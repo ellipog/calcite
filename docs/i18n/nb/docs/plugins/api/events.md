@@ -1517,3 +1517,21 @@ Smibordet har et resultat for det som ligger i plassene. Behandlere kan endre re
 | `result` | `item` | ja | Resultatet spilleren får, utelatt hvis det ikke er noe å ta. Sett en tom bytesekvens for å fjerne resultatet. Valgfritt. |
 | `template_cost` | `i32` | ja | Antall smimaler som brukes, fra null til antallet på plassen. |
 | `addition_cost` | `i32` | ja | Antall tilleggsvarer som brukes, fra null til antallet på plassen. |
+
+## jukebox_playlist_advance
+
+En jukeboks skal bytte plate med beholderen over. Ved avbrudd blir begge stablene liggende. Pekeren blir på den valgte plassen. Skulle den gamle platen spilles igjen, blir den det. En tom jukeboks kan prøve på nytt neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Jukeboksen. |
+| `playlist` | `block_pos` | nei | Beholderen over. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde av spillelisten, gyldig bare i denne behandleren. |
+| `slot` | `i32` | nei | Den valgte plassen i spillelisten, regnet fra null. |
+| `next_disc` | `item` | nei | Platen på den plassen. |
+| `current_disc` | `item` | nei | Platen i jukeboksen, utelatt når den er tom. Valgfritt. |

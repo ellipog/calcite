@@ -1517,3 +1517,21 @@ A smithing table has a result for its current inputs. Handlers can change the re
 | `result` | `item` | yes | What taking the result gives, left out for nothing. Set it with empty bytes to clear it. Optional. |
 | `template_cost` | `i32` | yes | How many templates to use, from zero to the number in the slot. |
 | `addition_cost` | `i32` | yes | How many additions to use, from zero to the number in the slot. |
+
+## jukebox_playlist_advance
+
+A jukebox is about to swap discs with the container above it. Cancelling keeps both stacks in place. The cursor stays on the selected slot. A jukebox that was going to replay its old disc does so. An empty one may try again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The jukebox. |
+| `playlist` | `block_pos` | no | The container above it. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot of the playlist, valid only in this handler. |
+| `slot` | `i32` | no | The chosen slot in the playlist, starting at zero. |
+| `next_disc` | `item` | no | The disc in that slot. |
+| `current_disc` | `item` | no | The disc in the jukebox, left out when empty. Optional. |

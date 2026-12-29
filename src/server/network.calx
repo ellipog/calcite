@@ -91,6 +91,7 @@ import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
+import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
@@ -4352,6 +4353,21 @@ impl BlockRuleCalls for RuleCaller {
         return cancelled
     }
 
+    fn cancel_playlist(self, here: u64, pos: BlockPos, slot: i32, slots: own List<Tag?>, current: Tag?) -> bool {
+        if unsafe { count_at(self.loans) } != self.loan { return true }
+        var cancelled = true
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            if let dr = mut turn.value.driver.value { cancelled = dispatch_playlist(mut dr, self, here, pos, slot, slots, current) }
+            unsafe { _ = turn.into_ptr() }
+            return cancelled
+        }
+        var driver = unsafe { driver_at(self.at) }
+        if let dr = mut driver.value { cancelled = dispatch_playlist(mut dr, self, here, pos, slot, slots, current) }
+        unsafe { _ = driver.into_ptr() }
+        return cancelled
+    }
+
     fn edit_wire_power(self, here: u64, x: i32, y: i32, z: i32, old: i32, proposed: i32) -> i32 {
         if unsafe { count_at(self.loans) } != self.loan { return proposed }
         let pos = BlockPos { x: x, y: y, z: z }
@@ -4490,6 +4506,29 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     fields.insert(String("state"), Tag.Int(i32.wrap(state)))
     fields.insert(String("source"), Tag.IntArray([origin.x, origin.y, origin.z]))
     let ok(input) = frame_event(fields) else return false
+    return dispatch_block_decision(mut dr, c, here, world, pos, EVENT_BLOCK_PHYSICS, input, none)
+}
+
+fn dispatch_playlist(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, slot: i32, slots: own List<Tag?>, current: Tag?) -> bool {
+    if not dr.host.listens(EVENT_JUKEBOX_PLAYLIST_ADVANCE) { return false }
+    if dr.host.bindings.service_ctx != 0 { return dr.host.guards_playlist() }
+    let world = c.frame.worlds.value[c.d].0
+    if world == 0 { return true }
+    if slot < 0 or usize.wrap(slot) >= slots.len() { return true }
+    let next = slots[usize.wrap(slot)].copy() else return true
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+    fields.insert(String("playlist"), Tag.IntArray([pos.x, pos.y + 1, pos.z]))
+    fields.insert(String("slot"), Tag.Int(slot))
+    fields.insert(String("next_disc"), next)
+    if let disc = current { fields.insert(String("current_disc"), disc.copy()) }
+    let ok(input) = frame_event(fields) else return dr.host.guards_playlist()
+    return dispatch_block_decision(mut dr, c, here, world, pos, EVENT_JUKEBOX_PLAYLIST_ADVANCE, input, some(Shared(slots)))
+}
+
+// The level owns its turn. The handlers read it here and queue their writes as usual.
+fn dispatch_block_decision(dr: mut Driver, c: RuleCaller, here: u64, world: u64, pos: BlockPos, event: u32, input: List<u8>, inventory: own Shared<List<Tag?>>?) -> bool {
     dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
     dr.host.bindings.region_world = world
     dr.host.bindings.worlds = some(c.frame.worlds.copy())
@@ -4505,7 +4544,11 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     lend_whole_reads(mut dr, c, here)
     let client = dr.host.client
     dr.host.client = 0
-    let outcome = dr.host.dispatch_fields(EVENT_BLOCK_PHYSICS, SCOPE_REGION, input)
+    let outcome = if let slots = inventory {
+        dr.host.dispatch_inventory_event(event, input, slots.copy(), false)
+    } else {
+        dr.host.dispatch_fields(event, SCOPE_REGION, input)
+    }
     dr.host.client = client
     if not lent { dr.host.bindings.players = none }
     unbind_mob_ai(mut dr.host)
@@ -42764,6 +42807,7 @@ impl Network {
         self.frame_protection()
         let physics = self.plugins_listen(EVENT_BLOCK_PHYSICS)
         let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
+        let playlist = self.plugins_listen(EVENT_JUKEBOX_PLAYLIST_ADVANCE)
         let spawns = self.plugins_listen(EVENT_ENTITY_SPAWN)
         let removals = self.plugins_listen(EVENT_ENTITY_REMOVE)
         self.hear_removals(removals)
@@ -42795,9 +42839,10 @@ impl Network {
                 }
             }
         }
-        if ops.is_empty() and not physics and not wire_power and not spawns {
+        if ops.is_empty() and not physics and not wire_power and not playlist and not spawns {
             for d in 0..self.levels.len() {
                 self.levels[d].spawn_events = false
+                self.levels[d].playlist_events = false
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
                 if self.levels[d].physics_events { self.levels[d].set_physics_events(false) }
                 if self.levels[d].wire_power_events { self.levels[d].set_wire_power_events(false) }
@@ -42810,6 +42855,7 @@ impl Network {
             self.levels[d].set_physics_events(physics)
             self.levels[d].set_wire_power_events(wire_power)
             self.levels[d].spawn_events = spawns
+            self.levels[d].playlist_events = playlist
             if self.levels[d].rule_claims.same(rules) { continue }
             self.levels[d].set_rule_claims(rules.copy())
         }
@@ -42988,7 +43034,7 @@ impl Network {
         let network = unsafe { u64(addr_of(mut self).addr()) }
         let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].spawn_events { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].playlist_events and not self.levels[d].spawn_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue

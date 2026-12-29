@@ -1517,3 +1517,21 @@ La mesa de herrería tiene un resultado para los ingredientes actuales. Los mane
 | `result` | `item` | sí | El resultado, si lo hay. Para borrarlo, asigna una secuencia de bytes vacía. Opcional. |
 | `template_cost` | `i32` | sí | Cuántas plantillas usar, desde cero hasta la cantidad de la casilla. |
 | `addition_cost` | `i32` | sí | Cuántas adiciones usar, desde cero hasta la cantidad de la casilla. |
+
+## jukebox_playlist_advance
+
+Un tocadiscos va a intercambiar un disco con el contenedor de encima. Cancelar deja las dos pilas en su sitio. El cursor permanece en la casilla elegida. Si se iba a repetir el disco anterior, se repite. Un tocadiscos vacío puede volver a intentarlo en el siguiente tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El tocadiscos. |
+| `playlist` | `block_pos` | no | El contenedor de encima. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | Una copia de solo lectura de la lista, válida solo en este manejador. |
+| `slot` | `i32` | no | La casilla elegida de la lista, empezando en cero. |
+| `next_disc` | `item` | no | El disco de esa casilla. |
+| `current_disc` | `item` | no | El disco del tocadiscos. Se omite si está vacío. Opcional. |
