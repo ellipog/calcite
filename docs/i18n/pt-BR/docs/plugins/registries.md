@@ -171,6 +171,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas e tipos de dano mantêm a definição recebida. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
 
+Os tipos de dano dos plugins vêm depois dos tipos dos pacotes selecionados. Um pacote pode incluir `frost:chill` em `data/minecraft/tags/damage_type/is_freezing.json`. O combate usa a tag e a definição registrada desde o primeiro golpe. Um pacote e um plugin não podem definir o mesmo tipo.
+
 Um bloco cuja definição tem `container` também só é alcançável pela instância live de outro plugin quando a definição tem `container_shared: 1b`; sem isso, essas chamadas dão `not_found` e a instância do bloco não é consultada, enquanto funis, liberadores e fabricadores continuam alcançando-o.
 
 Um bloco cuja definição tem `storage: 1b` permite que as instâncias de outros plugins acessem seu armazenamento de recursos com `live_storage_read` e `live_storage_move`, indicando um `StorageKind`: item, fluido ou energia. A instância dele responde `storage_read` e `storage_move`; para os tipos que não aceita, não responde nada. Sem `storage`, essas chamadas dão `not_found` e a instância do bloco não é consultada. A interface `container`, baseada em slots, continua separada, para funis e inventários. Um plugin que faz as chamadas pode usar os armazenamentos tipados de [`calcite.transfer`](live-instance.md#containers-and-stacks).
