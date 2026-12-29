@@ -190,6 +190,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### 烟火之星与烟花火箭 {#firework-stars-and-rockets}
+
+`copy_star` 将烟火之星的效果追加到烟花火箭的效果列表末尾。两个槽位的内容都保持不变。如果任一组件缺失或已被屏蔽，函数会返回 `none`。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+使用 `FireworkExplosion` 创建烟火之星，并用 `FireworkShape` 指定形状。`colors` 和 `fade_colors` 会保留有符号整数值、重复项及原有顺序。`has_trail` 与 `has_twinkle` 可以单独设置。一枚火箭最多可有 256 个效果。`flight_duration` 的取值范围为 0 到 255。普通火箭继承的值为 1，空的 `Fireworks` 组件则使用 0。
+
 ## 不使用 SDK 构建堆叠 {#building-stacks-without-the-sdk}
 
 | 调用 | 作用 | 失败情况 |
