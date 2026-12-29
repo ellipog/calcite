@@ -139,6 +139,30 @@ Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos,
 
 `mode: team` também aceita `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) e os booleanos do tipo byte NBT `friendly_fire` e `see_friendly_invisibles` (`0b` ou `1b`). O padrão é `always` para as regras e `0b` para os dois sinalizadores. Essas opções só são enviadas ao jogador que vê a sobreposição e não mudam as colisões nem o combate no servidor.
 
+Com a permissão `virtual`, use `calcite.boss_bars` para mostrar uma barra de chefe aos jogadores escolhidos. Defina o título com `BossBar.named` ou atribua um componente de texto a `title`. Por padrão, a barra começa cheia, rosa e sem divisões, com todos os efeitos desativados.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Ao atualizar a barra, os campos omitidos mantêm seus valores. `progress` deve ser um número finito entre 0 e 1, inclusive. Informar `flags` substitui `darken_screen`, `play_music` e `create_fog` de uma só vez. Use `some(BarFlags {})` para desativar os três efeitos. `virtual_hide` oculta a barra para um jogador e `virtual_destroy` a remove para todos.
+
 Use `calcite.scoreboards` para montar um placar. Escolha `Sidebar.plain` para linhas simples ou `SidebarRows.Entries` para definir a pontuação e o formato numérico de cada entrada. Use `ScoreView` com `ScoreSlot.PlayerList` ou `ScoreSlot.BelowName` para exibir pontuações junto aos nomes dos jogadores.
 
 Para criar uma equipe, comece com `var team = TeamView.named("Blue")` e defina `team.members = some(["Alex"])`. Passe `VIRTUAL_KIND_SCOREBOARD` e `try team.spec()` para `virtual_create`. Mostre a equipe a um jogador com `virtual_show`. Para ocultar as etiquetas de nome, defina `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` e passe o identificador e `try patch.spec()` para `virtual_update`. Se você omitir `members`, Alex continua na equipe. Use `members: some(List<String>())` para remover todos os membros da equipe virtual.
