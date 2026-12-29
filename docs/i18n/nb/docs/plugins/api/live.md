@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | Væskens kjøretids-ID. |
 
 Resultat: `bytes`. En navnløs binær NBT-sammensetning: `translation_key` (String), nøkkelen klienten oversetter til navnet; `block` og `bucket` (Long), `registry_entry`-handles for blokken og bøtta, utelatt når den ikke har noen; `tick_rate` (Int), antall tick mellom stegene; `spread` (Int), hvor mange blokker den renner på flat mark; `slope_distance` (Int), hvor langt den leter etter en vei ned; `source_conversion` (Byte, 0 eller 1), om to kilder lager en tredje; `physics` (String), `none`, `water` eller `lava`; og `fall_distance` (Float), andelen av et fall som er igjen etter hver bevegelse i den. Senere versjoner kan legge til nøkler og typer `physics`.
+
+## live_sign_editor
+
+Spilleren som har tur til å redigere et innlastet skilt. Serveren sjekker fortsatt teksten som sendes inn. Gir `not_found` hvis ingen redigerer eller skiltet ikke er lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verden til skiltet. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). UUID-en til den som redigerer.
+
+## live_sign_editor_set
+
+Reserver skiltet for en spiller i nærheten med byggerett, eller frigjør det. Begge sider må kunne redigeres og være uten voks for å reservere det. Vern eller en annen redigering gir `conflict`. Avslag gir `denied`. 0 frigjør skiltet uansett hvem som har det, så sjekk først med `live_sign_editor` at det er spilleren din.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verden til skiltet. |
+| `x` | `i32` | Blokkens X. |
+| `y` | `i32` | Blokkens Y. |
+| `z` | `i32` | Blokkens Z. |
+| `player` | [`handle:player`](README.md#handles) | En pålogget spiller i denne verdenen, eller 0 for å frigjøre skiltet. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.

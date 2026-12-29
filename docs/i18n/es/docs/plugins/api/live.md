@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | El ID de ejecución del fluido. |
 
 Resultado: `bytes`. Un compuesto NBT binario sin nombre: `translation_key` (String), la clave que el cliente traduce para su nombre; `block` y `bucket` (Long), los manejadores `registry_entry` de su bloque y de su cubo, ausentes si no los tiene; `tick_rate` (Int), los ticks entre sus pasos; `spread` (Int), cuántos bloques fluye en terreno llano; `slope_distance` (Int), hasta dónde busca una bajada; `source_conversion` (Byte, 0 o 1), si dos fuentes forman una tercera; `physics` (String), `none`, `water` o `lava`; y `fall_distance` (Float), la parte de una caída que queda después de cada movimiento en él. Las versiones posteriores pueden añadir claves y tipos de `physics`.
+
+## live_sign_editor
+
+El jugador que tiene el turno para editar un cartel cargado. El servidor sigue comprobando el texto que envía. Devuelve `not_found` si no hay editor o el cartel no está cargado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo del cartel. |
+| `x` | `i32` | X del bloque. |
+| `y` | `i32` | Y del bloque. |
+| `z` | `i32` | Z del bloque. |
+
+Resultado: [`layout:Uuid`](types.md#uuid). El UUID del editor.
+
+## live_sign_editor_set
+
+Reserva el cartel para un jugador cercano con permiso de construcción o lo libera. Para reservarlo, ambas caras deben ser editables y estar sin encerar. Una protección u otro editor da `conflict`. El rechazo da `denied`. 0 libera el cartel lo tenga quien lo tenga, así que comprueba antes con `live_sign_editor` que es tu jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo del cartel. |
+| `x` | `i32` | X del bloque. |
+| `y` | `i32` | Y del bloque. |
+| `z` | `i32` | Z del bloque. |
+| `player` | [`handle:player`](README.md#handles) | Un jugador conectado en este mundo o 0 para liberar el cartel. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.

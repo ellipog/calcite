@@ -296,6 +296,7 @@ Positioner är tre `i32` efter världens handtag. Världar följer med de flesta
 | `live_signal`, `live_signal_set` | Läser en redstonesignal, och sätter dem som ett av pluginens block ger. |
 | `live_tick_schedule`, `live_fluid_tick` | Schemalägger en tick för blocket eller vätskan på en plats, ett blocks högst 72 000 tickar framåt. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | En blockentitets sparade data, och det som klienter får av den. |
+| `live_sign_editor`, `live_sign_editor_set` | Läs, ange eller ta bort en reservation för att redigera en inläst skylt. Reservationen öppnar inget fönster och finns bara i minnet. Servern kontrollerar fortfarande texten som skickas in. Redigeringen öppnas när spelaren klickar på skylten eller när pluginen skickar paketet med `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hur långt en chunk är laddad, och vem som ser den. |
 | `live_chunk_pause` | Får en chunk att stå stilla, eller fortsätta. |
 | `live_drops`, `live_tree` | Vad ett block skulle släppa, och vad en planta skulle växa till. |

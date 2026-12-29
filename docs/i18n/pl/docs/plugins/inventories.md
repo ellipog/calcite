@@ -233,6 +233,7 @@ Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkSha
 | --- | --- | --- |
 | `item_make(item, count, components)` | Tworzy stos zawierający `count` sztuk przedmiotu wskazanego przez wpis rejestru `item`. W parametrze `components` przekaż tag złożony ze zmianami komponentów danych w takim samym formacie jak w polu `components` stosu. Znak `!` przed identyfikatorem usuwa dany komponent. Jeśli nie ma zmian, przekaż pusty ciąg bajtów. Funkcja zwraca stos w formacie NBT akceptowanym przez `inventory_set`. Sprawdza go tak samo jak standardowy Minecraft sprawdza stos utworzony na podstawie argumentu polecenia. Każdy komponent musi być zgodny ze swoim kodekiem, a liczba sztuk musi mieścić się w zakresie od 1 do maksymalnego rozmiaru stosu danego przedmiotu. | `bad_handle`, jeśli wpis nie wskazuje przedmiotu. `bad_argument`, jeśli podano powietrze, liczbę sztuk spoza zakresu od 1 do maksymalnego rozmiaru stosu, nieistniejący typ komponentu, wartość odrzucaną przez kodek lub komponent wtyczki, który jest wysyłany, ale nigdy nie jest zapisywany. Ten sam błąd występuje, gdy `custom_data` ustawia `"calcite:item"`, stos zajmuje ponad 2 MiB w formacie NBT lub `components` nie jest tagiem złożonym. `bad_layout`, jeśli `components` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`. |
 | `item_component(stack, component)` | Na podstawie wpisu typu komponentu w rejestrze zwraca jeden komponent danych stosu w formacie NBT. Zwraca wartość ze stosu, a jeśli jej nie ma, domyślną wartość przedmiotu. Jeśli brakuje obu wartości lub stos jest pusty, zwraca pusty ciąg bajtów. | `bad_handle`, jeśli wpis nie wskazuje typu komponentu. `bad_argument`, jeśli z danych nie można odczytać stosu. `bad_layout`, jeśli `stack` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne. |
+| `item_potion(stack)` | Odczytuje zawartość mikstury w stosie, efekty bazowe przed użyciem i wyświetlany kolor. Nie nakłada efektów. Złożony znacznik NBT z zapisaną wartością `contents`, listą `base_effects` i 32-bitową liczbą całkowitą `color`. Brak bajtów, gdy brakuje komponentu lub stos jest pusty. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Zwraca przedmiot, który zwykle pozostaje w siatce wytwarzania po zużyciu jednej sztuki składnika. Pozostaje jedna sztuka z domyślnymi komponentami. | `not_found`, gdy nic nie pozostaje lub pozostały przedmiot jest niedostępny. `bad_handle`, gdy wpis jest nieprawidłowy, przedmiot został wycofany lub wpis pochodzi z innego rejestru. `wrong_phase` podczas ładowania lub zanim rejestry przedmiotów będą gotowe. |
 
 Po użyciu wiadra wody zostaje puste wiadro. W przypadku własnego przedmiotu przed rejestracją ustaw `ItemType.crafting_remainder` na przykład na `some(String("minecraft:bowl"))`. Receptura może samodzielnie określać, co pozostaje, jak przy kopiowaniu książki. Komponent `minecraft:use_remainder` dotyczy używania przedmiotu.
@@ -244,6 +245,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Podczas edycji mikstury lub strzały z efektem trzymaj efekty bazowe oddzielnie. Dopisanie ich do listy własnych efektów podwoiłoby dawkę. `effects()` podaje obie grupy w kolejności użycia przed przeliczeniem czasu trwania.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Wirtualne pojemniki {#virtual-containers}

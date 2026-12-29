@@ -296,6 +296,7 @@ Eine Position besteht aus drei `i32`-Werten nach dem Handle der Welt. Die meiste
 | `live_signal`, `live_signal_set` | Lesen ein Redstone-Signal aus und setzen die Signale, die ein Block des Plugins ausgibt. |
 | `live_tick_schedule`, `live_fluid_tick` | Planen einen Tick für den Block oder die Flüssigkeit an einer Position. Blockticks lassen sich bis zu 72000 Ticks im Voraus planen. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Lesen und schreiben die gespeicherten Daten einer Blockentität und die Daten für Clients. |
+| `live_sign_editor`, `live_sign_editor_set` | Die Reservierung eines geladenen Schilds lesen, setzen oder aufheben. Sie öffnet kein Fenster und bleibt nur im Speicher. Der Server prüft eingereichten Text weiterhin. Der Editor öffnet sich, wenn der Spieler das Schild anklickt oder das Plugin das Paket mit `raw_packets` sendet. |
 | `live_chunk_state`, `live_chunk_watchers` | Ermitteln den Ladezustand eines Chunks und die Spieler, die ihn sehen. |
 | `live_chunk_pause` | Lässt einen Chunk stillstehen oder weiterlaufen. |
 | `live_drops`, `live_tree` | Ermitteln, welche Beute ein Block fallen lassen würde und was aus einem Setzling wachsen würde. |
