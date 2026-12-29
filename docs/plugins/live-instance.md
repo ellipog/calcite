@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `slot(n)` narrows a storage down to one of its slots or tanks, counted from 0 as `views` lists them: `tank.slot(1).move_to(...)`. Without `calcite.transfer` that's `live_storage_slot_move`. Its owner answers `storage_slot_move` too for that, or the byte 0 where its storage has no slots to reach. Then it's `unsupported`, as it is when simulating where the owner doesn't answer at all. What the target doesn't take after all goes back into the same slot, so where nothing can be put into that slot, it stays `unconfirmed`.
 
+Items can hold something too, such as a tank or a battery. Their definition has `storage: 1b` then, and the instance answers `item_storage_read` and `item_storage_move`. Another plugin uses `HeldItems`, `HeldFluids` or `HeldEnergy` from `calcite.transfer` with a stack of one: `fill_from(ctx, tank, ...)` fills it from a block's storage, and `empty_into(ctx, tank, ...)` empties it into one. When they return, the block has already changed, but the item only in `stack`. So use them only with an item that's the plugin's to change, and put `stack` back in its slot right after: otherwise what moved is there twice, or lost. The items of a larger stack go one by one. This is from plugin API 1.171.
+
 ## Menus
 
 `live_menu_open(player, menu, title)` opens a menu and gives its window number. `menu` is any menu type: vanilla's, such as `generic_9x1` from `REGISTRY_MENU`, works for every client. A type of the plugin's own needs a client with the mod, and is `unsupported` for others. With an empty title the server sends nothing, for a plugin that opens the screen with a payload of its own.

@@ -244,6 +244,8 @@ En blokk hvis definisjon har `container`, er også bare tilgjengelig for en anne
 
 En blokk der definisjonen har `storage: 1b`, lar instansene til andre plugins nå ressurslageret med `live_storage_read` og `live_storage_move` og en `StorageKind`: gjenstand, væske eller energi. Instansen dens svarer på `storage_read` og `storage_move`, og svarer ingenting for typer den ikke støtter. Uten `storage` gir slike kall `not_found`, og blokkens instans blir ikke spurt. Det plassbaserte `container`-grensesnittet er fortsatt eget, for hoppere og inventarer. En plugin på kallersiden kan bruke de typede lagrene i [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
+Definisjonen til en gjenstand kan også ha `storage: 1b`. Da kan instansene til andre plugins lese og endre det den inneholder, med `live_item_storage_read` og `live_item_storage_move`. Se [Live-instanser](live-instance.md#containers-and-stacks).
+
 ### Blokker som snur seg {#blocks-that-turn}
 
 En struktur som plasseres snudd eller speilet av `/place`, en strukturblokk, en jigsaw eller verdensgenereringen, og `blocks_transform`, snur og speiler tilstandene til vanilla-blokker. Blokken til en plugin blir som den er, med mindre definisjonen sier hvilken av tilstandene hver tilstand blir til:

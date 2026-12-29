@@ -244,6 +244,8 @@ Blok, którego definicja ma `container`, jest też osiągalny dla instancji live
 
 Blok, którego definicja ma `storage: 1b`, pozwala instancjom innych wtyczek korzystać z jego magazynu zasobów przez `live_storage_read` i `live_storage_move` z podanym `StorageKind`: przedmiot, płyn lub energia. Jego instancja odpowiada na `storage_read` i `storage_move`, a dla nieobsługiwanych rodzajów nie zwraca niczego. Bez `storage` takie wywołania dają `not_found`, a instancja bloku nie jest pytana. Interfejs `container` oparty na slotach pozostaje osobny, dla lejów i ekwipunków. Wtyczka po stronie wywołującej może użyć magazynów z typami z [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
+Definicja przedmiotu również może mieć `storage: 1b`. Instancje innych wtyczek mogą wtedy odczytywać i zmieniać jego zawartość przez `live_item_storage_read` i `live_item_storage_move`. Zobacz [Instancje live](live-instance.md#containers-and-stacks).
+
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 
 Gdy polecenie `/place`, blok struktur, blok układanki lub generator świata umieszcza obróconą albo odbitą lustrzanie strukturę, odpowiednio zmieniają się stany standardowych bloków. Tak samo działa `blocks_transform`. Blok wtyczki pozostaje bez zmian, chyba że w jego definicji określisz, w jaki stan ma przejść każdy z jego stanów.

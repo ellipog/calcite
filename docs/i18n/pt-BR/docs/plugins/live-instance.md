@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `slot(n)` restringe um armazenamento a um de seus slots ou tanques, contados a partir de 0 como `views` os lista: `tank.slot(1).move_to(...)`. Sem `calcite.transfer`, é `live_storage_slot_move`. Para isso, o dono também responde `storage_slot_move`, ou o byte 0 se o armazenamento dele não tiver slots para acessar. Nesse caso o resultado é `unsupported`, assim como ao simular quando o dono não responde nada. O que o destino acaba não aceitando volta para o mesmo slot, então, se nada puder ser colocado nele, fica em `unconfirmed`.
 
+Itens também podem conter algo, como um tanque ou uma bateria. A definição deles tem então `storage: 1b`, e a instância responde `item_storage_read` e `item_storage_move`. Outro plugin usa `HeldItems`, `HeldFluids` ou `HeldEnergy` de `calcite.transfer` com uma pilha de um: `fill_from(ctx, tank, ...)` o enche a partir do armazenamento de um bloco, e `empty_into(ctx, tank, ...)` o esvazia nele. Quando retornam, o bloco já mudou, mas o item só em `stack`. Use-os apenas com um item que o plugin possa alterar e devolva `stack` ao slot logo em seguida: senão, o que foi movido fica duplicado ou se perde. Os itens de uma pilha maior são tratados um a um. Disponível a partir da API de plugins 1.171.
+
 ## Menus {#menus}
 
 `live_menu_open(player, menu, title)` abre um menu e dá o número da janela. `menu` é qualquer tipo de menu: os do vanilla, como `generic_9x1` de `REGISTRY_MENU`, funcionam para todo cliente. Um tipo do próprio plugin precisa de um cliente com o mod, e é `unsupported` para os outros. Com um título vazio o servidor não envia nada, para um plugin que abre a tela com um payload próprio.

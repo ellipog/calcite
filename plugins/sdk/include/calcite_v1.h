@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 170u
-#define CALCITE_V1_ABI_VERSION 0x100aau
-#define CALCITE_V1_FN_COUNT 586u
+#define CALCITE_V1_ABI_MINOR 171u
+#define CALCITE_V1_ABI_VERSION 0x100abu
+#define CALCITE_V1_FN_COUNT 588u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -380,6 +380,8 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_STORAGE_READ 61u
 #define CALCITE_V1_LIVE_CALL_STORAGE_MOVE 62u
 #define CALCITE_V1_LIVE_CALL_STORAGE_SLOT_MOVE 63u
+#define CALCITE_V1_LIVE_CALL_ITEM_STORAGE_READ 64u
+#define CALCITE_V1_LIVE_CALL_ITEM_STORAGE_MOVE 65u
 #define CALCITE_V1_LIVE_WATCH_COME 1u
 #define CALCITE_V1_LIVE_WATCH_TICK 2u
 #define CALCITE_V1_LIVE_WATCH_ITEMS 4u
@@ -2908,6 +2910,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_drop_stack)(void* host, uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
     int32_t (*world_drop_item)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
     int32_t (*live_storage_slot_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+    int32_t (*live_item_storage_read)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_item_storage_move)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5816,6 +5820,22 @@ CALCITE_V1_IMPORT("world_drop_item") int32_t calcite_v1_world_drop_item(uint64_t
  * that isn't answered gives `service_failed`, since it may have happened, so try first. (ID 585)
  */
 CALCITE_V1_IMPORT("live_storage_slot_move") int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+/* What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's
+ * `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The
+ * item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`.
+ * The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the
+ * plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of
+ * exactly one. (ID 586)
+ */
+CALCITE_V1_IMPORT("live_item_storage_read") int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+/* What an item of another plugin becomes as a resource is put into it or taken out. **It changes
+ * nothing by itself**: it gives how much would move and the stack as it is then, and the plugin
+ * puts that in the old one's place, or drops it, and then nothing happened. So there's no
+ * `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers
+ * `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, and `bad_argument`
+ * for a stack that isn't of exactly one. (ID 587)
+ */
+CALCITE_V1_IMPORT("live_item_storage_move") int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

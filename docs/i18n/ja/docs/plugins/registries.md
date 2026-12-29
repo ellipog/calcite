@@ -244,6 +244,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
 
+アイテムの定義にも `storage: 1b` を入れられます。ほかのプラグインのライブインスタンスは、`live_item_storage_read` と `live_item_storage_move` でその中身を読み取り、変更できます。[ライブインスタンス](live-instance.md#containers-and-stacks)を参照してください。
+
 ### 回転するブロック {#blocks-that-turn}
 
 `/place`、ストラクチャーブロック、ジグソーブロック、ワールド生成が回転や反転をして置く構造物と `blocks_transform` は、バニラのブロックのステートを回転し、反転します。プラグインのブロックは、それぞれのステートがどのステートになるかを定義で指定しない限り、そのままです。

@@ -18,7 +18,7 @@ const IMPORTS: str = "AbiError, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, S
 
 const CODE: str = #"
 import calcite.energy.{find as find_energy, move, read as read_energy, simulate_move}
-import calcite.transfer.{EnergyStorage, FluidStorage, FluidVariant, ItemStorage, ItemVariant}
+import calcite.transfer.{EnergyStorage, FluidStorage, FluidVariant, HeldEnergy, ItemStorage, ItemVariant}
 
 struct Probe {
     starts: i32 = 0
@@ -370,12 +370,50 @@ impl Probe {
             let silent = try whole.slot(1).move_to(ctx, FluidStorage.at(world, 10, -60, 6).slot(0), graded, 30)
             said = "{said} | inner {inner} {outer} | silent {silent.amount}+{silent.unconfirmed} none {try whole.slot(1).insert(ctx, graded, 0, false)} left {(try whole.slot(1).views(ctx))[0].amount}"
             say(ctx, "{said} | item {chest}")
+        } else if n == 43 {
+            // A battery filled from a block and emptied into another, only in the stack held here.
+            let empty = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "twin:cell")).raw), 1, "")
+            var cell = HeldEnergy { stack: empty.copy() }
+            var said = "held {(try cell.views(ctx))[0].amount}/{(try cell.views(ctx))[0].capacity}"
+            for most in [30i64, 1000i64] {
+                let got = try cell.fill_from(ctx, EnergyStorage.at(world, 17, -60, 6), most)
+                said = "{said} fill {got.amount}+{got.unconfirmed}"
+            }
+            let gave = try cell.empty_into(ctx, EnergyStorage.at(world, 18, -60, 6), 25)
+            said = "{said} empty {gave.amount}+{gave.unconfirmed} left {(try cell.views(ctx))[0].amount}"
+            let source = try read_energy(ctx, EnergyStorage.at(world, 17, -60, 6))
+            let target = try read_energy(ctx, EnergyStorage.at(world, 18, -60, 6))
+            said = "{said} | blocks {source.amount} {target.amount}"
+            var two = empty.copy()
+            two[4] = 2
+            let rock = stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone")).raw), 1, "")
+            for other in [two, rock] {
+                let why = match ctx.live_item_storage_read(other.copy(), energy_kind) { ok(_) => String("read"), err(e) => String(e.name()) }
+                said = "{said} {why}"
+            }
+            let wet = match ctx.live_item_storage_read(empty.copy(), fluid_kind) { ok(_) => String("read"), err(e) => String(e.name()) }
+            say(ctx, "{said} {wet}")
+        } else if n == 42 {
+            // Blocks that take or give less than they said, or don't answer, and a battery that at 90
+            // only gives by the 50.
+            var cell = HeldEnergy { stack: stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "twin:cell")).raw), 1, "") }
+            var said = "part none {try cell.extract(ctx, 5)} {(try cell.views(ctx))[0].amount}"
+            _ = try cell.fill_from(ctx, EnergyStorage.at(world, 17, -60, 6), 90)
+            for (x, most) in [(14i32, 50i64), (14, 40), (15, 10)] {
+                let gave = try cell.empty_into(ctx, EnergyStorage.at(world, x, -60, 6), most)
+                said = "{said} | {x} {gave.amount}+{gave.unconfirmed} left {(try cell.views(ctx))[0].amount}"
+            }
+            let got = try cell.fill_from(ctx, EnergyStorage.at(world, 20, -60, 6), 60)
+            // One that says it would take it, and then that it has no slots: the item keeps it.
+            let refused = match cell.empty_into(ctx, EnergyStorage.at(world, 10, -60, 6).slot(6), 25) { ok(_) => String("moved"), err(e) => String(e.name()) }
+            said = "{said} | {refused} left {(try cell.views(ctx))[0].amount}"
+            say(ctx, "{said} | 20 {got.amount}+{got.unconfirmed} left {(try cell.views(ctx))[0].amount}")
         }
     }
 }
 "#
 
-const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, LIVE_CALL_STORAGE_SLOT_MOVE, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM"
+const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, LIVE_CALL_STORAGE_SLOT_MOVE, LIVE_CALL_ITEM_STORAGE_MOVE, LIVE_CALL_ITEM_STORAGE_READ, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM"
 
 const TWIN: str = #"
 struct Slot {
@@ -410,7 +448,25 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_BLOCK, "storage", nbt("\{template:'minecraft:stone',storage:1b\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "closed", nbt("\{template:'minecraft:stone'\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "broken", nbt("\{template:'minecraft:stone',storage:1b\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "cell", nbt("\{base:'minecraft:stick',max_stack:16,storage:1b\}"))
     _ = try ctx.provider_claim(PROVIDER_FEATURE, "twin:storage", PROVIDER_MODE_REPLACE, 0)
+}
+
+// A battery's energy, in its stack's own data, up to 100.
+fn charge_in(comps: List<u8>) -> i64 {
+    if comps.is_empty() { return 0 }
+    let said = text(comps)
+    let at = said.find("e:") else return 0
+    let end = said.find("\}") else return 0
+    return i64.parse(said[at + 2..end]) ?? 0
+}
+
+fn cell_of(id: u32, charge: i64) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, id)
+    put_u32_le(mut out, 1)
+    if charge > 0 { out.extend(nbt("\{'minecraft:custom_data':\{e:{charge}\}\}")) }
+    return out
 }
 
 fn put_long(out: mut List<u8>, v: i32) {
@@ -505,6 +561,27 @@ fn tell(ctx: LiveCtx, moved: i64) {
 
 impl Probe {
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ITEM_STORAGE_READ {
+            if u32_le(input, 0) != STORAGE_KIND_ENERGY { return false }
+            var out: List<u8> = [1]
+            put_energy_view(mut out, charge_in(input[12..].copy()), 100)
+            _ = abi.invocation_output(ctx.token, out)
+            return false
+        }
+        if what == LIVE_CALL_ITEM_STORAGE_MOVE {
+            if u32_le(input, 0) != STORAGE_KIND_ENERGY { return false }
+            let size = usize(u32_le(input, 16))
+            let has = charge_in(input[28..20 + size].copy())
+            let most = long_le(input, 4)
+            var moved = if u32_le(input, 12) == 1 { most.min(has) } else { most.min(100 - has) }
+            if has == 90 and u32_le(input, 12) == 1 { moved = moved / 50 * 50 }
+            var out: List<u8> = [1]
+            put_long64(mut out, moved)
+            // Where nothing moves, its stack is nonsense, which mustn't reach the caller.
+            out.extend(cell_of(u32_le(input, 20), if moved == 0 { 77 } else if u32_le(input, 12) == 1 { has - moved } else { has + moved }))
+            _ = abi.invocation_output(ctx.token, out)
+            return false
+        }
         let by_slot = what == LIVE_CALL_STORAGE_SLOT_MOVE
         if what != LIVE_CALL_STORAGE_READ and what != LIVE_CALL_STORAGE_MOVE and not by_slot { return false }
         if input.len() < 32 { return false }
@@ -588,7 +665,7 @@ impl Probe {
         let take = u32_le(input, 40) == 1
         let simulate = u32_le(input, 44) == 1
         // Only its tanks can be reached one by one.
-        if by_slot and (kind != STORAGE_KIND_FLUID or input.len() < 52) { return false }
+        if by_slot and ((kind != STORAGE_KIND_FLUID and x != 10) or input.len() < 52) { return false }
         let only = if by_slot { u32_le(input, 48) } else { 0u32 }
         let variant = input[(if by_slot { 52 } else { 48 })..].copy()
         if asked <= 0 { tell_moved(ctx, by_slot, 0); return false }
@@ -677,6 +754,11 @@ impl Probe {
         }
         if kind == STORAGE_KIND_ENERGY {
             if not variant.is_empty() { tell(ctx, 0); return false }
+            // It gives less than it said.
+            if x == 20 {
+                tell(ctx, if take { asked.min(if simulate { 60i64 } else { 40i64 }) } else { 0i64 })
+                return false
+            }
             if x == 14 {
                 if take {
                     let n = asked.min(self.partial_energy)
@@ -792,7 +874,7 @@ pub fn main() {
     var rig = server_on(settings, ID, ["twin"])
     var got = List<String>()
     let alex = joined(mut rig, "Alex")
-    for c in ["setblock 6 -60 6 twin:storage", "setblock 7 -60 6 twin:closed", "setblock 8 -60 6 twin:broken", "setblock 9 -60 6 twin:storage", "setblock 10 -60 6 twin:storage", "setblock 11 -60 6 twin:storage", "setblock 12 -60 6 probe:own_storage", "setblock 13 -60 6 twin:storage", "setblock 14 -60 6 twin:storage", "setblock 15 -60 6 twin:storage", "setblock 16 -60 6 twin:storage", "setblock 17 -60 6 twin:storage", "setblock 18 -60 6 twin:storage", "setblock 19 -60 6 twin:storage"] {
+    for c in ["setblock 6 -60 6 twin:storage", "setblock 7 -60 6 twin:closed", "setblock 8 -60 6 twin:broken", "setblock 9 -60 6 twin:storage", "setblock 10 -60 6 twin:storage", "setblock 11 -60 6 twin:storage", "setblock 12 -60 6 probe:own_storage", "setblock 13 -60 6 twin:storage", "setblock 14 -60 6 twin:storage", "setblock 15 -60 6 twin:storage", "setblock 16 -60 6 twin:storage", "setblock 17 -60 6 twin:storage", "setblock 18 -60 6 twin:storage", "setblock 19 -60 6 twin:storage", "setblock 20 -60 6 twin:storage"] {
         rig.console(String(c))
     }
     rig.tick_n(1)
@@ -844,6 +926,8 @@ pub fn main() {
     got.push(step(mut rig, alex, 41).join(" "))
     got.push(step(mut rig, alex, 38).join(" "))
     got.push(step(mut rig, alex, 39).join(" "))
+    got.push(step(mut rig, alex, 43).join(" "))
+    got.push(step(mut rig, alex, 42).join(" "))
     got.push(step(mut rig, alex, 25).join(" "))
     stopped(mut rig)
     went(got, [
@@ -887,6 +971,8 @@ pub fn main() {
         "after half 499999965 75 | nonsense service_failed",
         "slots [true 380/1000] put 50 | move 120+0 [empty 0/1000][water 550/1000 \{grade:1\}] | beyond 0 not_found | inner 550 not_found | silent 0+30 none 0 left 520 | item unsupported",
         "odd unsupported unsupported service_failed service_failed service_failed service_failed service_failed | back 0+0 0",
+        "held 0/100 fill 30+0 fill 70+0 empty 25+0 left 75 | blocks 499999865 3500000035 bad_argument not_found not_found",
+        "part none 0 0 | 14 25+25 left 40 | 14 25+0 left 15 | 15 0+10 left 5 | unsupported left 45 | 20 40+0 left 45",
         "fault in live: broke trap service_failed | goes on 1",
     ])
 }

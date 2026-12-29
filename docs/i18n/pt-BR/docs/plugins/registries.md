@@ -244,6 +244,8 @@ Um bloco cuja definição tem `container` também só é alcançável pela inst�
 
 Um bloco cuja definição tem `storage: 1b` permite que as instâncias de outros plugins acessem seu armazenamento de recursos com `live_storage_read` e `live_storage_move`, indicando um `StorageKind`: item, fluido ou energia. A instância dele responde `storage_read` e `storage_move`; para os tipos que não aceita, não responde nada. Sem `storage`, essas chamadas dão `not_found` e a instância do bloco não é consultada. A interface `container`, baseada em slots, continua separada, para funis e inventários. Um plugin que faz as chamadas pode usar os armazenamentos tipados de [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
+A definição de um item também pode ter `storage: 1b`. As instâncias de outros plugins podem então ler e alterar o que ele contém com `live_item_storage_read` e `live_item_storage_move`. Veja [Instâncias live](live-instance.md#containers-and-stacks).
+
 ### Blocos que giram {#blocks-that-turn}
 
 Uma estrutura colocada girada ou espelhada, por `/place`, um bloco de estrutura, um bloco de encaixe ou a geração do mundo, e `blocks_transform` giram e espelham os estados dos blocos do vanilla. O bloco de um plugin fica como está, a menos que a definição dele diga em qual dos seus estados cada um se transforma:

@@ -244,6 +244,8 @@ Ett block vars definition har `container` är också bara nåbart av en annan pl
 
 Ett block vars definition har `storage: 1b` låter andra plugins instanser nå dess resurslager med `live_storage_read` och `live_storage_move` och en `StorageKind`: föremål, vätska eller energi. Dess instans svarar på `storage_read` och `storage_move`, och svarar ingenting för typer den inte stöder. Utan `storage` ger sådana anrop `not_found`, och blockets instans tillfrågas inte. Det platsbaserade gränssnittet `container` är fortfarande separat, för trattar och inventarier. Ett plugin på anroparens sida kan använda de typade lagren i [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
+Ett föremåls definition kan också ha `storage: 1b`. Då kan andra plugins instanser läsa och ändra vad det innehåller med `live_item_storage_read` och `live_item_storage_move`. Se [Live-instanser](live-instance.md#containers-and-stacks).
+
 ### Block som vrids {#blocks-that-turn}
 
 En struktur som placeras vriden eller speglad, av `/place`, ett strukturblock, ett pusselblock eller världsgenereringen, och `blocks_transform` vrider och speglar tillstånden hos vanillas block. En plugins block förblir som det är om inte dess definition säger vilket av dess tillstånd vart och ett blir:

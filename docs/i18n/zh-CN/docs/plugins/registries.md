@@ -244,6 +244,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 
 定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
 
+物品的定义也可以带有 `storage: 1b`。这样其他插件的实例就能通过 `live_item_storage_read` 和 `live_item_storage_move` 读取并改变它所含的内容。参见 [live 实例](live-instance.md#containers-and-stacks)。
+
 ### 会旋转的方块 {#blocks-that-turn}
 
 通过 `/place`、结构方块、拼图方块或世界生成以旋转或镜像方式放置的结构，以及 `blocks_transform`，都会旋转和镜像原版方块的状态。插件的方块保持原样，除非其定义说明它的每个状态会变成哪一个：

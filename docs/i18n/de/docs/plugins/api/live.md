@@ -3629,3 +3629,44 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
 
 Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
+
+## live_item_storage_read
+
+Was ein Gegenstand eines anderen Plugins enthält, etwa ein mitgeführter Tank oder Akku, so wie es `ItemStorage.ITEM` und Ähnliches bei Fabric und die Item-Capabilities von NeoForge und Forge lesen. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_read`. Antwort und Fehler sind wie bei `live_storage_read`: `not_found` für Vanilla-Gegenstände, die des eigenen Plugins und solche ohne Speicher dieser Art. `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel aus einem Gegenstand. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+
+Ergebnis: `bytes`. Die Ansichten, wie `live_storage_read` sie liefert.
+
+## live_item_storage_move
+
+Was aus einem Gegenstand eines anderen Plugins wird, wenn eine Ressource hineingelegt oder entnommen wird. **Der Aufruf selbst ändert nichts**: Er liefert, wie viel bewegt würde, und den Stapel, wie er dann ist. Das Plugin legt ihn an die Stelle des alten oder verwirft ihn, und dann ist nichts geschehen. Darum gibt es kein `simulate`. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_move`. Fehler sind wie bei `live_storage_move`, aber nie `conflict`, und `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel aus einem Gegenstand. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+
+Ergebnis: `bytes`. Die Menge als `i64` in Little-Endian-Reihenfolge, dann der Stapel, wie er dann ist, nichts für einen leeren.

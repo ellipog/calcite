@@ -244,6 +244,8 @@ A block whose definition has `container` is also reachable by another plugin's l
 
 A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories. A plugin on the calling side can use the typed storages in [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
+An item's definition can have `storage: 1b` too. Other plugins' live instances can then read and change what it holds through `live_item_storage_read` and `live_item_storage_move`. See [Live instances](live-instance.md#containers-and-stacks).
+
 ### Blocks that turn
 
 A structure that's placed turned or mirrored, by `/place`, a structure block, a jigsaw or world generation, and `blocks_transform` turn and mirror the states of vanilla's blocks. A plugin's block stays as it is unless its definition says which of its states each one becomes:

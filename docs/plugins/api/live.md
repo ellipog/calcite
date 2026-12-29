@@ -3629,3 +3629,44 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Whether to only report how much would move. |
 
 Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.
+
+## live_item_storage_read
+
+What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`. The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of exactly one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack, of one. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What's asked for. |
+
+Result: `bytes`. The views, as `live_storage_read` gives them.
+
+## live_item_storage_move
+
+What an item of another plugin becomes as a resource is put into it or taken out. **It changes nothing by itself**: it gives how much would move and the stack as it is then, and the plugin puts that in the old one's place, or drops it, and then nothing happened. So there's no `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, and `bad_argument` for a stack that isn't of exactly one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack, of one. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the item holds. |
+| `variant` | `bytes` | The resource variant, as for `live_storage_move`. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+
+Result: `bytes`. The amount as a little-endian `i64`, then the stack as it is then, nothing for an empty one.

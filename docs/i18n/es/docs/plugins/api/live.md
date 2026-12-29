@@ -3629,3 +3629,44 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Si solo se informa de cuánto se movería. |
 
 Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.
+
+## live_item_storage_read
+
+Lo que contiene un objeto de otro plugin, como un tanque o una batería que se lleva encima, igual que lo leen `ItemStorage.ITEM` y similares en Fabric y las capacidades de objetos de NeoForge y Forge. La definición del objeto tiene `storage: 1b` y la instancia de su plugin responde `item_storage_read`. La respuesta y los fallos son como en `live_storage_read`: `not_found` para los objetos vanilla, los del propio plugin y los que no almacenan nada de ese tipo. `bad_argument` para una pila que no sea exactamente de uno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | La pila, de uno. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Lo que contiene el almacenamiento. |
+
+Resultado: `bytes`. Las vistas, como las da `live_storage_read`.
+
+## live_item_storage_move
+
+En qué se convierte un objeto de otro plugin al poner o sacar un recurso. **Por sí sola no cambia nada**: da cuánto se movería y la pila tal como queda, y el plugin la pone en lugar de la anterior o la descarta, y entonces no ha pasado nada. Por eso no hay `simulate`. La definición del objeto tiene `storage: 1b` y la instancia de su plugin responde `item_storage_move`. Falla como `live_storage_move`, pero nunca con `conflict`, y da `bad_argument` para una pila que no sea exactamente de uno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | La pila, de uno. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Lo que contiene el almacenamiento. |
+| `variant` | `bytes` | La variante del recurso: vacía para la energía; para un objeto o un fluido, su ID en tiempo de ejecución como `u32` little-endian y, si tiene componentes, un compuesto NBT binario sin nombre. |
+| `amount` | `i64` | La cantidad máxima que se mueve: unidades de objetos, droplets de fluido o unidades de energía. |
+| `take` | `bool` | Si se saca; si no, se pone. |
+
+Resultado: `bytes`. La cantidad como `i64` little-endian y después la pila tal como queda, nada si está vacía.
