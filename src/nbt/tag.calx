@@ -156,18 +156,16 @@ impl Accounter {
         self.usage = used
     }
 
-    @inline
     fn account(mut self, size: i64) ! NbtError {
         if size < 0 {
-            fail runtime("IllegalArgumentException", "Tried to account NBT tag with negative size: {size}")
+            fail fail_negative_size(size)
         }
         if size > self.quota - self.usage {
-            fail runtime("NbtAccounterException", "Tried to read NBT tag that was too big; tried to allocate: {self.usage} + {size} bytes where max allowed: {self.quota}")
+            fail fail_quota_exceeded(self.usage, size, self.quota)
         }
         self.usage += size
     }
 
-    @inline
     fn account_key(mut self, units: usize) ! NbtError {
         let str_bytes = 2 * i64.wrap(units)
         let total = 28 + str_bytes
@@ -179,10 +177,9 @@ impl Accounter {
         try self.account(str_bytes)
     }
 
-    @inline
     fn push(mut self) ! NbtError {
         if self.depth >= self.max_depth {
-            fail runtime("NbtAccounterException", "Tried to read NBT tag with too high complexity, depth > {self.max_depth}")
+            fail fail_max_depth(self.max_depth)
         }
         self.depth += 1
     }
@@ -191,6 +188,30 @@ impl Accounter {
     fn pop(mut self) {
         self.depth -= 1
     }
+}
+
+fn fail_negative_size(size: i64) -> NbtError {
+    return runtime("IllegalArgumentException", "Tried to account NBT tag with negative size: {size}")
+}
+
+fn fail_quota_exceeded(usage: i64, size: i64, quota: i64) -> NbtError {
+    return runtime("NbtAccounterException", "Tried to read NBT tag that was too big; tried to allocate: {usage} + {size} bytes where max allowed: {quota}")
+}
+
+fn fail_max_depth(max_depth: i32) -> NbtError {
+    return runtime("NbtAccounterException", "Tried to read NBT tag with too high complexity, depth > {max_depth}")
+}
+
+fn fail_invalid_tag_id(kind: u8) -> NbtError {
+    return runtime("IOException", "Invalid tag id: {i8.wrap(kind)}")
+}
+
+fn fail_list_negative(count: i32) -> NbtError {
+    return runtime("NbtFormatException", "ListTag length cannot be negative: {count}")
+}
+
+fn fail_list_missing_type() -> NbtError {
+    return runtime("NbtFormatException", String("Missing type on ListTag"))
 }
 
 fn runtime(exception: str, message: own String) -> NbtError {
@@ -305,9 +326,7 @@ impl CompoundScan {
     }
 }
 
-// Moves `at` past a payload of type `kind` as `load` reads it, without building it, counting
-// what `load` counts and every key as new.
-fn skip(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! NbtError {
+fn skip_leaf(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! NbtError {
     match kind {
         0 => try accounter.account(8),
         1 => {
@@ -354,61 +373,68 @@ fn skip(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! Nb
             let units = try skip_utf(bytes, mut at)
             try accounter.account(2 * i64.wrap(units))
         },
-        9 => {
-            try accounter.push()
-            try accounter.account(36)
-            let each = try byte(bytes, mut at)
-            let count = try int(bytes, mut at)
-            if count < 0 {
-                fail runtime("NbtFormatException", "ListTag length cannot be negative: {count}")
-            }
-            if each == 0 and count > 0 {
-                fail runtime("NbtFormatException", String("Missing type on ListTag"))
-            }
-            try accounter.account(4 * i64(count))
-            // A number costs eight bytes plus its width. If either limit is tight, keep
-            // the per-element checks so the first failure and its position stay the same.
-            let width: usize = match each {
-                1 => 1,
-                2 => 2,
-                3 | 5 => 4,
-                4 | 6 => 8,
-                _ => 0,
-            }
-            let n = usize.wrap(count)
-            let cost = i64(count) * (8 + i64.wrap(width))
-            if width != 0 and (bytes.len() - at) / width >= n and cost <= accounter.quota - accounter.usage {
-                accounter.usage += cost
-                at += n * width
-            } else {
-                for _ in 0..n {
-                    try skip(each, bytes, mut at, mut accounter)
-                }
-            }
-            accounter.pop()
-        },
-        10 => {
-            try accounter.push()
-            try accounter.account(48)
-            loop {
-                let inner = try byte(bytes, mut at)
-                if inner == 0 {
-                    break
-                }
-                let units = try skip_utf(bytes, mut at)
-                try accounter.account_key(units)
-                try skip(inner, bytes, mut at, mut accounter)
-                try accounter.account(36)
-            }
-            accounter.pop()
-        },
-        _ => fail runtime("IOException", "Invalid tag id: {i8.wrap(kind)}"),
+        _ => fail fail_invalid_tag_id(kind),
     }
+}
+
+// Moves `at` past a payload of type `kind` as `load` reads it, without building it, counting
+// what `load` counts and every key as new.
+fn skip(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! NbtError {
+    if kind == 9 {
+        try accounter.push()
+        try accounter.account(36)
+        let each = try byte(bytes, mut at)
+        let count = try int(bytes, mut at)
+        if count < 0 {
+            fail fail_list_negative(count)
+        }
+        if each == 0 and count > 0 {
+            fail fail_list_missing_type()
+        }
+        try accounter.account(4 * i64(count))
+        // A number costs eight bytes plus its width. If either limit is tight, keep
+        // the per-element checks so the first failure and its position stay the same.
+        let width: usize = match each {
+            1 => 1,
+            2 => 2,
+            3 | 5 => 4,
+            4 | 6 => 8,
+            _ => 0,
+        }
+        let n = usize.wrap(count)
+        let cost = i64(count) * (8 + i64.wrap(width))
+        if width != 0 and (bytes.len() - at) / width >= n and cost <= accounter.quota - accounter.usage {
+            accounter.usage += cost
+            at += n * width
+        } else {
+            for _ in 0..n {
+                try skip(each, bytes, mut at, mut accounter)
+            }
+        }
+        accounter.pop()
+        return
+    }
+    if kind == 10 {
+        try accounter.push()
+        try accounter.account(48)
+        loop {
+            let inner = try byte(bytes, mut at)
+            if inner == 0 {
+                break
+            }
+            let units = try skip_utf(bytes, mut at)
+            try accounter.account_key(units)
+            try skip(inner, bytes, mut at, mut accounter)
+            try accounter.account(36)
+        }
+        accounter.pop()
+        return
+    }
+    try skip_leaf(kind, bytes, mut at, mut accounter)
 }
 
 // Moves `at` past a string as `utf` reads it, without decoding it: the UTF-16 units it holds,
 // one for each of its characters' forms. Fails where `utf` does, and on a zero byte.
-@inline
 fn skip_utf(bytes: List<u8>, at: mut usize) -> usize ! NbtError {
     let n = usize(try short(bytes, mut at))
     if bytes.len() - at < n {
@@ -457,7 +483,6 @@ fn skip_utf(bytes: List<u8>, at: mut usize) -> usize ! NbtError {
 // The caller checked the span and its length is at least 16. Signed bytes
 // above 0 are 1..127, while those above -1 include readUTF's raw zero.
 // Return the start of the first group that needs scalar validation.
-@inline
 fn ascii_prefix(bytes: List<u8>, from: usize, to: usize, floor: i8) -> usize {
     unsafe {
         let p = bytes.as_ptr()
@@ -485,8 +510,7 @@ fn ascii_prefix(bytes: List<u8>, from: usize, to: usize, floor: i8) -> usize {
     }
 }
 
-// A payload of type `kind`, as that type's `TagType.load` reads it.
-fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
+fn load_leaf(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
     match kind {
         0 => {
             try accounter.account(8)
@@ -541,32 +565,6 @@ fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> T
             try accounter.account(2 * i64.wrap(ulen))
             return Tag.Str(s)
         },
-        9 => {
-            try accounter.push()
-            match load_list(bytes, mut at, mut accounter) {
-                ok(list) => {
-                    accounter.pop()
-                    return list
-                },
-                err(e) => {
-                    accounter.pop()
-                    fail e
-                },
-            }
-        },
-        10 => {
-            try accounter.push()
-            match load_compound(bytes, mut at, mut accounter) {
-                ok(compound) => {
-                    accounter.pop()
-                    return compound
-                },
-                err(e) => {
-                    accounter.pop()
-                    fail e
-                },
-            }
-        },
         11 => {
             try accounter.account(24)
             let n = try int(bytes, mut at)
@@ -605,72 +603,81 @@ fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> T
             at += count * 8
             return Tag.LongArray(values)
         },
-        _ => fail runtime("IOException", "Invalid tag id: {i8.wrap(kind)}"),
+        _ => fail fail_invalid_tag_id(kind),
     }
 }
 
-fn load_list_compound_item(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
-    // Fast path for mixed-list wrapped items: single-entry compound `{"": inner}` avoids
-    // allocating a `JavaHashMap` and empty key `String`.
-    if bytes.len() - at >= 3usize {
-        let b0 = bytes[at]
-        if b0 != 0u8 and bytes[at + 1usize] == 0u8 and bytes[at + 2usize] == 0u8 {
-            try accounter.account(48)
-            at += 3usize
-            try accounter.account(28)
-            let inner = try load(b0, bytes, mut at, mut accounter)
-            try accounter.account(36)
-            let next_kind = try byte(bytes, mut at)
-            if next_kind == 0u8 {
-                return inner
-            }
-            var tags = JavaHashMap<String, Tag>()
-            tags.insert(String(), inner)
-            var kind = next_kind
-            loop {
-                let (key, ulen) = try utf_with_len(bytes, mut at)
-                try accounter.account_key(ulen)
-                let tag = try load(kind, bytes, mut at, mut accounter)
-                let before = tags.len()
-                tags.insert(key, tag)
-                if tags.len() > before {
-                    try accounter.account(36)
-                }
-                kind = try byte(bytes, mut at)
-                if kind == 0u8 {
-                    return unwrap(Tag.Compound(tags))
-                }
-            }
+// A payload of type `kind`, as that type's `TagType.load` reads it.
+fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
+    if kind == 9 {
+        try accounter.push()
+        match load_list(bytes, mut at, mut accounter) {
+            ok(list) => {
+                accounter.pop()
+                return list
+            },
+            err(e) => {
+                accounter.pop()
+                fail e
+            },
         }
     }
-    // Non-empty first key: cannot be a single-key `""` wrapper, so skip `unwrap` hash probe.
-    if bytes.len() - at >= 3usize and bytes[at] != 0u8 {
-        return try load_compound(bytes, mut at, mut accounter)
+    if kind == 10 {
+        try accounter.push()
+        match load_compound(bytes, mut at, mut accounter) {
+            ok(compound) => {
+                accounter.pop()
+                return compound
+            },
+            err(e) => {
+                accounter.pop()
+                fail e
+            },
+        }
     }
-    let tag = try load_compound(bytes, mut at, mut accounter)
-    return unwrap(tag)
+    return try load_leaf(kind, bytes, mut at, mut accounter)
 }
 
-fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
+fn finish_compound_after_empty_key(inner: own Tag, first_kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
+    var tags = JavaHashMap<String, Tag>()
+    tags.insert(String(), inner)
+    var kind = first_kind
+    loop {
+        let (key, ulen) = try utf_with_len(bytes, mut at)
+        try accounter.account_key(ulen)
+        let tag = try load(kind, bytes, mut at, mut accounter)
+        let before = tags.len()
+        tags.insert(key, tag)
+        if tags.len() > before {
+            try accounter.account(36)
+        }
+        kind = try byte(bytes, mut at)
+        if kind == 0u8 {
+            return unwrap(Tag.Compound(tags))
+        }
+    }
+}
+
+// Fast path for mixed-list wrapped items (`{"": inner}`), returning `(inner, next_kind)` so
+// this frame pops before `finish_compound_after_empty_key` runs when a second entry follows.
+fn load_wrapped_compound_item(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> (Tag, u8) ! NbtError {
+    try accounter.account(48)
+    let b0 = bytes[at]
+    at += 3usize
+    try accounter.account(28)
+    let inner = try load(b0, bytes, mut at, mut accounter)
     try accounter.account(36)
-    let kind = try byte(bytes, mut at)
-    let count = try int(bytes, mut at)
-    if count < 0 {
-        fail runtime("NbtFormatException", "ListTag length cannot be negative: {count}")
-    }
-    if kind == 0 and count > 0 {
-        fail runtime("NbtFormatException", String("Missing type on ListTag"))
-    }
-    try accounter.account(4 * i64(count))
+    let next_kind = try byte(bytes, mut at)
+    return (inner, next_kind)
+}
+
+fn load_primitive_list(kind: u8, count: i32, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> List<Tag>? {
     let n = usize.wrap(count)
-    var items = List<Tag>()
-    if n == 0 {
-        return Tag.List(items)
-    }
     let avail = bytes.len() - at
     let rem_quota = accounter.quota - accounter.usage
     if kind == 6 and avail / 8 >= n and i64(count) <= rem_quota / 16 {
         accounter.usage += i64(count) * 16
+        var items = List<Tag>()
         items.reserve(n)
         unsafe {
             let sp = bytes.as_ptr().add(at)
@@ -682,10 +689,11 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
             }
         }
         at += n * 8
-        return Tag.List(items)
+        return some(items)
     }
     if kind == 5 and avail / 4 >= n and i64(count) <= rem_quota / 12 {
         accounter.usage += i64(count) * 12
+        var items = List<Tag>()
         items.reserve(n)
         unsafe {
             let sp = bytes.as_ptr().add(at)
@@ -697,10 +705,11 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
             }
         }
         at += n * 4
-        return Tag.List(items)
+        return some(items)
     }
     if kind == 4 and avail / 8 >= n and i64(count) <= rem_quota / 16 {
         accounter.usage += i64(count) * 16
+        var items = List<Tag>()
         items.reserve(n)
         unsafe {
             let sp = bytes.as_ptr().add(at)
@@ -712,10 +721,11 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
             }
         }
         at += n * 8
-        return Tag.List(items)
+        return some(items)
     }
     if kind == 3 and avail / 4 >= n and i64(count) <= rem_quota / 12 {
         accounter.usage += i64(count) * 12
+        var items = List<Tag>()
         items.reserve(n)
         unsafe {
             let sp = bytes.as_ptr().add(at)
@@ -727,10 +737,11 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
             }
         }
         at += n * 4
-        return Tag.List(items)
+        return some(items)
     }
     if kind == 2 and avail / 2 >= n and i64(count) <= rem_quota / 10 {
         accounter.usage += i64(count) * 10
+        var items = List<Tag>()
         items.reserve(n)
         unsafe {
             let sp = bytes.as_ptr().add(at)
@@ -742,10 +753,11 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
             }
         }
         at += n * 2
-        return Tag.List(items)
+        return some(items)
     }
     if kind == 1 and avail >= n and i64(count) <= rem_quota / 9 {
         accounter.usage += i64(count) * 9
+        var items = List<Tag>()
         items.reserve(n)
         unsafe {
             let sp = bytes.as_ptr().add(at)
@@ -754,33 +766,91 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
             }
         }
         at += n
-        return Tag.List(items)
+        return some(items)
+    }
+    return none
+}
+
+fn load_string_list(n: usize, cap_n: usize, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> List<Tag> ! NbtError {
+    var items = List<Tag>()
+    items.reserve(cap_n)
+    for _ in 0usize..n {
+        try accounter.account(36)
+        let (s, ulen) = try utf_with_len(bytes, mut at)
+        try accounter.account(2 * i64.wrap(ulen))
+        items.push(Tag.Str(s))
+    }
+    return items
+}
+
+fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
+    try accounter.account(36)
+    let kind = try byte(bytes, mut at)
+    let count = try int(bytes, mut at)
+    if count < 0 {
+        fail fail_list_negative(count)
+    }
+    if kind == 0 and count > 0 {
+        fail fail_list_missing_type()
+    }
+    try accounter.account(4 * i64(count))
+    let n = usize.wrap(count)
+    if n == 0 {
+        return Tag.List(List<Tag>())
+    }
+    if kind >= 1 and kind <= 6 {
+        if let items = load_primitive_list(kind, count, bytes, mut at, mut accounter) {
+            return Tag.List(items)
+        }
     }
     // Not all of `count` up front: the bytes or quota may run out long before it.
+    let avail = bytes.len() - at
+    let rem_quota = accounter.quota - accounter.usage
     let quota_cap = if rem_quota > 0 { usize.wrap(rem_quota / 8) } else { 0usize }
     let cap_n = n.min(avail).min(quota_cap)
-    items.reserve(cap_n)
     if kind == 8 {
-        for _ in 0usize..n {
-            try accounter.account(36)
-            let (s, ulen) = try utf_with_len(bytes, mut at)
-            try accounter.account(2 * i64.wrap(ulen))
-            items.push(Tag.Str(s))
-        }
-        return Tag.List(items)
+        return Tag.List(try load_string_list(n, cap_n, bytes, mut at, mut accounter))
     }
+    var items = List<Tag>()
+    items.reserve(cap_n)
     if kind == 10 {
         for _ in 0usize..n {
             try accounter.push()
-            match load_list_compound_item(bytes, mut at, mut accounter) {
-                ok(tag) => {
-                    accounter.pop()
-                    items.push(tag)
-                },
-                err(e) => {
-                    accounter.pop()
-                    fail e
-                },
+            if bytes.len() - at >= 3usize and bytes[at] != 0u8 and bytes[at + 1usize] == 0u8 and bytes[at + 2usize] == 0u8 {
+                match load_wrapped_compound_item(bytes, mut at, mut accounter) {
+                    ok((inner, next_kind)) => {
+                        if next_kind == 0u8 {
+                            accounter.pop()
+                            items.push(inner)
+                        } else {
+                            match finish_compound_after_empty_key(inner, next_kind, bytes, mut at, mut accounter) {
+                                ok(tag) => {
+                                    accounter.pop()
+                                    items.push(tag)
+                                },
+                                err(e) => {
+                                    accounter.pop()
+                                    fail e
+                                },
+                            }
+                        }
+                    },
+                    err(e) => {
+                        accounter.pop()
+                        fail e
+                    },
+                }
+            } else {
+                match load_compound(bytes, mut at, mut accounter) {
+                    ok(tag) => {
+                        accounter.pop()
+                        items.push(tag)
+                    },
+                    err(e) => {
+                        accounter.pop()
+                        fail e
+                    },
+                }
             }
         }
     } else {
@@ -827,7 +897,6 @@ fn unwrap(tag: own Tag) -> Tag {
     }
 }
 
-@inline
 fn byte(bytes: List<u8>, at: mut usize) -> u8 ! NbtError {
     if at >= bytes.len() {
         fail eof()
@@ -837,7 +906,6 @@ fn byte(bytes: List<u8>, at: mut usize) -> u8 ! NbtError {
     return b
 }
 
-@inline
 fn short(bytes: List<u8>, at: mut usize) -> u16 ! NbtError {
     if bytes.len() - at < 2 {
         fail eof()
@@ -850,7 +918,6 @@ fn short(bytes: List<u8>, at: mut usize) -> u16 ! NbtError {
     return v
 }
 
-@inline
 fn int(bytes: List<u8>, at: mut usize) -> i32 ! NbtError {
     if bytes.len() - at < 4 {
         fail eof()
@@ -860,7 +927,6 @@ fn int(bytes: List<u8>, at: mut usize) -> i32 ! NbtError {
     return i32.wrap(v)
 }
 
-@inline
 fn long(bytes: List<u8>, at: mut usize) -> i64 ! NbtError {
     if bytes.len() - at < 8 {
         fail eof()
@@ -1122,37 +1188,6 @@ impl Tag {
     /// arrays to arrays, numbers to numbers, strings to strings, and `End` to null.
     pub fn to_json(self) -> Json {
         return match self {
-            Tag.Byte(v) => Json.Number("{v}"),
-            Tag.Short(v) => Json.Number("{v}"),
-            Tag.Int(v) => Json.Number("{v}"),
-            Tag.Long(v) => Json.Number("{v}"),
-            Tag.Float(v) => Json.Number("{unsigned_zero32(v)}"),
-            Tag.Double(v) => Json.Number("{unsigned_zero(v)}"),
-            Tag.Str(s) => Json.Str(s.copy()),
-            Tag.ByteArray(a) => {
-                var out = List<Json>()
-                out.reserve(a.len())
-                for v in a {
-                    out.push(Json.Number("{v}"))
-                }
-                Json.Array(out)
-            },
-            Tag.IntArray(a) => {
-                var out = List<Json>()
-                out.reserve(a.len())
-                for v in a {
-                    out.push(Json.Number("{v}"))
-                }
-                Json.Array(out)
-            },
-            Tag.LongArray(a) => {
-                var out = List<Json>()
-                out.reserve(a.len())
-                for v in a {
-                    out.push(Json.Number("{v}"))
-                }
-                Json.Array(out)
-            },
             Tag.List(items) => {
                 var out = List<Json>()
                 out.reserve(items.len())
@@ -1172,7 +1207,7 @@ impl Tag {
                 }
                 Json.Object(members)
             },
-            Tag.End => Json.Null,
+            _ => to_json_leaf(self),
         }
     }
 
@@ -1212,54 +1247,14 @@ impl Tag {
     /// elements to say so, is the number `[B;]`, `[I;]` or `[L;]`, which no codec reads as a
     /// number and the lists read as an empty list. A compound's keys are in its order.
     pub fn to_typed_json(self) -> Json {
-        match self {
-            Tag.Byte(v) => return Json.Number("{v}b"),
-            Tag.Short(v) => return Json.Number("{v}s"),
-            Tag.Int(v) => return Json.Number("{v}"),
-            Tag.Long(v) => return Json.Number("{v}L"),
-            Tag.Float(v) => return Json.Number("{unsigned_zero32(v)}f"),
-            Tag.Double(v) => return Json.Number("{unsigned_zero(v)}d"),
-            Tag.Str(s) => return Json.Str(s.copy()),
-            Tag.ByteArray(a) => {
-                if a.is_empty() {
-                    return Json.Number(String("[B;]"))
-                }
-                var out = List<Json>()
-                out.reserve(a.len())
-                for v in a {
-                    out.push(Json.Number("{v}B"))
-                }
-                return Json.Array(out)
-            },
-            Tag.IntArray(a) => {
-                if a.is_empty() {
-                    return Json.Number(String("[I;]"))
-                }
-                var out = List<Json>()
-                out.reserve(a.len())
-                for v in a {
-                    out.push(Json.Number("{v}I"))
-                }
-                return Json.Array(out)
-            },
-            Tag.LongArray(a) => {
-                if a.is_empty() {
-                    return Json.Number(String("[L;]"))
-                }
-                var out = List<Json>()
-                out.reserve(a.len())
-                for v in a {
-                    out.push(Json.Number("{v}l"))
-                }
-                return Json.Array(out)
-            },
+        return match self {
             Tag.List(items) => {
                 var out = List<Json>()
                 out.reserve(items.len())
                 for t in items {
                     out.push(t.to_typed_json())
                 }
-                return Json.Array(out)
+                Json.Array(out)
             },
             Tag.Compound(fields) => {
                 var members = List<Member>()
@@ -1270,9 +1265,9 @@ impl Tag {
                     }
                     members.push(Member { key: k.copy(), value: v.to_typed_json() })
                 }
-                return Json.Object(members)
+                Json.Object(members)
             },
-            Tag.End => return Json.Null,
+            _ => to_typed_json_leaf(self),
         }
     }
 
@@ -1280,60 +1275,10 @@ impl Tag {
     /// reads one, and a boolean as a byte.
     pub fn from_typed_json(v: Json) -> Tag {
         match v {
-            Json.Null => return Tag.End,
-            Json.Bool(b) => return Tag.Byte(if b { 1 } else { 0 }),
-            Json.Number(text) => {
-                if text.len() == 4usize and text.byte_at(0usize) == 91u8 {
-                    if text == "[B;]" {
-                        return Tag.ByteArray(List<i8>())
-                    }
-                    if text == "[I;]" {
-                        return Tag.IntArray(List<i32>())
-                    }
-                    if text == "[L;]" {
-                        return Tag.LongArray(List<i64>())
-                    }
-                }
-                return typed_number(text) ?? json_number_tag(text)
-            },
-            Json.Str(s) => return Tag.Str(s.copy()),
             Json.Array(items) => {
                 let kind = array_kind(items)
-                if kind == 66 {
-                    var out = List<i8>()
-                    out.reserve(items.len())
-                    for item in items {
-                        let parsed = match item {
-                            Json.Number(text) => if let n = parse_i64_prefix(text, text.len() - 1usize) { i8.wrap(n) } else { Tag.from_typed_json(item).byte_value() ?? 0i8 },
-                            _ => 0i8,
-                        }
-                        out.push(parsed)
-                    }
-                    return Tag.ByteArray(out)
-                }
-                if kind == 73 {
-                    var out = List<i32>()
-                    out.reserve(items.len())
-                    for item in items {
-                        let parsed = match item {
-                            Json.Number(text) => if let n = parse_i64_prefix(text, text.len() - 1usize) { i32.wrap(n) } else { Tag.from_typed_json(item).int_value() ?? 0 },
-                            _ => 0,
-                        }
-                        out.push(parsed)
-                    }
-                    return Tag.IntArray(out)
-                }
-                if kind == 108 {
-                    var out = List<i64>()
-                    out.reserve(items.len())
-                    for item in items {
-                        let parsed = match item {
-                            Json.Number(text) => parse_i64_prefix(text, text.len() - 1usize) ?? (Tag.from_typed_json(item).long_value() ?? 0),
-                            _ => 0,
-                        }
-                        out.push(parsed)
-                    }
-                    return Tag.LongArray(out)
+                if kind != 0 {
+                    return from_typed_json_array(kind, items)
                 }
                 var out = List<Tag>()
                 out.reserve(items.len())
@@ -1349,6 +1294,7 @@ impl Tag {
                 }
                 return Tag.Compound(m)
             },
+            _ => return from_typed_json_leaf(v),
         }
     }
 
@@ -1768,19 +1714,6 @@ impl Tag {
 
     fn payload(self, out: mut List<u8>, fallback: bool) ! String {
         match self {
-            Tag.End => {},
-            Tag.Byte(v) => out.push(u8.wrap(v)),
-            Tag.Short(v) => put16(mut out, u16.wrap(v)),
-            Tag.Int(v) => put32(mut out, u32.wrap(v)),
-            Tag.Long(v) => put64(mut out, u64.wrap(v)),
-            // As `writeFloat` and `writeDouble`, which write every NaN as the one Java makes.
-            Tag.Float(v) => put32(mut out, if v.is_nan() { 0x7fc00000u32 } else { unsigned_zero32(v).to_bits() }),
-            Tag.Double(v) => put64(mut out, if v.is_nan() { 0x7ff8000000000000u64 } else { unsigned_zero(v).to_bits() }),
-            Tag.ByteArray(values) => {
-                put32(mut out, u32.wrap(values.len()))
-                put_bytes(mut out, values)
-            },
-            Tag.Str(s) => try put_utf(s, mut out, fallback),
             Tag.List(items) => {
                 let n = items.len()
                 let kind = element_type(items)
@@ -1789,110 +1722,28 @@ impl Tag {
                 if n == 0usize {
                     return
                 }
-                match kind {
-                    1 => {
-                        let start = out.len()
-                        out.reserve(n)
-                        unsafe {
-                            let to = out.as_mut_ptr().add(start)
-                            for i in 0usize..n {
-                                let Tag.Byte(v) = items[i] else panic("list element type mismatch")
-                                to.add(i).write(u8.wrap(v))
-                            }
-                            out.set_len(start + n)
-                        }
-                    },
-                    2 => {
-                        let start = out.len()
-                        let bytes = n << 1
-                        out.reserve(bytes)
-                        unsafe {
-                            let to = out.as_mut_ptr().add(start)
-                            for i in 0usize..n {
-                                let Tag.Short(v) = items[i] else panic("list element type mismatch")
-                                let w = u32(u16.wrap(v))
-                                to.add(i << 1).write(u8.wrap(w >> 8))
-                                to.add((i << 1) + 1usize).write(u8.wrap(w))
-                            }
-                            out.set_len(start + bytes)
-                        }
-                    },
-                    3 => {
-                        let start = out.len()
-                        let bytes = n << 2
-                        out.reserve(bytes)
-                        unsafe {
-                            let to = out.as_mut_ptr().add(start)
-                            for i in 0usize..n {
-                                let Tag.Int(v) = items[i] else panic("list element type mismatch")
-                                write_be_u32_unaligned(to.add(i << 2), u32.wrap(v))
-                            }
-                            out.set_len(start + bytes)
-                        }
-                    },
-                    4 => {
-                        let start = out.len()
-                        let bytes = n << 3
-                        out.reserve(bytes)
-                        unsafe {
-                            let to = out.as_mut_ptr().add(start)
-                            for i in 0usize..n {
-                                let Tag.Long(v) = items[i] else panic("list element type mismatch")
-                                write_be_u64_unaligned(to.add(i << 3), u64.wrap(v))
-                            }
-                            out.set_len(start + bytes)
-                        }
-                    },
-                    5 => {
-                        let start = out.len()
-                        let bytes = n << 2
-                        out.reserve(bytes)
-                        unsafe {
-                            let to = out.as_mut_ptr().add(start)
-                            for i in 0usize..n {
-                                let Tag.Float(v) = items[i] else panic("list element type mismatch")
-                                let bits = if v.is_nan() { 0x7fc00000u32 } else { unsigned_zero32(v).to_bits() }
-                                write_be_u32_unaligned(to.add(i << 2), bits)
-                            }
-                            out.set_len(start + bytes)
-                        }
-                    },
-                    6 => {
-                        let start = out.len()
-                        let bytes = n << 3
-                        out.reserve(bytes)
-                        unsafe {
-                            let to = out.as_mut_ptr().add(start)
-                            for i in 0usize..n {
-                                let Tag.Double(v) = items[i] else panic("list element type mismatch")
-                                let bits = if v.is_nan() { 0x7ff8000000000000u64 } else { unsigned_zero(v).to_bits() }
-                                write_be_u64_unaligned(to.add(i << 3), bits)
-                            }
-                            out.set_len(start + bytes)
-                        }
-                    },
-                    10 => {
-                        for item in items {
-                            if not is_compound(item) {
-                                // In a compound of its own under `""`, as `wrapIfNeeded` writes it.
-                                let id = item.id()
-                                out.push(id)
-                                if id != 0 {
-                                    out.push(0)
-                                    out.push(0)
-                                    try item.payload(mut out, fallback)
-                                }
+                if kind >= 1 and kind <= 6 {
+                    write_primitive_list(kind, items, mut out)
+                } else if kind == 10 {
+                    for item in items {
+                        if not is_compound(item) {
+                            // In a compound of its own under `""`, as `wrapIfNeeded` writes it.
+                            let id = item.id()
+                            out.push(id)
+                            if id != 0 {
                                 out.push(0)
-                            } else {
+                                out.push(0)
                                 try item.payload(mut out, fallback)
                             }
-                        }
-                    },
-                    _ => {
-                        for item in items {
+                            out.push(0)
+                        } else {
                             try item.payload(mut out, fallback)
                         }
-                    },
+                    }
+                } else {
+                    for item in items {
+                        try item.payload(mut out, fallback)
+                    }
                 }
             },
             Tag.Compound(tags) => {
@@ -1915,14 +1766,7 @@ impl Tag {
                 }
                 out.push(0)
             },
-            Tag.IntArray(values) => {
-                put32(mut out, u32.wrap(values.len()))
-                put_ints(mut out, values)
-            },
-            Tag.LongArray(values) => {
-                put32(mut out, u32.wrap(values.len()))
-                put_longs(mut out, values)
-            },
+            _ => try write_payload_leaf(self, mut out, fallback),
         }
     }
 
@@ -2040,25 +1884,6 @@ impl Tag {
 
     fn print(self, out: mut String) {
         match self {
-            Tag.End => out.push_str("END"),
-            Tag.Byte(v) => out.push_str("{v}b"),
-            Tag.Short(v) => out.push_str("{v}s"),
-            Tag.Int(v) => out.push_str("{v}"),
-            Tag.Long(v) => out.push_str("{v}L"),
-            Tag.Float(v) => out.push_str("{unsigned_zero32(v)}f"),
-            Tag.Double(v) => out.push_str("{unsigned_zero(v)}d"),
-            Tag.ByteArray(values) => {
-                out.reserve(values.len() * 4usize + 4usize)
-                out.push_str("[B;")
-                for i in 0..values.len() {
-                    if i != 0 {
-                        out.push(',')
-                    }
-                    out.push_str("{values[i]}B")
-                }
-                out.push(']')
-            },
-            Tag.Str(s) => quote(s, mut out),
             Tag.List(items) => {
                 out.push('[')
                 for i in 0..items.len() {
@@ -2092,29 +1917,313 @@ impl Tag {
                 }
                 out.push('}')
             },
-            Tag.IntArray(values) => {
-                out.reserve(values.len() * 6usize + 4usize)
-                out.push_str("[I;")
-                for i in 0..values.len() {
-                    if i != 0 {
-                        out.push(',')
-                    }
-                    out.push_str("{values[i]}")
-                }
-                out.push(']')
-            },
-            Tag.LongArray(values) => {
-                out.reserve(values.len() * 12usize + 4usize)
-                out.push_str("[L;")
-                for i in 0..values.len() {
-                    if i != 0 {
-                        out.push(',')
-                    }
-                    out.push_str("{values[i]}L")
-                }
-                out.push(']')
-            },
+            _ => print_leaf(self, mut out),
         }
+    }
+}
+
+fn to_json_leaf(tag: Tag) -> Json {
+    return match tag {
+        Tag.Byte(v) => Json.Number("{v}"),
+        Tag.Short(v) => Json.Number("{v}"),
+        Tag.Int(v) => Json.Number("{v}"),
+        Tag.Long(v) => Json.Number("{v}"),
+        Tag.Float(v) => Json.Number("{unsigned_zero32(v)}"),
+        Tag.Double(v) => Json.Number("{unsigned_zero(v)}"),
+        Tag.Str(s) => Json.Str(s.copy()),
+        Tag.ByteArray(a) => {
+            var out = List<Json>()
+            out.reserve(a.len())
+            for v in a {
+                out.push(Json.Number("{v}"))
+            }
+            Json.Array(out)
+        },
+        Tag.IntArray(a) => {
+            var out = List<Json>()
+            out.reserve(a.len())
+            for v in a {
+                out.push(Json.Number("{v}"))
+            }
+            Json.Array(out)
+        },
+        Tag.LongArray(a) => {
+            var out = List<Json>()
+            out.reserve(a.len())
+            for v in a {
+                out.push(Json.Number("{v}"))
+            }
+            Json.Array(out)
+        },
+        _ => Json.Null,
+    }
+}
+
+fn to_typed_json_leaf(tag: Tag) -> Json {
+    return match tag {
+        Tag.Byte(v) => Json.Number("{v}b"),
+        Tag.Short(v) => Json.Number("{v}s"),
+        Tag.Int(v) => Json.Number("{v}"),
+        Tag.Long(v) => Json.Number("{v}L"),
+        Tag.Float(v) => Json.Number("{unsigned_zero32(v)}f"),
+        Tag.Double(v) => Json.Number("{unsigned_zero(v)}d"),
+        Tag.Str(s) => Json.Str(s.copy()),
+        Tag.ByteArray(a) => {
+            if a.is_empty() {
+                return Json.Number(String("[B;]"))
+            }
+            var out = List<Json>()
+            out.reserve(a.len())
+            for v in a {
+                out.push(Json.Number("{v}B"))
+            }
+            Json.Array(out)
+        },
+        Tag.IntArray(a) => {
+            if a.is_empty() {
+                return Json.Number(String("[I;]"))
+            }
+            var out = List<Json>()
+            out.reserve(a.len())
+            for v in a {
+                out.push(Json.Number("{v}I"))
+            }
+            Json.Array(out)
+        },
+        Tag.LongArray(a) => {
+            if a.is_empty() {
+                return Json.Number(String("[L;]"))
+            }
+            var out = List<Json>()
+            out.reserve(a.len())
+            for v in a {
+                out.push(Json.Number("{v}l"))
+            }
+            Json.Array(out)
+        },
+        _ => Json.Null,
+    }
+}
+
+fn from_typed_json_leaf(v: Json) -> Tag {
+    return match v {
+        Json.Null => Tag.End,
+        Json.Bool(b) => Tag.Byte(if b { 1 } else { 0 }),
+        Json.Number(text) => {
+            if text.len() == 4usize and text.byte_at(0usize) == 91u8 {
+                if text == "[B;]" {
+                    return Tag.ByteArray(List<i8>())
+                }
+                if text == "[I;]" {
+                    return Tag.IntArray(List<i32>())
+                }
+                if text == "[L;]" {
+                    return Tag.LongArray(List<i64>())
+                }
+            }
+            typed_number(text) ?? json_number_tag(text)
+        },
+        Json.Str(s) => Tag.Str(s.copy()),
+        _ => Tag.End,
+    }
+}
+
+fn from_typed_json_array(kind: u8, items: List<Json>) -> Tag {
+    if kind == 66 {
+        var out = List<i8>()
+        out.reserve(items.len())
+        for item in items {
+            let parsed = match item {
+                Json.Number(text) => if let n = parse_i64_prefix(text, text.len() - 1usize) { i8.wrap(n) } else { from_typed_json_leaf(item).byte_value() ?? 0i8 },
+                _ => 0i8,
+            }
+            out.push(parsed)
+        }
+        return Tag.ByteArray(out)
+    }
+    if kind == 73 {
+        var out = List<i32>()
+        out.reserve(items.len())
+        for item in items {
+            let parsed = match item {
+                Json.Number(text) => if let n = parse_i64_prefix(text, text.len() - 1usize) { i32.wrap(n) } else { from_typed_json_leaf(item).int_value() ?? 0 },
+                _ => 0,
+            }
+            out.push(parsed)
+        }
+        return Tag.IntArray(out)
+    }
+    var out = List<i64>()
+    out.reserve(items.len())
+    for item in items {
+        let parsed = match item {
+            Json.Number(text) => parse_i64_prefix(text, text.len() - 1usize) ?? (from_typed_json_leaf(item).long_value() ?? 0),
+            _ => 0,
+        }
+        out.push(parsed)
+    }
+    return Tag.LongArray(out)
+}
+
+fn write_primitive_list(kind: u8, items: List<Tag>, out: mut List<u8>) {
+    let n = items.len()
+    match kind {
+        1 => {
+            let start = out.len()
+            out.reserve(n)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                for i in 0usize..n {
+                    let Tag.Byte(v) = items[i] else panic("list element type mismatch")
+                    to.add(i).write(u8.wrap(v))
+                }
+                out.set_len(start + n)
+            }
+        },
+        2 => {
+            let start = out.len()
+            let bytes = n << 1
+            out.reserve(bytes)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                for i in 0usize..n {
+                    let Tag.Short(v) = items[i] else panic("list element type mismatch")
+                    let w = u32(u16.wrap(v))
+                    to.add(i << 1).write(u8.wrap(w >> 8))
+                    to.add((i << 1) + 1usize).write(u8.wrap(w))
+                }
+                out.set_len(start + bytes)
+            }
+        },
+        3 => {
+            let start = out.len()
+            let bytes = n << 2
+            out.reserve(bytes)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                for i in 0usize..n {
+                    let Tag.Int(v) = items[i] else panic("list element type mismatch")
+                    write_be_u32_unaligned(to.add(i << 2), u32.wrap(v))
+                }
+                out.set_len(start + bytes)
+            }
+        },
+        4 => {
+            let start = out.len()
+            let bytes = n << 3
+            out.reserve(bytes)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                for i in 0usize..n {
+                    let Tag.Long(v) = items[i] else panic("list element type mismatch")
+                    write_be_u64_unaligned(to.add(i << 3), u64.wrap(v))
+                }
+                out.set_len(start + bytes)
+            }
+        },
+        5 => {
+            let start = out.len()
+            let bytes = n << 2
+            out.reserve(bytes)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                for i in 0usize..n {
+                    let Tag.Float(v) = items[i] else panic("list element type mismatch")
+                    let bits = if v.is_nan() { 0x7fc00000u32 } else { unsigned_zero32(v).to_bits() }
+                    write_be_u32_unaligned(to.add(i << 2), bits)
+                }
+                out.set_len(start + bytes)
+            }
+        },
+        6 => {
+            let start = out.len()
+            let bytes = n << 3
+            out.reserve(bytes)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                for i in 0usize..n {
+                    let Tag.Double(v) = items[i] else panic("list element type mismatch")
+                    let bits = if v.is_nan() { 0x7ff8000000000000u64 } else { unsigned_zero(v).to_bits() }
+                    write_be_u64_unaligned(to.add(i << 3), bits)
+                }
+                out.set_len(start + bytes)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn write_payload_leaf(tag: Tag, out: mut List<u8>, fallback: bool) ! String {
+    match tag {
+        Tag.End => {},
+        Tag.Byte(v) => out.push(u8.wrap(v)),
+        Tag.Short(v) => put16(mut out, u16.wrap(v)),
+        Tag.Int(v) => put32(mut out, u32.wrap(v)),
+        Tag.Long(v) => put64(mut out, u64.wrap(v)),
+        // As `writeFloat` and `writeDouble`, which write every NaN as the one Java makes.
+        Tag.Float(v) => put32(mut out, if v.is_nan() { 0x7fc00000u32 } else { unsigned_zero32(v).to_bits() }),
+        Tag.Double(v) => put64(mut out, if v.is_nan() { 0x7ff8000000000000u64 } else { unsigned_zero(v).to_bits() }),
+        Tag.ByteArray(values) => {
+            put32(mut out, u32.wrap(values.len()))
+            put_bytes(mut out, values)
+        },
+        Tag.Str(s) => try put_utf(s, mut out, fallback),
+        Tag.IntArray(values) => {
+            put32(mut out, u32.wrap(values.len()))
+            put_ints(mut out, values)
+        },
+        Tag.LongArray(values) => {
+            put32(mut out, u32.wrap(values.len()))
+            put_longs(mut out, values)
+        },
+        _ => {},
+    }
+}
+
+fn print_leaf(tag: Tag, out: mut String) {
+    match tag {
+        Tag.End => out.push_str("END"),
+        Tag.Byte(v) => out.push_str("{v}b"),
+        Tag.Short(v) => out.push_str("{v}s"),
+        Tag.Int(v) => out.push_str("{v}"),
+        Tag.Long(v) => out.push_str("{v}L"),
+        Tag.Float(v) => out.push_str("{unsigned_zero32(v)}f"),
+        Tag.Double(v) => out.push_str("{unsigned_zero(v)}d"),
+        Tag.ByteArray(values) => {
+            out.reserve(values.len() * 4usize + 4usize)
+            out.push_str("[B;")
+            for i in 0..values.len() {
+                if i != 0 {
+                    out.push(',')
+                }
+                out.push_str("{values[i]}B")
+            }
+            out.push(']')
+        },
+        Tag.Str(s) => quote(s, mut out),
+        Tag.IntArray(values) => {
+            out.reserve(values.len() * 6usize + 4usize)
+            out.push_str("[I;")
+            for i in 0..values.len() {
+                if i != 0 {
+                    out.push(',')
+                }
+                out.push_str("{values[i]}")
+            }
+            out.push(']')
+        },
+        Tag.LongArray(values) => {
+            out.reserve(values.len() * 12usize + 4usize)
+            out.push_str("[L;")
+            for i in 0..values.len() {
+                if i != 0 {
+                    out.push(',')
+                }
+                out.push_str("{values[i]}L")
+            }
+            out.push(']')
+        },
+        _ => {},
     }
 }
 
@@ -2316,7 +2425,6 @@ pub fn put_end(out: mut List<u8>) {
     out.push(0)
 }
 
-@inline
 fn put16(out: mut List<u8>, v: u16) {
     let start = out.len()
     out.reserve(2)
@@ -2329,7 +2437,6 @@ fn put16(out: mut List<u8>, v: u16) {
     }
 }
 
-@inline
 fn put32(out: mut List<u8>, v: u32) {
     let start = out.len()
     out.reserve(4)
@@ -2339,7 +2446,6 @@ fn put32(out: mut List<u8>, v: u32) {
     }
 }
 
-@inline
 fn put64(out: mut List<u8>, v: u64) {
     let start = out.len()
     out.reserve(8)
@@ -2425,7 +2531,6 @@ unsafe fn write_be_u64_unaligned(p: *u8, v: u64) {
     }
 }
 
-@inline
 unsafe fn swap_u32_be(src: *const u8, count: usize, dst: *u8) {
     unsafe {
         if host_is_le() {
@@ -2456,7 +2561,6 @@ unsafe fn swap_u32_be(src: *const u8, count: usize, dst: *u8) {
     }
 }
 
-@inline
 unsafe fn swap_u64_be(src: *const u8, count: usize, dst: *u8) {
     unsafe {
         if host_is_le() {
@@ -2518,7 +2622,6 @@ fn put_longs(out: mut List<u8>, values: List<i64>) {
 // Only bytes 1..127 pass through writeUTF unchanged on the ASCII path.
 // A zero byte sets a high bit when we subtract one from each byte. Without
 // zeros there is no borrow between bytes. Check the original high bits too.
-@inline
 fn plain_ascii(s: String) -> bool {
     let n = s.len()
     if n < 8usize {
