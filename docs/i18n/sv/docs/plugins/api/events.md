@@ -1287,6 +1287,7 @@ Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armbor
 | `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
 | `pos` | `vec3` | nej | Startpositionen i block. |
 | `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+| `fishing_max_distance` | `f64` | ja | Bara vid kast med fiskespö. Hur långt från ägaren kroken får vara, i block, 32 från början. En handler kan sätta det till över 0 och upp till 512, och kan inte ta bort det. Valfritt. |
 
 ## recipe_book_place
 
@@ -1533,3 +1534,64 @@ En projektil kom in i vatten eller lava. Varje gång projektilen kommer in i vä
 | `pos` | `block_pos` | nej | Det första blocket i den här sammanhängande sträckan med vätska. |
 | `fluid` | `str` | nej | `minecraft:water` eller `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som äger projektilen, om den finns tillgänglig i den här världen. Valfritt. |
+
+## jukebox_playlist_advance
+
+En jukebox ska byta skiva med behållaren ovanför. Ett avbrott lämnar båda staplarna på plats. Markören står kvar på den valda platsen. Om den gamla skivan skulle spelas igen gör den det. En tom jukebox kan försöka igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Jukeboxen. |
+| `playlist` | `block_pos` | nej | Behållaren ovanför. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild av spellistan, endast giltig i den här hanteraren. För en dubbelkista bara halvan ovanför jukeboxen. |
+| `slot` | `i32` | nej | Den valda platsen i spellistan, räknat från noll. |
+| `next_disc` | `item` | nej | Skivan på den platsen. |
+| `current_disc` | `item` | nej | Skivan i jukeboxen, utelämnad om den är tom. Valfritt. |
+
+## experience_orb_rules
+
+Bestämmer hur erfarenhetsklot slås ihop och plockas upp i alla världar under detta tick. Varje tick börjar med standardvärdena från Vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | ja | Hur många block utanför varje sida av sin begränsningslåda ett klot letar efter andra att slås ihop med, från 0 till 8. Standard är 0,5. |
+| `combine_values` | `bool` | ja | Om klot med alla värden slås ihop till ett med summan, upp till 32 767 erfarenhetspoäng. Standard är false, och då slås bara samma klot ihop som i Vanilla. |
+| `pickup_limit` | `i32` | ja | Hur många klot en spelare plockar upp på en gång, från 1 till 1 024. Standard är 1. Med väntetid 0 kan de komma från flera staplar, annars bara från den första. |
+| `pickup_delay` | `i32` | ja | Tick till nästa upplockning, från 0 till 20. Standard är 2. |
+
+## player_client_tick_end
+
+Servern behandlar ett `client_tick_end`-paket innan den nollställer spelarens rörelseflaggor. Klienten kan skicka flera sådana paket under ett servertick eller inga alls.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## player_sign_command
+
+Utlöses före varje kommando på den sida som spelaren klickade på, om skylten får köra kommandon. Om du avbryter stoppas kommandot och resten av åtgärderna för klicket. Bara ett plugin med `console` kan ändra kommandot.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klickade på skylten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där skylten står. |
+| `pos` | `block_pos` | nej | Skyltens blockposition. |
+| `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
+| `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |

@@ -30,7 +30,7 @@ Resultat: [`handle:subscription`](README.md#handles). Abonnementet.
 
 ## event_cancel
 
-Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbrutt til en senere håndterer eventuelt opphever avbrytelsen. Gir `denied` i en `observe`-håndterer eller når hendelsen ikke kan avbrytes, for eksempel ved enkelte `block_break`-hendelser. Endringene til hver håndterer trer i kraft når den returnerer, uansett om hendelsen til slutt avbrytes. Et veto i `player_break_check` eller `block_break_check` kan ikke oppheves, og et forsøk gir `denied`.
+Avbryter den aktive hendelsen eller opphever avbrytelsen. Hendelsen forblir avbrutt til en senere håndterer eventuelt opphever avbrytelsen. Gir `denied` i en `observe`-håndterer eller når hendelsen ikke kan avbrytes, for eksempel ved enkelte `block_break`-hendelser. Endringene til hver håndterer trer i kraft når den returnerer, uansett om hendelsen til slutt avbrytes. Et veto i `player_break_check`, `block_break_check` eller `player_sign_command` kan ikke oppheves, og et forsøk gir `denied`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

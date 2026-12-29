@@ -145,6 +145,28 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
 
+## Config sections
+
+Use `calcite.configuration` for nested settings or keys known only at runtime. Paths follow TOML quoting rules. `quote` makes any name one part of a path, even one with a dot or a quote in it. Only a missing setting gets the fallback of 3. A bad path, wrong type or value outside the range fails.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
+
 ## Server ore settings
 
 Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.68"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.

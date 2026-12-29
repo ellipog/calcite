@@ -78,6 +78,24 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 | `player_selected_slot(player)` | Indeks slotu wybranego na pasku szybkiego dostępu, od `0` do `8`. Numeracja odpowiada slotom paska w `player_inventory`. | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Struktura `Merchant` opisująca otwarte okno handlu. Zawiera uchwyt `entity` handlarza, doświadczenie handlowe `xp` i poziom `level` osadnika oraz pole `flags` (1 – osadnik, a nie wędrowny handlarz, 2 – ma stanowisko pracy). U wędrownego handlarza `xp` i `level` wynoszą 0. | `not_found`, jeśli gracz nie ma otwartego okna handlu. `out_of_region`, `stale_handle`. |
 
+Dla jednego chunka użyj `player_chunk_sent(player, chunk_x, chunk_z)`. Dla kilku wywołaj raz `player_sent_chunks(player)` i użyj `contains(x, z)`, `contains_key(key)` lub `next()`. Chunk oczekujący na pierwszą wysyłkę jest pomijany, nawet jeśli serwer już śledzi jego byty. Wywołania nie wczytują chunków ani nie czekają na klienta. Migawka pozostaje bez zmian. Chunk, który trzeba wysłać ponownie, nie liczy się jako wysłany, dopóki czeka. W `chunk_watch` instancji na żywo chunki, które zaraz zostaną wysłane, jeszcze się nie liczą.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
+
 ## Zmiana stanu gracza {#changing-a-player}
 
 | Wywołanie | Działanie | Możliwe błędy |
@@ -222,6 +240,10 @@ Te funkcje wymagają manifestu z wersją API 1.1 i działają na graczach w regi
 | `player_food(player)` | Zwraca strukturę `FoodStatus` z poziomem głodu `food` (od 0 do 20) i nasyceniem `saturation` (od 0 do `food`). Uwzględnia wcześniejsze zmiany z tego samego wywołania. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Ustawia obie wartości i wysyła je do klienta. Poziom wyczerpania pozostaje bez zmian. Wymaga `world_write`. | `bad_argument` dla wartości spoza podanych zakresów. |
 | `player_open_book(player, book)` | Otwiera zapisaną książkę na ekranie gracza bez dodawania jej do ekwipunku. Parametr `book` to stos przedmiotów w formacie NBT. Klient nie zgłasza przewrócenia strony ani zamknięcia książki, więc jeśli potrzebujesz potwierdzenia, użyj [okna dialogowego](virtual-objects.md). Wymaga `virtual`. | `bad_argument`, jeśli stos nie jest przedmiotem `minecraft:written_book` z komponentem `written_book_content` lub zajmuje ponad 1 MiB. |
+
+`player_post_effects` odczytuje uporządkowaną listę shaderów, które klient stosuje do świata. `player_set_post_effects` przyjmuje listę identyfikatorów, a `player_change_post_effect` jeden identyfikator i flagę. Obie funkcje zwracają informację o zmianie listy. Pusta lista usuwa wszystkie efekty. Zmiany zwykle docierają do klienta na końcu ticka. `player_resend_post_effects` żąda nowego pakietu po udanym wywołaniu. Zmiana lub ponowne wysłanie wymaga `world_write`.
+
+Użyj nienazwanej listy ciągów NBT z maksymalnie 1024 identyfikatorami i 1 MiB przed uzupełnieniem przestrzeni nazw i po nim. Pełny identyfikator może mieć do 32 767 bajtów ASCII. Błędny NBT daje `bad_layout`, nieprawidłowy identyfikator lub zbyt długa lista daje `bad_argument`. Gdy zapisana lista przekracza limity, odczyt, zmiana jednego wpisu lub ponowne wysłanie daje `budget_exceeded`. Nadal można zastąpić lub wyczyścić listę.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

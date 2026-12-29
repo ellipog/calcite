@@ -1,0 +1,235 @@
+/// A playlist decision on the server thread, including an empty jukebox's next attempt,
+/// replay of a refused swap and the handler's temporary inventory.
+module test.plugin_jukebox_playlist
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import plugin.loader.{Notice}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.block_entity_ticks.{jukebox_playlist_pos}
+import world.containers.{slots_of}
+import world.menu.{count_of}
+
+const NEEDLE: str = #"
+import calcite.{AbiError, BlockPos, Inventory, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, World}
+import calcite.attrs.{Priority, on, plugin, task}
+import calcite.kit.{Event, TaskOn, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "needle", api: "1.71")
+pub struct Needle {
+    choose: Choose
+    observe: Observe
+    expired: Expired
+}
+
+fn disc(stack: Tag) -> String ! AbiError {
+    let Tag.Compound(fields) = stack else fail AbiError { code: -1 }
+    let Tag.String(id) = fields["id"] else fail AbiError { code: -1 }
+    return id.copy()
+}
+
+@on("jukebox_playlist_advance")
+pub fn choose(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let inventory = Inventory { raw: raw }
+    let slot = e.get<i32>("slot") else fail AbiError { code: -1 }
+    let pos = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+    let above = e.get<BlockPos>("playlist") else fail AbiError { code: -1 }
+    let world_id = e.get<u64>("world") else fail AbiError { code: -1 }
+    let world = World { raw: world_id }
+    assert(above.x == pos.x and above.y == pos.y + 1 and above.z == pos.z)
+    assert((try ctx.block_get(world, pos)) != 0 and (try ctx.block_get(world, above)) != 0)
+    assert((try ctx.inventory_size(inventory)) == 27)
+    let stack = try from_bytes(try ctx.inventory_get(inventory, u32.wrap(slot)))
+    assert((try disc(stack)) == (try disc(e.fields["next_disc"])))
+    let err(denied) = ctx.inventory_set(inventory, u32.wrap(slot), []) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    for key in ["slot", "next_disc", "inventory"] {
+        let err(fixed) = ctx.event_set_field(key, to_bytes(e.fields[key])) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED)
+    }
+    if pos.x == 2 and slot == 0 {
+        if not e.fields.contains("current_disc") {
+            let chunk = try ctx.chunk_at(world, pos.x >> 4, pos.z >> 4)
+            _ = try Expired.after(ctx, TaskOn.Chunk(chunk), 1, 0, to_bytes(Tag.Long(i64.wrap(raw))))
+        }
+        try Event.cancel(ctx, true)
+    }
+    if pos.x == 6 { fail AbiError { code: STATUS_NOT_FOUND } }
+}
+
+@task
+pub fn expired(ctx: RegionCtx, payload: List<u8>) ! AbiError {
+    let Tag.Long(raw) = try from_bytes(payload) else fail AbiError { code: -1 }
+    let err(stale) = ctx.inventory_size(Inventory { raw: u64.wrap(raw) }) else fail AbiError { code: -1 }
+    assert(stale.code == STATUS_STALE_HANDLE)
+    try ctx.log(LOG_LEVEL_INFO, "playlist expired")
+}
+
+@on("jukebox_playlist_advance", priority: Priority.Observe)
+pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+    let slot = e.get<i32>("slot") else fail AbiError { code: -1 }
+    let next = try disc(e.fields["next_disc"])
+    let old = if let item = e.fields.find("current_disc") { try disc(item) } else { String("-") }
+    let err(denied) = ctx.event_cancel(false) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "playlist {pos.x} {slot} {next} {old} {try ctx.event_cancelled()}")
+}
+"#
+
+fn logged(notices: List<Notice>) -> List<String> {
+    var trace = List<String>()
+    var faults = 0
+    for n in notices {
+        if let Notice.Faulted(f) = n {
+            // Only the deliberate failure at x=6 should reach the guard.
+            assert(f.handler == "jukebox_playlist_advance" and f.message == "returned -9 (not_found)", "unexpected playlist fault in {f.handler}: {f.message}")
+            faults += 1
+        }
+        if let Notice.Log(_, _, text) = n {
+            if text.starts_with("playlist ") { trace.push(text.copy()) }
+        }
+    }
+    assert(faults == 1, "expected one refused handler, got {faults}")
+    return trace
+}
+
+fn saved(rig: mut Rig, x: i32, y: i32) -> Tag {
+    let response = answer(mut rig, "data get block {x} {y} 0")
+    let at = response.find("\{") else panic("missing block at {x}, {y}: {response}")
+    return parse_compound(response[at..].copy())!
+}
+
+fn expect(stack: Tag?, name: str) {
+    if name == "-" {
+        assert(stack == none, "expected an empty slot")
+        return
+    }
+    let Tag.Compound(item) = stack else panic("missing {name}")
+    let Tag.Str(id) = item["id"] else panic("no item ID")
+    assert(id == "minecraft:music_disc_{name}" and count_of(stack) == 1, "expected {name}, got {id}")
+}
+
+fn contents(rig: mut Rig, x: i32, cursor: i32, current: str, first: str, fourth: str) {
+    let saved_box = saved(mut rig, x, -59)
+    assert(jukebox_playlist_pos(some(saved_box.copy())) == cursor, "wrong playlist cursor at {x}")
+    let Tag.Compound(box) = saved_box else panic("missing jukebox")
+    let loaded: Tag? = if box.contains("RecordItem") { some(box["RecordItem"].copy()) } else { none }
+    expect(loaded, current)
+    if current == "-" {
+        assert(not box.contains("ticks_since_song_started"))
+    } else {
+        let elapsed = box["ticks_since_song_started"].number_long()!
+        assert(elapsed >= 0 and elapsed < 10, "expected a new song at {x}, got {elapsed}")
+    }
+    let slots = slots_of(saved(mut rig, x, -58), 27)
+    for i in 0..slots.len() {
+        expect(slots[i], if i == 0 { first } else if i == 3 { fourth } else { "-" })
+    }
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    let cat = String("\{Slot:0b,id:\"minecraft:music_disc_cat\",count:1\}")
+    let flurry = String("\{Slot:3b,id:\"minecraft:music_disc_flurry\",count:1\}")
+    rig.console("setblock 2 -59 0 minecraft:jukebox")
+    rig.console("setblock 2 -58 0 minecraft:chest\{Items:[{cat},{flurry}]\}")
+    rig.tick()
+    contents(mut rig, 2, 0, "-", "cat", "flurry")
+    // A cancelled empty jukebox tries the next slot on the next tick.
+    rig.tick()
+    contents(mut rig, 2, 3, "flurry", "cat", "-")
+    rig.tick_n(2)
+    // Flurry lasts 3,080 ticks and stops 20 ticks later. Load it one tick before that
+    // point, since loading a finished time would preserve its current playback position.
+    rig.console("data merge block 2 -59 0 \{ticks_since_song_started:3099L\}")
+    rig.tick_n(2)
+    contents(mut rig, 2, 0, "flurry", "cat", "-")
+    // A successful swap, a failed handler and an empty playlist.
+    for x in [4, 6, 8] {
+        rig.console("setblock {x} -59 0 minecraft:jukebox[has_record=true]\{RecordItem:\{id:\"minecraft:music_disc_flurry\",count:1\},ticks_since_song_started:3099L\}")
+        let discs = if x == 8 { String() } else { cat.copy() }
+        rig.console("setblock {x} -58 0 minecraft:chest\{Items:[{discs}]\}")
+        rig.tick_n(2)
+    }
+    contents(mut rig, 4, 0, "cat", "flurry", "-")
+    contents(mut rig, 6, 0, "flurry", "cat", "-")
+    contents(mut rig, 8, -1, "flurry", "-", "-")
+    let driver = mut rig.server.driver.value else panic("missing plugin driver")
+    let trace = logged(driver.host.take_notices())
+    assert(trace.len() == 6 and trace.contains(String("playlist expired")), "playlist calls {trace}")
+    let decisions = trace.filter(|s| s != "playlist expired")
+    assert(decisions == [
+        String("playlist 2 0 minecraft:music_disc_cat - true"),
+        String("playlist 2 3 minecraft:music_disc_flurry - false"),
+        String("playlist 2 0 minecraft:music_disc_cat minecraft:music_disc_flurry true"),
+        String("playlist 4 0 minecraft:music_disc_cat minecraft:music_disc_flurry false"),
+        String("playlist 6 0 minecraft:music_disc_cat minecraft:music_disc_flurry true"),
+    ], "playlist decisions {trace}")
+    return trace
+}
+
+fn record(dir: String) {
+    let wasm = exists("{dir}/plugins/needle.wasm")
+    var rig = recorded_server(dir.copy(), ["needle"], load_vanilla_data(), join(dir.copy(), "world"), wasm)
+    let trace = scene(mut rig)
+    write_text("{dir}/trace", trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/inputs", rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let host = plugin_host(dir.copy(), ["needle"], replays: true, wasm: exists("{dir}/plugins/needle.wasm"))
+    var server = open_server_on(load_vanilla_data(), Link.replay(read("{dir}/inputs")!)!, "{dir}/world-{workers}", true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let trace = logged(d.host.take_notices())
+    assert(trace.join("\n") == read_text("{dir}/trace")!!, "playlist on {workers} workers: {trace}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PLAYLIST_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_PLAYLIST_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_PLAYLIST_FIXTURES")
+    let publish = "CALCITE_BUILD_PLAYLIST_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["needle"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "needle", String(NEEDLE), "\"events\", \"world_write\"", runtime == "wasm", "1.71"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_jukebox_playlist", "CALCITE_PLAYLIST_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_jukebox_playlist", "CALCITE_PLAYLIST_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

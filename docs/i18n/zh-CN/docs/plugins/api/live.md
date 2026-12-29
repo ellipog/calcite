@@ -2456,3 +2456,44 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | 是否只报告将会移动的数量。 |
 
 结果： `i64`. 已移动的数量，使用 `simulate` 时为将会移动的数量：物品个数、流体 droplet 数或能量单位。
+
+## live_entity_swing_animation
+
+立即让生物挥臂。遵循 `live_entity_swing` 的规则，可指定动作和基础时长。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、生物或盔甲架。 |
+| `hand` | `u32` | 主手为 0，副手为 1。 |
+| `kind` | `u32` | 0 表示无动作，1 表示挥击，2 表示刺击。 |
+| `duration` | `i32` | 基础时长，以游戏刻为单位，不能为负。 |
+| `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
+
+成功时返回 0。
+
+## live_entity_get
+
+读取 `live_entity_set` 所设置的一个实体数值。目前只有 `fishing_max_distance`，其他数值返回 `unsupported`。实体没有该数值或数值不存在时返回 `bad_argument`，实体已不在时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体。 |
+| `what` | [`enum:LiveField`](types.md#livefield) | 哪一个。 |
+
+结果： `f64`. 该数值；表示是否的数值为 0 或 1。
