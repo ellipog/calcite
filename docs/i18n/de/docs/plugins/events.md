@@ -247,7 +247,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_move"` | Ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | Ja | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | Nein | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | Ja | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | Ja | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | Nein | `player`, `from`, `to` |
 | `"player_respawn"` | Nein | `player`, `world`*, `at`* |
 | `"player_death"` | Nein | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
@@ -281,6 +281,8 @@ Im Bereich `net` merkt `player_kick` die Trennung vor. Der Server löst das Erei
 `"player_transfer"` tritt auf, bevor `/transfer` oder der Plugin-Aufruf `player_transfer` einen Spieler auf einen anderen Server schickt. Bei einem Abbruch bleibt der Spieler hier und `/transfer` zählt ihn nicht mit. Ein Handler kann `host` und `port` ändern. Bei leerem Hostnamen oder einem Port außerhalb von 1 bis 65535 bleibt der jeweilige alte Wert erhalten. Transfers im Rahmen eines Hot-Restarts lösen das Ereignis nicht aus.
 
 `"player_move"` tritt für jedes Bewegungspaket auf, das Position oder Blickrichtung ändert. Der Server hat die Bewegung dann bereits angenommen. Erst danach folgt `"player_move_block"`, sofern du das erste Ereignis nicht abbrichst. `to_yaw` und `to_pitch` entsprechen den gespeicherten Winkeln des Servers, horizontal von −180 bis 180 und vertikal von −90 bis 90. Beim Reiten, im Schlaf und solange der Server auf die Bestätigung einer Teleportation wartet, lösen Bewegungen das Ereignis nicht aus.
+
+Seit API 1.96 liefert `"player_teleport"` die ursprünglichen `TeleportRelative`-Flags in `e.get<u32>("relatives")`. Bei `TELEPORT_RELATIVE_X` addiert der Client zum Beispiel einen Versatz zu seiner aktuellen X-Koordinate. `player_move_by` setzt alle neun Flags. Eine Enderperle setzt `yaw` und `pitch`. Netherportale, Endtransitportale und Chorusfrüchte setzen zusätzlich die vier Geschwindigkeitsflags. Beim Betreten des Endes sind es dieselben Flags ohne `yaw`. Beim Verlassen des Endes, bei `/tp` zu einer Entität und bei den anderen Teleportationen durch Plugins ist kein Flag gesetzt. Ein `/tp` in eine andere Welt setzt nie die Positionsflags, und eines mit `facing` dreht den Spieler erst nach der Bewegung. Lies und schreibe `to` immer in absoluten Koordinaten. Weicht `to_world` nach dem letzten Handler von der angeforderten Welt ab, löscht der Server die drei Positionsflags im ausgehenden Paket. Alle Handler sehen weiterhin die ursprünglichen Flags.
 
 `"tab_complete"` tritt auf, wenn ein Spieler Vorschläge für einen Befehl anfordert. In `suggestions` kannst du Vorschläge hinzufügen, entfernen oder umsortieren. Bestehende Vorschläge behalten ihren Tooltip, neue haben keinen. Der Server sendet die ersten 1000 Vorschläge. Sie ersetzen alle denselben Teil des Befehls.
 
