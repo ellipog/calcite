@@ -162,6 +162,7 @@ Quién tiene un nodo por defecto lo indica un `PermissionDefault`:
 | `default: Access.Everyone` (el valor predeterminado) | `everyone` | Todos los jugadores. |
 | `default: Access.Op, level: n` | de `op_level_1` a `op_level_4` | Los operadores de nivel `n` o superior. `level` es 1 si no se indica. |
 | `default: Access.Nobody` | `nobody` | Nadie, hasta que un proveedor de permisos lo concede. |
+| Solo `permission_register` | `not_op` | Todos los jugadores que no son operadores. |
 
 Un plugin que reclama el proveedor de permisos puede conceder o denegar cualquier nodo a cualquier jugador. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. Donde no tiene opinión, se aplica el valor predeterminado. Consulta [Proveedores](providers.md). Un nodo que ningún plugin registró solo lo tienen los operadores de nivel 4. Un proveedor que permita los comandos de Minecraft debería pedir `session_op` en su `plugin.toml`.
 

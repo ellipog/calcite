@@ -162,6 +162,7 @@ impl Part for KitCommand {
 | `default: Access.Everyone`（默认） | `everyone` | 所有玩家。 |
 | `default: Access.Op, level: n` | `op_level_1` 到 `op_level_4` | 等级 `n` 及以上的管理员。未给出 `level` 时为 1。 |
 | `default: Access.Nobody` | `nobody` | 任何人都没有，直到权限提供者授予。 |
+| 仅 `permission_register` | `not_op` | 所有不是管理员的玩家。 |
 
 声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。要授予 Minecraft 命令的提供者应在其 `plugin.toml` 中申请 `session_op`。
 

@@ -162,6 +162,7 @@ Who has a node by default is a `PermissionDefault`:
 | `default: Access.Everyone` (the default) | `everyone` | Every player. |
 | `default: Access.Op, level: n` | `op_level_1` to `op_level_4` | Operators of level `n` and up. `level` is 1 unless given. |
 | `default: Access.Nobody` | `nobody` | No one, until a permissions provider grants it. |
+| `permission_register` only | `not_op` | Every player who isn't an operator. |
 
 A plugin that claims the permissions provider can grant or deny any node for any player. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4. A provider that allows Minecraft's commands should ask for `session_op` in its `plugin.toml`.
 

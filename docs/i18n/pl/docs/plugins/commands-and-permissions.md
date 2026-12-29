@@ -162,6 +162,7 @@ Za pomocą `PermissionDefault` określasz, kto domyślnie ma dane uprawnienie.
 | `default: Access.Everyone` (domyślnie) | `everyone` | Wszyscy gracze. |
 | `default: Access.Op, level: n` | Od `op_level_1` do `op_level_4` | Operatorzy od poziomu `n` wzwyż. Jeśli pominiesz `level`, obowiązuje poziom 1. |
 | `default: Access.Nobody` | `nobody` | Nikt, dopóki dostawca uprawnień go nie przyzna. |
+| Tylko `permission_register` | `not_op` | Każdy gracz, który nie jest operatorem. |
 
 Wtyczka, która pełni funkcję dostawcy uprawnień, może każdemu graczowi przyznać dowolne uprawnienie lub go odmówić. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze. Jeśli dostawca nie podejmie decyzji, obowiązuje ustawienie domyślne. Więcej na ten temat znajdziesz w rozdziale [Dostawcy](providers.md). Uprawnienia określone przez węzły, których nie zarejestrowała żadna wtyczka, mają tylko operatorzy poziomu 4. Jeśli dostawca ma zezwalać na wykonywanie poleceń Minecrafta, powinien poprosić o `session_op` w pliku `plugin.toml`.
 
