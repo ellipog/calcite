@@ -1,0 +1,713 @@
+module jrt.datagrams
+
+import jrt.addresses.{any_address, ip_text, is_any, new_socket, socket_address}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{new_byte_array}
+import jrt.classes.{BIND_EXCEPTION, DATAGRAM_PEER, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION}
+import jrt.data.{Data}
+import jrt.jobs.{NEVER, pause, until}
+import jrt.server_sockets.{place}
+import jrt.sockets.{can_wait}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{ACCEPT_FRAME, BIND_FRAME}
+
+// `java.net.DatagramSocket` and `DatagramPacket`, over the server's own UDP. The server has two kinds, and this is one or
+// the other: a socket with no port of its own gets one of the server's for each address it sends to, and hears from
+// those. One with a port hears from anybody, and answers whoever wrote to it lately.
+//
+// The server doesn't say from which address something came to a port, only that it's the same one as before. So each
+// has an address of its own here, out of a range nobody has (`240.0.0.0/4`), and an answer to it finds its way.
+
+// A packet: its InetAddress and its buffer. Its port, where in the buffer it is, how much is in it and how much may be.
+const ADDRESS: usize = 0
+const BUFFER: usize = 1
+const PORT: usize = 0
+const AT: usize = 1
+const LENGTH: usize = 2
+const ROOM: usize = 3
+
+// A socket: the InetAddress it's bound to, the InetSocketAddress it's connected to, the ones it sends to, a List of
+// `jrt/DatagramPeer`, and why its port is closed. The server's number for its port, what it is and has been, how long
+// `receive` waits, the port, both buffers' sizes, the traffic class and how many sends there were. Its payload is what
+// came and nobody has read: a byte[] and the InetSocketAddress it's from, for each.
+const BOUND_TO: usize = 0
+const REMOTE: usize = 1
+const PEERS: usize = 2
+const WHY: usize = 3
+const NUMBER: usize = 0
+const STATE: usize = 1
+const PATIENCE: usize = 2
+const ITS_PORT: usize = 3
+const OUT_ROOM: usize = 4
+const IN_ROOM: usize = 5
+const TRAFFIC: usize = 6
+const SENDS: usize = 7
+
+const IS_BOUND: i32 = 1
+const IS_CLOSED: i32 = 2
+const LISTENS: i32 = 4
+const IS_OPEN: i32 = 8
+const REUSE: i32 = 16
+const NO_BROADCAST: i32 = 32
+
+// An address a socket without a port sends to: the server's number for it and when it was last sent to.
+const PEER_ADDRESS: usize = 0
+const PEER_NUMBER: usize = 0
+const PEER_USED: usize = 1
+
+/// To how many addresses such a socket sends at once. Another takes the place of the one it's been longest since.
+const MOST_PEERS: usize = 16
+/// The most that waits for somebody to read it, as a system drops what comes past its buffer.
+const MOST_WAITING: usize = 512
+/// What the server takes in one datagram of a port, and what UDP does.
+const MOST_AT_PORT: usize = 4096
+const MOST: usize = 65507
+
+const TOO_LONG: str = "Calcite can't wait any longer for a datagram here, since the whole server stands still meanwhile. A scheduled task or another thread can"
+
+fn has(vm: Vm, this: Ref, bit: i32) -> bool {
+    return vm.peek_i(this, STATE) & bit != 0
+}
+
+fn put(vm: mut Vm, this: Ref, bit: i32, on: bool) {
+    let was = vm.peek_i(this, STATE)
+    vm.put_i(this, STATE, if on { was | bit } else { was & ~bit })
+}
+
+fn wrong(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn trouble(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(SOCKET_EXCEPTION, why)
+}
+
+fn open(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, IS_CLOSED) { fail trouble(mut vm, "Socket is closed") }
+}
+
+// Packets.
+
+fn check_part(vm: mut Vm, buffer: Ref, at: i32, n: i32) ! Thrown {
+    let size = try vm.array_length(buffer)
+    if n < 0 or at < 0 or i64(at) + i64(n) > i64(size) { fail wrong(mut vm, "illegal length or offset") }
+}
+
+//@ java/net/DatagramPacket.<init>([BI)V
+pub fn init_packet(vm: mut Vm, this: Ref, buffer: Ref, n: i32) ! Thrown {
+    try init_packet_at(mut vm, this, buffer, 0, n)
+}
+
+//@ java/net/DatagramPacket.<init>([BII)V
+pub fn init_packet_at(vm: mut Vm, this: Ref, buffer: Ref, at: i32, n: i32) ! Thrown {
+    try set_data_at(mut vm, this, buffer, at, n)
+    vm.put_i(this, PORT, -1)
+}
+
+//@ java/net/DatagramPacket.<init>([BILjava/net/InetAddress;I)V
+pub fn init_packet_to(vm: mut Vm, this: Ref, buffer: Ref, n: i32, to: Ref, port: i32) ! Thrown {
+    try init_packet_at_to(mut vm, this, buffer, 0, n, to, port)
+}
+
+//@ java/net/DatagramPacket.<init>([BIILjava/net/InetAddress;I)V
+pub fn init_packet_at_to(vm: mut Vm, this: Ref, buffer: Ref, at: i32, n: i32, to: Ref, port: i32) ! Thrown {
+    try init_packet_at(mut vm, this, buffer, at, n)
+    vm.put_r(this, ADDRESS, to)
+    try set_packet_port(mut vm, this, port)
+}
+
+//@ java/net/DatagramPacket.<init>([BILjava/net/SocketAddress;)V
+pub fn init_packet_socket(vm: mut Vm, this: Ref, buffer: Ref, n: i32, to: Ref) ! Thrown {
+    try init_packet_at_socket(mut vm, this, buffer, 0, n, to)
+}
+
+//@ java/net/DatagramPacket.<init>([BIILjava/net/SocketAddress;)V
+pub fn init_packet_at_socket(vm: mut Vm, this: Ref, buffer: Ref, at: i32, n: i32, to: Ref) ! Thrown {
+    try init_packet_at(mut vm, this, buffer, at, n)
+    try set_packet_socket(mut vm, this, to)
+}
+
+//@ java/net/DatagramPacket.getAddress()Ljava/net/InetAddress;
+pub fn packet_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ADDRESS)
+}
+
+//@ java/net/DatagramPacket.setAddress(Ljava/net/InetAddress;)V
+pub fn set_packet_address(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, ADDRESS, to)
+}
+
+//@ java/net/DatagramPacket.getPort()I
+pub fn packet_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PORT)
+}
+
+//@ java/net/DatagramPacket.setPort(I)V
+pub fn set_packet_port(vm: mut Vm, this: Ref, port: i32) ! Thrown {
+    if port < 0 or port > 65535 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Port out of range:{port}") }
+    try vm.set_i(this, PORT, port)
+}
+
+//@ java/net/DatagramPacket.getSocketAddress()Ljava/net/SocketAddress;
+pub fn packet_socket(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (address, port) = (try vm.get_r(this, ADDRESS), vm.peek_i(this, PORT))
+    if port < 0 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "port out of range:{port}") }
+    return socket_of(mut vm, address, port)
+}
+
+fn socket_of(vm: mut Vm, address: Ref, port: i32) -> Ref {
+    let made = vm.new_object(INET_SOCKET_ADDRESS)
+    let at = if address == NULL { any_address(mut vm) } else { address }
+    vm.put_r(made, 1, at)
+    vm.put_i(made, 0, port)
+    return made
+}
+
+//@ java/net/DatagramPacket.setSocketAddress(Ljava/net/SocketAddress;)V
+pub fn set_packet_socket(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL or not vm.is_a(to, INET_SOCKET_ADDRESS) { fail wrong(mut vm, "unsupported address type") }
+    let address = try socket_address(vm, to)
+    if address == NULL { fail wrong(mut vm, "unresolved address") }
+    try vm.set_r(this, ADDRESS, address)
+    let port = vm.peek_i(to, 0)
+    vm.put_i(this, PORT, port)
+}
+
+//@ java/net/DatagramPacket.getData()[B
+pub fn packet_data(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, BUFFER)
+}
+
+//@ java/net/DatagramPacket.setData([B)V
+pub fn set_data(vm: mut Vm, this: Ref, buffer: Ref) ! Thrown {
+    let size = try vm.array_length(buffer)
+    try set_data_at(mut vm, this, buffer, 0, size)
+}
+
+//@ java/net/DatagramPacket.setData([BII)V
+pub fn set_data_at(vm: mut Vm, this: Ref, buffer: Ref, at: i32, n: i32) ! Thrown {
+    try check_part(mut vm, buffer, at, n)
+    try vm.set_r(this, BUFFER, buffer)
+    vm.put_i(this, AT, at)
+    vm.put_i(this, LENGTH, n)
+    vm.put_i(this, ROOM, n)
+}
+
+//@ java/net/DatagramPacket.getOffset()I
+pub fn packet_offset(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, AT)
+}
+
+//@ java/net/DatagramPacket.getLength()I
+pub fn packet_length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LENGTH)
+}
+
+//@ java/net/DatagramPacket.setLength(I)V
+pub fn set_packet_length(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    let buffer = try vm.get_r(this, BUFFER)
+    let size = try vm.array_length(buffer)
+    if n < 0 or n + vm.peek_i(this, AT) > size { fail wrong(mut vm, "illegal length") }
+    vm.put_i(this, LENGTH, n)
+    vm.put_i(this, ROOM, n)
+}
+
+// Making a socket.
+
+fn begin(vm: mut Vm, this: Ref) ! Thrown {
+    let peers = vm.new_list([])
+    try vm.set_r(this, PEERS, peers)
+    vm.set_data(this, Data.Refs([]))
+    vm.put_i(this, OUT_ROOM, 65536)
+    vm.put_i(this, IN_ROOM, 65536)
+}
+
+//@ java/net/DatagramSocket.<init>()V
+//~ pausable
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try init_at_in(mut vm, this, 0, NULL)
+}
+
+//@ java/net/DatagramSocket.<init>(I)V
+//~ pausable
+pub fn init_at(vm: mut Vm, this: Ref, port: i32) ! Thrown {
+    try init_at_in(mut vm, this, port, NULL)
+}
+
+//@ java/net/DatagramSocket.<init>(ILjava/net/InetAddress;)V
+//~ pausable
+pub fn init_at_in(vm: mut Vm, this: Ref, port: i32, address: Ref) ! Thrown {
+    if not vm.goes_on() {
+        if port < 0 or port > 65535 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Port out of range:{port}") }
+        try begin(mut vm, this)
+    }
+    if let err(e) = open_at(mut vm, this, address, port) {
+        if e != Thrown.Waiting { put(mut vm, this, IS_CLOSED, true) }
+        fail e
+    }
+}
+
+/// With null it's bound to nothing yet.
+//@ java/net/DatagramSocket.<init>(Ljava/net/SocketAddress;)V
+//~ pausable
+pub fn init_to(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if not vm.goes_on() {
+        try begin(mut vm, this)
+        if to == NULL { return }
+    }
+    if let err(e) = bind(mut vm, this, to) {
+        if e != Thrown.Waiting { put(mut vm, this, IS_CLOSED, true) }
+        fail e
+    }
+}
+
+//@ java/net/DatagramSocket.bind(Ljava/net/SocketAddress;)V
+//~ pausable
+pub fn bind(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if not vm.goes_on() {
+        try open(mut vm, this)
+        if has(vm, this, IS_BOUND) { fail trouble(mut vm, "already bound") }
+        if to != NULL and not vm.is_a(to, INET_SOCKET_ADDRESS) { fail wrong(mut vm, "Unsupported address type!") }
+        if to != NULL and try socket_address(vm, to) == NULL { fail trouble(mut vm, "Unresolved address") }
+    }
+    let address = if to == NULL { NULL } else { try socket_address(vm, to) }
+    let port = if to == NULL { 0 } else { vm.peek_i(to, 0) }
+    try open_at(mut vm, this, address, port)
+}
+
+fn is_answered(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    pull(mut vm, this)
+    return has(vm, this, IS_OPEN) or vm.peek_r(this, WHY) != NULL
+}
+
+//~ pausable
+fn open_at(vm: mut Vm, this: Ref, address: Ref, port: i32) ! Thrown {
+    if port != 0 {
+        if vm.back_to(BIND_FRAME) == none {
+            // The server leaves the system's own ports to others.
+            if port < 1024 { fail vm.raise(BIND_EXCEPTION, "Permission denied") }
+            let is_all = address == NULL or try is_any(mut vm, address)
+            let asked = if is_all { "0.0.0.0:{port}" } else { try place(mut vm, address, port) }
+            let given = vm.host.datagram_listen(asked)
+            vm.put_l(this, NUMBER, given)
+            put(mut vm, this, LISTENS, true)
+        }
+        let ends = until(mut vm, NEVER)
+        match pause(mut vm, Want { what: "opening a port", check: is_answered, on: this, until: ends, outside: true, breaks: false }) {
+            ok(_) => {},
+            err(e) => fail vm.leave(e, BIND_FRAME, [], []),
+        }
+        let why = vm.peek_r(this, WHY)
+        if why != NULL {
+            let text = try vm.text(why)
+            fail vm.raise(BIND_EXCEPTION, if text == "closed" or text.contains("in use") { String("Address already in use") } else { text })
+        }
+    }
+    let at = if address == NULL { any_address(mut vm) } else { address }
+    vm.put_r(this, BOUND_TO, at)
+    vm.put_i(this, ITS_PORT, port)
+    put(mut vm, this, IS_BOUND, true)
+}
+
+// What came.
+
+fn waiting(vm: Vm, this: Ref) -> usize {
+    if let Refs(all) = vm.objects[this.page()].value[this.slot()].data { return all.len() / 2 }
+    return 0
+}
+
+fn came(vm: mut Vm, this: Ref, bytes: List<u8>, from: Ref) {
+    let remote = vm.peek_r(this, REMOTE)
+    if waiting(vm, this) >= MOST_WAITING or (remote != NULL and not same_place(vm, remote, from)) { return }
+    let kept = new_byte_array(mut vm, bytes)
+    if let Refs(all) = mut vm.objects[this.page()].value[this.slot()].data {
+        all.push(kept)
+        all.push(from)
+    }
+}
+
+fn same_place(vm: Vm, a: Ref, b: Ref) -> bool {
+    if vm.peek_i(a, 0) != vm.peek_i(b, 0) { return false }
+    let ok(one) = ip_text(vm, vm.peek_r(a, 1)) else return false
+    let ok(other) = ip_text(vm, vm.peek_r(b, 1)) else return false
+    return one == other
+}
+
+// Takes over what the server has for it.
+fn pull(vm: mut Vm, this: Ref) {
+    vm.touch()
+    if has(vm, this, IS_CLOSED) { return }
+    if has(vm, this, LISTENS) {
+        for news in vm.host.socket_news(vm.peek_l(this, NUMBER)) {
+            match news {
+                Came(batch) => take_apart(mut vm, this, batch),
+                Ended(why) => {
+                    let text = vm.new_text(why.copy())
+                    vm.put_r(this, WHY, text)
+                },
+                _ => put(mut vm, this, IS_OPEN, true),
+            }
+        }
+        return
+    }
+    for peer in peers_of(vm, this) {
+        let from = vm.peek_r(peer, PEER_ADDRESS)
+        for news in vm.host.socket_news(vm.peek_l(peer, PEER_NUMBER)) {
+            match news {
+                Came(bytes) => came(mut vm, this, bytes, from),
+                // UDP opens nothing, so this is one with nothing in it.
+                Opened(_) => came(mut vm, this, [], from),
+                _ => forget(mut vm, this, peer),
+            }
+        }
+    }
+}
+
+// What came to a port in one go: who each is from, in eight bytes, its size, in two, and itself.
+fn take_apart(vm: mut Vm, this: Ref, batch: List<u8>) {
+    var at: usize = 0
+    while at + 10 <= batch.len() {
+        var route: u64 = 0
+        for i in 0usize..8 { route = (route << 8) | u64(batch[at + i]) }
+        let n = usize(batch[at + 8]) * 256 + usize(batch[at + 9])
+        at += 10
+        if at + n > batch.len() { return }
+        let from = place_of(mut vm, route)
+        came(mut vm, this, batch[at..at + n].copy(), from)
+        at += n
+    }
+}
+
+/// The address that stands for whoever the server calls `route`: 28 bits of it in the address and the others in the port.
+fn place_of(vm: mut Vm, route: u64) -> Ref {
+    let low = route & 0xFFFFFFF
+    let port = 1024 + i32.wrap((route >> 28) % 64512)
+    return new_socket(mut vm, "{240 + (low >> 24)}.{(low >> 16) & 255}.{(low >> 8) & 255}.{low & 255}", port)
+}
+
+fn route_of(vm: Vm, address: Ref, port: i32) -> u64? ! Thrown {
+    let text = (try ip_text(vm, address)) ?? String()
+    let parts = text.split(".")
+    if parts.len() != 4 or port < 1024 { return none }
+    var low: u64 = 0
+    for p in parts { low = low << 8 | u64.wrap(i64.parse(p) ?? 0) }
+    if low >> 28 != 15 { return none }
+    return some((low & 0xFFFFFFF) | (u64.wrap(i64(port - 1024)) << 28))
+}
+
+fn peers_of(vm: Vm, this: Ref) -> List<Ref> {
+    let list = vm.peek_r(this, PEERS)
+    if list == NULL { return [] }
+    if let Refs(all) = vm.objects[list.page()].value[list.slot()].data { return all.copy() }
+    return []
+}
+
+fn forget(vm: mut Vm, this: Ref, peer: Ref) {
+    vm.host.socket_close(vm.peek_l(peer, PEER_NUMBER))
+    let left = peers_of(vm, this).filter(|p| p != peer)
+    let list = vm.new_list(left)
+    vm.put_r(this, PEERS, list)
+}
+
+// The server's number for sending to `to`, which it opens for the first one there.
+fn number_for(vm: mut Vm, this: Ref, to: Ref) -> i64 ! Thrown {
+    let sends = vm.peek_l(this, SENDS) + 1
+    vm.put_l(this, SENDS, sends)
+    let all = peers_of(vm, this)
+    var oldest = NULL
+    for peer in all {
+        if same_place(vm, vm.peek_r(peer, PEER_ADDRESS), to) {
+            vm.put_l(peer, PEER_USED, sends)
+            return vm.peek_l(peer, PEER_NUMBER)
+        }
+        if oldest == NULL or vm.peek_l(peer, PEER_USED) < vm.peek_l(oldest, PEER_USED) { oldest = peer }
+    }
+    if all.len() >= MOST_PEERS {
+        pull(mut vm, this)
+        forget(mut vm, this, oldest)
+    }
+    let (address, port) = (vm.peek_r(to, 1), vm.peek_i(to, 0))
+    let where = try place(mut vm, address, port)
+    let peer = vm.new_object(DATAGRAM_PEER)
+    vm.put_r(peer, PEER_ADDRESS, to)
+    let number = vm.host.datagram_open(where)
+    vm.put_l(peer, PEER_NUMBER, number)
+    vm.put_l(peer, PEER_USED, sends)
+    let list = vm.new_list([])
+    vm.put_r(this, PEERS, list)
+    var more = all.filter(|p| p != oldest or all.len() < MOST_PEERS)
+    more.push(peer)
+    vm.set_data(list, Data.Refs(more))
+    return number
+}
+
+// Sending and receiving.
+
+//@ java/net/DatagramSocket.send(Ljava/net/DatagramPacket;)V
+pub fn send(vm: mut Vm, this: Ref, packet: Ref) ! Thrown {
+    try open(mut vm, this)
+    var (address, port) = (try vm.get_r(packet, ADDRESS), vm.peek_i(packet, PORT))
+    let remote = vm.peek_r(this, REMOTE)
+    if remote != NULL {
+        if address == NULL {
+            address = vm.peek_r(remote, 1)
+            port = vm.peek_i(remote, 0)
+            vm.put_r(packet, ADDRESS, address)
+            vm.put_i(packet, PORT, port)
+        } else {
+            let to = socket_of(mut vm, address, port)
+            if not same_place(vm, remote, to) { fail wrong(mut vm, "connected address and packet address differ") }
+        }
+    }
+    if address == NULL { fail wrong(mut vm, "Address not set") }
+    if port < 0 or port > 65535 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "port out of range: {port}") }
+    if (try ip_text(vm, address)) == none { fail vm.raise(IOEXCEPTION, "Calcite looks a name up only for a connection, so a datagram has to go to an IP address") }
+    let at = usize.wrap(vm.peek_i(packet, AT))
+    let n = usize.wrap(vm.peek_i(packet, LENGTH))
+    let bytes = part_of(vm, vm.peek_r(packet, BUFFER), at, n)
+    if n > MOST { fail vm.raise(IOEXCEPTION, "The message is larger than the maximum supported by the underlying transport: Datagram send failed") }
+    if not has(vm, this, LISTENS) {
+        let to = socket_of(mut vm, address, port)
+        let number = try number_for(mut vm, this, to)
+        vm.host.datagram_send(number, bytes)
+        put(mut vm, this, IS_BOUND, true)
+        return
+    }
+    if n > MOST_AT_PORT { fail vm.raise(IOEXCEPTION, "Calcite's ports send at most {MOST_AT_PORT} bytes in a datagram, and this has {n}") }
+    let route = (try route_of(vm, address, port)) else fail vm.raise(IOEXCEPTION, "A plugin's own UDP port on Calcite answers whoever wrote to it, and nobody has from there. A DatagramSocket without a port can write to anybody")
+    var out: List<u8> = []
+    for i in 0u64..8 { out.push(u8.wrap(route >> (56 - 8 * i))) }
+    out.extend(bytes)
+    vm.host.datagram_send(vm.peek_l(this, NUMBER), out)
+}
+
+fn part_of(vm: Vm, buffer: Ref, at: usize, n: usize) -> List<u8> {
+    var out: List<u8> = []
+    if let Bytes(all) = vm.objects[buffer.page()].value[buffer.slot()].data {
+        for b in all[at..at + n] { out.push(u8.wrap(b)) }
+    }
+    return out
+}
+
+fn has_come(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    pull(mut vm, this)
+    return waiting(vm, this) > 0 or has(vm, this, IS_CLOSED) or vm.peek_r(this, WHY) != NULL
+}
+
+//@ java/net/DatagramSocket.receive(Ljava/net/DatagramPacket;)V
+//~ pausable
+pub fn receive(vm: mut Vm, this: Ref, packet: Ref) ! Thrown {
+    if vm.back_to(ACCEPT_FRAME) == none {
+        try open(mut vm, this)
+        try vm.not_null(packet)
+        put(mut vm, this, IS_BOUND, true)
+    }
+    let millis = i64(vm.peek_i(this, PATIENCE))
+    let ends = until(mut vm, if millis == 0 { NEVER } else { millis * 1000000 })
+    var is_there = false
+    // As with a connection, a thread that waits for whoever may write mustn't hold the server up.
+    let stands = not can_wait(mut vm)
+    match pause(mut vm, Want { what: "a datagram", check: has_come, on: this, until: ends, outside: stands, breaks: false }) {
+        ok(there) => is_there = there,
+        err(e) => fail vm.leave(e, ACCEPT_FRAME, [], []),
+    }
+    if has(vm, this, IS_CLOSED) { fail trouble(mut vm, "Socket closed") }
+    if not is_there {
+        if ends == NEVER { fail vm.raise(IOEXCEPTION, TOO_LONG) }
+        fail vm.raise(SOCKET_TIMEOUT_EXCEPTION, "Receive timed out")
+    }
+    var (bytes, from) = (NULL, NULL)
+    if let Refs(all) = mut vm.objects[this.page()].value[this.slot()].data {
+        if all.len() >= 2 {
+            bytes = all.remove(0)
+            from = all.remove(0)
+        }
+    }
+    if bytes == NULL { fail trouble(mut vm, "Socket closed") }
+    // What the packet has no room for is lost, as UDP has it.
+    let size = try vm.array_length(bytes)
+    let n = size.min(vm.peek_i(packet, ROOM))
+    let part = part_of(vm, bytes, 0, usize.wrap(n))
+    let at = usize.wrap(vm.peek_i(packet, AT))
+    let buffer = vm.peek_r(packet, BUFFER)
+    if let Bytes(all) = mut vm.objects[buffer.page()].value[buffer.slot()].data {
+        for i in 0..part.len() { all[at + i] = i8.wrap(part[i]) }
+    }
+    vm.put_i(packet, LENGTH, n)
+    let address = vm.peek_r(from, 1)
+    vm.put_r(packet, ADDRESS, address)
+    let port = vm.peek_i(from, 0)
+    vm.put_i(packet, PORT, port)
+}
+
+/// It hears from this one alone then, and sends to no other.
+//@ java/net/DatagramSocket.connect(Ljava/net/SocketAddress;)V
+pub fn connect(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL { fail wrong(mut vm, "Address can't be null") }
+    if not vm.is_a(to, INET_SOCKET_ADDRESS) { fail wrong(mut vm, "Unsupported address type") }
+    if (try socket_address(vm, to)) == NULL { fail trouble(mut vm, "Unresolved address") }
+    try open(mut vm, this)
+    vm.put_r(this, REMOTE, to)
+    put(mut vm, this, IS_BOUND, true)
+}
+
+//@ java/net/DatagramSocket.connect(Ljava/net/InetAddress;I)V
+pub fn connect_to(vm: mut Vm, this: Ref, address: Ref, port: i32) ! Thrown {
+    if address == NULL { fail wrong(mut vm, "Address can't be null") }
+    if port < 0 or port > 65535 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "connect: {port}") }
+    let to = socket_of(mut vm, address, port)
+    try connect(mut vm, this, to)
+}
+
+//@ java/net/DatagramSocket.disconnect()V
+pub fn disconnect(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_r(this, REMOTE, NULL)
+}
+
+//@ java/net/DatagramSocket.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, IS_CLOSED) { return }
+    put(mut vm, this, IS_CLOSED, true)
+    if has(vm, this, LISTENS) { vm.host.socket_close(vm.peek_l(this, NUMBER)) }
+    for peer in peers_of(vm, this) { vm.host.socket_close(vm.peek_l(peer, PEER_NUMBER)) }
+    let none_left = vm.new_list([])
+    vm.put_r(this, PEERS, none_left)
+}
+
+// What it says of itself.
+
+//@ java/net/DatagramSocket.isBound()Z
+pub fn is_bound(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return has(vm, this, IS_BOUND)
+}
+
+//@ java/net/DatagramSocket.isClosed()Z
+pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return has(vm, this, IS_CLOSED)
+}
+
+//@ java/net/DatagramSocket.isConnected()Z
+pub fn is_connected(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, REMOTE)) != NULL
+}
+
+//@ java/net/DatagramSocket.getInetAddress()Ljava/net/InetAddress;
+pub fn remote_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let remote = try vm.get_r(this, REMOTE)
+    return if remote == NULL { NULL } else { vm.peek_r(remote, 1) }
+}
+
+//@ java/net/DatagramSocket.getPort()I
+pub fn remote_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let remote = try vm.get_r(this, REMOTE)
+    return if remote == NULL { -1 } else { vm.peek_i(remote, 0) }
+}
+
+//@ java/net/DatagramSocket.getRemoteSocketAddress()Ljava/net/SocketAddress;
+pub fn remote_socket(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, REMOTE)
+}
+
+/// 0 for one that asked for no port, as the server doesn't say which it sends from.
+//@ java/net/DatagramSocket.getLocalPort()I
+pub fn local_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return if has(vm, this, IS_CLOSED) { -1 } else { vm.peek_i(this, ITS_PORT) }
+}
+
+//@ java/net/DatagramSocket.getLocalAddress()Ljava/net/InetAddress;
+pub fn local_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(this, BOUND_TO)
+    if has(vm, this, IS_CLOSED) { return NULL }
+    return if at == NULL { any_address(mut vm) } else { at }
+}
+
+//@ java/net/DatagramSocket.getLocalSocketAddress()Ljava/net/SocketAddress;
+pub fn local_socket(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, IS_CLOSED) or not has(vm, this, IS_BOUND) { return NULL }
+    let (address, port) = (vm.peek_r(this, BOUND_TO), vm.peek_i(this, ITS_PORT))
+    return socket_of(mut vm, address, port)
+}
+
+//@ java/net/DatagramSocket.getSoTimeout()I
+pub fn patience(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try open(mut vm, this)
+    return vm.peek_i(this, PATIENCE)
+}
+
+//@ java/net/DatagramSocket.setSoTimeout(I)V
+pub fn set_patience(vm: mut Vm, this: Ref, millis: i32) ! Thrown {
+    if millis < 0 { fail wrong(mut vm, "timeout < 0") }
+    try open(mut vm, this)
+    vm.put_i(this, PATIENCE, millis)
+}
+
+// Options, which say what they were set to and change nothing here.
+
+//@ java/net/DatagramSocket.getSendBufferSize()I
+pub fn out_room(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try open(mut vm, this)
+    return vm.peek_i(this, OUT_ROOM)
+}
+
+//@ java/net/DatagramSocket.setSendBufferSize(I)V
+pub fn set_out_room(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    if n <= 0 { fail wrong(mut vm, "negative send size") }
+    try open(mut vm, this)
+    vm.put_i(this, OUT_ROOM, n)
+}
+
+//@ java/net/DatagramSocket.getReceiveBufferSize()I
+pub fn in_room(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try open(mut vm, this)
+    return vm.peek_i(this, IN_ROOM)
+}
+
+//@ java/net/DatagramSocket.setReceiveBufferSize(I)V
+pub fn set_in_room(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    if n <= 0 { fail wrong(mut vm, "invalid receive size") }
+    try open(mut vm, this)
+    vm.put_i(this, IN_ROOM, n)
+}
+
+//@ java/net/DatagramSocket.getTrafficClass()I
+pub fn traffic(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try open(mut vm, this)
+    return vm.peek_i(this, TRAFFIC)
+}
+
+//@ java/net/DatagramSocket.setTrafficClass(I)V
+pub fn set_traffic(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    if n < 0 or n > 255 { fail wrong(mut vm, "tc is not in range 0 -- 255") }
+    try open(mut vm, this)
+    vm.put_i(this, TRAFFIC, n)
+}
+
+//@ java/net/DatagramSocket.getReuseAddress()Z
+pub fn reuses(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try open(mut vm, this)
+    return has(vm, this, REUSE)
+}
+
+//@ java/net/DatagramSocket.setReuseAddress(Z)V
+pub fn set_reuses(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try open(mut vm, this)
+    put(mut vm, this, REUSE, on)
+}
+
+//@ java/net/DatagramSocket.getBroadcast()Z
+pub fn broadcasts(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try open(mut vm, this)
+    return not has(vm, this, NO_BROADCAST)
+}
+
+//@ java/net/DatagramSocket.setBroadcast(Z)V
+pub fn set_broadcasts(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try open(mut vm, this)
+    put(mut vm, this, NO_BROADCAST, not on)
+}

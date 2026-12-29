@@ -1,0 +1,175 @@
+// `DatagramSocket` on the stand-in for a server: one that writes to somebody and hears back, as JDA does to find out its
+// own address, and one with a port that answers whoever wrote to it, as Simple Voice Chat's.
+import code.{start}
+import jrt.addresses.{new_socket}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{DATAGRAM_PACKET, DATAGRAM_SOCKET}
+import jrt.datagrams
+import jrt.object.{text_of}
+import jrt.outside.{SocketNews}
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    writes_first()
+    has_a_port()
+    many_peers()
+    what_it_says()
+    println("datagrams: all passed")
+}
+
+fn is(got: String, want: String, what: str) {
+    assert(got == want, "{what}\n got  {got}\n want {want}")
+}
+
+fn trouble(vm: mut Vm, e: Thrown) -> String {
+    let caught = vm.caught(e)
+    let message = vm.peek_r(caught, MESSAGE)
+    return "{vm.class_name(vm.class_at(caught))}: {if message == NULL { String("null") } else { vm.text(message)! }}"
+}
+
+fn socket_at(vm: mut Vm, port: i32) -> Ref {
+    let s = vm.new_object(DATAGRAM_SOCKET)
+    datagrams.init_at(mut vm, s, port)!
+    return s
+}
+
+fn begins(vm: mut Vm, port: i32) -> String {
+    let s = vm.new_object(DATAGRAM_SOCKET)
+    return if let err(e) = datagrams.init_at(mut vm, s, port) { trouble(mut vm, e) } else { String("it went well") }
+}
+
+// A packet with `said` in it, to an address.
+fn packet_to(vm: mut Vm, said: str, ip: str, port: i32) -> Ref {
+    let p = vm.new_object(DATAGRAM_PACKET)
+    let data = new_byte_array(mut vm, String(said).to_bytes())
+    let to = new_socket(mut vm, String(ip), port)
+    datagrams.init_packet_socket(mut vm, p, data, i32.wrap(said.len()), to)!
+    return p
+}
+
+fn sends(vm: mut Vm, s: Ref, p: Ref) -> String {
+    return if let err(e) = datagrams.send(mut vm, s, p) { trouble(mut vm, e) } else { String("it went well") }
+}
+
+// What came, with who it's from.
+fn hears(vm: mut Vm, s: Ref, room: usize) -> (String, Ref) {
+    let p = vm.new_object(DATAGRAM_PACKET)
+    let empty: List<u8> = [b'.'; 40]
+    let buffer = new_byte_array(mut vm, empty)
+    datagrams.init_packet_at(mut vm, p, buffer, 2, i32.wrap(room))!
+    if let err(e) = datagrams.receive(mut vm, s, p) { return (trouble(mut vm, e), NULL) }
+    let n = usize.wrap(datagrams.packet_length(vm, p)!)
+    let all = byte_array(vm, buffer)!
+    assert(all[0] == b'.' and all[1] == b'.' and all[2 + n] == b'.', "nothing past its part")
+    return (String.from_utf8(all[2..2 + n].copy()) ?? "no text", datagrams.packet_socket(mut vm, p)!)
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+// What the server hands over of a port at once.
+fn batch(all: List<(u64, str)>) -> SocketNews {
+    var out: List<u8> = []
+    for (route, said) in all {
+        for i in 0u64..8 { out.push(u8.wrap(route >> (56 - 8 * i))) }
+        out.push(0)
+        out.push(u8.wrap(said.len()))
+        out.extend(String(said).to_bytes())
+    }
+    return SocketNews.Came(out)
+}
+
+fn writes_first() {
+    var vm = start()
+    let s = socket_at(mut vm, 0)
+    assert(vm.host.sockets.is_empty(), "nothing's opened before it sends")
+    let p = packet_to(mut vm, "who am I", "203.0.113.7", 50001)
+    is(sends(mut vm, s, p), "it went well", "send")
+    assert(vm.host.datagrams == [("203.0.113.7:50001", "who am I".to_bytes())], "the server sent it")
+    vm.host.sockets[0].news.push(SocketNews.Came("you are".to_bytes()))
+    vm.host.sockets[0].news.push(SocketNews.Came("somebody else entirely".to_bytes()))
+    let (first, from) = hears(mut vm, s, 20)
+    is(first, "you are", "what came")
+    is(shown(mut vm, from), "/203.0.113.7:50001", "and from where")
+    let (cut, _) = hears(mut vm, s, 8)
+    is(cut, "somebody", "what there's room for")
+    // The same place again takes the same way.
+    is(sends(mut vm, s, p), "it went well", "send again")
+    assert(vm.host.sockets.len() == 1 and vm.host.datagrams.len() == 2)
+    // One that waits no longer than it's told.
+    datagrams.set_patience(mut vm, s, 300)!
+    let before = vm.host.clock
+    let (late, _) = hears(mut vm, s, 8)
+    is(late, "java.net.SocketTimeoutException: Receive timed out", "nothing came")
+    assert(vm.host.clock - before == 300, "after {vm.host.clock - before} ms")
+    datagrams.close(mut vm, s)!
+    assert(vm.host.sockets[0].closed and datagrams.is_closed(vm, s)!)
+    is(sends(mut vm, s, p), "java.net.SocketException: Socket is closed", "send on a closed one")
+}
+
+fn has_a_port() {
+    var vm = start()
+    let s = socket_at(mut vm, 24454)
+    is(vm.host.sockets[0].address, "0.0.0.0:24454", "every address")
+    assert(datagrams.local_port(vm, s)! == 24454 and datagrams.is_bound(vm, s)!)
+    vm.host.sockets[0].news.push(batch([(5, "ann"), (0x123456789, "ben"), (5, "ann again")]))
+    let (one, ann) = hears(mut vm, s, 20)
+    let (two, ben) = hears(mut vm, s, 20)
+    let (three, again) = hears(mut vm, s, 20)
+    is("{one}|{two}|{three}", "ann|ben|ann again", "in their order")
+    assert(shown(mut vm, ann) == shown(mut vm, again) and shown(mut vm, ann) != shown(mut vm, ben), "each has an address of its own")
+    is(shown(mut vm, ben), "/243.69.103.137:1042", "out of a range nobody has")
+    // An answer finds its way by it.
+    let p = vm.new_object(DATAGRAM_PACKET)
+    let data = new_byte_array(mut vm, "hi".to_bytes())
+    datagrams.init_packet_socket(mut vm, p, data, 2, ben)!
+    is(sends(mut vm, s, p), "it went well", "an answer")
+    var want: List<u8> = [0, 0, 0, 1, 0x23, 0x45, 0x67, 0x89]
+    want.extend("hi".to_bytes())
+    assert(vm.host.datagrams == [("0.0.0.0:24454", want)], "to the one the server knows")
+    let stranger = packet_to(mut vm, "hi", "203.0.113.7", 50001)
+    assert(sends(mut vm, s, stranger).starts_with("java.io.IOException: A plugin's own UDP port on Calcite answers whoever wrote to it"), "nobody has written from there")
+    vm.host.no_ports.insert("0.0.0.0:24455", "Permission denied")
+    is(begins(mut vm, 24455), "java.net.BindException: Permission denied", "one the operator doesn't allow")
+    is(begins(mut vm, 53), "java.net.BindException: Permission denied", "the system's own")
+    is(begins(mut vm, -1), "java.lang.IllegalArgumentException: Port out of range:-1", "no port")
+}
+
+// The one it's been longest since goes, once there are too many.
+fn many_peers() {
+    var vm = start()
+    let s = socket_at(mut vm, 0)
+    for i in 0..17 {
+        let p = packet_to(mut vm, "x", "203.0.113.7", 40000 + i)
+        datagrams.send(mut vm, s, p)!
+        let first = packet_to(mut vm, "x", "203.0.113.7", 40000)
+        datagrams.send(mut vm, s, first)!
+    }
+    assert(vm.host.sockets.len() == 17, "one for each")
+    for i in 0..17 { assert(vm.host.sockets[usize.wrap(i)].closed == (i == 1), "socket {i}") }
+}
+
+fn what_it_says() {
+    var vm = start()
+    let s = socket_at(mut vm, 0)
+    let to = new_socket(mut vm, "203.0.113.7", 50001)
+    datagrams.connect(mut vm, s, to)!
+    assert(datagrams.is_connected(vm, s)! and datagrams.remote_port(vm, s)! == 50001)
+    let other = packet_to(mut vm, "x", "203.0.113.8", 50001)
+    is(sends(mut vm, s, other), "java.lang.IllegalArgumentException: connected address and packet address differ", "to another")
+    // One with no address goes to that one.
+    let p = vm.new_object(DATAGRAM_PACKET)
+    let data = new_byte_array(mut vm, "abc".to_bytes())
+    datagrams.init_packet(mut vm, p, data, 3)!
+    is(sends(mut vm, s, p), "it went well", "without an address")
+    let set = datagrams.packet_socket(mut vm, p)!
+    is(shown(mut vm, set), "/203.0.113.7:50001", "which the packet has then")
+    datagrams.disconnect(mut vm, s)!
+    assert(not datagrams.is_connected(vm, s)! and datagrams.remote_port(vm, s)! == -1)
+    let bare = vm.new_object(DATAGRAM_PACKET)
+    datagrams.init_packet(mut vm, bare, data, 3)!
+    is(sends(mut vm, s, bare), "java.lang.IllegalArgumentException: Address not set", "and none at all")
+    if let err(e) = datagrams.init_packet_at(mut vm, bare, data, 2, 2) { is(trouble(mut vm, e), "java.lang.IllegalArgumentException: illegal length or offset", "too long") } else { panic("nothing thrown") }
+}
