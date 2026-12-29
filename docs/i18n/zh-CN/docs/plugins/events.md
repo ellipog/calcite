@@ -282,7 +282,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
 
-从 API 1.96 起，在 `"player_teleport"` 中可用 `e.get<u32>("relatives")` 读取初始的 `TeleportRelative` 标志。例如，`TELEPORT_RELATIVE_X` 表示客户端会在当前 X 坐标上加上偏移量。`player_move_by` 会设置全部九个标志。读写 `to` 时始终使用绝对坐标。如果所有处理函数运行完毕后 `to_world` 与请求中的目标世界不同，服务器会清除发出数据包中的三个位置标志。所有处理函数仍然看到初始标志。
+从 API 1.96 起，在 `"player_teleport"` 中可用 `e.get<u32>("relatives")` 读取初始的 `TeleportRelative` 标志。例如，`TELEPORT_RELATIVE_X` 表示客户端会在当前 X 坐标上加上偏移量。`player_move_by` 会设置全部九个标志。末影珍珠会设置 `yaw` 和 `pitch`。下界传送门、末地折跃门和紫颂果还会设置四个速度标志。进入末地时设置的标志与之相同，但不含 `yaw`。离开末地、用 `/tp` 传送到实体以及其他插件传送都不设置标志。用 `/tp` 前往其他世界时不会设置位置标志，带 `facing` 的 `/tp` 会在移动之后再转动玩家。读写 `to` 时始终使用绝对坐标。如果所有处理函数运行完毕后 `to_world` 与请求中的目标世界不同，服务器会清除发出数据包中的三个位置标志。所有处理函数仍然看到初始标志。
 
 `"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。
 
