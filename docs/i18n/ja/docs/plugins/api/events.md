@@ -83,6 +83,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | いいえ | このセッションが終了した理由。1.99 以降。 |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | いいえ | 最初の相対フラグです。`to` の座標は常に絶対座標です。 |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `drop_leads` | `bool` | はい | このクリックで外れたリードをアイテムとして落とすかどうかです。既定値は `true` です。`false` にするとクリックをキャンセルせずにドロップを防げます。1.110 以降。 |
 
 ## block_break
 
@@ -272,6 +275,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | アイテムエンティティ。 |
 | `item` | `item` | いいえ | そのアイテムスタック。 |
+| `remaining` | `i32` | いいえ | ハンドラーの実行前のインベントリで、地面に残ると見込まれる個数。1.108 以降。 |
+| `show_pickup` | `bool` | はい | スタックをすべて拾ったときに、このアイテムを追跡するプレイヤーに回収アニメーションを送るかどうか。初期値は true。回収音もこのアニメーションと一緒に再生されます。1.108 以降。 |
 
 ## item_consumed
 
@@ -431,6 +436,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `amount` | `f32` | はい | 体力のポイント数。0 以上の有限の値。 |
 | `reason` | `str` | いいえ | 回復の理由。`eating`、`peaceful`、`regen`、`magic`、`wither` のいずれか。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | いいえ | 体力が回復するきっかけです。1.111 で追加されました。それ以前のホストでは原因を示すのは `reason` だけです。 省略できます。 |
 
 ## effect_apply
 
@@ -1676,3 +1682,36 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `index` | `i32` | いいえ | 元の群れでの個体の番号。0 から数えます。 |
 | `count` | `i32` | いいえ | キャンセル前に抽選で決まったファントムの数。 |
 | `abort_group` | `bool` | はい | true にしてキャンセルすると、このプレイヤーの群れの残りを飛ばします。初期値は false です。他のプレイヤーの順番には影響しません。 |
+
+## entity_effect_tick
+
+有効なステータス効果が作用する直前です。キャンセルすると今回の作用だけをスキップし、残り時間のカウントは続きます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 対象のプレイヤー、Mob、または防具立て。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | 現在有効なステータス効果。 |
+| `duration` | `i32` | いいえ | 今回の作用の直前に残っているティック数。無限の場合は -1。 |
+| `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
+| `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |
+
+## fishing_hook_progress
+
+魚が近づき始めた、食いついた、または逃げたことを示す通知です。キャンセルはできません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | いいえ | 釣り針。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 釣り針があるワールド。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | いいえ | 釣り針で起きた変化。 |
+| `ticks` | `i32` | いいえ | 魚が近づく間または食いついている間のカウンターの初期値。逃げた場合は 0 です。雨や空を遮るブロックで近づく速さが変わります。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |

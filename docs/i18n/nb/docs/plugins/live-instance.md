@@ -296,6 +296,7 @@ Posisjoner er tre `i32` etter handlet til verdenen. Verdener følger med de fles
 | `live_signal`, `live_signal_set` | Leser et redstone-signal, og setter signalene en av pluginens blokker gir. |
 | `live_tick_schedule`, `live_fluid_tick` | Planlegger en tick for blokken eller væsken på et sted, for en blokk høyst 72 000 tick frem. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | De lagrede dataene til en blokkentitet, og det klienter får av den. |
+| `live_sign_editor`, `live_sign_editor_set` | Les, sett eller fjern en reservasjon for å redigere et innlastet skilt. Reservasjonen åpner ingen skjerm og finnes bare i minnet. Serveren sjekker fortsatt teksten som sendes inn. Redigeringen åpnes når spilleren klikker på skiltet, eller når pluginen sender pakken med `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hvor langt en chunk er lastet, og hvem som ser den. |
 | `live_chunk_pause` | Får en chunk til å stå stille, eller fortsette. |
 | `live_drops`, `live_tree` | Hva en blokk ville sluppet, og hva en trespire ville vokst til. |
@@ -341,7 +342,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_hurt_animation` | Viser treffet med en gang uten å gi skade. Tar de samme argumentene som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Å ri, hvem som rir, hvor en rytter sitter. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Sjekk `raid_status` før du bruker raidets ID. Forlat gjeldende raid før du blir med i et annet. Oppgi false til `live_raider_leave` for at et raid i nærheten ikke skal ta angriperen tilbake. En beskyttelsesregel ved angriperen eller i sentrum av raidet kan hindre endringen. |
-| `live_entity_stack`, `live_entity_stack_set` | Det den holder, har på seg eller er, etter en `LIVE_SLOT_*`. |
+| `live_entity_stack`, `live_entity_stack_set` | Det den holder, har på seg eller er, etter en `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` leser eller erstatter hele stabelen med komponenter. En ramme eller en liten eller stor ildkule tar én gjenstand. Tømmes en ildkule, får den en ildladning igjen. For piler og treforker kommer standardstabelen tilbake. En gjenstandsvisning beholder de andre innstillingene. Denne plassen åpner aldri lageret til et kjøretøy. Før 1.93 nådde den bare slupne gjenstander og plugintyper. Andre gir `bad_argument`, også andre kastede gjenstander. En trefork i flukt beholder lojaliteten og glansen den ble kastet med. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det klientene får vite om den: synkroniserte verdier, data når de begynner å se den, en egen spawn-pakke fra moden, synkroniserte verdier på entiteter som ikke er pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Boksen dens, en blokk den går gjennom, og det blokkene den er i, gjør med den. |
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` og `entity_tick` for vanilla-entiteter av en type, eller om `item_come`. |
@@ -384,6 +385,25 @@ Av hendelsene til andre plugins er det bare `"entity_damage"` og `"entity_heal"`
 
 Klikk-kallene kommer før serveren har gjort noe med klikket. Svaret 1 betyr at det er ferdig: ingen blokk brukes, intet item plasseres, og live-instansene til andre plugins blir ikke spurt. Svar det bare for klikk som er dine.
 
+### Spillerstatistikk {#player-statistics}
+
+`StatisticKind.Mined` teller blokker. `Crafted`, `Used`, `Broken`, `PickedUp` og `Dropped` teller gjenstander. `Killed` og `KilledBy` teller enhetstyper. `from_entry` sjekker registeret også når en blokk og en gjenstand har samme navn.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` tar en kort ID eller en ID med navnerom. Innebygde tellere velges bare med navn, som i `StatisticKind.Custom.named("jump")`. Serveren sjekker navnet hver gang telleren leses eller økes. Et ukjent navn gir `not_found`. En kjent statistikk starter på null.
+
+`award` legger til én som standard. Null eller et negativt tall gir `bad_argument`. Serveren begrenser telleren til `2147483647` og oppdaterer de tilhørende målene på poengtavlen som vanlig.
+
 ## Beholdere og stabler {#containers-and-stacks}
 
 En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i32` i little-endian, og så komponentene som navnløs NBT hvis den har noen. Null byte er en tom stabel. Runtime-ID-en til et item er de laveste 32 bitene i handlet `id_resolve(REGISTRY_ITEM, ...)` gir.
@@ -394,7 +414,8 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 | `live_container_side`, `live_container_may` | Plassene en side når, og om en stabel kan inn eller ut. |
 | `live_storage_read`, `live_storage_move` | Ressurslageret til en annen plugin gjennom en side, slik `Storage<T>` i Fabrics Transfer API leser det: visninger av gjenstander, væsker eller energi, og å legge inn eller ta ut opptil en mengde, eller bare finne ut hvor mye som ville blitt flyttet. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stabel slik pakker skriver den, lest fra en pakke eller lest fra JSON-en til en oppskrift. |
-| `live_item`, `live_burn_time` | Standardkomponentene til et item, og hvor lenge det brenner. |
+| `live_item`, `live_item_info`, `live_burn_time` | Standardkomponentene til en gjenstand, blokken den plasserer og om den kan ligge i beholdergjenstander, og hvor lenge den brenner. |
+| `live_fluid_info` | Hvordan en væske er i en verden, som `calcite.fluids.FluidInfo`: oversettelsesnøkkel, blokk, bøtte, flyt og fysikk. |
 | `live_craft` | Hva et crafting-rutenett gir. |
 | `live_craft_preview` | Send live-stablene rad for rad til `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutenettet `matrix` etter én crafting og `overflow` for det som ikke fikk plass, hver med sin `slot`. Kallet flytter ingen items og utløser ingen spillerhendelser. Det er en crafting i rutenettet til en spiller eller i et arbeidsbord: en crafter spytter ut alt en oppskrift gir tilbake, og lager aldri en oppskrift som er merket `player_only`. |
 | `live_act`, `live_dispense` | Bruker en stabel slik en spiller ville gjort, uten en spiller, eller slik en dispenser ville gjort. |
@@ -417,12 +438,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den.
+Simulering sjekker ikke andre plugins sin beskyttelse, så spør `guarded` før du tar ut noe. Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den. For energi gjør `calcite.energy` dette: `move(ctx, from, to, most)` gir `amount` som kom fram, og hvor mye som er `unconfirmed`, altså det ingen av endene svarer for. Den legger energi tilbake bare når det er sikkert at målet ikke lagret den.
 
 ## Menyer {#menus}
 
@@ -470,7 +492,26 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_text_resolve` | Fyller inn poeng, selektorer og NBT i en tekst. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Stedet og målestokken til et kart, og pluginens merker på det. |
 
+Fra og med API 1.97 kan en vibrasjon fra `live_particles` følge en enhet i bevegelse. Bruk `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med enhetens UUID i `destination` og et positivt heltall i `arrival_in_ticks`. Den går til føttene. Sett `y_offset` i `destination` for å angi en høyde over dem, for eksempel 1.62 for øynene til en stående spiller. Målet må være i denne verdenen. Også med `far` eller `only` kan bare spillere som sporer enheten og målspilleren selv se partikkelen.
+
 `live_portal_exit` må kanskje laste chunker, og det kan ikke skje under et kall. Første gang gir den `conflict`, og det samme kallet gir svaret fra slutten av den ticken og i 100 tick. Husk derfor ønsket, og spør igjen neste tick.
+
+### Blokkeffekter {#block-effects}
+
+En `BlockCue` bruker `live_level_event` til å vise en effekt uten å endre verden. Du kan velge en annen `BlockData` enn den blokken på `pos` har.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Alle spillere i samme verden som er mindre enn 64 blokker unna, unntatt `player`, ser partiklene fra en knust blokk. Utelat `silent` for å spille av lyden også. Utelat `some(player)` for å ta med alle i nærheten. Send `BlockCue.brush_complete(state)` og `BlockCue.bone_meal()` på samme måte. Begge har også lyd. Partiklene fra beinmel avhenger av blokken klienten har på `pos`: den må være vann eller en blokk beinmel virker på. Pakken kan angi verdier fra -2048 til 2047 for `pos.y`.
 
 ### Merker på kart {#marks-on-maps}
 

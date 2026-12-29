@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。 |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
+| `server_plugins` | 有効なプラグインを読み込み順に 1 行 1 組の `id version` で返します。ビルドメタデータは省きます。ワールド生成中は使えません。`messaging` が必要です。 | 1 MiB を超えると `budget_exceeded`。 |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
 | `random_bytes` | 同じストリームからの `len` バイト。net スコープでは使えません。 | 65,536 バイトを超えると `bad_argument`。 |
+
+`calcite.plugins` の `PluginList` は呼び出した時点の一覧を読みます。`entries` は順序を保ち、`enabled` は ID の完全一致を調べ、該当するプラグインがなければ `version` は `none` を返します。`on_load` の時点では `plugin_id` で得た自身の ID に対応するバージョンはまだなく、再読み込み中なら旧版が見えます。置き換えに失敗すると旧版が引き続き動作します。`plugin_enabled` または `plugin_disabled` の後に一覧を読み直してください。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` は互換性のあるプラグインが存在するときに読み込み順を決めます。一覧にあるプラグインがサービスを提供するとは限りません。バージョンの確認には `plugin_services` を使います。サービスを利用するときは `service_lookup` でハンドルを取得します。
 
 ## ID とテキスト {#ids-and-text}
 
@@ -97,6 +112,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 ```
 
 `contains` は各座標が最小の面を含み、最大の面を含みません。`ray_trace` は射程内で最初に当たる面を返します。内側から始めると、外に出るときの面を返します。どの面にも当たらない場合や方向がゼロベクトルの場合は `none` を返します。判定の対象は指定した直方体だけです。途中にブロックがあっても光線は止まりません。`player_location` はプレイヤーの足元の位置なので、狙う前に `y` を目の高さまで上げてください。立っているプレイヤーなら 1.62 ブロックです。
+
+`block_path(start, end, limit)` は、両端のブロックを含めてブロック単位で線分をたどります。座標が無効な場合やブロック数が `limit` を超える場合は `none` を返します。`for` でたどるか、`next()` で次の位置を取得します。`remaining()` は残りの数を返します。複数の面を同時に通過するときは Z、Y、X の順に進みます。面の上の点は、座標が大きい側のブロックに属します。そのため、`live_clip` が東、南、上の面に当たった位置を終点にすると、当たったブロックは含まれません。ブロックの読み取りもチャンクの読み込みも行いません。
 
 ## ワールド全体 {#the-whole-world}
 
@@ -136,6 +153,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `server_worlds` | ロード済みのワールドごとの `WorldInfo`。ハンドル、最も低い Y、高さを含みます。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `chunk_loaded` | 任意のワールドのチャンクがロード済みかどうか。リージョンとグローバルのスコープでも使えます。ロードされていないチャンクは [`terrain_request`](worlds-and-blocks.md) で要求でき、数ティック後に届きます。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。ロードされていないワールドには `stale_handle`。 |
+| `chunk_entities_loaded` | チャンクが完全に読み込まれ、エンティティの準備ができているかを返します。一時停止中のチャンクや空のチャンクでも準備ができている場合があります。この確認でチャンクをロードしたり、読み込みを開始したりすることはありません。どのワールドでも、リージョンとグローバルのスコープでも使えます。保存されたエンティティを読み込めないチャンクでは、ずっと false のままです。チャンクがロードされたままでもエンティティがいったん消えて読み直されることがあるため、確認と検索は同じ呼び出しの中で行ってください。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。ロードされていないワールドには `stale_handle`。 |
 | `entity_world` | エンティティがいるワールド。リージョンスコープでも使えます。 | `stale_handle` |
 | `entity_by_uuid` | ロード済みのエンティティ、またはオンラインプレイヤーのエンティティを UUID で取得します。サーバースコープ専用です。 | `not_found` |
 | `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。サーバースコープ専用です。 | |
