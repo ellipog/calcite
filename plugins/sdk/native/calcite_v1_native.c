@@ -3976,6 +3976,14 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
     return t->live_sign_editor_set(t->host, ctx, world, x, y, z, player);
 }
 
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 492u || (size_t)t->struct_size < offsetof(CalciteHostV1, synced_entry_name) + sizeof(t->synced_entry_name) || t->synced_entry_name == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->synced_entry_name(t->host, ctx, registry_ptr, registry_len, name_ptr, name_len, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 1501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

@@ -119,6 +119,25 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and frequency.
 
+## synced_entry_name
+
+Looks up one name in a synchronized data pack registry. An omitted or empty namespace means `minecraft`. Returns `wrong_phase` during plugin load or before the registries are bound, `bad_argument` for a malformed or oversized ID and `not_found` for an unknown entry or a registry outside that set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The synchronized registry, such as `minecraft:cat_variant`. |
+| `name` | `str` | The entry to look up, such as `black`. |
+
+Result: `str`. The full ID, such as `minecraft:black`.
+
 ## registry_names
 
 The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.

@@ -119,6 +119,25 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Wynik: [`layout:GameEventInfo`](types.md#gameeventinfo). Zasięg i częstotliwość zdarzenia.
 
+## synced_entry_name
+
+Wyszukuje jedną nazwę w synchronizowanym rejestrze pakietu danych. Pominięta lub pusta przestrzeń nazw oznacza `minecraft`. Zwraca `wrong_phase` podczas ładowania wtyczki lub przed powiązaniem rejestrów, `bad_argument` dla błędnego lub zbyt długiego identyfikatora i `not_found` dla nieznanego wpisu lub rejestru spoza tej grupy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | `str` | Synchronizowany rejestr, na przykład `minecraft:cat_variant`. |
+| `name` | `str` | Szukany wpis, na przykład `black`. |
+
+Wynik: `str`. Pełny identyfikator, na przykład `minecraft:black`.
+
 ## registry_names
 
 ID z rejestru, także te z paczek danych i wtyczek, lub ID jego tagów zgodnie z bieżącymi definicjami z paczek danych. Zwraca `not_found`, jeśli serwer nie ma takiego rejestru. Dla receptur służy `recipe_names`.

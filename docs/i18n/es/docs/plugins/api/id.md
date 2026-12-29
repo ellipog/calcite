@@ -119,6 +119,25 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Resultado: [`layout:GameEventInfo`](types.md#gameeventinfo). Alcance y frecuencia del evento.
 
+## synced_entry_name
+
+Busca un nombre en un registro sincronizado de paquetes de datos. Si se omite el espacio de nombres o está vacío, se usa `minecraft`. Devuelve `wrong_phase` durante la carga del plugin o antes de vincular los registros, `bad_argument` si un ID tiene un formato incorrecto o es demasiado largo y `not_found` si la entrada no existe o el registro no pertenece a ese conjunto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `registry` | `str` | El registro sincronizado, por ejemplo `minecraft:cat_variant`. |
+| `name` | `str` | La entrada que se busca, por ejemplo `black`. |
+
+Resultado: `str`. El ID completo, por ejemplo `minecraft:black`.
+
 ## registry_names
 
 Los ID de un registro, también los de un paquete de datos o un plugin, o los de sus etiquetas tal como las definen ahora los paquetes de datos. `not_found` si el servidor no tiene ese registro. Para las recetas está `recipe_names`.
