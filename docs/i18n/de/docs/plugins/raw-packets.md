@@ -188,19 +188,47 @@ In einem Netzwerkaufruf geht das Paket nach der Rückkehr an die aktuelle Verbin
 
 ### Auf einer Karte zeichnen {#drawing-on-a-map}
 
-Mit `calcite.maps` sendest du einer Verbindung ein Rechteck aus Pixeln. Dafür brauchst du `raw_packets` und Protokoll 779. Markierungen und gespeicherte Kartendaten bleiben erhalten. Spätere Serveraktualisierungen können die Zeichnung überdecken. `filled_map(id)` erzeugt einen Gegenstand für eine vorhandene ID. `map_id(ctx, item)` liest sie. Maßstab und Sperrstatus liefert `live_map` in einer Live-Instanz.
+Mit `calcite.maps` sendest du einer Verbindung ein Rechteck aus Pixeln. Dafür brauchst du `raw_packets` und Protokoll 779. `Patch.send` behält die Markierungen standardmäßig bei. Die gespeicherte Karte bleibt unverändert. Spätere Serveraktualisierungen können die Zeichnung überdecken. `filled_map(id)` erzeugt einen Gegenstand für eine vorhandene ID. `map_id(ctx, item)` liest sie. Maßstab und Sperrstatus liefert `live_map` in einer Live-Instanz.
+
+Mit `send_markers` sendest du nur Markierungen. Für eine gemeinsame Aktualisierung mit den Pixeln übergibst du `markers: list` an `Patch.send_with_markers`. Beide Listen ersetzen alle Markierungen, die dieser Spieler auf der Karte sieht, einschließlich der Markierungen des Servers. Eine leere Liste löscht sie. Spätere Kartenaktualisierungen können sie erneut ersetzen. Nutze `live_map_mark` für eine gespeicherte Markierung.
+
+`MarkerKind.named` akzeptiert die 40 Vanilla-Schlüssel aus `MARKER_NAMES`. Die Koordinaten `x` und `y` eines `Marker` liegen zwischen -128 und 127 und zählen halbe Pixel ab der Mitte. `rotation` reicht von 0 bis 15 in Sechzehnteldrehungen. Das optionale Feld `label` enthält Klartext. Das SDK erlaubt bis zu 256 Markierungen und insgesamt 65.535 Byte in modifiziertem UTF-8 für alle Beschriftungen. Bei ungültigen Eingaben kommt `bad_argument` zurück, bevor ein Teil der Aktualisierung gesendet wird.
 
 Verwende pro Ansicht ein eigenes `Canvas`. `Canvas.new()` beginnt transparent. `Canvas.new(base)` nimmt 16.384 Bytes in Zeilenfolge an. `none` zeigt bei `put` und `fill` den Hintergrund. Die Bytes 0–3 zeichnen transparent, 248–255 sind ungültig. `draw` prüft die gesamte Quelle und beschneidet die Zeichnung auf die Koordinaten 0–127. `packed` kombiniert `map_color` eines Blocks mit einer Helligkeitsstufe von 0 bis 3. Übergib `Palette.from_rgb` deine 244 Farben in der Reihenfolge der Bytes 4–247. `nearest` prüft bis zu 244 Farben und gibt bei einem Alphawert unter 128 den Wert 0 zurück.
 
+Wenn du für jede Grundfarbe die helle Stufe hast, übergib `Palette.from_bases` 61 Werte im Format `0xRRGGBB` in der Reihenfolge der Grundfarben 1 bis 61. Daraus entstehen alle vier Helligkeitsstufen. Für Pixel im Format `0xAARRGGBB` verwenden `nearest_argb`, `pack_argb` und `draw_argb` standardmäßig die gleichen festen RGB-Gewichte wie `nearest` (`ColorMatch.Fixed`). Mit `ColorMatch.RedMean` hängen die Gewichte für Rot und Blau vom mittleren Rotwert des jeweiligen Paars ab. Bei Gleichstand gewinnt der kleinere Bytewert.
+
+Beide Funktionen für Pixellisten akzeptieren bis zu 16.384 Pixel. Zum Zeichnen brauchst du positive Abmessungen und in Zeilenfolge genau ein Pixel pro Position, auch außerhalb der Zeichenfläche. Ein Alphawert unter 128 verdeckt den Hintergrund mit Byte 0. `Palette.argb` und `Patch.argb` geben für die Bytes 0–3 den Wert null und für deckende Farben den Alphawert 255 aus. Die folgende Vorschau setzt ein 8 × 8 Pixel großes Symbol in die Mitte einer ganzen Karte.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
