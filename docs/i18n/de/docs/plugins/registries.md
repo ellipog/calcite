@@ -109,6 +109,8 @@ Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben
 
 Ein Block, dessen Definition `container` hat, ist für die Live-Instanz eines anderen Plugins nur erreichbar, wenn die Definition auch `container_shared: 1b` hat; ohne diesen Schlüssel ergeben jene Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt, während Trichter, Spender und Werker ihn weiterhin erreichen.
 
+Ein Block, dessen Definition `storage: 1b` hat, lässt die Instanzen anderer Plugins über `live_storage_read` und `live_storage_move` auf seinen Ressourcenspeicher zugreifen, mit einem `StorageKind`: Gegenstand, Flüssigkeit oder Energie. Seine Instanz beantwortet `storage_read` und `storage_move`. Bei Arten, die sie nicht unterstützt, antwortet sie nichts. Ohne `storage` ergeben solche Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt. Die slotbasierte Schnittstelle `container` bleibt davon getrennt, für Trichter und Inventare.
+
 ### Blöcke drehen und spiegeln {#blocks-that-turn}
 
 Beim gedrehten oder gespiegelten Platzieren einer Struktur über `/place`, einen Konstruktionsblock, einen Verbundblock oder die Weltgenerierung passen sich die Zustände der Vanilla-Blöcke an. Das gilt auch für `blocks_transform`. Eigene Blöcke bleiben unverändert, solange du in ihrer Definition keine Zielzustände festlegst.

@@ -2406,3 +2406,53 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` wstrzymuje chunk, `false` go wznawia. |
 
 W razie powodzenia zwraca 0.
+
+## live_storage_read
+
+Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju, instancja bloku nie odpowiada, wywołanie sięgnęłoby do magazynu trzeciej wtyczki, identyfikatory zasobów są nieznane lub wyczerpał się czas w ticku na magazyny innych wtyczek. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+
+Wynik: `bytes`. Kolejne widoki dostępne przez tę stronę: długość widoku jako `u32`, długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`, wszystkie w formacie little-endian.
+
+## live_storage_move
+
+Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, oraz `not_found`, gdy nie ma takiego magazynu, instancja bloku zawiedzie, wywołanie sięgnęłoby do magazynu trzeciej wtyczki lub wyczerpał się czas w ticku. Właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+| `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
+
+Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.

@@ -57,7 +57,7 @@ Pluginen begär behörigheten `commands` i `plugin.toml`, som beviljas på begä
 
 `@command("name")` sätts på en funktion och registrerar den som `/name` när pluginen laddas. Dess parametrar anger hur den körs:
 
-- Den första är kontexten. Med `ctx: RegionCtx` kör bara spelare den, i regionen de befinner sig i. Med `ctx: GlobalCtx` körs den i den globala instansen, och konsolen och RCON kan köra den liksom spelare.
+- Den första är kontexten. Med `ctx: RegionCtx` kör bara spelare den, i regionen de befinner sig i. Med `ctx: GlobalCtx` körs den i den globala instansen, och konsolen och RCON kan köra den liksom spelare. Med `ctx: ServerCtx` körs den i serveromfånget för en plugin som beviljats `whole_world`, och både spelare, konsolen och RCON kan köra den.
 - En valfri `src: Source` därefter anger vem som körde den: `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` ger spelaren, om en spelare körde den.
 - Resten är kommandots argument, i ordning. Ett argument vars typ är valfri (`Player?`) eller som har ett standardvärde får utelämnas, och varje argument efter det måste också vara valfritt.
 - `requires: "node"` namnger behörighetsnoden som den kräver, och `aliases: "a, b"` registrerar samma kommando under andra namn.
@@ -97,7 +97,7 @@ En typ som pluginen själv har implementerar `Argument`: `READS` (`"word"`, `"ph
 | `need(value, name)` | Värdet, eller felet "missing argument" för ett obligatoriskt som saknas. |
 | `reply(ctx, text, failure)` | Skickar `text` till avsändaren, i rött när `failure` är true. |
 | `suggest(ctx, options)` | Besvarar en kompletteringsbegäran. De första 256 alternativen skickas och ersätter hela argumentet. För att komplettera ett senare ord i ett `greedy`-argument sätter du resultatet till ett compound med `options` och `from`, antalet UTF-16-enheter före det ordet. |
-| `command_spec(path, args, optional_from, permission, scope)` | Bygger specen som `command_register` tar. `arg_spec` bygger varje argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Bygger specen som `command_register` tar; `replace` är valfri och tar, när den är true, `/<name>` från vanilla, som nyckeln nedan. `arg_spec` bygger varje argument. |
 
 `arg_`-hjälpfunktionerna returnerar `none` för ett argument som inte angavs, och misslyckas med en `Text` för ett som inte går att läsa som typen.
 

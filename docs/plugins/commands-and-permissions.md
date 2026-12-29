@@ -57,7 +57,7 @@ The plugin requests the `commands` capability in `plugin.toml`, which is granted
 
 `@command("name")` goes on a function and registers it as `/name` when the plugin loads. Its parameters say how it runs:
 
-- The first is the context. With `ctx: RegionCtx`, only players run it, in the region they're in. With `ctx: GlobalCtx`, it runs in the global instance, and the console and RCON can run it as well as players.
+- The first is the context. With `ctx: RegionCtx`, only players run it, in the region they're in. With `ctx: GlobalCtx`, it runs in the global instance, and the console and RCON can run it as well as players. With `ctx: ServerCtx`, for a plugin granted `whole_world`, it runs in the server scope, and players, the console and RCON can run it.
 - An optional `src: Source` next says who ran it: `Source.Player(p)`, `Source.Console` or `Source.Rcon`. `src.player()` gives the player, if a player ran it.
 - The rest are the command's arguments, in order. An argument whose type is optional (`Player?`) or that has a default may be left out, and every argument after it must be optional too.
 - `requires: "node"` names the permission node it needs, and `aliases: "a, b"` registers the same command under other names.
@@ -97,7 +97,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 | `need(value, name)` | The value, or the failure "missing argument" for a required one that's absent. |
 | `reply(ctx, text, failure)` | Sends `text` to the sender, in red when `failure` is true. |
 | `suggest(ctx, options)` | Answers a completion request. The first 256 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. |
-| `command_spec(path, args, optional_from, permission, scope)` | Builds the spec `command_register` takes. `arg_spec` builds each argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | Builds the spec `command_register` takes. `replace` is optional; when true, takes `/<name>` from vanilla, like the spec's `replace` key below. `arg_spec` builds each argument. |
 
 The `arg_` helpers return `none` for an argument that wasn't given, and fail with a `Text` for one that doesn't read as the type.
 
