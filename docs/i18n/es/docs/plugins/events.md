@@ -768,7 +768,7 @@ Se aplican los presupuestos de tiempo habituales por cliente. Si se agotan y se 
 
 `"portal_use"` se dispara una vez cuando un jugador u otra entidad está a punto de atravesar un portal del Nether, un portal del End o una puerta de enlace del End, o cuando un jugador hace clic en uno en modo espectador. Ocurre antes de construir la salida, así que al cancelarlo no se crea ningún portal, plataforma del End ni salida de la puerta de enlace. Tras cancelarlo, un jugador que entró caminando debe salir del portal y esperar 10 ticks para volver a intentarlo. Las demás entidades deben quedarse fuera 300 ticks; las barcas, las vagonetas y los mobs que monta un jugador, 10, y los proyectiles, 2. Lo que monta una entidad viaja con ella sin un evento propio, también los jugadores. Para enviar al jugador a otro lugar, cancela y llama a `player_teleport`, que pone fin al viaje. Para otra entidad, cancela y llama a `entity_teleport`. Usa `"player_teleport"` con la causa `portal` si necesitas la salida exacta. No lo disparan los créditos finales ni los viajes que bloquea la regla `allow_entering_nether_using_portals`.
 
-`entry` (`BlockPos`) — El bloque del portal en `from` que inició el viaje. Para un espectador es el bloque en el que hizo clic.
+Desde la API 1.115, `entry` (un `BlockPos`) es el bloque del portal en `from` que inició el viaje. Para un espectador es el bloque en el que hizo clic.
 
 Los impactos, los daños, las curaciones y los viajes de entidades se disparan en el hilo del servidor, de uno en uno. Dentro de una región siguen el orden en que sus entidades ejecutan su tick. No dependas del orden entre regiones.
 

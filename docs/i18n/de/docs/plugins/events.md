@@ -768,7 +768,7 @@ Es gelten die üblichen Client-Budgets. Ist ein Budget aufgebraucht und wird ein
 
 `"portal_use"` läuft einmal, bevor ein Spieler oder eine andere Entität ein Netherportal, Endportal oder Endtransitportal durchquert oder ein Zuschauer darauf klickt. Der Ausgang ist dann noch nicht gebaut. Bei einem Abbruch entstehen weder ein neues Portal noch eine Endplattform oder ein Ausgang für das Endtransitportal. Ein Spieler, der hineingelaufen ist, muss nach einem Abbruch das Portal verlassen und vor dem nächsten Versuch 10 Ticks warten. Andere Entitäten müssen 300 Ticks außerhalb bleiben. Für Boote, Loren und von Spielern gerittene Mobs gelten 10 Ticks, für Projektile 2. Passagiere reisen ohne eigenes Ereignis mit, auch Spieler. Um einen Spieler umzuleiten, brich das Ereignis ab und rufe `player_teleport` auf. Damit endet die Portalreise. Bei anderen Entitäten brichst du ab und rufst `entity_teleport` auf. Brauchst du den genauen Ausgang, verwende `"player_teleport"` mit der Ursache `portal`. Der Abspann und Reisen, die die Spielregel `allow_entering_nether_using_portals` verhindert, lösen das Ereignis nicht aus.
 
-`entry` (`BlockPos`) — Der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block.
+Seit API 1.115 ist `entry` (eine `BlockPos`) der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block.
 
 Treffer, Schaden, Heilung und Reisen von Entitäten verarbeitet der Serverthread nacheinander. Innerhalb einer Region gilt die Tickreihenfolge der Entitäten. Verlass dich zwischen Regionen auf keine feste Reihenfolge.
 
