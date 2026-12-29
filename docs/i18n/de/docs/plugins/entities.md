@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Auch einige Mobs beachten diese Wartezeit. Mit `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
 
+## Dorfklatsch {#villager-gossip}
+
+Lies die Daten eines Dorfbewohners oder Zombiedorfbewohners in einer Region oder mit `whole_world`. Eine Live-Instanz kann `VillagerGossip.live(ctx, entity)` nutzen. Beide Aufrufe lesen das vollständige NBT-Compound der Entität einmal. Behalte das Ergebnis, um mehrere UUIDs nachzuschlagen.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` verarbeitet ein bereits gelesenes Compound. Fehlt das Feld `Gossips`, ergibt das `none`. Eine leere Liste ergibt eine leere Zuordnung `by_target`. Fehlerhafte Einträge ergeben `bad_layout`. Bei mehr als 1 MiB liefern die Leseaufrufe `budget_exceeded`.
+
+Eine `Reputation` enthält die ursprünglichen Punktzahlen. `weighted()` gewichtet `major_negative` mit −5, `minor_negative` mit −1, `minor_positive` mit 1, `major_positive` mit 5 und `trading` mit 1. Das Ergebnis ist eine Punktzahl vom Typ `i64`. Handelspreise hängen auch vom Angebot und von weiteren Effekten ab.
+
 ## Aufrufe {#calls}
 
 Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehlschlagen, wenn sie nicht mehr existiert, oder mit `bad_handle`, wenn das Handle zu etwas anderem gehört. Für Änderungen brauchst du `world_write`. Eine neu gespawnte Entität kannst du noch im selben Aufruf ändern.
