@@ -190,6 +190,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Gwiazdki pirotechniczne i rakiety {#firework-stars-and-rockets}
+
+`copy_star` dodaje efekt gwiazdki na końcu listy efektów rakiety. Zawartość obu slotów pozostaje bez zmian. Jeśli brakuje któregoś komponentu lub jest on zamaskowany, funkcja zwraca `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkShape`. Listy `colors` i `fade_colors` zachowują liczby całkowite ze znakiem, powtórzenia i kolejność. Opcje `has_trail` i `has_twinkle` ustawiaj niezależnie. Rakieta może mieć do 256 efektów. Parametr `flight_duration` przyjmuje wartości od 0 do 255. Zwykła rakieta dziedziczy wartość 1. Pusty komponent `Fireworks` używa wartości 0.
+
 ## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
 
 | Wywołanie | Działanie | Możliwe błędy |
