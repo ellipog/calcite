@@ -136,6 +136,7 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | --- | --- | --- |
 | `server_worlds` | En `WorldInfo` for hver innlastede verden: handlet, laveste Y og høyden. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 | `chunk_loaded` | Om en chunk er lastet inn, i en hvilken som helst verden. Finnes også i region- og global-konteksten. [`terrain_request`](worlds-and-blocks.md) ber om en som ikke er det. Den kommer noen ticker senere. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `stale_handle` for en verden som ikke er lastet inn. |
+| `chunk_entities_loaded` | Om chunken er helt lastet og entitetene er klare. En chunk som er satt på pause eller er tom, kan også være klar. Kallet laster ikke chunken og starter ingen lesing. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `stale_handle` for en verden som ikke er lastet inn. |
 | `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
 | `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
 | `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |

@@ -136,6 +136,7 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | --- | --- | --- |
 | `server_worlds` | Rekord `WorldInfo` dla każdego wczytanego świata. Zawiera uchwyt świata, najmniejszą współrzędną Y i wysokość świata. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `chunk_loaded` | Czy dany chunk jest wczytany. Możesz wskazać dowolny świat. Funkcja dostępna także w zakresie regionalnym i globalnym. Za pomocą [`terrain_request`](worlds-and-blocks.md) możesz poprosić o wczytanie brakującego chunka. Będzie dostępny po kilku tickach. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `stale_handle`, jeśli świat nie jest wczytany. |
+| `chunk_entities_loaded` | Sprawdza, czy chunk jest w pełni wczytany i jego byty są gotowe. Wstrzymany lub pusty chunk też może być gotowy. Wywołanie nie wczytuje chunka ani nie rozpoczyna odczytu. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `stale_handle`, jeśli świat nie jest wczytany. |
 | `entity_world` | Świat, w którym znajduje się byt. Funkcja dostępna także w zakresie regionalnym. | `stale_handle` |
 | `entity_by_uuid` | Wczytany byt lub byt gracza obecnego na serwerze, wyszukany według UUID. Funkcja dostępna tylko w zakresie serwera. | `not_found` |
 | `player_has_played` | Czy gracz był już wcześniej na serwerze. Funkcja dostępna tylko w zakresie serwera. | |

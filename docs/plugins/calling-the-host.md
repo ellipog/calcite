@@ -136,6 +136,7 @@ A call sees its own changes at once: players and entities where it moved them, b
 | --- | --- | --- |
 | `server_worlds` | A `WorldInfo` for each loaded world: its handle, lowest Y and height. Also in the region and global scopes. | `wrong_phase` during the load. |
 | `chunk_loaded` | Whether a chunk is loaded, in any world. Also in the region and global scopes. [`terrain_request`](worlds-and-blocks.md) asks for one that isn't, which comes a few ticks later. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `stale_handle` for a world that isn't loaded. |
+| `chunk_entities_loaded` | Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `stale_handle` for a world that isn't loaded. |
 | `entity_world` | The world an entity is in. Also in the region scope. | `stale_handle` |
 | `entity_by_uuid` | A loaded entity, or an online player's, by its UUID. Only in the server scope. | `not_found` |
 | `player_has_played` | Whether a player has been on the server before. Only in the server scope. | |

@@ -136,6 +136,7 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | --- | --- | --- |
 | `server_worlds` | Ein `WorldInfo` pro geladener Welt mit Handle, niedrigster Y-Koordinate und Höhe. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
 | `chunk_loaded` | Ob ein bestimmter Chunk in einer beliebigen Welt geladen ist. Auch im regionalen und globalen Scope verfügbar. Mit [`terrain_request`](worlds-and-blocks.md) kannst du einen fehlenden Chunk anfordern. Er steht einige Ticks später zur Verfügung. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `stale_handle`, wenn die Welt nicht geladen ist. |
+| `chunk_entities_loaded` | Prüft, ob der Chunk vollständig geladen ist und seine Entitäten bereitstehen. Auch ein pausierter oder leerer Chunk kann bereit sein. Die Abfrage lädt keinen Chunk und stößt keinen Lesevorgang an. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_world` | Die Welt, in der sich eine Entität befindet. Auch im regionalen Scope verfügbar. | `stale_handle` |
 | `entity_by_uuid` | Die geladene Entität oder die Entität eines angemeldeten Spielers zur angegebenen UUID. Nur im Server-Scope verfügbar. | `not_found` |
 | `player_has_played` | Ob ein Spieler schon einmal auf diesem Server war. Nur im Server-Scope verfügbar. | |

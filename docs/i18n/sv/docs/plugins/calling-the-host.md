@@ -136,6 +136,7 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | --- | --- | --- |
 | `server_worlds` | En `WorldInfo` för varje inläst värld: dess handtag, lägsta Y och höjd. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 | `chunk_loaded` | Om en chunk är inläst, i vilken värld som helst. Finns även i region- och global-omfånget. [`terrain_request`](worlds-and-blocks.md) begär en som inte är det. Den kommer några tickar senare. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `stale_handle` för en värld som inte är inläst. |
+| `chunk_entities_loaded` | Om chunken är helt laddad och dess entiteter är redo. Även en pausad eller tom chunk kan vara redo. Anropet laddar inte chunken och startar ingen läsning. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `stale_handle` för en värld som inte är inläst. |
 | `entity_world` | Världen en entitet är i. Finns även i regionomfånget. | `stale_handle` |
 | `entity_by_uuid` | En inläst entitet, eller en onlinespelares, efter dess UUID. Bara i serveromfånget. | `not_found` |
 | `player_has_played` | Om en spelare har varit på servern förut. Bara i serveromfånget. | |

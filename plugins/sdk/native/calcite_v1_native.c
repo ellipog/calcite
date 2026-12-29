@@ -3800,4 +3800,12 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
     return t->permission_list(t->host, ctx, in_namespaces, after_ptr, after_len, limit, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 470u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_entities_loaded) + sizeof(t->chunk_entities_loaded) || t->chunk_entities_loaded == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_entities_loaded(t->host, ctx, world, chunk_x, chunk_z);
+}
+
 #endif

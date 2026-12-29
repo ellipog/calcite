@@ -136,6 +136,7 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | --- | --- | --- |
 | `server_worlds` | Un `WorldInfo` por cada mundo cargado: su identificador, su Y más baja y su altura. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 | `chunk_loaded` | Si un chunk está cargado, en cualquier mundo. También en los ámbitos de región y global. [`terrain_request`](worlds-and-blocks.md) pide uno que no lo está, que llega unos ticks después. | `bad_argument` para una coordenada de chunk fuera de -134217728 a 134217727. `stale_handle` para un mundo que no está cargado. |
+| `chunk_entities_loaded` | Indica si el chunk está completamente cargado y sus entidades están listas. Un chunk pausado o vacío también puede estar listo. La consulta no carga el chunk ni inicia una lectura. | `bad_argument` para una coordenada de chunk fuera de -134217728 a 134217727. `stale_handle` para un mundo que no está cargado. |
 | `entity_world` | El mundo en el que está una entidad. También en el ámbito de región. | `stale_handle` |
 | `entity_by_uuid` | Una entidad cargada, o la de un jugador conectado, por su UUID. Solo en el ámbito del servidor. | `not_found` |
 | `player_has_played` | Si un jugador ya ha estado en el servidor. Solo en el ámbito del servidor. | |

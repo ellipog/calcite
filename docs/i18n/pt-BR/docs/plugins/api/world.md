@@ -738,3 +738,23 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 | `from` | `i64` | Quantos bytes pular: 0 e depois tantos quantos já foram lidos. Leia todas as páginas em uma só chamada, porque cada uma é das caixas que valem naquele momento. |
 
 Resultado: `bytes`. Em little-endian: o número `i64` de bytes que existem ao todo e depois até 1 MiB deles a partir de `from`, como `world_guards_set` os recebe, e nenhum além do fim.
+
+## chunk_entities_loaded
+
+Indica se o chunk está totalmente carregado e suas entidades estão prontas. Um chunk em pausa ou vazio também pode estar pronto. A consulta não carrega o chunk nem inicia uma leitura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | O X do chunk. |
+| `chunk_z` | `i32` | O Z do chunk. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
