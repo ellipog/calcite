@@ -13,9 +13,17 @@ module world.light
 import std.hint.{unlikely}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+extern "C" fn memset(to: *u8, val: i32, n: usize) -> *u8
 
 const LIGHT_DELTAS: [i32; 6] = [-256, 256, -16, 16, -1, 1]
-const LIGHT_CROSS_DELTAS: [i32; 6] = [3840, -3840, 240, -240, 15, -15]
+
+const BAIL_DONE: i32 = 0
+const BAIL_GROW: i32 = 1
+const BAIL_NEED_GRID: i32 = 2
+const BAIL_NEED_NEXT: i32 = 3
+const BAIL_NEED_TOUCH: i32 = 4
+const BAIL_NEED_BYTES: i32 = 5
+const BAIL_SLOW: i32 = 6
 
 @inline
 fn around_mask_of(index: i32) -> u32 {
@@ -28,17 +36,25 @@ fn around_mask_of(index: i32) -> u32 {
     return mx * my * mz
 }
 
-struct LightSpreadCtx {
+struct GridSpreadCtx {
     q_buf: usize
+    q_head: usize
+    q_tail: usize
     q_mask: usize
-    dial: bool
+    q_cap: usize
     d_buf: usize
+    d_head: usize
+    d_tail: usize
     d_mask: usize
-    level: i32
-    layer_ptrs: usize
+    d_cap: usize
+    count: i32
+    fixed_level: i32
+    dial: bool
+    sky: bool
+    noting: bool
+    grid_ptrs: usize
+    grid_dirty_at: usize
     n_layers: usize
-    touched: usize
-    run_cnt: u32
     bytes_at: usize
     bytes_epoch: u32
     reads: u32
@@ -47,568 +63,492 @@ struct LightSpreadCtx {
     n_bytes: usize
     next_at: usize
     next_slots: usize
-    n_next: usize
-    sky: bool
     marks: usize
-    noting: bool
     de_p: usize
     face_p: usize
     po_p: usize
     po_stride: usize
+    cached_slot: usize
+    bail_reason: i32
+    bail_slot: usize
 }
 
-@noinline
-unsafe fn light_spread_cross_one(
-    lc: LightSpreadCtx,
-    q_head_io: *usize, q_tail_io: *usize, d_tail_io: *usize, count_io: *i32,
-    e: i64, slot: usize, lp: *u8, index: i32, level: i32,
-    edges: i32, inside_in: i32, cross: i32
-) -> bool {
+// Fast vanilla grid-based spread kernel (`damp <= 1`, no fallback states).
+// Each active section is a flat 4096-byte `u8` grid packing `(tag | level)`:
+//   0x00..0x0F: empty & damp<=1, 0x10..0x1F: shaped & damp<=1, 0x80..0x8F: opaque.
+// Single `mut GridSpreadCtx` arg -> 1 register (`restrict`) on Windows x64, zero stack boxes,
+// zero `cx_index` bounds checks, unrolled 6-dir interior path, and inlined border crossings.
+@inline
+unsafe fn light_spread_grid(g: mut GridSpreadCtx, comptime_dial: bool, comptime_noting: bool) {
     unsafe {
-        let next_at = lc.next_at.to_ptr<u32>()
-        let next_slots = lc.next_slots.to_ptr<u32>()
-        if slot >= lc.n_next or next_at.read_at(slot) != lc.reads { return false }
-        if lc.sky and index < 256 and (edges & 60) != 0 and next_slots.read_at(slot * 6usize) == 0xFFFFFFFFu32 { return false }
-        let layer_ptrs = lc.layer_ptrs.to_ptr<usize>()
-        let touched = lc.touched.to_ptr<u32>()
-        let bytes_at = lc.bytes_at.to_ptr<u32>()
-        let bytes_of = lc.bytes_of.to_ptr<u32>()
-        let bytes_ptrs = lc.bytes_ptrs.to_ptr<usize>()
-        let de_p = lc.de_p.to_ptr<u8>()
-        let face_p = lc.face_p.to_ptr<u8>()
-        let po_p = lc.po_p.to_ptr<u8>()
-        let marks = lc.marks.to_ptr<u32>()
-        let out_buf = if lc.dial { lc.d_buf.to_ptr<i64>() } else { lc.q_buf.to_ptr<i64>() }
-        let out_mask = if lc.dial { lc.d_mask } else { lc.q_mask }
-        let po_pow2 = lc.po_stride == 64usize
-        let reach = level - 1
-        var c_slot: [usize; 6] = [0usize; 6]
-        var c_lp: [usize; 6] = [0usize; 6]
-        var c_idx: [i32; 6] = [0; 6]
-        var c_byte: [i32; 6] = [0; 6]
-        var c_nl: [i32; 6] = [0; 6]
-        var c_empty: [bool; 6] = [false; 6]
-        var active_cross = 0
-        var cc = u32.wrap(cross)
-        while cc != 0u32 {
-            let dir = usize.wrap(cc.trailing_zeros())
-            cc &= cc - 1u32
-            let found = next_slots.read_at(slot * 6usize + dir)
-            if found == 0xFFFFFFFFu32 { continue }
-            let ts = usize(found)
-            if ts >= lc.n_layers { return false }
-            let tlp_addr = layer_ptrs.read_at(ts)
-            if tlp_addr == 0usize { return false }
-            let tlp = tlp_addr.to_ptr<u8>()
-            let ti = index + LIGHT_CROSS_DELTAS[dir]
-            let tlev = (i32(tlp.read_at(usize.wrap(ti >> 1))) >> ((ti & 1) << 2)) & 15
-            if reach <= tlev { continue }
-            if bytes_at.read_at(ts) != lc.bytes_epoch { return false }
-            let tof = bytes_of.read_at(ts)
-            var tb = 0
-            if tof >= 1073741824u32 {
-                tb = i32.wrap(tof - 1073741824u32)
-            } else {
-                let tofu = usize(tof)
-                if tofu >= lc.n_bytes { return false }
-                let tbp_addr = bytes_ptrs.read_at(tofu)
-                if tbp_addr == 0usize { return false }
-                tb = i32(tbp_addr.to_ptr<u8>().read_at(usize.wrap(ti)))
-            }
-            if tb >= 128 { continue }
-            if tb == 127 { return false }
-            var nl = reach
-            var t_empty = true
-            if tb >= 16 {
-                let tde = i32(de_p.read_at(usize.wrap(tb)))
-                let damp = tde & 15
-                if damp >= level { continue }
-                if damp > 1 {
-                    nl = level - damp
-                    if nl <= tlev { continue }
-                    if lc.dial and nl > 1 and nl != reach { return false }
-                }
-                t_empty = (tde & 16) != 0
-            }
-            if touched.read_at(ts) != lc.run_cnt { return false }
-            c_slot[dir] = ts
-            c_lp[dir] = tlp_addr
-            c_idx[dir] = ti
-            c_byte[dir] = tb
-            c_nl[dir] = nl
-            c_empty[dir] = t_empty
-            active_cross |= 1 << i32.wrap(dir)
-        }
-        var inside = inside_in
-        if (inside | active_cross) == 0 {
-            q_head_io.write(q_head_io.read() + 1usize)
-            count_io.write(count_io.read() + 1)
-            return true
-        }
-        let from_empty = (e & 1024) != 0
-        var one = -1
-        var bp_addr = 0usize
-        if inside != 0 or not from_empty {
-            if bytes_at.read_at(slot) != lc.bytes_epoch { return false }
-            let of = bytes_of.read_at(slot)
-            if of >= 1073741824u32 {
-                one = i32.wrap(of - 1073741824u32)
-                if one >= 128 {
-                    inside = 0
-                    if active_cross == 0 {
-                        q_head_io.write(q_head_io.read() + 1usize)
-                        count_io.write(count_io.read() + 1)
-                        return true
-                    }
-                } else if inside != 0 and one >= 16 {
-                    return false
-                }
-            } else {
-                let ofu = usize(of)
-                if ofu >= lc.n_bytes { return false }
-                bp_addr = bytes_ptrs.read_at(ofu)
-                if bp_addr == 0usize { return false }
-            }
-        }
-        let from_byte = if from_empty { 0 } else if one >= 0 { one } else { i32(bp_addr.to_ptr<u8>().read_at(usize.wrap(index))) }
-        if from_byte == 127 or from_byte == 255 { return false }
-        if inside != 0 {
-            if touched.read_at(slot) != lc.run_cnt { return false }
-            if one < 0 {
-                let bp = bp_addr.to_ptr<u8>()
-                var chk = u32.wrap(inside)
-                while chk != 0u32 {
-                    let dir = usize.wrap(chk.trailing_zeros())
-                    chk &= chk - 1u32
-                    if bp.read_at(usize.wrap(index + LIGHT_DELTAS[dir])) == 127u8 { return false }
-                }
-            }
-        }
-        var out_tail = if lc.dial { d_tail_io.read() } else { q_tail_io.read() }
-        var m_acc = 0u32
-        let nl_air = reach
-        var todo = u32.wrap(inside | active_cross)
-        while todo != 0u32 {
-            let dir = usize.wrap(todo.trailing_zeros())
-            todo &= todo - 1u32
-            if ((inside >> i32.wrap(dir)) & 1) != 0 {
-                let to_index = index + LIGHT_DELTAS[dir]
-                let to_byte = if one >= 0 { one } else { i32(bp_addr.to_ptr<u8>().read_at(usize.wrap(to_index))) }
-                if to_byte >= 128 { continue }
-                var new_level = nl_air
-                var to_empty = true
-                if to_byte >= 16 {
-                    let tde = i32(de_p.read_at(usize.wrap(to_byte)))
-                    let damp = tde & 15
-                    if damp >= level { continue }
-                    if damp > 1 {
-                        new_level = level - damp
-                        let cur_to = (i32(lp.read_at(usize.wrap(to_index >> 1))) >> ((to_index & 1) << 2)) & 15
-                        if new_level <= cur_to { continue }
-                        if lc.dial and new_level > 1 and new_level != reach {
-                            if lc.noting and m_acc != 0u32 {
-                                marks.write_at(slot, marks.read_at(slot) | m_acc)
-                            }
-                            d_tail_io.write(out_tail)
-                            return false
-                        }
-                    }
-                    to_empty = (tde & 16) != 0
-                }
-                if (from_byte | to_byte) >= 16 {
-                    if ((de_p.read_at(usize.wrap(from_byte)) & de_p.read_at(usize.wrap(to_byte))) & 16u8) == 0u8 {
-                        let fi = usize(face_p.read_at(usize.wrap(from_byte)))
-                        let ti = usize(face_p.read_at(usize.wrap(to_byte)))
-                        let p_idx = if po_pow2 { (fi << 6) | ti } else { fi * lc.po_stride + ti }
-                        if ((u32(po_p.read_at(p_idx)) >> u32.wrap(dir)) & 1u32) != 0u32 { continue }
-                    }
-                }
-                let to_bi = usize.wrap(to_index >> 1)
-                let to_shift = (to_index & 1) << 2
-                let prev = i32(lp.read_at(to_bi))
-                lp.write_at(to_bi, u8.wrap((prev & ~(15 << to_shift)) | (new_level << to_shift)))
-                if lc.noting { m_acc |= around_mask_of(to_index) }
-                if new_level > 1 {
-                    let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | (if to_empty { 1024 } else { 0 })) | (new_level & 15)
-                    out_buf.write_at(out_tail & out_mask, (i64.wrap(slot) << 24) | (i64(to_index) << 12) | i64(inc & 4095))
-                    out_tail += 1usize
-                }
-            } else {
-                let tb = c_byte[dir]
-                if (from_byte | tb) >= 16 {
-                    if ((de_p.read_at(usize.wrap(from_byte)) & de_p.read_at(usize.wrap(tb))) & 16u8) == 0u8 {
-                        let fi = usize(face_p.read_at(usize.wrap(from_byte)))
-                        let ti = usize(face_p.read_at(usize.wrap(tb)))
-                        let p_idx = if po_pow2 { (fi << 6) | ti } else { fi * lc.po_stride + ti }
-                        if ((u32(po_p.read_at(p_idx)) >> u32.wrap(dir)) & 1u32) != 0u32 { continue }
-                    }
-                }
-                let ti = c_idx[dir]
-                let nl = c_nl[dir]
-                let clp = c_lp[dir].to_ptr<u8>()
-                let to_bi = usize.wrap(ti >> 1)
-                let to_shift = (ti & 1) << 2
-                let prev = i32(clp.read_at(to_bi))
-                clp.write_at(to_bi, u8.wrap((prev & ~(15 << to_shift)) | (nl << to_shift)))
-                if lc.noting {
-                    let cs = c_slot[dir]
-                    marks.write_at(cs, marks.read_at(cs) | around_mask_of(ti))
-                }
-                if nl > 1 {
-                    let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | (if c_empty[dir] { 1024 } else { 0 })) | (nl & 15)
-                    out_buf.write_at(out_tail & out_mask, (i64.wrap(c_slot[dir]) << 24) | (i64(ti) << 12) | i64(inc & 4095))
-                    out_tail += 1usize
-                }
-            }
-        }
-        if lc.noting and m_acc != 0u32 {
-            marks.write_at(slot, marks.read_at(slot) | m_acc)
-        }
-        q_head_io.write(q_head_io.read() + 1usize)
-        if lc.dial {
-            d_tail_io.write(out_tail)
-        } else {
-            q_tail_io.write(out_tail)
-        }
-        count_io.write(count_io.read() + 1)
-        return true
-    }
-}
-
-unsafe fn light_spread_fast(
-    q_buf: *i64, q_head_io: *usize, q_tail_io: *usize, q_mask: usize, q_cap: usize,
-    dial: bool, fixed_level: i32,
-    d_buf: *i64, d_head: usize, d_tail_io: *usize, d_mask: usize, d_cap: usize,
-    count_io: *i32,
-    layer_ptrs: *const usize, n_layers: usize,
-    touched: *const u32, run_cnt: u32,
-    bytes_at: *const u32, bytes_epoch: u32, reads: u32,
-    bytes_of: *const u32, bytes_ptrs: *const usize, n_bytes: usize,
-    next_at: *const u32, next_slots: *const u32, n_next: usize, sky: bool,
-    marks: *u32, noting: bool,
-    edge_p: *const u8, de_p: *const u8, face_p: *const u8,
-    po_p: *const u8, po_stride: usize
-) {
-    unsafe {
-        var q_head = q_head_io.read()
-        var q_tail = q_tail_io.read()
-        var d_tail = d_tail_io.read()
-        var count = count_io.read()
-        let out_buf = if dial { d_buf } else { q_buf }
-        let out_mask = if dial { d_mask } else { q_mask }
+        let fixed_level = g.fixed_level
+        let sky = g.sky
+        let q_buf = g.q_buf.to_ptr<i64>()
+        var q_head = g.q_head
+        var q_tail = g.q_tail
+        let q_mask = g.q_mask
+        let q_cap = g.q_cap
+        let d_buf = g.d_buf.to_ptr<i64>()
+        let d_head = g.d_head
+        var d_tail = g.d_tail
+        let d_mask = g.d_mask
+        let d_cap = g.d_cap
+        var count = g.count
+        let out_buf = if comptime_dial { d_buf } else { q_buf }
+        let out_mask = if comptime_dial { d_mask } else { q_mask }
+        let grid_ptrs = g.grid_ptrs.to_ptr<usize>()
+        let grid_dirty_at = g.grid_dirty_at.to_ptr<u32>()
+        let bytes_at = g.bytes_at.to_ptr<u32>()
+        let bytes_epoch = g.bytes_epoch
+        let reads = g.reads
+        let bytes_of = g.bytes_of.to_ptr<u32>()
+        let bytes_ptrs = g.bytes_ptrs.to_ptr<usize>()
+        let next_at = g.next_at.to_ptr<u32>()
+        let next_slots = g.next_slots.to_ptr<u32>()
+        let marks = g.marks.to_ptr<u32>()
+        let de_p = g.de_p.to_ptr<u8>()
+        let face_p = g.face_p.to_ptr<u8>()
+        let po_p = g.po_p.to_ptr<u8>()
+        let po_stride = g.po_stride
         let po_pow2 = po_stride == 64usize
-        let lc = LightSpreadCtx {
-            q_buf: q_buf.addr(), q_mask: q_mask,
-            dial: dial, d_buf: d_buf.addr(), d_mask: d_mask, level: fixed_level,
-            layer_ptrs: layer_ptrs.addr(), n_layers: n_layers,
-            touched: touched.addr(), run_cnt: run_cnt, bytes_at: bytes_at.addr(), bytes_epoch: bytes_epoch, reads: reads,
-            bytes_of: bytes_of.addr(), bytes_ptrs: bytes_ptrs.addr(), n_bytes: n_bytes,
-            next_at: next_at.addr(), next_slots: next_slots.addr(), n_next: n_next, sky: sky,
-            marks: marks.addr(), noting: noting,
-            de_p: de_p.addr(), face_p: face_p.addr(),
-            po_p: po_p.addr(), po_stride: po_stride,
-        }
+
         var cached_slot = ~0usize
-        var cached_lp_addr = 0usize
-        var cached_bytes_ok = false
-        var cached_of = 0u32
+        var cached_gp_addr = 0usize
+        var cached_dirty_ok = false
         var cached_bp_addr = 0usize
-        var cached_touched_ok = false
-        while q_head != q_tail and (if dial { fixed_level <= 2 or (d_tail - d_head) + 6usize <= d_cap } else { (q_tail - q_head) + 6usize <= q_cap }) {
+        var cached_one = 0usize
+        var slot_m_acc = 0u32
+        var bail_reason = BAIL_DONE
+        var bail_slot = 0usize
+
+        while q_head != q_tail {
+            if comptime_dial {
+                if fixed_level > 2 and (d_tail - d_head) + 6usize > d_cap {
+                    bail_reason = BAIL_GROW
+                    break
+                }
+            } else {
+                if (q_tail - q_head) + 6usize > q_cap {
+                    bail_reason = BAIL_GROW
+                    break
+                }
+            }
             let e = q_buf.read_at(q_head & q_mask)
             let slot = usize.wrap(u64.wrap(e) >> 24)
-            var lp_addr = cached_lp_addr
             if slot != cached_slot {
-                if slot >= n_layers { break }
-                lp_addr = layer_ptrs.read_at(slot)
-                if lp_addr == 0usize { break }
-                cached_slot = slot
-                cached_lp_addr = lp_addr
-                cached_bytes_ok = bytes_at.read_at(slot) == bytes_epoch
-                cached_of = if cached_bytes_ok { bytes_of.read_at(slot) } else { 0u32 }
-                cached_bp_addr = if cached_bytes_ok and cached_of < 1073741824u32 and usize(cached_of) < n_bytes {
-                    bytes_ptrs.read_at(usize(cached_of))
-                } else {
-                    0usize
+                if comptime_noting and slot_m_acc != 0u32 and cached_slot != ~0usize {
+                    marks.write_at(cached_slot, marks.read_at(cached_slot) | slot_m_acc)
+                    slot_m_acc = 0u32
                 }
-                cached_touched_ok = touched.read_at(slot) == run_cnt
+                let gp_addr = grid_ptrs.read_at(slot)
+                if unlikely(gp_addr == 0usize) {
+                    bail_reason = BAIL_NEED_GRID
+                    bail_slot = slot
+                    break
+                }
+                if unlikely(bytes_at.read_at(slot) != bytes_epoch) {
+                    bail_reason = BAIL_NEED_BYTES
+                    bail_slot = slot
+                    break
+                }
+                let of = bytes_of.read_at(slot)
+                cached_slot = slot
+                cached_gp_addr = gp_addr
+                cached_dirty_ok = grid_dirty_at.read_at(slot) == reads
+                if of >= 1073741824u32 {
+                    cached_bp_addr = 0usize
+                    cached_one = usize(of - 1073741824u32)
+                } else {
+                    cached_bp_addr = bytes_ptrs.read_at(usize(of))
+                    cached_one = 0usize
+                }
             }
-            let lp = lp_addr.to_ptr<u8>()
+            let gp = cached_gp_addr.to_ptr<u8>()
             let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
-            let level = if dial { fixed_level } else { i32.wrap(e & 15) }
-            let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
-            let edges = i32(edge_p.read_at(usize.wrap(index)))
-            let cross = ways & edges
-            let ib = usize.wrap(index >> 1)
-            let shift = (index & 1) << 2
-            var cur_byte = i32(lp.read_at(ib))
+            let iu = usize.wrap(index)
+            let level = if comptime_dial { fixed_level } else { i32.wrap(e & 15) }
+            let level_u8 = u8.wrap(level)
+            let cur = gp.read_at(iu)
             if (e & 2048) != 0 {
-                let had = (cur_byte >> shift) & 15
+                let had = i32(cur & 15u8)
                 if had < level {
-                    if not cached_touched_ok { break }
-                    let new_byte = u8.wrap((cur_byte & ~(15 << shift)) | (level << shift))
-                    lp.write_at(ib, new_byte)
-                    cur_byte = i32(new_byte)
-                    if noting { marks.write_at(slot, marks.read_at(slot) | around_mask_of(index)) }
+                    if unlikely(not cached_dirty_ok) {
+                        bail_reason = BAIL_NEED_TOUCH
+                        bail_slot = slot
+                        break
+                    }
+                    gp.write_at(iu, (cur & 0xF0u8) | level_u8)
+                    if comptime_noting {
+                        slot_m_acc |= around_mask_of(index)
+                    }
                 } else if had != level {
                     q_head += 1usize
                     count += 1
                     continue
                 }
-            } else if ((cur_byte >> shift) & 15) != level {
+            } else if (cur & 15u8) != level_u8 {
                 q_head += 1usize
                 count += 1
                 continue
             }
+            let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
             let reach = level - 1
-            var inside = 0
-            if edges == 0 {
-                let d_n = (i32(lp.read_at(ib - 128usize)) >> shift) & 15
-                let u_n = (i32(lp.read_at(ib + 128usize)) >> shift) & 15
-                let n_n = (i32(lp.read_at(ib - 8usize)) >> shift) & 15
-                let s_n = (i32(lp.read_at(ib + 8usize)) >> shift) & 15
-                let x_odd = usize.wrap(index & 1)
-                let w_n = (i32(lp.read_at(ib - (1usize - x_odd))) >> (4 - shift)) & 15
-                let e_n = (i32(lp.read_at(ib + x_odd)) >> (4 - shift)) & 15
-                inside = ways & (
-                    (((d_n - reach) >> 31) & 1) |
-                    (((u_n - reach) >> 31) & 2) |
-                    (((n_n - reach) >> 31) & 4) |
-                    (((s_n - reach) >> 31) & 8) |
-                    (((w_n - reach) >> 31) & 16) |
-                    (((e_n - reach) >> 31) & 32)
-                )
-            } else {
-                let w = ways & ~edges
-                if w != 0 {
-                    if (w & 1) != 0 and ((i32(lp.read_at(ib - 128usize)) >> shift) & 15) < reach { inside |= 1 }
-                    if (w & 2) != 0 and ((i32(lp.read_at(ib + 128usize)) >> shift) & 15) < reach { inside |= 2 }
-                    if (w & 4) != 0 and ((i32(lp.read_at(ib - 8usize)) >> shift) & 15) < reach { inside |= 4 }
-                    if (w & 8) != 0 and ((i32(lp.read_at(ib + 8usize)) >> shift) & 15) < reach { inside |= 8 }
-                    if (w & 16) != 0 {
-                        let wb = if shift != 0 { cur_byte } else { i32(lp.read_at(ib - 1usize)) }
-                        if ((wb >> (4 - shift)) & 15) < reach { inside |= 16 }
-                    }
-                    if (w & 32) != 0 {
-                        let eb = if shift == 0 { cur_byte } else { i32(lp.read_at(ib + 1usize)) }
-                        if ((eb >> (4 - shift)) & 15) < reach { inside |= 32 }
-                    }
-                }
-            }
-            if (inside | cross) == 0 {
-                q_head += 1usize
-                count += 1
-                continue
-            }
-            if unlikely(cross != 0) {
-                var qh_b = [q_head]
-                var qt_b = [q_tail]
-                var dt_b = [d_tail]
-                var cnt_b = [count]
-                let ok_c = light_spread_cross_one(
-                    lc, qh_b.as_mut_ptr(), qt_b.as_mut_ptr(), dt_b.as_mut_ptr(), cnt_b.as_mut_ptr(),
-                    e, slot, lp, index, level, edges, inside, cross
-                )
-                q_head = qh_b[0usize]
-                q_tail = qt_b[0usize]
-                d_tail = dt_b[0usize]
-                count = cnt_b[0usize]
-                if not ok_c { break }
-                continue
-            }
-            if not cached_bytes_ok { break }
-            let of = cached_of
-            if of >= 1073741824u32 {
-                let one = i32.wrap(of - 1073741824u32)
-                if one >= 128 {
-                    q_head += 1usize
-                    count += 1
-                    continue
-                }
-                if one >= 16 { break }
-                if not cached_touched_ok { break }
-                let nl = reach
-                var m_acc = 0u32
-                var todo = u32.wrap(inside)
-                var out_tail = if dial { d_tail } else { q_tail }
-                while todo != 0u32 {
-                    let dir = usize.wrap(todo.trailing_zeros())
-                    todo &= todo - 1u32
-                    let to_index = index + LIGHT_DELTAS[dir]
-                    let to_bi = usize.wrap(to_index >> 1)
-                    let to_shift = (to_index & 1) << 2
-                    let prev = i32(lp.read_at(to_bi))
-                    lp.write_at(to_bi, u8.wrap((prev & ~(15 << to_shift)) | (nl << to_shift)))
-                    if noting { m_acc |= around_mask_of(to_index) }
-                    if nl > 1 {
-                        let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | 1024) | (nl & 15)
-                        out_buf.write_at(out_tail & out_mask, (i64.wrap(slot) << 24) | (i64(to_index) << 12) | i64(inc))
-                        out_tail += 1usize
-                    }
-                }
-                if dial { d_tail = out_tail } else { q_tail = out_tail }
-                if noting and m_acc != 0u32 { marks.write_at(slot, marks.read_at(slot) | m_acc) }
-                q_head += 1usize
-                count += 1
-                continue
-            }
-            if cached_bp_addr == 0usize { break }
-            let bp = cached_bp_addr.to_ptr<u8>()
+            let reach_u8 = u8.wrap(reach)
+            let reach_i64 = i64(reach)
+            let slot_hi = i64.wrap(slot) << 24
             let from_empty = (e & 1024) != 0
-            var nb_b: [i32; 6] = [0; 6]
-            var has_nb = false
-            if edges == 0 {
-                let iu = usize.wrap(index)
-                let b0 = i32(bp.read_at(iu - 256usize))
-                let b1 = i32(bp.read_at(iu + 256usize))
-                let b2 = i32(bp.read_at(iu - 16usize))
-                let b3 = i32(bp.read_at(iu + 16usize))
-                let b4 = i32(bp.read_at(iu - 1usize))
-                let b5 = i32(bp.read_at(iu + 1usize))
-                if (b0 | b1 | b2 | b3 | b4 | b5) < 16 and from_empty {
-                    if not cached_touched_ok { break }
-                    let nl = reach
-                    var m_acc = 0u32
-                    var todo = u32.wrap(inside)
-                    var out_tail = if dial { d_tail } else { q_tail }
-                    while todo != 0u32 {
-                        let dir = usize.wrap(todo.trailing_zeros())
-                        todo &= todo - 1u32
-                        let to_index = index + LIGHT_DELTAS[dir]
-                        let to_bi = usize.wrap(to_index >> 1)
-                        let to_shift = (to_index & 1) << 2
-                        let prev = i32(lp.read_at(to_bi))
-                        lp.write_at(to_bi, u8.wrap((prev & ~(15 << to_shift)) | (nl << to_shift)))
-                        if noting { m_acc |= around_mask_of(to_index) }
-                        if nl > 1 {
-                            let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | 1024) | (nl & 15)
-                            out_buf.write_at(out_tail & out_mask, (i64.wrap(slot) << 24) | (i64(to_index) << 12) | i64(inc))
-                            out_tail += 1usize
-                        }
-                    }
-                    if dial { d_tail = out_tail } else { q_tail = out_tail }
-                    if noting and m_acc != 0u32 { marks.write_at(slot, marks.read_at(slot) | m_acc) }
+            let x = index & 15
+            let z = (index >> 4) & 15
+            let y = index >> 8
+            let interior = ((x - 1) | (14 - x) | (z - 1) | (14 - z) | (y - 1) | (14 - y)) >= 0
+
+            if interior {
+                let c0 = i32(gp.read_at(iu - 256usize))
+                let c1 = i32(gp.read_at(iu + 256usize))
+                let c2 = i32(gp.read_at(iu - 16usize))
+                let c3 = i32(gp.read_at(iu + 16usize))
+                let c4 = i32(gp.read_at(iu - 1usize))
+                let c5 = i32(gp.read_at(iu + 1usize))
+                let fast_e = ways & (
+                    (((c0 - reach) >> 31) & 1) |
+                    (((c1 - reach) >> 31) & 2) |
+                    (((c2 - reach) >> 31) & 4) |
+                    (((c3 - reach) >> 31) & 8) |
+                    (((c4 - reach) >> 31) & 16) |
+                    (((c5 - reach) >> 31) & 32)
+                )
+                let s_reach = 16 + reach
+                let fast_s = ways & (
+                    ((((c0 - s_reach) & (15 - c0)) >> 31) & 1) |
+                    ((((c1 - s_reach) & (15 - c1)) >> 31) & 2) |
+                    ((((c2 - s_reach) & (15 - c2)) >> 31) & 4) |
+                    ((((c3 - s_reach) & (15 - c3)) >> 31) & 8) |
+                    ((((c4 - s_reach) & (15 - c4)) >> 31) & 16) |
+                    ((((c5 - s_reach) & (15 - c5)) >> 31) & 32)
+                )
+                var todo = u32.wrap(fast_e | fast_s)
+                if todo == 0u32 {
                     q_head += 1usize
                     count += 1
                     continue
                 }
-                let non_op = (
-                    (((b0 - 128) >> 31) & 1) |
-                    (((b1 - 128) >> 31) & 2) |
-                    (((b2 - 128) >> 31) & 4) |
-                    (((b3 - 128) >> 31) & 8) |
-                    (((b4 - 128) >> 31) & 16) |
-                    (((b5 - 128) >> 31) & 32)
-                )
-                inside &= non_op
-                if inside == 0 {
-                    q_head += 1usize
-                    count += 1
-                    continue
-                }
-                let fb_mask = (
-                    (if b0 == 127 { 1 } else { 0 }) |
-                    (if b1 == 127 { 2 } else { 0 }) |
-                    (if b2 == 127 { 4 } else { 0 }) |
-                    (if b3 == 127 { 8 } else { 0 }) |
-                    (if b4 == 127 { 16 } else { 0 }) |
-                    (if b5 == 127 { 32 } else { 0 })
-                )
-                if (inside & fb_mask) != 0 { break }
-                nb_b[0usize] = b0
-                nb_b[1usize] = b1
-                nb_b[2usize] = b2
-                nb_b[3usize] = b3
-                nb_b[4usize] = b4
-                nb_b[5usize] = b5
-                has_nb = true
-            } else {
-                var has_fb = false
-                var chk = u32.wrap(inside)
-                while chk != 0u32 {
-                    let dir = usize.wrap(chk.trailing_zeros())
-                    chk &= chk - 1u32
-                    if bp.read_at(usize.wrap(index + LIGHT_DELTAS[dir])) == 127u8 {
-                        has_fb = true
+                if unlikely(not cached_dirty_ok) {
+                    if from_empty and fast_e != 0 {
+                        bail_reason = BAIL_NEED_TOUCH
+                        bail_slot = slot
                         break
                     }
                 }
-                if has_fb { break }
-            }
-            if not cached_touched_ok { break }
-            let from_byte = if from_empty { 0 } else { i32(bp.read_at(usize.wrap(index))) }
-            if from_byte == 127 or from_byte == 255 { break }
-            var m_acc = 0u32
-            let nl_air = reach
-            var todo = u32.wrap(inside)
-            var out_tail = if dial { d_tail } else { q_tail }
-            var bailed = false
-            while todo != 0u32 {
-                let dir = usize.wrap(todo.trailing_zeros())
-                todo &= todo - 1u32
-                let to_index = index + LIGHT_DELTAS[dir]
-                let to_byte = if has_nb { nb_b[dir] } else { i32(bp.read_at(usize.wrap(to_index))) }
-                if not has_nb and to_byte >= 128 { continue }
-                if to_byte < 16 and from_empty {
-                    let to_bi = usize.wrap(to_index >> 1)
-                    let to_shift = (to_index & 1) << 2
-                    let prev = i32(lp.read_at(to_bi))
-                    lp.write_at(to_bi, u8.wrap((prev & ~(15 << to_shift)) | (nl_air << to_shift)))
-                    if noting { m_acc |= around_mask_of(to_index) }
-                    if nl_air > 1 {
-                        let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | 1024) | (nl_air & 15)
-                        out_buf.write_at(out_tail & out_mask, (i64.wrap(slot) << 24) | (i64(to_index) << 12) | i64(inc))
-                        out_tail += 1usize
+                let deep = if comptime_noting {
+                    ((x - 2) | (13 - x) | (z - 2) | (13 - z) | (y - 2) | (13 - y)) >= 0
+                } else {
+                    false
+                }
+                var out_tail = if comptime_dial { d_tail } else { q_tail }
+                if from_empty and fast_s == 0 {
+                    if comptime_noting and deep {
+                        slot_m_acc |= 8192u32
                     }
+                    let base_inc = 1024i64 | reach_i64
+                    if (todo & 1u32) != 0u32 {
+                        gp.write_at(iu - 256usize, reach_u8)
+                        if comptime_noting and not deep { slot_m_acc |= around_mask_of(index - 256) }
+                        if reach > 1 { out_buf.write_at(out_tail & out_mask, slot_hi | (i64(index - 256) << 12) | (976i64 | base_inc)); out_tail += 1usize }
+                    }
+                    if (todo & 2u32) != 0u32 {
+                        gp.write_at(iu + 256usize, reach_u8)
+                        if comptime_noting and not deep { slot_m_acc |= around_mask_of(index + 256) }
+                        if reach > 1 { out_buf.write_at(out_tail & out_mask, slot_hi | (i64(index + 256) << 12) | (992i64 | base_inc)); out_tail += 1usize }
+                    }
+                    if (todo & 4u32) != 0u32 {
+                        gp.write_at(iu - 16usize, reach_u8)
+                        if comptime_noting and not deep { slot_m_acc |= around_mask_of(index - 16) }
+                        if reach > 1 { out_buf.write_at(out_tail & out_mask, slot_hi | (i64(index - 16) << 12) | (880i64 | base_inc)); out_tail += 1usize }
+                    }
+                    if (todo & 8u32) != 0u32 {
+                        gp.write_at(iu + 16usize, reach_u8)
+                        if comptime_noting and not deep { slot_m_acc |= around_mask_of(index + 16) }
+                        if reach > 1 { out_buf.write_at(out_tail & out_mask, slot_hi | (i64(index + 16) << 12) | (944i64 | base_inc)); out_tail += 1usize }
+                    }
+                    if (todo & 16u32) != 0u32 {
+                        gp.write_at(iu - 1usize, reach_u8)
+                        if comptime_noting and not deep { slot_m_acc |= around_mask_of(index - 1) }
+                        if reach > 1 { out_buf.write_at(out_tail & out_mask, slot_hi | (i64(index - 1) << 12) | (496i64 | base_inc)); out_tail += 1usize }
+                    }
+                    if (todo & 32u32) != 0u32 {
+                        gp.write_at(iu + 1usize, reach_u8)
+                        if comptime_noting and not deep { slot_m_acc |= around_mask_of(index + 1) }
+                        if reach > 1 { out_buf.write_at(out_tail & out_mask, slot_hi | (i64(index + 1) << 12) | (752i64 | base_inc)); out_tail += 1usize }
+                    }
+                    if comptime_dial { d_tail = out_tail } else { q_tail = out_tail }
+                    q_head += 1usize
+                    count += 1
                     continue
                 }
-                var new_level = nl_air
-                var to_empty = true
-                if to_byte >= 16 {
-                    let tde = i32(de_p.read_at(usize.wrap(to_byte)))
-                    let damp = tde & 15
-                    if damp >= level { continue }
-                    if damp > 1 {
-                        new_level = level - damp
-                        let cur_to = (i32(lp.read_at(usize.wrap(to_index >> 1))) >> ((to_index & 1) << 2)) & 15
-                        if new_level <= cur_to { continue }
-                        if dial and new_level > 1 and new_level != reach {
-                            bailed = true
-                            break
-                        }
-                    }
-                    to_empty = (tde & 16) != 0
-                }
-                if (from_byte | to_byte) >= 16 {
-                    if ((de_p.read_at(usize.wrap(from_byte)) & de_p.read_at(usize.wrap(to_byte))) & 16u8) == 0u8 {
-                        let fi = usize(face_p.read_at(usize.wrap(from_byte)))
-                        let ti = usize(face_p.read_at(usize.wrap(to_byte)))
-                        let p_idx = if po_pow2 { (fi << 6) | ti } else { fi * po_stride + ti }
-                        if ((u32(po_p.read_at(p_idx)) >> u32.wrap(dir)) & 1u32) != 0u32 { continue }
+                var fi_row = 0usize
+                var from_occ_empty = 0u32
+                if not from_empty {
+                    let fb = if cached_bp_addr != 0usize { usize(cached_bp_addr.to_ptr<u8>().read_at(iu)) } else { cached_one }
+                    if (de_p.read_at(fb) & 16u8) == 0u8 {
+                        let fi = usize(face_p.read_at(fb))
+                        fi_row = if po_pow2 { fi << 6 } else { fi * po_stride }
+                        from_occ_empty = u32(po_p.read_at(fi_row))
                     }
                 }
-                let to_bi = usize.wrap(to_index >> 1)
-                let to_shift = (to_index & 1) << 2
-                let prev = i32(lp.read_at(to_bi))
-                lp.write_at(to_bi, u8.wrap((prev & ~(15 << to_shift)) | (new_level << to_shift)))
-                if noting { m_acc |= around_mask_of(to_index) }
-                if new_level > 1 {
-                    let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | (if to_empty { 1024 } else { 0 })) | (new_level & 15)
-                    out_buf.write_at(out_tail & out_mask, (i64.wrap(slot) << 24) | (i64(to_index) << 12) | i64(inc))
-                    out_tail += 1usize
+                let eff_e = u32.wrap(fast_e) & ~from_occ_empty
+                todo = eff_e | u32.wrap(fast_s)
+                if todo == 0u32 {
+                    q_head += 1usize
+                    count += 1
+                    continue
+                }
+                var need_touch = false
+                let fs_u = u32.wrap(fast_s)
+                while todo != 0u32 {
+                    let dir = usize.wrap(todo.trailing_zeros())
+                    let dbit = 1u32 << u32.wrap(dir)
+                    todo &= todo - 1u32
+                    let ti_i = index + (if dir == 0usize { -256 } else if dir == 1usize { 256 } else if dir == 2usize { -16 } else if dir == 3usize { 16 } else if dir == 4usize { -1 } else { 1 })
+                    let ti = usize.wrap(ti_i)
+                    let shaped = (fs_u & dbit) != 0u32
+                    if shaped {
+                        let tb = if cached_bp_addr != 0usize { usize(cached_bp_addr.to_ptr<u8>().read_at(ti)) } else { cached_one }
+                        if (u32(po_p.read_at(fi_row + usize(face_p.read_at(tb)))) & dbit) != 0u32 { continue }
+                    }
+                    if unlikely(not cached_dirty_ok) {
+                        need_touch = true
+                        break
+                    }
+                    gp.write_at(ti, if shaped { 0x10u8 | reach_u8 } else { reach_u8 })
+                    if comptime_noting {
+                        slot_m_acc |= if deep { 8192u32 } else { around_mask_of(ti_i) }
+                    }
+                    if reach > 1 {
+                        let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | (if shaped { 0 } else { 1024 })) | reach
+                        out_buf.write_at(out_tail & out_mask, slot_hi | (i64(ti_i) << 12) | i64(inc))
+                        out_tail += 1usize
+                    }
+                }
+                if unlikely(need_touch) {
+                    bail_reason = BAIL_NEED_TOUCH
+                    bail_slot = slot
+                    break
+                }
+                if comptime_dial { d_tail = out_tail } else { q_tail = out_tail }
+                q_head += 1usize
+                count += 1
+                continue
+            }
+
+            // Border voxel (`edges != 0`): fast-path `cross == 0`, else inlined cross-section handling.
+            let edges = (if y == 0 { 1 } else { 0 }) | (if y == 15 { 2 } else { 0 }) | (if z == 0 { 4 } else { 0 }) | (if z == 15 { 8 } else { 0 }) | (if x == 0 { 16 } else { 0 }) | (if x == 15 { 32 } else { 0 })
+            let cross = ways & edges
+            if cross == 0 {
+                var fi_row = 0usize
+                var from_occ_empty = 0u32
+                if not from_empty {
+                    let fb = if cached_bp_addr != 0usize { usize(cached_bp_addr.to_ptr<u8>().read_at(iu)) } else { cached_one }
+                    if (de_p.read_at(fb) & 16u8) == 0u8 {
+                        let fi = usize(face_p.read_at(fb))
+                        fi_row = if po_pow2 { fi << 6 } else { fi * po_stride }
+                        from_occ_empty = u32(po_p.read_at(fi_row))
+                    }
+                }
+                var out_tail = if comptime_dial { d_tail } else { q_tail }
+                var need_touch = false
+                var todo = u32.wrap(ways)
+                while todo != 0u32 {
+                    let dir = usize.wrap(todo.trailing_zeros())
+                    let dbit = 1u32 << u32.wrap(dir)
+                    todo &= todo - 1u32
+                    let ti_i = index + (if dir == 0usize { -256 } else if dir == 1usize { 256 } else if dir == 2usize { -16 } else if dir == 3usize { 16 } else if dir == 4usize { -1 } else { 1 })
+                    let ti = usize.wrap(ti_i)
+                    let tc = gp.read_at(ti)
+                    if tc >= 0x20u8 or (tc & 15u8) >= reach_u8 { continue }
+                    let shaped = tc >= 0x10u8
+                    if not shaped {
+                        if (from_occ_empty & dbit) != 0u32 { continue }
+                    } else {
+                        let tb = if cached_bp_addr != 0usize { usize(cached_bp_addr.to_ptr<u8>().read_at(ti)) } else { cached_one }
+                        if (u32(po_p.read_at(fi_row + usize(face_p.read_at(tb)))) & dbit) != 0u32 { continue }
+                    }
+                    if unlikely(not cached_dirty_ok) {
+                        need_touch = true
+                        break
+                    }
+                    gp.write_at(ti, if shaped { 0x10u8 | reach_u8 } else { reach_u8 })
+                    if comptime_noting { slot_m_acc |= around_mask_of(ti_i) }
+                    if reach > 1 {
+                        let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | (if shaped { 0 } else { 1024 })) | reach
+                        out_buf.write_at(out_tail & out_mask, slot_hi | (i64(ti_i) << 12) | i64(inc))
+                        out_tail += 1usize
+                    }
+                }
+                if unlikely(need_touch) {
+                    bail_reason = BAIL_NEED_TOUCH
+                    bail_slot = slot
+                    break
+                }
+                if comptime_dial { d_tail = out_tail } else { q_tail = out_tail }
+                q_head += 1usize
+                count += 1
+                continue
+            }
+            if unlikely(next_at.read_at(slot) != reads) {
+                bail_reason = BAIL_NEED_NEXT
+                bail_slot = slot
+                break
+            }
+            if sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(slot * 6usize) == 0xFFFFFFFFu32 {
+                bail_reason = BAIL_SLOW
+                bail_slot = slot
+                break
+            }
+            var f_is_empty = from_empty
+            var fi_row = 0usize
+            var from_occ_empty = 0u32
+            if not from_empty {
+                let fb = if cached_bp_addr != 0usize { usize(cached_bp_addr.to_ptr<u8>().read_at(iu)) } else { cached_one }
+                if (de_p.read_at(fb) & 16u8) != 0u8 {
+                    f_is_empty = true
+                } else {
+                    let fi = usize(face_p.read_at(fb))
+                    fi_row = if po_pow2 { fi << 6 } else { fi * po_stride }
+                    from_occ_empty = u32(po_p.read_at(fi_row))
                 }
             }
-            if dial { d_tail = out_tail } else { q_tail = out_tail }
-            if noting and m_acc != 0u32 { marks.write_at(slot, marks.read_at(slot) | m_acc) }
-            if bailed { break }
+            // Phase 1: check all directions in `ways`, caching resolved `(ts, tgp, ti_i)` via raw ptrs (0 bounds checks).
+            var c_ts_arr: [usize; 6] = [0usize; 6]
+            var c_gp_arr: [usize; 6] = [0usize; 6]
+            var c_ti_arr: [i32; 6] = [0; 6]
+            let c_ts = c_ts_arr.as_mut_ptr()
+            let c_gp = c_gp_arr.as_mut_ptr()
+            let c_ti = c_ti_arr.as_mut_ptr()
+            var w_mask = 0u32
+            var w_shaped = 0u32
+            let s6 = slot * 6usize
+            var chk = u32.wrap(ways)
+            while chk != 0u32 {
+                let dir = usize.wrap(chk.trailing_zeros())
+                let dbit = 1u32 << u32.wrap(dir)
+                chk &= chk - 1u32
+                let is_cross = (u32.wrap(cross) & dbit) != 0u32
+                var ts = slot
+                var tgp_addr = cached_gp_addr
+                var ti_i = 0
+                if is_cross {
+                    let found = next_slots.read_at(s6 + dir)
+                    if found == 0xFFFFFFFFu32 { continue }
+                    ts = usize(found)
+                    tgp_addr = grid_ptrs.read_at(ts)
+                    if unlikely(tgp_addr == 0usize) {
+                        bail_reason = BAIL_NEED_GRID
+                        bail_slot = ts
+                        break
+                    }
+                    ti_i = index + (if dir == 0usize { 3840 } else if dir == 1usize { -3840 } else if dir == 2usize { 240 } else if dir == 3usize { -240 } else if dir == 4usize { 15 } else { -15 })
+                } else {
+                    ti_i = index + (if dir == 0usize { -256 } else if dir == 1usize { 256 } else if dir == 2usize { -16 } else if dir == 3usize { 16 } else if dir == 4usize { -1 } else { 1 })
+                }
+                let tc = tgp_addr.to_ptr<u8>().read_at(usize.wrap(ti_i))
+                if tc >= 0x20u8 or (tc & 15u8) >= reach_u8 { continue }
+                if tc < 0x10u8 {
+                    if not f_is_empty and (from_occ_empty & dbit) != 0u32 { continue }
+                } else {
+                    var tb = 0usize
+                    if is_cross {
+                        if unlikely(bytes_at.read_at(ts) != bytes_epoch) {
+                            bail_reason = BAIL_NEED_BYTES
+                            bail_slot = ts
+                            break
+                        }
+                        let tof = bytes_of.read_at(ts)
+                        tb = if tof >= 1073741824u32 {
+                            usize(tof - 1073741824u32)
+                        } else {
+                            usize(bytes_ptrs.read_at(usize(tof)).to_ptr<u8>().read_at(usize.wrap(ti_i)))
+                        }
+                    } else {
+                        tb = if cached_bp_addr != 0usize { usize(cached_bp_addr.to_ptr<u8>().read_at(usize.wrap(ti_i))) } else { cached_one }
+                    }
+                    let ti_f = usize(face_p.read_at(tb))
+                    if (u32(po_p.read_at(fi_row + ti_f)) & dbit) != 0u32 { continue }
+                    w_shaped |= dbit
+                }
+                if is_cross {
+                    if unlikely(grid_dirty_at.read_at(ts) != reads) {
+                        bail_reason = BAIL_NEED_TOUCH
+                        bail_slot = ts
+                        break
+                    }
+                } else if unlikely(not cached_dirty_ok) {
+                    bail_reason = BAIL_NEED_TOUCH
+                    bail_slot = slot
+                    break
+                }
+                c_ts.write_at(dir, ts)
+                c_gp.write_at(dir, tgp_addr)
+                c_ti.write_at(dir, ti_i)
+                w_mask |= dbit
+            }
+            if bail_reason != BAIL_DONE { break }
+            if w_mask != 0u32 {
+                var out_tail = if comptime_dial { d_tail } else { q_tail }
+                var todo = w_mask
+                while todo != 0u32 {
+                    let dir = usize.wrap(todo.trailing_zeros())
+                    let dbit = 1u32 << u32.wrap(dir)
+                    todo &= todo - 1u32
+                    let shaped = (w_shaped & dbit) != 0u32
+                    let ts = c_ts.read_at(dir)
+                    let tgp = c_gp.read_at(dir).to_ptr<u8>()
+                    let ti_i = c_ti.read_at(dir)
+                    tgp.write_at(usize.wrap(ti_i), if shaped { 0x10u8 | reach_u8 } else { reach_u8 })
+                    if comptime_noting {
+                        if ts != slot {
+                            marks.write_at(ts, marks.read_at(ts) | around_mask_of(ti_i))
+                        } else {
+                            slot_m_acc |= around_mask_of(ti_i)
+                        }
+                    }
+                    if reach > 1 {
+                        let inc = ((1008 & ~(1 << ((i32.wrap(dir) ^ 1) + 4))) | (if shaped { 0 } else { 1024 })) | reach
+                        out_buf.write_at(out_tail & out_mask, (i64.wrap(ts) << 24) | (i64(ti_i) << 12) | i64(inc))
+                        out_tail += 1usize
+                    }
+                }
+                if comptime_dial { d_tail = out_tail } else { q_tail = out_tail }
+            }
             q_head += 1usize
             count += 1
         }
-        q_head_io.write(q_head)
-        q_tail_io.write(q_tail)
-        d_tail_io.write(d_tail)
-        count_io.write(count)
+        if comptime_noting and slot_m_acc != 0u32 and cached_slot != ~0usize {
+            marks.write_at(cached_slot, marks.read_at(cached_slot) | slot_m_acc)
+        }
+        g.q_head = q_head
+        g.q_tail = q_tail
+        g.d_tail = d_tail
+        g.count = count
+        g.cached_slot = cached_slot
+        g.bail_reason = bail_reason
+        g.bail_slot = bail_slot
     }
+}
+
+unsafe fn light_spread_grid_fifo_plain(g: mut GridSpreadCtx) {
+    unsafe { light_spread_grid(mut g, false, false) }
+}
+
+unsafe fn light_spread_grid_fifo_noting(g: mut GridSpreadCtx) {
+    unsafe { light_spread_grid(mut g, false, true) }
+}
+
+unsafe fn light_spread_grid_dial_plain(g: mut GridSpreadCtx) {
+    unsafe { light_spread_grid(mut g, true, false) }
+}
+
+unsafe fn light_spread_grid_dial_noting(g: mut GridSpreadCtx) {
+    unsafe { light_spread_grid(mut g, true, true) }
 }
 
 import protocol.play.{LightData, LightLayer}
@@ -926,6 +866,7 @@ struct LightStatesData {
     byte_damp_empty: List<u8>
     byte_face: List<u8>
     byte_emit: List<u8>
+    byte_tag: List<u8>
     damp_gt1_start: u8
     has_fallback: bool
     glows: List<u8>
@@ -1096,7 +1037,20 @@ impl LightStates {
                 pair_occludes[row + b] = mask
             }
         }
-        return LightStates { data: Shared(LightStatesData { props: props, faces: palette, occludes: occludes, pair_occludes: pair_occludes, face_stride: stride, bytes: bytes, byte_damp_empty: byte_damp_empty, byte_face: byte_face, byte_emit: byte_emit, damp_gt1_start: damp_gt1_start, has_fallback: has_fallback, glows: glows }) }
+        var byte_tag: List<u8> = [0u8; 256]
+        for b in 0..16usize {
+            byte_tag[b] = 0x00u8
+        }
+        for b in 16..usize(damp_gt1_start) {
+            byte_tag[b] = 0x10u8
+        }
+        for b in usize(damp_gt1_start)..128usize {
+            byte_tag[b] = 0x20u8
+        }
+        for b in 128..256usize {
+            byte_tag[b] = 0x80u8
+        }
+        return LightStates { data: Shared(LightStatesData { props: props, faces: palette, occludes: occludes, pair_occludes: pair_occludes, face_stride: stride, bytes: bytes, byte_damp_empty: byte_damp_empty, byte_face: byte_face, byte_emit: byte_emit, byte_tag: byte_tag, damp_gt1_start: damp_gt1_start, has_fallback: has_fallback, glows: glows }) }
     }
 
     /// How much light the state takes away, `getLightDampening`.
@@ -2104,7 +2058,8 @@ impl Layer {
     fn fill_level(self) -> i32 {
         return match self.kind {
             LayerKind.Fill(f) => f,
-            _ => 0,
+            LayerKind.ZeroData => 0,
+            _ => -1,
         }
     }
 
@@ -3813,6 +3768,13 @@ struct Engine {
     // `find_next_slots` finds them (D248).
     next_at: List<u32> = List<u32>()
     next_slots: List<u32> = List<u32>()
+    // Active 4 KiB `(tag | level)` grids used during `spread()` and packed back to 2 KiB nibbles on exit.
+    grid_bufs: List<List<u8>> = List<List<u8>>()
+    grid_ptrs: List<usize> = List<usize>()
+    grid_dirty_at: List<u32> = List<u32>()
+    grid_active: List<u32> = List<u32>()
+    grid_dirty: List<u32> = List<u32>()
+    grid_next: usize = 0
 }
 
 // An entry of the queue light spreads from: the slot of the block's section, the block's index
@@ -3977,8 +3939,120 @@ impl Engine {
         self.bytes_at[slot] = cache.epoch
     }
 
+    // Materializes the 4 KiB `(tag | level)` grid for `slot` during `spread()`.
+    fn ensure_grid<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, slot: usize) {
+        if slot < self.grid_ptrs.len() and self.grid_ptrs[slot] != 0usize {
+            return
+        }
+        if slot >= self.bytes_at.len() or self.bytes_at[slot] != cache.epoch {
+            self.read_bytes(states, chunks, mut cache, slot)
+        }
+        let buf_idx = self.grid_next
+        self.grid_next += 1
+        if buf_idx >= self.grid_bufs.len() {
+            var b = List<u8>()
+            b.reserve(4096)
+            unsafe { b.set_len(4096) }
+            self.grid_bufs.push(b)
+        }
+        var lp_addr = self.storage.layer_ptrs[slot]
+        var fill = -1
+        if lp_addr == 0usize {
+            fill = self.storage.layers[slot].fill_level()
+            if fill < 0 {
+                self.storage.layer_ensure_owned(slot)
+                self.storage.defer_compact(slot)
+                lp_addr = self.storage.layer_ptrs[slot]
+            }
+        }
+        let of = self.bytes_of[slot]
+        unsafe {
+            let gp = self.grid_bufs[buf_idx].as_mut_ptr()
+            let tag_p = states.data.value.byte_tag.as_ptr()
+            if of >= ONE_BYTE {
+                let tag = tag_p.add(usize(of - ONE_BYTE)).read()
+                if lp_addr == 0usize {
+                    _ = memset(gp, i32(tag | u8.wrap(fill)), 4096usize)
+                } else {
+                    let lp = lp_addr.to_ptr<u8>()
+                    for i in 0..2048usize {
+                        let nib = u32(lp.read_at(i))
+                        let j = i << 1
+                        gp.write_at(j, tag | u8.wrap(nib & 15u32))
+                        gp.write_at(j | 1usize, tag | u8.wrap(nib >> 4))
+                    }
+                }
+            } else {
+                let bp = cache.bytes_ptrs.as_ptr().add(usize(of)).read().to_ptr<u8>()
+                if lp_addr == 0usize {
+                    let lv = u8.wrap(fill)
+                    for i in 0..4096usize {
+                        let b = bp.read_at(i)
+                        let t = if b >= 128u8 { 0x80u8 } else if b >= 16u8 { 0x10u8 } else { 0x00u8 }
+                        gp.write_at(i, t | lv)
+                    }
+                } else {
+                    let lp = lp_addr.to_ptr<u8>()
+                    for i in 0..2048usize {
+                        let nib = u32(lp.read_at(i))
+                        let j = i << 1
+                        let b0 = bp.read_at(j)
+                        let b1 = bp.read_at(j | 1usize)
+                        let t0 = if b0 >= 128u8 { 0x80u8 } else if b0 >= 16u8 { 0x10u8 } else { 0x00u8 }
+                        let t1 = if b1 >= 128u8 { 0x80u8 } else if b1 >= 16u8 { 0x10u8 } else { 0x00u8 }
+                        gp.write_at(j, t0 | u8.wrap(nib & 15u32))
+                        gp.write_at(j | 1usize, t1 | u8.wrap(nib >> 4))
+                    }
+                }
+            }
+            self.grid_ptrs.as_mut_ptr().add(slot).write(gp.addr())
+        }
+        self.grid_active.push(u32.wrap(slot))
+    }
+
+    // Packs all dirty 4 KiB grids back into their 2 KiB nibble layers and resets the per-run grid table.
+    fn flush_grids(mut self) {
+        if self.grid_active.is_empty() {
+            return
+        }
+        let n_dirty = self.grid_dirty.len()
+        for k in 0..n_dirty {
+            let s = usize(self.grid_dirty[k])
+            self.grid_dirty_at[s] = 0u32
+            self.storage.layer_ensure_owned(s)
+            self.storage.defer_compact(s)
+            unsafe {
+                let gp = self.grid_ptrs.as_ptr().add(s).read().to_ptr<u8>()
+                let lp = self.storage.layer_ptrs.as_ptr().add(s).read().to_ptr<u8>()
+                for i in 0..2048usize {
+                    let j = i << 1
+                    let g0 = u32(gp.read_at(j)) & 15u32
+                    let g1 = u32(gp.read_at(j | 1usize)) & 15u32
+                    lp.write_at(i, u8.wrap(g0 | (g1 << 4)))
+                }
+            }
+        }
+        unsafe {
+            let ptrs = self.grid_ptrs.as_mut_ptr()
+            let ap = self.grid_active.as_ptr()
+            let na = self.grid_active.len()
+            for k in 0..na {
+                ptrs.add(usize(ap.read_at(k))).write(0usize)
+            }
+        }
+        self.grid_dirty.clear()
+        self.grid_active.clear()
+        self.grid_next = 0
+    }
+
     // Releases per-engine queues and high-water freelist tables when chunks unload (CAL-593).
     fn let_go_of_bytes(mut self) {
+        self.grid_bufs = List<List<u8>>()
+        self.grid_ptrs = List<usize>()
+        self.grid_dirty_at = List<u32>()
+        self.grid_active = List<u32>()
+        self.grid_dirty = List<u32>()
+        self.grid_next = 0
         self.storage.drain_hot()
         self.storage.hot_ring = List<u32>()
         self.storage.in_hot = List<u8>()
@@ -4449,6 +4523,9 @@ impl Engine {
             for i in 0..self.read_at.len() {
                 self.read_at[i] = 0
             }
+            for i in 0..self.grid_dirty_at.len() {
+                self.grid_dirty_at[i] = 0
+            }
             self.reads = 0
         }
         self.reads += 1
@@ -4655,7 +4732,8 @@ impl Engine {
                 let idx = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
                 self.dial_push(slot, idx, e & 4095)
             }
-            self.spreading.shrink_if_large()
+            self.flush_grids()
+        self.spreading.shrink_if_large()
             while not self.increases.is_empty() {
                 let (node, entry) = self.increases.pop()
                 let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
@@ -4690,6 +4768,10 @@ impl Engine {
                 self.next_slots.push(NO_SLOT)
             }
         }
+        while self.grid_ptrs.len() < n_lay {
+            self.grid_ptrs.push(0usize)
+            self.grid_dirty_at.push(0u32)
+        }
         if self.edge_bits.is_empty() {
             for i in 0..4096 {
                 self.edge_bits.push(u8.wrap(edges_of(i)))
@@ -4701,6 +4783,7 @@ impl Engine {
         let sky = self.sky
         let noting = self.storage.noting
         let run_cnt = self.storage.run_count
+        let vanilla_fast = states.data.value.damp_gt1_start == 127u8 and not states.data.value.has_fallback
         unsafe {
             let edge_p = self.edge_bits.as_ptr()
             let de_p = states.data.value.byte_damp_empty.as_ptr()
@@ -4718,6 +4801,7 @@ impl Engine {
                     fixed_level = 16 - self.dial_mask.leading_zeros()
                     active_b = usize.wrap(fixed_level - 1)
                     if fixed_level == 1 {
+                        self.flush_grids()
                         let q_buf = self.dial_buckets[0].buf.as_mut_ptr()
                         var q_head = self.dial_buckets[0].head
                         let q_tail = self.dial_buckets[0].tail
@@ -4774,28 +4858,104 @@ impl Engine {
                             d_cap = self.dial_buckets[dst_b].buf.len()
                         }
                     }
-                    if dial or q_tail - q_head + 6usize <= q_cap {
-                        var qh_io = [q_head]
-                        var qt_io = [q_tail]
-                        var dt_io = [d_tail]
-                        var cnt_io = [count]
-                        light_spread_fast(
-                            q_buf, qh_io.as_mut_ptr(), qt_io.as_mut_ptr(), q_mask, q_cap,
-                            dial, fixed_level,
-                            d_buf, d_head, dt_io.as_mut_ptr(), d_mask, d_cap,
-                            cnt_io.as_mut_ptr(),
-                            self.storage.layer_ptrs.as_ptr(), n_lay,
-                            self.storage.touched.as_ptr(), run_cnt,
-                            self.bytes_at.as_ptr(), cache.epoch, self.reads,
-                            self.bytes_of.as_ptr(), cache.bytes_ptrs.as_ptr(), cache.bytes_ptrs.len(),
-                            self.next_at.as_ptr(), self.next_slots.as_ptr(), self.next_at.len(), sky,
-                            self.storage.marks.as_mut_ptr(), noting,
-                            edge_p, de_p, face_p, po_p, po_stride
-                        )
-                        q_head = qh_io[0]
-                        q_tail = qt_io[0]
-                        d_tail = dt_io[0]
-                        count = cnt_io[0]
+                    if vanilla_fast {
+                        var g = GridSpreadCtx {
+                            q_buf: q_buf.addr(), q_head: q_head, q_tail: q_tail, q_mask: q_mask, q_cap: q_cap,
+                            d_buf: d_buf.addr(), d_head: d_head, d_tail: d_tail, d_mask: d_mask, d_cap: d_cap,
+                            count: count, fixed_level: fixed_level, dial: dial, sky: sky, noting: noting,
+                            grid_ptrs: self.grid_ptrs.as_ptr().addr(), grid_dirty_at: self.grid_dirty_at.as_ptr().addr(),
+                            n_layers: n_lay, bytes_at: self.bytes_at.as_ptr().addr(), bytes_epoch: cache.epoch,
+                            reads: self.reads, bytes_of: self.bytes_of.as_ptr().addr(),
+                            bytes_ptrs: cache.bytes_ptrs.as_ptr().addr(), n_bytes: cache.bytes_ptrs.len(),
+                            next_at: self.next_at.as_ptr().addr(), next_slots: self.next_slots.as_ptr().addr(),
+                            marks: self.storage.marks.as_mut_ptr().addr(),
+                            de_p: de_p.addr(), face_p: face_p.addr(), po_p: po_p.addr(), po_stride: po_stride,
+                            cached_slot: ~0usize, bail_reason: BAIL_DONE, bail_slot: 0usize,
+                        }
+                        loop {
+                            if dial {
+                                if noting {
+                                    light_spread_grid_dial_noting(mut g)
+                                } else {
+                                    light_spread_grid_dial_plain(mut g)
+                                }
+                            } else if noting {
+                                light_spread_grid_fifo_noting(mut g)
+                            } else {
+                                light_spread_grid_fifo_plain(mut g)
+                            }
+                            let br = g.bail_reason
+                            if br == BAIL_DONE {
+                                break
+                            }
+                            if br == BAIL_NEED_GRID {
+                                self.ensure_grid(states, chunks, mut cache, g.bail_slot)
+                                g.bytes_ptrs = cache.bytes_ptrs.as_ptr().addr()
+                                g.n_bytes = cache.bytes_ptrs.len()
+                                continue
+                            }
+                            if br == BAIL_NEED_TOUCH {
+                                let bs = g.bail_slot
+                                if self.storage.touched[bs] != run_cnt {
+                                    let bsec = self.storage.section_at[bs]
+                                    self.storage.touch(bsec)
+                                    self.storage.touched[bs] = run_cnt
+                                }
+                                if self.grid_dirty_at[bs] != self.reads {
+                                    self.grid_dirty_at[bs] = self.reads
+                                    self.grid_dirty.push(u32.wrap(bs))
+                                }
+                                continue
+                            }
+                            if br == BAIL_NEED_NEXT {
+                                self.find_next_slots(g.bail_slot)
+                                continue
+                            }
+                            if br == BAIL_NEED_BYTES {
+                                self.read_bytes(states, chunks, mut cache, g.bail_slot)
+                                g.bytes_ptrs = cache.bytes_ptrs.as_ptr().addr()
+                                g.n_bytes = cache.bytes_ptrs.len()
+                                continue
+                            }
+                            if br == BAIL_GROW {
+                                if dial {
+                                    self.dial_buckets[dst_b].tail = g.d_tail
+                                    self.dial_buckets[dst_b].grow()
+                                    d_buf = self.dial_buckets[dst_b].buf.as_mut_ptr()
+                                    d_head = self.dial_buckets[dst_b].head
+                                    d_tail = self.dial_buckets[dst_b].tail
+                                    d_mask = self.dial_buckets[dst_b].mask
+                                    d_cap = self.dial_buckets[dst_b].buf.len()
+                                    g.d_buf = d_buf.addr()
+                                    g.d_head = d_head
+                                    g.d_tail = d_tail
+                                    g.d_mask = d_mask
+                                    g.d_cap = d_cap
+                                } else {
+                                    self.spreading.head = g.q_head
+                                    self.spreading.tail = g.q_tail
+                                    self.spreading.grow()
+                                    q_buf = self.spreading.buf.as_mut_ptr()
+                                    q_head = self.spreading.head
+                                    q_tail = self.spreading.tail
+                                    q_mask = self.spreading.mask
+                                    q_cap = self.spreading.buf.len()
+                                    g.q_buf = q_buf.addr()
+                                    g.q_head = q_head
+                                    g.q_tail = q_tail
+                                    g.q_mask = q_mask
+                                    g.q_cap = q_cap
+                                }
+                                continue
+                            }
+                            // BAIL_SLOW (empty_below != 0): flush grids and run 1 entry on fallback.
+                            self.flush_grids()
+                            break
+                        }
+                        q_head = g.q_head
+                        q_tail = g.q_tail
+                        d_tail = g.d_tail
+                        count = g.count
                         if use_dst {
                             self.dial_buckets[dst_b].tail = d_tail
                             if d_tail != d_head {
@@ -5276,6 +5436,7 @@ impl Engine {
                 }
             }
         }
+        self.flush_grids()
         self.spreading.shrink_if_large()
         self.increases.shrink_if_large()
         if dial and self.dial_mask == 0u16 and not self.dial_buckets.is_empty() {
