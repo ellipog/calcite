@@ -1533,3 +1533,17 @@ En projektil kom in i vatten eller lava. Varje gång projektilen kommer in i vä
 | `pos` | `block_pos` | nej | Det första blocket i den här sammanhängande sträckan med vätska. |
 | `fluid` | `str` | nej | `minecraft:water` eller `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som äger projektilen, om den finns tillgänglig i den här världen. Valfritt. |
+
+## experience_orb_rules
+
+Bestämmer hur erfarenhetsklot slås ihop och plockas upp i alla världar under detta tick. Varje tick börjar med standardvärdena från Vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `radius` | `i32` | ja | Avstånd för sammanslagning i hundradels block (1 till 800), eller 0 för Vanilla (standard). |
+| `batch` | `i32` | ja | `batch` begränsar det totala antalet enheter per kontroll av kloten som en spelare rör vid (1–1024, standard 1). När `delay` är 0 kan spelaren plocka upp från flera staplar upp till gränsen. Med positiv väntetid kan spelaren bara ta från den första stapeln. |
+| `delay` | `i32` | ja | Tick till nästa upplockning, från 0 till 20. Standard är 2. |

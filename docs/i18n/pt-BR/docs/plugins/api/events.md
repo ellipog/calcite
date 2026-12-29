@@ -1533,3 +1533,17 @@ Um projétil entrou na água ou na lava. O servidor registra cada entrada ao lon
 | `pos` | `block_pos` | não | O primeiro bloco do trecho de líquido em que o projétil entrou. |
 | `fluid` | `str` | não | `minecraft:water` ou `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva à qual o projétil pertence, se estiver disponível neste mundo. Opcional. |
+
+## experience_orb_rules
+
+Define como os orbes de experiência se juntam e são coletados em todos os mundos neste tick. Cada tick começa com os valores padrão do Vanilla.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `radius` | `i32` | sim | Distância de fusão em centésimos de bloco (1 a 800) ou 0 para usar as regras do Vanilla (padrão). |
+| `batch` | `i32` | sim | `batch` limita o total de unidades por verificação dos orbes em contato com um jogador (1–1024, padrão 1). Com `delay` igual a 0, o jogador pode coletar de várias pilhas até esse limite. Com uma espera positiva, só coleta da primeira pilha. |
+| `delay` | `i32` | sim | Ticks até a próxima coleta, de 0 a 20. O padrão é 2. |

@@ -1533,3 +1533,17 @@ Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocis
 | `pos` | `block_pos` | nie | Pierwszy blok tego ciągłego odcinka cieczy. |
 | `fluid` | `str` | nie | `minecraft:water` lub `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nie | Żywy byt będący właścicielem pocisku, jeśli jest dostępny w tym świecie. Opcjonalne. |
+
+## experience_orb_rules
+
+Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światach w tym takcie. Każdy takt zaczyna się od ustawień gry Vanilla.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `radius` | `i32` | tak | Odległość łączenia w setnych częściach bloku (od 1 do 800) lub 0 dla zasad gry Vanilla (domyślnie). |
+| `batch` | `i32` | tak | `batch` ogranicza łączną liczbę jednostek zbieranych podczas jednego sprawdzenia, których kul dotyka gracz (1–1024, domyślnie 1). Gdy `delay` wynosi 0, gracz może zbierać z wielu stosów aż do osiągnięcia limitu. Przy dodatnim opóźnieniu zbiera tylko z pierwszego stosu. |
+| `delay` | `i32` | tak | Liczba taktów do następnego zebrania, od 0 do 20. Domyślnie 2. |

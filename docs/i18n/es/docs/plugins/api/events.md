@@ -1533,3 +1533,17 @@ Un proyectil entró en agua o lava. El servidor registra cada entrada a lo largo
 | `pos` | `block_pos` | no | El primer bloque del tramo de líquido en el que ha entrado el proyectil. |
 | `fluid` | `str` | no | `minecraft:water` o `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | La entidad viva a la que pertenece el proyectil, si está disponible en este mundo. Opcional. |
+
+## experience_orb_rules
+
+Define cómo se fusionan y recogen los orbes de experiencia en todos los mundos durante este tick. Cada tick empieza con los valores de Vanilla.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `radius` | `i32` | sí | Distancia de fusión en centésimas de bloque (de 1 a 800) o 0 para usar las reglas de Vanilla (por defecto). |
+| `batch` | `i32` | sí | `batch` limita el total de unidades por comprobación de los orbes en contacto con un jugador (1–1024, por defecto 1). Si `delay` vale 0, el jugador puede recoger unidades de varias pilas hasta ese límite. Con una espera positiva solo recoge de la primera pila. |
+| `delay` | `i32` | sí | Ticks hasta la próxima recogida, de 0 a 20. Por defecto son 2. |

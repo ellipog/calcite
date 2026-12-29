@@ -1533,3 +1533,17 @@ Ein Projektil ist in Wasser oder Lava eingetreten. Das Ereignis meldet jeden Ein
 | `pos` | `block_pos` | nein | Der erste Block dieses zusammenhängenden Flüssigkeitsabschnitts. |
 | `fluid` | `str` | nein | `minecraft:water` oder `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nein | Die lebende Entität, der das Projektil gehört, sofern in dieser Welt verfügbar. Optional. |
+
+## experience_orb_rules
+
+Legt für diesen Tick in allen Welten fest, wie Erfahrungskugeln verschmelzen und eingesammelt werden. Jeder Tick beginnt mit den Vanilla-Werten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `radius` | `i32` | ja | Abstand zum Verschmelzen in Hundertstel Blöcken (1 bis 800) oder 0 für Vanilla (Standard). |
+| `batch` | `i32` | ja | `batch` begrenzt die Gesamtzahl der Einheiten pro Kontaktprüfung eines Spielers (1–1024, Standard 1). Bei `delay` 0 kann der Spieler bis zu dieser Grenze aus mehreren berührten Stapeln sammeln. Bei positiver Verzögerung zählt nur der erste Stapel. |
+| `delay` | `i32` | ja | Ticks bis zur nächsten Aufnahme, von 0 bis 20. Standard ist 2. |

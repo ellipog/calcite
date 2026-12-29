@@ -1533,3 +1533,17 @@ A projectile crossed into water or lava. Reports each entry along its movement, 
 | `pos` | `block_pos` | no | The first block of this run of liquid. |
 | `fluid` | `str` | no | minecraft:water or minecraft:lava. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
+
+## experience_orb_rules
+
+Sets experience orb merging and pickup for this tick in all worlds. Each tick starts with the vanilla defaults.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `radius` | `i32` | yes | Merge distance in hundredths of a block (1 to 800), or 0 for vanilla merging (default). |
+| `batch` | `i32` | yes | Units per player contact pass, from 1 (default) to 1024. Zero delay shares this limit across touching stacks. A positive delay restricts pickup to the first stack. |
+| `delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |

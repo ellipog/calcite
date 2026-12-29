@@ -1533,3 +1533,17 @@ Et prosjektil har kommet inn i vann eller lava. Hendelsen utløses hver gang det
 | `pos` | `block_pos` | nei | Den første blokken i dette sammenhengende området med væske. |
 | `fluid` | `str` | nei | `minecraft:water` eller `minecraft:lava`. |
 | `shooter` | [`handle:entity`](README.md#handles) | nei | Den levende entiteten som eier prosjektilet, hvis den er tilgjengelig i denne verdenen. Valgfritt. |
+
+## experience_orb_rules
+
+Bestemmer hvordan erfaringskuler slås sammen og plukkes opp i alle verdener dette tikket. Hvert tikk starter med standardverdiene fra Vanilla.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 97 | 1.72 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `radius` | `i32` | ja | Avstand for sammenslåing i hundredels blokker (1 til 800), eller 0 for Vanilla (standard). |
+| `batch` | `i32` | ja | `batch` begrenser det samlede antallet enheter per sjekk av kulene en spiller berører (1–1024, standard 1). Med `delay` satt til 0 kan spilleren plukke opp fra flere stabler opp til grensen. Ved positiv ventetid kan spilleren bare ta fra den første stabelen. |
+| `delay` | `i32` | ja | Tikk til neste opptak, fra 0 til 20. Standard er 2. |
