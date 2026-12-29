@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
 
 Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## block_fluid_current
+
+Beregner strømmen i væsken i denne tilstanden med de fire nabosøylene slik de står nå.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Midtblokken og de fire naboene må ligge i innlastede chunker i denne regionen. |
+| `state` | `u32` | Tilstands-ID-en som skal prøves i midten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller null for en tørr blokk eller stillestående væske.

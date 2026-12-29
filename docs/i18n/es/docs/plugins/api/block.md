@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qué forma. |
 
 Resultado: `bytes`. 48 bytes por caja: X, Y y Z de su esquina menor y luego de la mayor, como `f64` en little-endian, en bloques desde la esquina menor del bloque. Nada para una forma vacía. Una caja puede salirse del bloque, como la colisión de una valla.
+
+## block_fluid_current
+
+Calcula la corriente del fluido de este estado con las cuatro columnas vecinas actuales.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | El bloque central y sus cuatro vecinos deben estar en chunks cargados de esta región. |
+| `state` | `u32` | El ID de estado que se prueba en el centro. |
+
+Resultado: [`layout:Vec3`](types.md#vec3). Un vector unitario o cero si el bloque está seco o el fluido está quieto.

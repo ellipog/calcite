@@ -272,6 +272,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 | --- | --- | --- |
 | `block_info(state)` | 一个 [`BlockInfo`](api/types.md#blockinfo)：方块、硬度和爆炸抗性、发出和阻挡的光、流体和方块实体、燃烧特性、稳固的面、活塞对它的作用、放置它的物品、滑度、在地图上的颜色，以及表示实心、可替换、会下落、需要工具等的 `BLOCK_FLAG_` 位。 | 数字不是方块状态时返回 `bad_argument`。加载期间返回 `wrong_phase`。 |
 | `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` 返回碰撞箱，`BLOCK_SHAPE_KIND_OUTLINE` 返回玩家指向的轮廓。每个框 48 字节，形状为空时不返回任何框。 | 同上，其他种类返回 `bad_argument`。 |
+| `block_fluid_current(world, pos, state)` | 根据周围四列方块的当前状态，计算此方块状态中流体的流向。 单位向量。方块没有流体或流体静止时返回零向量。 传入 `block_get` 的结果即可获取该处当前的流向。相邻方块只计入已生效的变化。落差会使水流偏向一侧，墙壁会使下落的水沿墙向下流动。 | 状态或高度无效时返回 `bad_argument`，跨区域时返回 `out_of_region`，缺少区块时返回 `not_found`。不能在 `mob_ai` 中使用。 |
 
 `calcite.blocks` 可替你读取这些结果。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)` 和 `sturdy(info, face)` 接受一个 `BlockInfo`。`collision(ctx, state)` 和 `outline(ctx, state)` 返回 `ShapeBox` 列表，`top(boxes)` 返回它们的最高处。
 

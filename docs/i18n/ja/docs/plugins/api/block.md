@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
 
 結果: `bytes`. ボックスごとに 48 バイト。最小の角の X、Y、Z、続いて最大の角の X、Y、Z を、ブロックの最小の角からのブロック単位で、リトルエンディアンの `f64` で表します。形が空なら何も返しません。フェンスの当たり判定のように、ボックスがブロックの外に出ることもあります。
+
+## block_fluid_current
+
+隣接する 4 列の現在の状態から、このブロック状態の流体の流れを計算します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 中心と東西南北の 4 ブロックは、このリージョンの読み込み済みチャンク内にある必要があります。 |
+| `state` | `u32` | 中心で試す実行時の状態 ID。 |
+
+結果: [`layout:Vec3`](types.md#vec3). 単位ベクトル。流体がない場合や流れがない場合はゼロベクトル。

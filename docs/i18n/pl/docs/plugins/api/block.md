@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
 
 Wynik: `bytes`. 48 bajtów na prostopadłościan. Najpierw współrzędne X, Y i Z narożnika o najmniejszych współrzędnych, a potem narożnika o największych, jako wartości `f64` w formacie little-endian, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty. Prostopadłościan może wystawać poza blok, tak jak kształt kolizji płotu.
+
+## block_fluid_current
+
+Oblicza prąd płynu dla tego stanu na podstawie czterech sąsiednich kolumn.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Środek i czterej sąsiedzi muszą znajdować się we wczytanych chunkach tego regionu. |
+| `state` | `u32` | Identyfikator stanu do sprawdzenia w środku. |
+
+Wynik: [`layout:Vec3`](types.md#vec3). Wektor jednostkowy lub zerowy, jeśli blok jest suchy albo płyn stoi.

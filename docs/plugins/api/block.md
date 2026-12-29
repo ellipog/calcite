@@ -390,3 +390,23 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
 
 Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
+## block_fluid_current
+
+Calculates the current for this state's fluid with the four neighboring columns as they stand.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.95 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The center block and its four sides must be in loaded chunks in this region. |
+| `state` | `u32` | The runtime state to try at the center. |
+
+Result: [`layout:Vec3`](types.md#vec3). A unit direction or zero for a dry block or still fluid.

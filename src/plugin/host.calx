@@ -719,6 +719,11 @@ pub interface LentWorlds {
     /// The block state at `x`, `y`, `z` of world `dim`, as `MobBlocks.state` reads it; none where
     /// its chunk isn't full or there's no such world.
     fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32?
+    /// The current for `state` at `pos` in this world, from its committed neighbors.
+    fn fluid_current(self, dim: usize, pos: BlockPos, state: u32) -> Vec3? {
+        _ = (dim, pos, state)
+        return none
+    }
     /// The block states of `box` in world `dim`, as `MobBlocks.read` reads them.
     fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool
     /// The height of a column of world `dim`, as `MobBlocks.top` reads it.
@@ -6167,6 +6172,27 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>,
     return STATUS_UNSUPPORTED
 }
 
+// The server reads the four sides and the blocks just above and below those sides.
+// A corner can belong to another region and the current never reads it.
+fn fluid_current_at(b: Bindings, world: AbiHandle, pos: BlockPos, state: u32, out: mut Vec3) -> i32 {
+    let (x, y, z) = (pos.x, pos.y, pos.z)
+    if x == i32.MIN or x == i32.MAX or y == i32.MIN or y == i32.MAX or z == i32.MIN or z == i32.MAX { return STATUS_BAD_ARGUMENT }
+    let across = BlockBox { min_x: x - 1, min_y: y, min_z: z, max_x: x + 1, max_y: y, max_z: z }
+    let east_west = write_status(b, world, across, [], writing: false)
+    if east_west != STATUS_OK { return east_west }
+    // Only at these edges can the north or south neighbor be in another chunk.
+    if (z & 15) == 0 or (z & 15) == 15 {
+        let along = BlockBox { min_x: x, min_y: y, min_z: z - 1, max_x: x, max_y: y, max_z: z + 1 }
+        let north_south = write_status(b, world, along, [], writing: false)
+        if north_south != STATUS_OK { return north_south }
+    }
+    let dim = world_slot(b.worlds!.value, world)!
+    if state >= b.levels!.states(dim) { return STATUS_BAD_ARGUMENT }
+    let current = b.levels!.fluid_current(dim, pos, state) else return STATUS_UNSUPPORTED
+    out = current
+    return STATUS_OK
+}
+
 fn block_entity_data(b: Bindings, world: AbiHandle, pos: BlockPos, writing: bool = false) -> Tag ! i32 {
     let box = BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }
     let status = write_status(b, world, box, [], writing)
@@ -8914,6 +8940,13 @@ impl HostV1 for CoreHost {
     // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
     // which waits until it returns, but for a call in the server scope, which sees it at once
     // (CAL-2839). A chunk that isn't full reads as `not_found`.
+    fn block_fluid_current(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, out: mut Vec3) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { fluid_current_at(b, world, pos, state, mut out) } else { STATUS_UNSUPPORTED }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn block_get(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut u32) -> i32 {
         if self.whole() {
             if let state = self.placed_state(world, pos.x, pos.y, pos.z) {

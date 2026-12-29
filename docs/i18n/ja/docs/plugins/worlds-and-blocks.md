@@ -272,6 +272,7 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 | --- | --- | --- |
 | `block_info(state)` | [`BlockInfo`](api/types.md#blockinfo)。ブロック、硬さと爆発耐性、発する光と遮る光、液体とブロックエンティティ、燃えやすさ、しっかりした面、ピストンの影響、設置するアイテム、滑りやすさ、地図での色、そして固体、置き換え可能、落下する、道具が必要などの `BLOCK_FLAG_` ビットです。 | ステートでない数値には `bad_argument`。ロード中は `wrong_phase`。 |
 | `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` なら当たり判定、`BLOCK_SHAPE_KIND_OUTLINE` ならプレイヤーが狙う輪郭のボックス。1 つ 48 バイトで、形が空なら何も返しません。 | 同上。ほかの種類には `bad_argument`。 |
+| `block_fluid_current(world, pos, state)` | 隣接する 4 列の現在の状態から、このブロック状態の流体の流れを計算します。 単位ベクトル。流体がない場合や流れがない場合はゼロベクトル。 その場所の現在の流れには `block_get` の結果を渡します。隣のブロックは反映済みの状態だけを使います。段差があると横へ流れ、落下中の水は壁に沿って下へ流れることがあります。 | 状態や高さが無効なら `bad_argument`、境界を越えると `out_of_region`、チャンクがなければ `not_found`。`mob_ai` では使えません。 |
 
 `calcite.blocks` を使うと答えを簡単に読めます。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)`、`sturdy(info, face)` は `BlockInfo` を受け取ります。`collision(ctx, state)` と `outline(ctx, state)` は `ShapeBox` のリストを返し、`top(boxes)` はその高さを返します。
 
