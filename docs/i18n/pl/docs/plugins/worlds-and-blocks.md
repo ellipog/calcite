@@ -315,6 +315,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Ogniska {#campfires}
+
+`Campfire.read` odczytuje zwykłe ognisko lub ognisko dusz jeden raz w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Kodek przedmiotów sprawdza każdy stos. Użyj `slots`, aby przejrzeć cztery miejsca, lub `slot(index)`, aby sprawdzić indeks od 0 do 3. Dla pustego miejsca `item == none`, ale `elapsed` i `total` mogą nadal zawierać liczbę ticków. Zmiany w `ItemEdit` w tej migawce pozostawiają blok bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` przyjmuje jeden zapisany tag złożony `minecraft:campfire` o rozmiarze do 1 MiB. Pole `Items` można pominąć lub zapisać tylko zajęte miejsca. Każdy stos wymaga innej wartości `Slot` typu bajt od 0 do 3. Brakujące wartości `CookingTimes` i `CookingTotalTimes` zaczynają od zera. Liczą się tylko cztery pierwsze liczby całkowite w każdej tablicy. Inny typ encji bloku zwraca `bad_argument`. Nieprawidłowy format miejsca lub czasu zwraca `bad_layout`. Błędy bloku i przedmiotów są przekazywane dalej.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.

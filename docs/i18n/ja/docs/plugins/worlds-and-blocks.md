@@ -315,6 +315,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## 焚き火 {#campfires}
+
+`Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。

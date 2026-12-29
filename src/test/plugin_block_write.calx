@@ -46,10 +46,13 @@ const ID: str = "builder"
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\""
 
 const BUILDER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Chunk, ChunkSection, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, TASK_OWNER_CHUNK, World}
+import calcite.{AbiError, BlockBox, BlockPos, Chunk, ChunkSection, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OUT_OF_REGION, TASK_OWNER_CHUNK, World}
 import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
 import calcite.attrs.{command, on, plugin, task}
+import calcite.{STATUS_BAD_LAYOUT}
+import calcite.campfires.{Campfire}
 import calcite.chunk_view.{ChunkView}
+import calcite.kit.{to_bytes}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
@@ -63,6 +66,7 @@ pub struct Builder {
     put_look: PutLook
     top: Top
     terrain: Terrain
+    cooking: Cooking
     scan: Scan
     clipboard: Clipboard
     tiles: Tiles
@@ -337,6 +341,68 @@ fn remote(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> String ! AbiErro
 @command("bterrain")
 pub fn terrain(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> Text {
     return Text.plain(match remote(ctx, mode, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn check_campfire(ctx: RegionCtx) ! AbiError {
+    let large = String("x").repeat(1048577).to_bytes()
+    let err(limit) = Campfire.decode(ctx, large) else panic("accepted oversized data")
+    assert(limit.code == STATUS_BUDGET_EXCEEDED)
+    let empty = try Campfire.decode(ctx, to_bytes(parse_snbt("\{id:'minecraft:campfire'\}")!))
+    for part in empty.slots {
+        assert(part.item == none and part.elapsed == 0 and part.total == 0)
+    }
+    for index in [-1, 4] {
+        let err(e) = empty.slot(index) else panic("accepted slot {index}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let tag = "\{id:'minecraft:campfire',Items:[\{Slot:3b,id:'minecraft:cod'\},\{Slot:0b,id:'minecraft:beef'\}],CookingTimes:[I;-1,11],CookingTotalTimes:[I;9,10,11,12,13]\}"
+    var bytes = to_bytes(parse_snbt(tag)!)
+    let fire = try Campfire.decode(ctx, bytes)
+    assert(fire.slots[0].item!.item_id() == "minecraft:beef" and fire.slots[0].elapsed == -1)
+    assert(fire.slots[1].item == none and fire.slots[1].elapsed == 11 and fire.slots[1].total == 10)
+    assert(fire.slots[3].item!.item_id() == "minecraft:cod" and fire.slots[3].elapsed == 0 and fire.slots[3].total == 12)
+    bytes.push(0)
+    let err(trailing) = Campfire.decode(ctx, bytes) else panic("accepted trailing data")
+    assert(trailing.code == STATUS_BAD_LAYOUT)
+    for field in [
+        "Items:[\{\},\{\},\{\},\{\},\{\}]", "CookingTimes:[1,2]", "CookingTotalTimes:1", "Items:\{\}", "Items:[1]",
+        "Items:[\{id:'minecraft:cod'\}]", "Items:[\{Slot:0,id:'minecraft:cod'\}]",
+        "Items:[\{Slot:-1b,id:'minecraft:cod'\}]", "Items:[\{Slot:4b,id:'minecraft:cod'\}]",
+        "Items:[\{Slot:1b,id:'minecraft:cod'\},\{Slot:1b,id:'minecraft:beef'\}]",
+    ] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:campfire',{field}\}")!)
+        let err(e) = Campfire.decode(ctx, raw) else panic("accepted {field}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for item in ["id:'minecraft:no_such_fish'", "id:'minecraft:cod',count:65", "id:'minecraft:cod',extra:1"] {
+        let raw = to_bytes(parse_snbt("\{id:'minecraft:campfire',Items:[\{Slot:0b,{item}\}]\}")!)
+        if let ok(_) = Campfire.decode(ctx, raw) { panic("accepted {item}") }
+    }
+}
+
+fn cooking_at(ctx: RegionCtx, x: i32) -> String ! AbiError {
+    if x == 0 {
+        try check_campfire(ctx)
+        return "campfire checked."
+    }
+    let fire = try Campfire.read(ctx, try overworld(ctx), BlockPos { x: x, y: -60, z: 11 })
+    var parts = List<String>()
+    for index in 0..4 {
+        let part = try fire.slot(index)
+        var name = String("-")
+        if let item = part.item {
+            name = "{item.item_id()}*{item.amount()}"
+            if (try item.bound_to(ctx)) != none { name.push_str("!") }
+            if (try item.data_tag(ctx, "spice")) == some(Tag.Int(42)) { name.push_str("+") }
+        }
+        parts.push("{name} {part.elapsed}/{part.total}")
+    }
+    return parts.join(" ")
+}
+
+@command("bcook")
+pub fn cooking(ctx: RegionCtx, x: i32) -> Text {
+    return Text.plain(match cooking_at(ctx, x) { ok(s) => s, err(e) => "status {e.code}." })
 }
 
 fn scan_at(ctx: RegionCtx, box: BlockBox, state: i32) -> String ! AbiError {
@@ -949,13 +1015,14 @@ fn wasmtime() -> bool {
 }
 
 // A server on a new flat world in `dir` with the builder loaded, on Wasmtime where `wasm`.
-fn builder_host(dir: String, wasm: bool, replays: bool = false) -> PluginHost {
+fn builder_host(v: Vanilla, dir: String, wasm: bool, replays: bool = false) -> PluginHost {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)], fault_limit: 5, replays: replays }
     settings.budgets.tick_ms = 5000
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
     }
     var host = PluginHost.start(settings, [])
+    host.bind_registries(v.registries.copy())
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
@@ -963,7 +1030,7 @@ fn builder_host(dir: String, wasm: bool, replays: bool = false) -> PluginHost {
 }
 
 fn started(v: Vanilla, dir: String, wasm: bool) -> Rig {
-    let host = builder_host(dir.copy(), wasm)
+    let host = builder_host(v, dir.copy(), wasm)
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
     server.install_plugins(host)
@@ -1417,6 +1484,32 @@ fn chunk_data_roundtrip(rig: mut Rig, steve: usize, stone: u32) {
     check(rig.server.block_state_for_test(0, 1, 0, 0) == 1u32, String("the chunk-owned task did not run"))
 }
 
+fn campfires(rig: mut Rig, steve: usize) {
+    _ = expect(mut rig, steve, "bcook 6", "status -9.")
+    rig.console(String("setblock 6 -60 11 minecraft:barrel"))
+    _ = expect(mut rig, steve, "bcook 6", "status -1.")
+
+    // The unlit fire cools even empty positions. Its last slot keeps a stack and a component.
+    let cod = #"Slot:3b,id:"minecraft:cod",count:2,components:{"minecraft:custom_data":{"builder:spice":42}}"#
+    rig.console("setblock 4 -60 11 campfire[lit=false]\{Items:[\{{cod}\},\{Slot:0b,id:'minecraft:beef',count:1\}],CookingTimes:[I;1,2,3,4],CookingTotalTimes:[I;20,21,22,23]\}")
+    rig.tick_n(5)
+    let before = answer(mut rig, "data get block 4 -60 11")
+    let cold = "minecraft:beef*1 0/20 - 0/21 - 0/22 minecraft:cod*2+ 0/23"
+    _ = expect(mut rig, steve, "bcook 4", String(cold))
+    check(answer(mut rig, "data get block 4 -60 11") == before, String("reading a campfire changed it"))
+    rig.console(String("clone 4 -60 11 4 -60 11 5 -60 11"))
+    _ = expect(mut rig, steve, "bcook 5", String(cold))
+
+    // Only the unbound fish cooks. Its empty position keeps the completed timer.
+    let beef = #"Slot:0b,id:"minecraft:beef",count:1,components:{"minecraft:custom_data":{"calcite:soulbound":[I;1,2,3,4]}}"#
+    rig.console("setblock 8 -60 11 soul_campfire[lit=true]\{Items:[\{{beef}\},\{Slot:3b,id:'minecraft:cod',count:1\}],CookingTimes:[I;13,17,0,0],CookingTotalTimes:[I;600,90,0,1]\}")
+    rig.console(String("setblock 8 -61 11 minecraft:hopper"))
+    rig.tick_n(5)
+    _ = expect(mut rig, steve, "bcook 8", "minecraft:beef*1! 13/600 - 17/90 - 0/0 - 1/1")
+    let cooked = answer(mut rig, "data get block 8 -61 11 Items")
+    check(cooked.contains("minecraft:cooked_cod"), "no cooked cod: {cooked}")
+}
+
 fn discarded_chunk_data(rig: mut Rig, steve: usize, stone: u32) {
     _ = expect(mut rig, steve, "bchunkfault", "chunk fault queued.")
     check(rig.server.block_state_for_test(0, 0, 0, 0) == stone, String("the faulted section wrote its block"))
@@ -1452,6 +1545,8 @@ fn exercise(dir: String, runtime: String) {
     _ = expect(mut rig, steve, "bput 14 400 14 {s.stone} 3", "status -1.")
     _ = expect(mut rig, steve, "bput 14 -100 14 {s.stone} 3", "status -1.")
     _ = expect(mut rig, steve, "bput 20000 -60 14 {s.stone} 3", "status -9.")
+    _ = expect(mut rig, steve, "bcook 20000", "status -9.")
+    _ = expect(mut rig, steve, "bcook 0", "campfire checked.")
     _ = expect(mut rig, steve, "bnether 14 64 14 {s.stone}", "status -11.")
     for kind in 0..3 {
         _ = expect(mut rig, steve, "bbadbox {kind}", "status -1.")
@@ -1604,6 +1699,7 @@ fn exercise(dir: String, runtime: String) {
 
     loot_and_heal(mut rig, steve, runtime)
     terrain_ticket_limits(mut rig, steve)
+    campfires(mut rig, steve)
     chunk_data_roundtrip(mut rig, steve, s.stone)
     discarded_chunk_data(mut rig, steve, s.stone)
     check(faults(mut rig) == [String("failed")], String("the faulted chunk callback was not reported"))
@@ -1628,9 +1724,10 @@ fn exercise(dir: String, runtime: String) {
 fn recorded(dir: String) {
     let threads = case_workers()
     set_workers(threads)
-    let host = builder_host(dir.copy(), not is_file(join(dir.copy(), "plugins/builder.{native_ext()}")))
+    let v = load_vanilla_data()
+    let host = builder_host(v, dir.copy(), not is_file(join(dir.copy(), "plugins/builder.{native_ext()}")))
     let net = Net.new()!
-    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world-{threads}"), true)
+    var server = open_server_on(v, Link.record(net), join(dir.copy(), "world-{threads}"), true)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
@@ -1656,6 +1753,7 @@ fn recorded(dir: String) {
     }
     chunk_data_roundtrip(mut rig, steve, s.stone)
     discarded_chunk_data(mut rig, steve, s.stone)
+    campfires(mut rig, steve)
     rig.tick_n(40)
     stopped(mut rig)
     _ = rig.server.take_logs()
@@ -1667,8 +1765,10 @@ fn recorded(dir: String) {
 fn replayed(dir: String, made: usize) {
     let threads = case_workers()
     set_workers(threads)
-    var replay = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "writes-{made}.log"))!)!, join(dir.copy(), "replay-{made}-{threads}"), true, false)
-    replay.install_plugins(builder_host(dir.copy(), not is_file(join(dir.copy(), "plugins/builder.{native_ext()}")), true))
+    let v = load_vanilla_data()
+    let host = builder_host(v, dir.copy(), not is_file(join(dir.copy(), "plugins/builder.{native_ext()}")), true)
+    var replay = open_server_on(v, Link.replay(read(join(dir.copy(), "writes-{made}.log"))!)!, join(dir.copy(), "replay-{made}-{threads}"), true, false)
+    replay.install_plugins(host)
     replay.reseed_levels(0, 1685)
     let report = replay.replay_all()
     check(report.same(), "the builder's writes recorded with {made} workers, replayed with {threads}: {report.to_string()}")
