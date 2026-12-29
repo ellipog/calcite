@@ -1693,3 +1693,21 @@ Un efecto activo está a punto de actuar. Al cancelar se omite solo esta acción
 | `amplifier` | `i32` | no | El nivel del efecto menos uno. |
 | `flags` | `u32` | no | Suma 1 para un efecto ambiental, 2 para las partículas y 4 para el icono. |
 | `player` | [`handle:player`](README.md#handles) | no | Solo aparece si la entidad afectada es un jugador. Opcional. |
+
+## egg_hatch
+
+Un huevo lanzado ha impactado. Al cancelar, no nace ninguna criatura de este huevo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | El huevo en el momento del impacto. Puedes consultar su estado durante esta llamada. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo donde impactó. |
+| `item` | `item` | no | La pila de objetos que llevaba el huevo. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | La entidad viva que lo lanzó, si sigue disponible en este mundo. Opcional. |
+| `would_hatch` | `bool` | no | Indica si el sorteo original dio un número positivo. Las modificaciones no cambian este valor. |
+| `count` | `i32` | sí | Número de criaturas que se intentará hacer nacer, de 0 a 4. Cambiarlo requiere `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | sí | Tipo de criatura invocable, inicialmente `minecraft:chicken`. Cambiarlo requiere `world_write`. |

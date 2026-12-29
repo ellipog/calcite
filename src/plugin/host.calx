@@ -27,7 +27,7 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINA
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_EGG_HATCH, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
@@ -167,6 +167,9 @@ const PLAYER_TRIPS: usize = 8
 
 /// The most edits one call queues, for which the loader sets numbers aside.
 pub const MAX_CALL_EDITS: usize = 256
+
+/// The largest natural hatch from one thrown egg.
+pub const MAX_EGG_HATCH: i32 = 4
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -1942,14 +1945,27 @@ fn level_in(levels: JavaHashMap<String, Tag>, id: String) -> i32 {
     return n
 }
 
-fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
-    if let original = call.full_input {
-        return try changed_frame(call, name, value, original.value, bindings)
-    }
-    return try changed_frame(call, name, value, input, bindings)
+// Validate the whole proposal after each edit. Charge the handler as for
+// one empty spawn per mob before publishing the new fields to other handlers.
+fn egg_hatch_cost(call: EventCall, fields: JavaHashMap<String, Tag>, bindings: Bindings) -> usize ! i32 {
+    let Tag.Int(count) = fields.find("count") else fail STATUS_BAD_LAYOUT
+    if count < 0 or count > MAX_EGG_HATCH { fail STATUS_BAD_ARGUMENT }
+    let Tag.Long(raw) = fields.find("kind") else fail STATUS_BAD_LAYOUT
+    let egg = call.entity else fail STATUS_WRONG_PHASE
+    let at = Vec3 { x: egg.snapshot.x, y: egg.snapshot.y, z: egg.snapshot.z }
+    let (name, _) = try spawn_checked(bindings, AbiHandle { raw: egg.world }, AbiHandle { raw: u64.wrap(raw) }, at, [])
+    if species_named(name.copy()) == none and bindings.custom.value.mob_named(name.copy()) == none { fail STATUS_UNSUPPORTED }
+    return usize.wrap(count) * (EFFECT_OVERHEAD + name.len())
 }
 
-fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
+fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings, extra: mut usize) -> (List<u8>, Shared<Tag>?) ! i32 {
+    if let original = call.full_input {
+        return try changed_frame(call, name, value, original.value, bindings, mut extra)
+    }
+    return try changed_frame(call, name, value, input, bindings, mut extra)
+}
+
+fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings, extra: mut usize) -> (List<u8>, Shared<Tag>?) ! i32 {
     if call.event >= PLUGIN_EVENT_BASE { return (try changed_plugin_event(call, name, value, input), none) }
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
     if not info.mutable or not call.mutable or call.fixed.contains(name) { fail STATUS_DENIED }
@@ -2177,6 +2193,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), tag)
         }
     }
+    if call.event == EVENT_EGG_HATCH { extra = try egg_hatch_cost(call, fields, bindings) }
     return (try frame_event(fields, call.event), none)
 }
 
@@ -10049,7 +10066,8 @@ impl HostV1 for CoreHost {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
-        if call.event == EVENT_PLAYER_USE_ITEM and field == "after_use" and (self.granted & (1u64 << u64(CAP_WORLD_WRITE))) == 0 {
+        let edits_hatch = call.event == EVENT_EGG_HATCH and call.mutable and (field == "count" or field == "kind")
+        if (edits_hatch or (call.event == EVENT_PLAYER_USE_ITEM and field == "after_use")) and (self.granted & (1u64 << u64(CAP_WORLD_WRITE))) == 0 {
             unsafe { _ = s.into_ptr() }
             return STATUS_MISSING_CAPABILITY
         }
@@ -10070,14 +10088,15 @@ impl HostV1 for CoreHost {
             unsafe { _ = s.into_ptr() }
             return STATUS_MISSING_CAPABILITY
         }
-        let (framed, frame) = match changed_event(call, field, value, s.value.input, s.value.bindings!) {
+        var extra: usize = 0
+        let (framed, frame) = match changed_event(call, field, value, s.value.input, s.value.bindings!, mut extra) {
             ok(bytes) => bytes,
             err(status) => {
                 unsafe { _ = s.into_ptr() }
                 return status
             },
         }
-        if not s.value.reserve(field.len() + value.len().max(framed.len())) { return exhausted(s) }
+        if not s.value.reserve(field.len() + value.len().max(framed.len()) + extra) { return exhausted(s) }
         let older = if call.full_input != none { older_event(call.event, framed, frame) } else { none }
         if let b = mut s.value.bindings {
             if let event = mut b.event {

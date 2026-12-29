@@ -1693,3 +1693,21 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
 | `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |
+
+## egg_hatch
+
+投げた卵が着弾しました。キャンセルすると、この卵からは何もかえりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | いいえ | 着弾時の卵。この呼び出し中にスナップショットを読み取れます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 着弾したワールド。 |
+| `item` | `item` | いいえ | 卵が保持していたアイテムスタック。 |
+| `shooter` | [`handle:entity`](README.md#handles) | いいえ | 投げた生物がこのワールドでまだ参照できる場合、そのエンティティ。 省略できます。 |
+| `would_hatch` | `bool` | いいえ | 最初の抽選結果が 0 より大きかったかどうか。編集しても変わりません。 |
+| `count` | `i32` | はい | ふ化を試みる Mob の数。0 から 4 までで、変更には `world_write` が必要です。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | はい | 召喚可能な Mob の種類。初期値は `minecraft:chicken` です。変更には `world_write` が必要です。 |

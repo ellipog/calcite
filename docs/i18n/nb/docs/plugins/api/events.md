@@ -1693,3 +1693,21 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `amplifier` | `i32` | nei | Effektnivået minus én. |
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
+
+## egg_hatch
+
+Et kastet egg har truffet noe. Avbryter du, klekkes ingenting fra egget.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Egget ved treffet. Du kan lese øyeblikksbildet under dette kallet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der egget traff noe. |
+| `item` | `item` | nei | Gjenstandsstabelen egget hadde med seg. |
+| `shooter` | [`handle:entity`](README.md#handles) | nei | Den levende entiteten som kastet egget, hvis den fortsatt er tilgjengelig i denne verdenen. Valgfritt. |
+| `would_hatch` | `bool` | nei | Om den opprinnelige trekningen ga et positivt tall. Endringer påvirker ikke flagget. |
+| `count` | `i32` | ja | Antall skapninger serveren forsøker å klekke, fra 0 til 4. Endringer krever `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Typen skapning som kan tilkalles, opprinnelig `minecraft:chicken`. Endringer krever `world_write`. |

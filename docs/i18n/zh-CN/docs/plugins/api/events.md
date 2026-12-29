@@ -1693,3 +1693,21 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `amplifier` | `i32` | 否 | 效果等级减一。 |
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## egg_hatch
+
+投出的鸡蛋已命中目标。取消后此蛋不会孵出任何生物。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 命中时的鸡蛋。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鸡蛋命中时所在的世界。 |
+| `item` | `item` | 否 | 鸡蛋携带的物品堆。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 若投掷者是此世界中仍可访问的生物，则提供该实体。 可选。 |
+| `would_hatch` | `bool` | 否 | 最初随机得到的数量是否大于零。修改提议不会改变此标记。 |
+| `count` | `i32` | 是 | 尝试孵出的生物数量，范围为 0 到 4。修改需要 `world_write`。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 是 | 可召唤的生物类型，初始为 `minecraft:chicken`。修改需要 `world_write`。 |

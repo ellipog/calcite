@@ -6,7 +6,7 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
-import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
+import plugin.abi_v1.{EVENT_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
@@ -107,7 +107,7 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_EXPERIENCE_ORB_RULES, EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, parse_login_profile, waits_for}
+import plugin.host.{ConnSnapshot, MAX_EGG_HATCH, NetCall, NetSubject, Post, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{Fare, PacketFx}
@@ -69805,10 +69805,53 @@ impl Network {
         return all
     }
 
+    // The shot may have gone by now. Lend the egg as it struck, together with
+    // the impact chunk. Hold writes until the projectile's turn is over.
+    fn egg_hatch(mut self, d: usize, hit: PearlHit, count: i32, turn: (f32, f32, i32), owner: Shooter?, sent: usize) -> (i32, (i32, u32)?) {
+        let shot = hit.loot else return (count, none)
+        let (x, y, z) = hit.hit_at
+        let egg = EntitySnapshot {
+            entity: mob_handle(hit.id), kind: entry_handle(REGISTRY_ENTITY_TYPE, u32.wrap(self.entity_type("minecraft:egg"))).raw,
+            uuid_most: u64.wrap(hit.uuid.0), uuid_least: u64.wrap(hit.uuid.1),
+            x: x, y: y, z: z, vx: shot.moved_x, vy: shot.moved_y, vz: shot.moved_z,
+            yaw: turn.0, pitch: turn.1, health: 0.0f32,
+            flags: entity_snapshot_flags(false, shot.on_ground, hit.burning, turn.2),
+        }
+        let chicken = entry_handle(REGISTRY_ENTITY_TYPE, u32.wrap(self.entity_type("minecraft:chicken"))).raw
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(egg.entity)))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("item"), hit.item.copy() ?? Tag.End)
+        if let by = owner {
+            if let handle = self.entity_interact_handle(by.id) { fields.insert(String("shooter"), Tag.Long(i64.wrap(handle))) }
+        }
+        fields.insert(String("would_hatch"), Tag.Byte(if count > 0 { 1i8 } else { 0i8 }))
+        fields.insert(String("count"), Tag.Int(count))
+        fields.insert(String("kind"), Tag.Long(i64.wrap(chicken)))
+        let queued = self.levels[d].queue.len()
+        let (bx, bz) = (mth_floor(x), mth_floor(z))
+        let outcome = self.located_region_event(d, EVENT_EGG_HATCH, fields, bx, bz, some(egg), 0, [(bx >> 4, bz >> 4)])
+        self.keep_orders(d, queued, sent)
+        if outcome.cancelled { return (0, none) }
+        var wanted = count
+        if outcome.changed("count") {
+            let Tag.Int(n) = outcome.field("count") else return (0, none)
+            if n < 0 or n > MAX_EGG_HATCH { return (0, none) }
+            wanted = n
+        }
+        if wanted == 0 or not outcome.changed("kind") { return (wanted, none) }
+        let Tag.Long(raw) = outcome.field("kind") else return (0, none)
+        if u64.wrap(raw) == chicken { return (wanted, none) }
+        let name = self.live_named(u64.wrap(raw), REGISTRY_ENTITY_TYPE, "entity_type") else return (0, none)
+        let species = self.mob_species(name) else return (0, none)
+        let (_, kind) = entry_of(AbiHandle { raw: u64.wrap(raw) }) else return (0, none)
+        return (wanted, some((species, kind)))
+    }
+
     // `show_one`'s `Shown.Egged`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_egged(mut self, es: own LevelEntities, d: usize, id: i32, shown: (PearlHit, i32, f32, Tag)) -> LevelEntities {
-        let (landed, count, y_rot, item) = shown
+    fn shown_egged(mut self, es: own LevelEntities, d: usize, id: i32, shown: (PearlHit, i32, (f32, f32, i32))) -> LevelEntities {
+        let (landed, count, turn) = shown
         // An egg's hit (CAL-214): what it hit hurt by none, `onHitEntity`; then the
         // chickens it hatches; then its event 3, its particles, before it's gone.
         self.send_level_events(d)
@@ -69818,9 +69861,13 @@ impl Network {
         }
         // Its `PROJECTILE_LAND`, `super.onHit`, before it hatches anything (CAL-953).
         all = self.post_land(all, d, id, landed.land)
-        if count > 0 {
+        let ask = self.dry == none and self.plugins_listen(EVENT_EGG_HATCH)
+        if count > 0 or ask {
+            let owner = if ask { self.shooter_in(d, all.list, landed.owner) } else { none }
+            let sent = if ask { all.list.mail_sent() ?? 0 } else { 0usize }
             self.put_entities(d, all)
-            self.hatch(d, landed.hit_at, y_rot, item, count)
+            let (wanted, other) = if ask { self.egg_hatch(d, landed, count, turn, owner, sent) } else { (count, none) }
+            if wanted > 0 { self.hatch(d, landed.hit_at, turn.0, landed.item.copy() ?? Tag.End, wanted, other) }
             all = self.take_entities(d)
         }
         if all.trackers.contains(id) {
@@ -168068,12 +168115,9 @@ impl Network {
         self.use_swung = true
     }
 
-    // The `count` chickens an egg of the stack `item` hatches where it hit, `at`, turned as it
-    // was, `y_rot`, `ThrownEgg.onHit` (CAL-214): each made, `EntityType.create` with its ID and
-    // seed, a baby, `setAge(-24000)`, put there, `snapTo`, of the egg's chicken variant where it
-    // has one; then moved where a baby has room, `fudgePositionAfterSizeChange` from none, and
-    // added, `addFreshEntity`. One with no room ends the hatching, the rest unmade.
-    fn hatch(mut self, d: usize, at: (f64, f64, f64), y_rot: f32, item: Tag, count: i32) {
+    // Give each hatchling the egg's yaw and a place with room for it. The
+    // usual chickens inherit the stack's variant. A full spot ends the hatch.
+    fn hatch(mut self, d: usize, at: (f64, f64, f64), y_rot: f32, item: Tag, count: i32, other: (i32, u32)?) {
         if not self.living_ready(d) or not self.mob_facts_ready() {
             return
         }
@@ -168086,32 +168130,46 @@ impl Network {
         if let Tag.Str(v) = self.stack_component(item, String("minecraft:chicken/variant")) {
             variant = some(v.copy())
         }
-        let kind = u32.wrap(self.entity_type("minecraft:chicken"))
+        let kind = if let (_, other_kind) = other { other_kind } else { u32.wrap(self.entity_type("minecraft:chicken")) }
         let (x, y, z) = at
         for _ in 0..count {
-            let id = self.take_entity_id()
-            let seed = self.entity_seed(id)
-            let lf = self.living_facts.take() else return
-            let facts = self.mob_facts.take() else {
+            var child = if let (species, _) = other {
+                // A plain mob gets its own identity, parts and initial data.
+                // The egg supplies its location and no additional passengers.
+                let made = self.plain_mob(d, species, some(kind)) else return
+                var mob = made
+                mob.living.snap_to(x, y, z, y_rot, 0.0f32)
+                if mob.can_be_a_baby() {
+                    let age = mob.baby_start_age()
+                    mob.set_age(age)
+                }
+                mob
+            } else {
+                let id = self.take_entity_id()
+                let seed = self.entity_seed(id)
+                let lf = self.living_facts.take() else return
+                let facts = self.mob_facts.take() else {
+                    self.living_facts = some(lf)
+                    return
+                }
+                var chicken = Mob.made(lf, facts, CHICKEN, kind, id, seed, x, y, z)
                 self.living_facts = some(lf)
-                return
-            }
-            var chicken = Mob.made(lf, facts, CHICKEN, kind, id, seed, x, y, z)
-            self.living_facts = some(lf)
-            self.mob_facts = some(facts)
-            chicken.set_age(-24000)
-            chicken.living.body.y_rot = y_rot
-            chicken.living.y_rot_o = y_rot
-            if let v = variant {
-                chicken.set_variant_named(v)
+                self.mob_facts = some(facts)
+                chicken.set_age(-24000)
+                chicken.living.body.y_rot = y_rot
+                chicken.living.y_rot_o = y_rot
+                if let v = variant {
+                    chicken.set_variant_named(v)
+                }
+                chicken
             }
             let m = self.movement.take() else return
-            let roomy = chicken.fudge_from(f, m, self.levels[d], self.border_of(d), 0.0f32, 0.0f32)
+            let roomy = child.fudge_from(f, m, self.levels[d], self.border_of(d), 0.0f32, 0.0f32)
             self.movement = some(m)
             if not roomy {
                 return
             }
-            self.add_mob(d, chicken)
+            self.add_mob(d, child)
         }
     }
 

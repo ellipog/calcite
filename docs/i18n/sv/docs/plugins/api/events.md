@@ -1693,3 +1693,21 @@ En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången ö
 | `amplifier` | `i32` | nej | Effektens nivå minus ett. |
 | `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
 | `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## egg_hatch
+
+Ett kastat ägg har träffat något. Om du avbryter kläcks inget ur ägget.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Ägget vid träffen. Du kan läsa dess ögonblicksbild under anropet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där ägget träffade något. |
+| `item` | `item` | nej | Föremålsstapeln som ägget bar med sig. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som kastade ägget, om den fortfarande finns tillgänglig i den här världen. Valfritt. |
+| `would_hatch` | `bool` | nej | Om det ursprungliga slumpvärdet var större än noll. Ändringar påverkar inte flaggan. |
+| `count` | `i32` | ja | Antalet varelser som servern försöker kläcka, från 0 till 4. Ändringar kräver `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Typen av varelse som kan framkallas, från början `minecraft:chicken`. Ändringar kräver `world_write`. |

@@ -1693,3 +1693,21 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `amplifier` | `i32` | no | The effect level minus one. |
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
+
+## egg_hatch
+
+A thrown egg has landed. Cancelling stops all hatching from this egg.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The egg at impact. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `item` | `item` | no | The stack the egg carried. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The living shooter, if still available in this world. Optional. |
+| `would_hatch` | `bool` | no | Whether the original roll was positive. Edits never change this flag. |
+| `count` | `i32` | yes | How many mobs to try to hatch, from 0 to 4. Changes require `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | yes | The summonable mob type, initially `minecraft:chicken`. Changes require `world_write`. |

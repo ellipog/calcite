@@ -1693,3 +1693,21 @@ Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas 
 | `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
 | `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
 | `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
+
+## egg_hatch
+
+Rzucone jajko trafiło w cel. Po anulowaniu nic się z niego nie wykluje.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 107 | 1.96 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Jajko w chwili uderzenia. Jego stan można odczytać podczas tego wywołania. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym doszło do uderzenia. |
+| `item` | `item` | nie | Stos przedmiotów przenoszony przez jajko. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywa istota, która rzuciła jajkiem, jeśli nadal jest dostępna w tym świecie. Opcjonalne. |
+| `would_hatch` | `bool` | nie | Czy pierwotnie wylosowana liczba była dodatnia. Zmiany nie wpływają na tę wartość. |
+| `count` | `i32` | tak | Liczba prób wyklucia moba, od 0 do 4. Zmiana wymaga `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | tak | Typ moba, którego można przywołać, początkowo `minecraft:chicken`. Zmiana wymaga `world_write`. |
