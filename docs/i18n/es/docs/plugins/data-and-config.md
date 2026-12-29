@@ -186,6 +186,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` enumera los nombres de una sección y `paths()`, la ruta de cada clave en todos los niveles. `set_defaults` y `add_default` aportan valores de reserva. `is_set` los ignora y `has` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Durante la carga, `write_defaults` añade a `config.toml` los valores de la sección que falten en el archivo, incluidos los de reserva.
 
+`get_bools` lee un arreglo de booleanos y `get_numbers` uno de enteros o números de coma flotante. Basta un valor del tipo incorrecto para que falle la lectura. `fill_defaults` completa los valores predeterminados que faltan, incluso dentro de las tablas. Conserva intactos los arreglos existentes. Para combinar capas, llama a `set_defaults` con los valores que deben prevalecer y luego a `fill_defaults` con los siguientes. `get_defaults()` devuelve una copia independiente de los valores predeterminados, incluidos los que ocultan los ajustes actuales.
+
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 
 Solicita `commands` y `ore_settings` en `plugin.toml` (`api_version = "1.68"`) y pide al propietario que [conceda el permiso explícitamente](../guide/configuration.md#anti-xray). Restringe el comando a los administradores. En el manejador de un comando de región, global o de servidor, usa `try ctx.ore_setting("hide-ores", "true")`. Pasa cada clave como máximo una vez por comando.

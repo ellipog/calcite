@@ -1676,3 +1676,20 @@ Serwer znalazł miejsce dla grupy fantomów wywołanej bezsennością. Przed utw
 | `index` | `i32` | nie | Pozycja w pierwotnej grupie, liczona od zera. |
 | `count` | `i32` | nie | Liczba fantomów wylosowana przed anulowaniem poszczególnych prób. |
 | `abort_group` | `bool` | tak | Ustaw true i anuluj, aby pominąć resztę grupy tego gracza. Domyślną wartością jest false. Pozostali gracze zachowują swoją kolej. |
+
+## entity_effect_tick
+
+Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas nadal upływa.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Gracz, mob lub stojak na zbroję objęty efektem. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Aktywny efekt statusu. |
+| `duration` | `i32` | nie | Liczba pozostałych ticków przed tym działaniem lub -1 dla efektu bez limitu czasu. |
+| `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
+| `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
+| `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |

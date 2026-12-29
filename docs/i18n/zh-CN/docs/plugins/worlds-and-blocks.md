@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 使用 `BlockData.parse` 时，服务器会补全默认值。`matches` 只检查模式中明确写出的属性。`merge` 要求使用从文本解析出的同种方块的模式，并且只应用明确写出的属性。`text(true)` 会省略未指定的默认值。从世界读取、编辑、合并或变换后的方块不再是模式：它只匹配完全相同的状态，`merge` 也会拒绝它。`transform` 对单个状态调用 `blocks_transform`。只有 `place` 会更改世界，它和 `block_set` 一样需要 `world_write` 权限。
 
+## 信标 {#beacons}
+
+`Beacon.read` 在当前区域内读取一次状态快照。通过服务器上下文读取时需要 `whole_world`。读取不会改变菜单或支付物品。`tier` 是上次测得的金字塔层数，取值为 0 到 4。刚加载时层数为 0。光束被遮挡后，原来的层数可能保留。即使金字塔后来变矮，`primary` 和 `secondary` 仍保留所选的 `BeaconPower` 值。缺少方块实体时返回 `not_found`，类型不符时返回 `bad_argument`。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` 显示信标发出脉冲时会提供的效果。它无法判断光束是否畅通，也无法确定谁获得了效果。层数为零或未选择主效果时返回空列表。只有四层时才会使用第二个选择。重复选择主效果会使 `amplifier` 从 0 升至 1。不同的次要效果排在主效果之后。每种效果持续 `ticks` 个游戏刻。`Beacon.decode(bytes)` 读取单个已保存的 `minecraft:beacon` 复合标签，大小上限为 1 MiB。缺少或不受支持的能力对应 `none`。缺少 `Levels` 时按零处理，层数无效时返回 `bad_layout`。
+
 ## 方块的性质 {#what-a-block-is-like}
 
 以下调用返回某个方块状态本身的性质，与放置位置无关，原版方块和插件自己的方块都适用。它们随 API 1.39 加入，不需要世界，也不需要任何能力，插件加载完成后可在所有作用域中使用。只有存储调用、世界生成提供者的 `init` 和 `shutdown`，以及[操作记录事件](events.md#blocks-items-and-inventories)的处理函数会返回 `wrong_phase`。
@@ -315,6 +335,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## 营火 {#campfires}
+
+`Campfire.read` 在当前区域内一次读取普通营火或灵魂营火的数据。通过服务器上下文读取时需要 `whole_world`。物品编解码器会检查每个物品堆。用 `slots` 查看全部四个位置，或用 `slot(index)` 检查索引是否在 0 到 3 之间。空位的 `item == none`，但 `elapsed` 和 `total` 仍可能保留游戏刻数。编辑快照中的 `ItemEdit` 不会改变方块。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` 接受单个已保存的 `minecraft:campfire` 复合标签，大小上限为 1 MiB。`Items` 可以省略，也可以只列出有物品的位置。每个物品堆的 `Slot` 必须是 0 到 3 之间互不重复的字节值。`CookingTimes` 和 `CookingTotalTimes` 中缺失的值按零计算，每个数组只取前四个整数。其他类型的方块实体会返回 `bad_argument`，位置或时间格式错误会返回 `bad_layout`。方块和物品的错误会原样返回。
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
@@ -324,6 +362,27 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 世界和连接处理完毕后，`tick_end` 的处理函数构成单独的步骤。全局处理函数结束后，排队的写入会一起生效。
 
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
+
+## 试炼刷怪笼和宝库 {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` 和 `Vault.read` 各自读取当前区域中已加载的方块及其保存的方块实体。在服务器上下文中读取需要 `whole_world`。`phase` 和 `ominous` 来自方块。快照只包含这两项、时间和范围，不会返回玩家列表或奖励。
+
+`cooldown_ends_at`、`next_mob_spawns_at` 和宝库的 `state_updating_resumes_at` 都是以游戏刻为单位的绝对时间。零表示未设置。计算各个截止时间时，请向 `ticks_until` 传入同一个 `server_tick()` 值。时间已过时返回零。仅凭时间无法预测生物生成或奖励发放。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+刷怪笼的 `target_cooldown_length` 默认为 36,000 游戏刻，`required_player_range` 默认为 14 格（1–128）。宝库的 `activation_range` 和 `deactivation_range` 分别默认为 4 格和 4.5 格。使用 `decode(state, bytes)` 时，传入同一游戏刻中相互匹配的 `BlockData` 和完整的存档标签，标签上限为 1 MiB。类型不匹配时返回 `bad_argument`，时间或范围无效时返回 `bad_layout`。
 
 ## 恢复更改 {#restoring-changes}
 

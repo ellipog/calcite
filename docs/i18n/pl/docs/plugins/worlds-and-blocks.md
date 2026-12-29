@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Przy `BlockData.parse` serwer uzupełnia wartości domyślne. `matches` sprawdza tylko właściwości podane we wzorcu. `merge` stosuje tylko te właściwości i wymaga wzorca odczytanego z tekstu dla tego samego typu bloku. `text(true)` pomija niepodane wartości domyślne. Blok odczytany ze świata, zmieniony, scalony lub przekształcony nie jest już wzorcem: pasuje tylko do dokładnie swojego stanu, a `merge` go odrzuca. `transform` wywołuje `blocks_transform` dla jednego stanu. Tylko `place` zmienia świat i podobnie jak `block_set` wymaga `world_write`.
 
+## Magiczne latarnie {#beacons}
+
+`Beacon.read` pobiera jedną migawkę w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Menu i płatność pozostają bez zmian. `tier` to ostatnio zmierzony poziom piramidy od 0 do 4. Tuż po wczytaniu latarni wynosi zero. Po zablokowaniu wiązki może się utrzymać poprzedni poziom. `primary` i `secondary` przechowują wybrane wartości `BeaconPower`, nawet jeśli piramida od tego czasu zmalała. Brak encji bloku daje `not_found`, a inny jej typ daje `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` pokazuje efekty, które nadałby impuls. Nie określa, czy wiązka ma wolną drogę ani kto otrzymał efekt. Poziom zero lub brak głównego efektu daje pustą listę. Drugi wybór liczy się tylko na poziomie czwartym. Powtórzenie głównego efektu zwiększa `amplifier` z 0 do 1. Inny efekt dodatkowy pojawia się po głównym. Każdy efekt trwa `ticks` ticków gry. `Beacon.decode(bytes)` odczytuje jeden zapisany tag złożony `minecraft:beacon` o rozmiarze do 1 MiB. Brakujące lub nieobsługiwane moce dają `none`. Brak `Levels` oznacza zero. Nieprawidłowy poziom daje `bad_layout`.
+
 ## Właściwości bloku {#what-a-block-is-like}
 
 Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się znajduje. Dotyczy to zarówno bloków z wersji Vanilla, jak i bloków wtyczek. Funkcje są dostępne od wersji 1.39 API, nie wymagają świata ani dodatkowych uprawnień i działają w każdym zakresie po załadowaniu wtyczek. Zwracają `wrong_phase` tylko w wywołaniu zapisu świata, w `init` i `shutdown` dostawcy generowania świata oraz podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories).
@@ -315,6 +335,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Ogniska {#campfires}
+
+`Campfire.read` odczytuje zwykłe ognisko lub ognisko dusz jeden raz w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Kodek przedmiotów sprawdza każdy stos. Użyj `slots`, aby przejrzeć cztery miejsca, lub `slot(index)`, aby sprawdzić indeks od 0 do 3. Dla pustego miejsca `item == none`, ale `elapsed` i `total` mogą nadal zawierać liczbę ticków. Zmiany w `ItemEdit` w tej migawce pozostawiają blok bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` przyjmuje jeden zapisany tag złożony `minecraft:campfire` o rozmiarze do 1 MiB. Pole `Items` można pominąć lub zapisać tylko zajęte miejsca. Każdy stos wymaga innej wartości `Slot` typu bajt od 0 do 3. Brakujące wartości `CookingTimes` i `CookingTotalTimes` zaczynają od zera. Liczą się tylko cztery pierwsze liczby całkowite w każdej tablicy. Inny typ encji bloku zwraca `bad_argument`. Nieprawidłowy format miejsca lub czasu zwraca `bad_layout`. Błędy bloku i przedmiotów są przekazywane dalej.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.
@@ -324,6 +362,27 @@ Serwer ustawia bloki na koniec kroku, w którym nastąpiło wywołanie. Osobnym 
 Funkcje obsługujące `tick_end` tworzą osobny krok po zakończeniu ticka światów i połączeń. Gdy globalna funkcja obsługi zakończy działanie, serwer stosuje razem wszystkie zapisy z tego kroku.
 
 Ani samo wywołanie, ani kolejne funkcje obsługi w tym samym kroku nie widzą jeszcze zgłoszonych w nim zmian. Funkcja `block_get` wywołana tuż po `block_set` zwraca stary stan. Host nie może wcześniej pokazać wyniku zapisu, bo stan po wykonaniu `setBlock` może się różnić od żądanego. Piasek umieszczony w powietrzu spadnie, pochodnia bez podpory odpadnie, a blok może zmienić swój stan we własnej funkcji `onPlace`. Ponieważ serwer ustawia bloki dopiero po pomyślnym zakończeniu wywołania, świat pozostaje bez zmian nawet wtedy, gdy wywołanie zawiedzie w połowie.
+
+## Próbne przywoływacze i skarbce {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` i `Vault.read` odczytują wczytany blok i jego zapisaną jednostkę bloku w bieżącym regionie lub na serwerze z uprawnieniem `whole_world`. Blok określa `phase` i `ominous`. Migawki zawierają tylko te wartości, czasy i zasięgi. Nie zawierają list graczy ani nagród.
+
+`cooldown_ends_at`, `next_mob_spawns_at` i `state_updating_resumes_at` skarbca to bezwzględne wartości czasu gry w tickach. Zero oznacza brak terminu. Przekaż tę samą wartość `server_tick()` do `ticks_until` dla każdego terminu. Po upływie terminu funkcja zwraca zero. Sam termin nie pozwala przewidzieć pojawienia się moba ani wydania nagrody.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Domyślna wartość `target_cooldown_length` przywoływacza to 36 000 ticków, a `required_player_range` to 14 bloków (1–128). Dla skarbca wartości `activation_range` i `deactivation_range` wynoszą domyślnie 4 i 4,5 bloku. Do `decode(state, bytes)` przekaż pasujące do siebie `BlockData` i pełny zapisany tag z tego samego ticka, do 1 MiB. Niezgodność typów daje `bad_argument`, a nieprawidłowe czasy lub zasięgi dają `bad_layout`.
 
 ## Cofanie zmian {#restoring-changes}
 

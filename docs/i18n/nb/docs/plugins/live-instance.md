@@ -384,6 +384,25 @@ Av hendelsene til andre plugins er det bare `"entity_damage"` og `"entity_heal"`
 
 Klikk-kallene kommer før serveren har gjort noe med klikket. Svaret 1 betyr at det er ferdig: ingen blokk brukes, intet item plasseres, og live-instansene til andre plugins blir ikke spurt. Svar det bare for klikk som er dine.
 
+### Spillerstatistikk {#player-statistics}
+
+`StatisticKind.Mined` teller blokker. `Crafted`, `Used`, `Broken`, `PickedUp` og `Dropped` teller gjenstander. `Killed` og `KilledBy` teller enhetstyper. `from_entry` sjekker registeret også når en blokk og en gjenstand har samme navn.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` tar en kort ID eller en ID med navnerom. Innebygde tellere velges bare med navn, som i `StatisticKind.Custom.named("jump")`. Serveren sjekker navnet hver gang telleren leses eller økes. Et ukjent navn gir `not_found`. En kjent statistikk starter på null.
+
+`award` legger til én som standard. Null eller et negativt tall gir `bad_argument`. Serveren begrenser telleren til `2147483647` og oppdaterer de tilhørende målene på poengtavlen som vanlig.
+
 ## Beholdere og stabler {#containers-and-stacks}
 
 En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i32` i little-endian, og så komponentene som navnløs NBT hvis den har noen. Null byte er en tom stabel. Runtime-ID-en til et item er de laveste 32 bitene i handlet `id_resolve(REGISTRY_ITEM, ...)` gir.
@@ -417,12 +436,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den.
+Simulering sjekker ikke andre plugins sin beskyttelse, så spør `guarded` før du tar ut noe. Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den. For energi gjør `calcite.energy` dette: `move(ctx, from, to, most)` gir `amount` som kom fram, og hvor mye som er `unconfirmed`, altså det ingen av endene svarer for. Den legger energi tilbake bare når det er sikkert at målet ikke lagret den.
 
 ## Menyer {#menus}
 

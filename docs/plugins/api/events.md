@@ -1676,3 +1676,20 @@ The insomnia spawner has found a place for a group. It asks once per member befo
 | `index` | `i32` | no | The member's position in the original group, starting at zero. |
 | `count` | `i32` | no | How many phantoms the spawner rolled, before cancellations. |
 | `abort_group` | `bool` | yes | Set true and cancel to skip the rest of this player's group. Defaults to false. Other players still get their turns. |
+
+## entity_effect_tick
+
+An active effect is about to act. Cancelling skips just this action. Its timer still advances.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The affected player, mob or armor stand. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The active mob effect. |
+| `duration` | `i32` | no | Ticks left before this action, or -1 for an infinite effect. |
+| `amplifier` | `i32` | no | The effect level minus one. |
+| `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
+| `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |

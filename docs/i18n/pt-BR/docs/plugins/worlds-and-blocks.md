@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 Com `BlockData.parse`, o servidor preenche os valores padrão. `matches` verifica apenas as propriedades indicadas no padrão. `merge` aplica só essas propriedades e exige um padrão lido de uma string para o mesmo tipo de bloco. `text(true)` omite os valores padrão que você não especificou. Um bloco lido do mundo, editado, mesclado ou transformado deixa de ser um padrão: ele corresponde apenas ao seu estado exato, e `merge` o recusa. `transform` usa `blocks_transform` em um único estado. Só `place` altera o mundo e, assim como `block_set`, exige `world_write`.
 
+## Sinalizadores {#beacons}
+
+`Beacon.read` tira uma única cópia do estado na região atual ou no servidor com `whole_world`. O menu e o pagamento permanecem intactos. `tier` é o último nível medido da pirâmide, de 0 a 4. Um sinalizador recém-carregado começa em zero. Se o feixe for bloqueado, o nível anterior pode permanecer. `primary` e `secondary` contêm os valores de `BeaconPower` escolhidos, mesmo que a pirâmide tenha perdido níveis. A ausência de entidade de bloco resulta em `not_found` e outro tipo resulta em `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` mostra os efeitos que um pulso daria. A função não informa se o feixe está livre nem quem recebeu um efeito. O nível zero ou a ausência de efeito primário resulta em uma lista vazia. A segunda escolha só conta no nível quatro. Repetir o efeito primário aumenta `amplifier` de 0 para 1. Um efeito secundário diferente aparece depois do primário. Cada efeito dura `ticks` ticks de jogo. `Beacon.decode(bytes)` lê um único composto salvo do tipo `minecraft:beacon` de até 1 MiB. Poderes ausentes ou não suportados resultam em `none`. A ausência de `Levels` equivale a zero. Um nível inválido resulta em `bad_layout`.
+
 ## Como é um bloco {#what-a-block-is-like}
 
 Estas dizem como é um estado de bloco onde quer que ele seja colocado, tanto para os blocos do vanilla quanto para os dos plugins. Elas chegaram com a API 1.39, não precisam de mundo nem de capacidade e funcionam em todos os escopos depois que os plugins carregam. Só uma chamada de armazenamento, o `init` e o `shutdown` de um provedor de geração do mundo e os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) recebem `wrong_phase`.
@@ -315,6 +335,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Fogueiras {#campfires}
+
+`Campfire.read` lê uma única vez uma fogueira comum ou das almas na região atual ou no servidor com `whole_world`. O codec de itens verifica cada pilha. Use `slots` para ver as quatro posições ou `slot(index)` para validar um índice de 0 a 3. Uma posição vazia tem `item == none` e pode conservar os ticks de `elapsed` e `total`. Editar um `ItemEdit` da cópia mantém o bloco intacto.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` aceita um único composto salvo do tipo `minecraft:campfire` de até 1 MiB. `Items` pode estar ausente ou conter só as posições ocupadas. Cada pilha precisa de um `Slot` distinto do tipo byte de 0 a 3. Os valores ausentes em `CookingTimes` e `CookingTotalTimes` começam em zero. Só contam os quatro primeiros inteiros de cada vetor. Outro tipo de entidade de bloco resulta em `bad_argument`. Posições ou tempos malformados resultam em `bad_layout`. Os erros do bloco e dos itens são propagados.
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
@@ -324,6 +362,27 @@ Os blocos são definidos quando termina o passo que fez a chamada. Um passo é u
 Os handlers de `tick_end` formam um passo separado após o processamento dos mundos e das conexões. As escritas na fila são aplicadas juntas quando o handler global termina.
 
 Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas dela: `block_get` logo depois de `block_set` dá o estado antigo. O host não consegue mostrar uma escrita antes de defini-la, porque o que o `setBlock` deixa pode ser diferente do estado pedido. Areia definida no ar cai, uma tocha sem nada embaixo se solta, e o `onPlace` de um bloco pode mudá-lo. Definir os blocos só depois que a chamada dá certo também faz uma chamada que falha no meio deixar o mundo como estava.
+
+## Geradores do desafio e cofres {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` e `Vault.read` leem, cada um, um bloco carregado e a respectiva entidade de bloco salva na região atual ou no servidor com `whole_world`. O bloco fornece `phase` e `ominous`. Os dados retornados se limitam a esses dois valores, aos tempos e aos alcances. Não incluem listas de jogadores nem recompensas.
+
+`cooldown_ends_at`, `next_mob_spawns_at` e `state_updating_resumes_at` do cofre são tempos absolutos em ticks do jogo. Zero indica que o prazo está indefinido. Passe o mesmo valor de `server_tick()` para `ticks_until` em todos os prazos. Se o prazo já venceu, o resultado é zero. O prazo por si só não permite prever a geração de uma criatura nem a entrega de uma recompensa.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+No gerador, os valores padrão de `target_cooldown_length` e `required_player_range` são 36.000 ticks e 14 blocos (1–128). No cofre, `activation_range` e `deactivation_range` têm como padrão 4 e 4,5 blocos. Para `decode(state, bytes)`, use o `BlockData` correspondente e a tag salva completa do mesmo tick, de até 1 MiB. Tipos incompatíveis resultam em `bad_argument`. Tempos ou alcances inválidos resultam em `bad_layout`.
 
 ## Restaurar mudanças {#restoring-changes}
 

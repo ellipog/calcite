@@ -384,6 +384,25 @@ De los eventos de otros plugins, durante una llamada live solo se disparan `"ent
 
 Las llamadas de clic llegan antes de que el servidor haya hecho nada con el clic. Responder 1 significa que ya está hecho: no se usa ningún bloque, no se coloca ningún objeto y no se pregunta a la instancia live de ningún otro plugin. Respóndelo solo para los clics que son tuyos.
 
+### Estadísticas del jugador {#player-statistics}
+
+`StatisticKind.Mined` cuenta bloques. `Crafted`, `Used`, `Broken`, `PickedUp` y `Dropped` cuentan objetos. `Killed` y `KilledBy` cuentan tipos de entidad. `from_entry` comprueba el registro aunque un bloque y un objeto tengan el mismo nombre.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` acepta un ID corto o con espacio de nombres. Los contadores integrados solo se seleccionan por nombre, como en `StatisticKind.Custom.named("jump")`. El servidor comprueba el nombre al leer el valor o incrementarlo. Un nombre desconocido devuelve `not_found`. Las estadísticas conocidas empiezan en cero.
+
+`award` suma uno de forma predeterminada. Si la cantidad es cero o negativa, devuelve `bad_argument`. El servidor limita el contador a `2147483647` y actualiza los objetivos correspondientes del marcador como de costumbre.
+
 ## Contenedores y pilas {#containers-and-stacks}
 
 Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantidad como `i32` little-endian y después sus componentes como NBT sin nombre, si los tiene. Ningún byte es una pila vacía. El ID de ejecución de un objeto son los 32 bits bajos del handle que da `id_resolve(REGISTRY_ITEM, ...)`.
@@ -417,12 +436,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Si el último `insert` introduce menos de lo que se sacó, o falla, el plugin debe devolver el resto o quedárselo.
+La simulación no comprueba las protecciones de otros plugins, así que consulta `guarded` antes de sacar nada. Si el último `insert` introduce menos de lo que se sacó, o falla, el plugin debe devolver el resto o quedárselo. Para la energía, `calcite.energy` ya lo hace: `move(ctx, from, to, most)` devuelve el `amount` que llegó y cuánto queda `unconfirmed`, lo que ningún extremo confirma. Solo devuelve energía al origen cuando es seguro que el destino no la guardó.
 
 ## Menús {#menus}
 

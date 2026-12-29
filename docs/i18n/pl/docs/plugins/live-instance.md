@@ -384,6 +384,25 @@ Podczas wywołania live inne wtyczki otrzymują tylko zdarzenia `"entity_damage"
 
 Wywołania dotyczące kliknięcia trafiają do wtyczki, zanim serwer podejmie jakąkolwiek akcję. Odpowiedź 1 oznacza, że wtyczka obsłużyła kliknięcie. Serwer nie użyje wtedy bloku, nie umieści przedmiotu ani nie zapyta instancji live innych wtyczek. Odpowiadaj tak tylko wtedy, gdy twoja wtyczka rzeczywiście obsługuje dane kliknięcie.
 
+### Statystyki gracza {#player-statistics}
+
+`StatisticKind.Mined` zlicza bloki. `Crafted`, `Used`, `Broken`, `PickedUp` i `Dropped` zliczają przedmioty. `Killed` i `KilledBy` zliczają typy bytów. `from_entry` sprawdza rejestr także wtedy, gdy blok i przedmiot mają tę samą nazwę.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` przyjmuje krótki identyfikator lub identyfikator z przestrzenią nazw. Wbudowane liczniki wybiera się wyłącznie po nazwie, jak w `StatisticKind.Custom.named("jump")`. Serwer sprawdza nazwę przy każdym odczycie lub zwiększeniu licznika. Nieznana nazwa daje `not_found`. Znana statystyka zaczyna się od zera.
+
+`award` domyślnie dodaje jeden. Zero lub liczba ujemna daje `bad_argument`. Serwer ogranicza wartość licznika do `2147483647` i jak zwykle aktualizuje powiązane cele na tablicy wyników.
+
 ## Pojemniki i stosy przedmiotów {#containers-and-stacks}
 
 Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działania serwera, zapisanego jako `u32`, oraz liczby przedmiotów zapisanej jako `i32`. Obie liczby są w porządku little-endian. Dalej następują komponenty przedmiotu w postaci bezimiennego tagu NBT, o ile przedmiot je ma. Pusty ciąg bajtów oznacza pusty stos. Identyfikator przedmiotu to 32 najmniej znaczące bity uchwytu zwracanego przez `id_resolve(REGISTRY_ITEM, ...)`.
@@ -417,12 +436,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować.
+Symulacja nie sprawdza ochrony innych wtyczek, więc zanim coś wyjmiesz, zapytaj o `guarded`. Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować. Dla energii robi to `calcite.energy`: `move(ctx, from, to, most)` zwraca `amount`, który dotarł, oraz `unconfirmed`, czyli ilość, której żaden koniec nie potwierdza. Oddaje energię do źródła tylko wtedy, gdy cel na pewno jej nie zapisał.
 
 ## Menu {#menus}
 
