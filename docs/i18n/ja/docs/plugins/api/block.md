@@ -410,3 +410,21 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
 | `state` | `u32` | 中心で試す実行時の状態 ID。 |
 
 結果: [`layout:Vec3`](types.md#vec3). 単位ベクトル。流体がない場合や流れがない場合はゼロベクトル。
+
+## block_poi
+
+このブロック状態に対応する関心地点を返します。利用条件は `block_info` と同じで、チャンクは読み込みません。有効な状態に関心地点がなければ `not_found`、無効な状態なら `bad_argument`、読み込み中やレジストリがない場合は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: `bytes`. `type`（名前空間付き文字列）、`max_tickets`（Int、種類ごとの定員）、`valid_range`（Int、モブが到達したとみなす距離、単位はブロック）を持つ無名の NBT コンパウンド。今後のバージョンでキーや未知の種類が増えることがあります。

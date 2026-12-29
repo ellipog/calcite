@@ -4024,4 +4024,12 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
     return t->block_fluid_current(t->host, ctx, world, pos_ptr, pos_len, state, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 498u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_poi) + sizeof(t->block_poi) || t->block_poi == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_poi(t->host, ctx, state, out_ptr, out_cap);
+}
+
 #endif

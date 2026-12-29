@@ -333,6 +333,12 @@ Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der W
 
 Beim ersten dieser Aufrufe berechnet der Server einmalig alle Zustände. Diese Zeit zählt nicht zum Tick-Budget des Plugins.
 
+### Orte von Interesse {#points-of-interest}
+
+Seit API 1.120 liefert `point_of_interest(ctx, state)` aus `calcite.blocks` ein `PointOfInterest` oder `none`. Am Kopfende eines roten Betts ist `kind` gleich `minecraft:home`. Das Fußende und ein Strohbett haben keinen solchen Ort. Der Block eines Plugins hat derzeit keinen, egal was seine Vorlage hat. Spätere Versionen können das ändern.
+
+Bei einer Glocke ist `kind` gleich `minecraft:meeting`, `max_tickets` ist 32 und `valid_range` beträgt 6 Blöcke. Die Grenze bleibt gleich, wenn Mobs Tickets belegen. Ein Bienenstock ist ein solcher Ort mit einer Grenze von null. Die Funktion übersetzt `not_found` von `block_poi(state)` in `none` und reicht andere Fehler weiter. Wie `block_info` braucht sie weder Welt noch Berechtigung.
+
 ### Flüssigkeitshöhe {#fluid-height}
 
 `FluidState.of(info)` liest ein `BlockInfo` ohne Serveraufruf aus. Bei einem trockenen Block ist `entry` gleich `none` und `amount` gleich 0. Sowohl eine Quelle (`source`) als auch eine fallende Flüssigkeit haben die Menge 8. Mit `is_falling()` prüfst du, ob die Flüssigkeit fällt.

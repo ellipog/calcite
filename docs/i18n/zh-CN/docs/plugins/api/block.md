@@ -410,3 +410,21 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
 | `state` | `u32` | 要在中心位置测试的运行时状态 ID。 |
 
 结果： [`layout:Vec3`](types.md#vec3). 单位向量。方块没有流体或流体静止时返回零向量。
+
+## block_poi
+
+此方块状态对应的兴趣点。调用条件与 `block_info` 相同，不读取区块。有效状态没有兴趣点时返回 `not_found`，状态无效时返回 `bad_argument`，加载期间或缺少注册表时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `type`（带命名空间的字符串）、`max_tickets`（Int，该类型的容量）和 `valid_range`（Int，生物到达该点所需接近的距离，单位为方块）。以后的版本可能会增加键，以及你不认识的类型。

@@ -410,3 +410,21 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
 | `state` | `u32` | The runtime state to try at the center. |
 
 Result: [`layout:Vec3`](types.md#vec3). A unit direction or zero for a dry block or still fluid.
+
+## block_poi
+
+The point of interest for this block state, with the same availability as `block_info`. Reads no chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an invalid state and `wrong_phase` during loading or without registries.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound with `type` (namespaced string), `max_tickets` (Int, the type's capacity) and `valid_range` (Int, how close a mob must be in blocks). Later versions can add keys, and types you don't know.

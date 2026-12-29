@@ -333,6 +333,12 @@ A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo,
 
 A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
 
+### Pontos de interesse {#points-of-interest}
+
+Desde a API 1.120, `point_of_interest(ctx, state)` de `calcite.blocks` retorna um `PointOfInterest` ou `none`. Na cabeceira de uma cama vermelha, `kind` vale `minecraft:home`. O pé da cama e a cama de palha não têm ponto de interesse. O bloco de um plugin não tem nenhum por enquanto, seja qual for o do modelo. Versões futuras podem permitir isso.
+
+Para um sino, `kind` vale `minecraft:meeting`, `max_tickets` é 32 e `valid_range` é de 6 blocos. O limite permanece igual quando os mobs ocupam vagas. Uma colmeia tem um ponto de interesse com limite zero. A função converte `not_found` de `block_poi(state)` em `none` e repassa os demais erros. Assim como `block_info`, ela dispensa mundo e permissão.
+
 ### Altura do fluido {#fluid-height}
 
 `FluidState.of(info)` lê um `BlockInfo` sem chamar o servidor. Em um bloco seco, `entry` vale `none` e `amount` vale 0. Tanto uma fonte (`source`) quanto um fluido em queda têm quantidade 8. Use `is_falling()` para verificar se o fluido está caindo.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 119u
-#define CALCITE_V1_ABI_VERSION 0x10077u
-#define CALCITE_V1_FN_COUNT 498u
+#define CALCITE_V1_ABI_MINOR 120u
+#define CALCITE_V1_ABI_VERSION 0x10078u
+#define CALCITE_V1_FN_COUNT 499u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2568,6 +2568,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
     int32_t (*live_explode_with_source)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
     int32_t (*block_fluid_current)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_poi)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5039,6 +5040,11 @@ CALCITE_V1_IMPORT("live_explode_with_source") int32_t calcite_v1_live_explode_wi
  * 497)
  */
 CALCITE_V1_IMPORT("block_fluid_current") int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* The point of interest for this block state, with the same availability as `block_info`. Reads no
+ * chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an
+ * invalid state and `wrong_phase` during loading or without registries. (ID 498)
+ */
+CALCITE_V1_IMPORT("block_poi") int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

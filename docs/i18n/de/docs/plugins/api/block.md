@@ -410,3 +410,21 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
 | `state` | `u32` | Die Zustands-ID für die Mitte. |
 
 Ergebnis: [`layout:Vec3`](types.md#vec3). Ein Einheitsvektor oder null bei einem trockenen Block oder ruhender Flüssigkeit.
+
+## block_poi
+
+Der Ort von Interesse dieses Blockzustands. Der Aufruf ist wie `block_info` verfügbar und liest keinen Chunk. Er liefert `not_found` bei einem gültigen Zustand ohne solchen Ort, `bad_argument` bei einem ungültigen Zustand und `wrong_phase` während des Ladens oder ohne Registries.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit `type` (Zeichenkette mit Namensraum), `max_tickets` (Int, Kapazität des Typs) und `valid_range` (Int, wie nah ein Mob dem Ort in Blöcken kommen muss). Spätere Versionen können Schlüssel hinzufügen und Typen, die du nicht kennst.

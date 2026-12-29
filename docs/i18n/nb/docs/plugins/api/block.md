@@ -410,3 +410,21 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
 | `state` | `u32` | Tilstands-ID-en som skal prøves i midten. |
 
 Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller null for en tørr blokk eller stillestående væske.
+
+## block_poi
+
+Interessepunktet for denne blokktilstanden. Kallet er tilgjengelig på samme vilkår som `block_info` og leser ingen chunk. Det gir `not_found` for en gyldig tilstand uten interessepunkt, `bad_argument` for en ugyldig tilstand og `wrong_phase` under innlasting eller når registrene mangler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med `type` (streng med navnerom), `max_tickets` (Int, kapasiteten til typen) og `valid_range` (Int, hvor nær en mob må komme i blokker). Senere versjoner kan legge til nøkler, og typer du ikke kjenner.

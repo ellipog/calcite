@@ -333,6 +333,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 兴趣点 {#points-of-interest}
+
+从 API 1.120 起，`calcite.blocks` 中的 `point_of_interest(ctx, state)` 返回 `PointOfInterest` 或 `none`。红色床的床头对应的 `kind` 为 `minecraft:home`。床尾和稻草床没有兴趣点。无论模板有没有兴趣点，插件的方块目前都没有。以后的版本可能会允许它拥有兴趣点。
+
+钟的 `kind` 为 `minecraft:meeting`，`max_tickets` 为 32，`valid_range` 为 6 格。生物占用名额后，上限保持不变。蜂箱是上限为零的兴趣点。此函数将 `block_poi(state)` 返回的 `not_found` 转为 `none`，其他错误照常传递。与 `block_info` 一样，它无需指定世界或申请权限。
+
 ### 流体高度 {#fluid-height}
 
 `FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。

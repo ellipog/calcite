@@ -410,3 +410,21 @@ int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8
 | `state` | `u32` | O ID do estado a testar no centro. |
 
 Resultado: [`layout:Vec3`](types.md#vec3). Um vetor unitário ou zero se o bloco estiver seco ou o fluido estiver parado.
+
+## block_poi
+
+O ponto de interesse deste estado de bloco. A chamada tem a mesma disponibilidade de `block_info` e não lê nenhum chunk. Retorna `not_found` para um estado válido sem ponto de interesse, `bad_argument` para um estado inválido e `wrong_phase` durante o carregamento ou sem os registros.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+
+Resultado: `bytes`. Um composto NBT sem nome com `type` (string com namespace), `max_tickets` (Int, capacidade do tipo) e `valid_range` (Int, distância em blocos a que um mob precisa chegar). Versões futuras podem adicionar chaves, e tipos que você não conhece.
