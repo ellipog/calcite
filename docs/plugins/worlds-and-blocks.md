@@ -325,6 +325,27 @@ The `tick_end` handlers form a separate step after the worlds and connections ha
 
 So neither the call nor the handlers after it in the same step read its writes: `block_get` right after `block_set` gives the old state. The host can't show a write before it's set, because what `setBlock` leaves can differ from the state asked for. Sand set in the air falls, a torch with nothing under it pops, and a block's `onPlace` can change it. Setting blocks only after the call succeeds also means a call that fails partway leaves the world as it was.
 
+## Trial spawners and vaults
+
+`TrialSpawner.read` and `Vault.read` each read a loaded block and its saved block entity in the current region, or on the server with `whole_world`. The block supplies `phase` and `ominous`. The snapshots keep only these, the clocks and the ranges. No player lists or rewards are returned.
+
+`cooldown_ends_at`, `next_mob_spawns_at` and the vault's `state_updating_resumes_at` are absolute game ticks. Zero means unset. Pass one `server_tick()` value to `ticks_until` for every deadline. An expired timer returns zero. A deadline alone cannot predict a spawn or a payout.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+The spawner's `target_cooldown_length` defaults to 36,000 ticks and `required_player_range` to 14 blocks (1–128). A vault's `activation_range` and `deactivation_range` default to 4 and 4.5 blocks. For `decode(state, bytes)` use a matching `BlockData` and full saved tag from the same tick, up to 1 MiB. A mismatched type gives `bad_argument`. Invalid timers or ranges give `bad_layout`.
+
 ## Restoring changes
 
 API 1.5 adds `world_restore(world, plan)`, which undoes a group of related changes, such as a broken chest, the items it spilled and what players picked up of them. It changes them only if the blocks, items and slots still hold what the plan expects. Otherwise it reports a conflict and changes nothing.

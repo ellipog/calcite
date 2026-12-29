@@ -325,6 +325,27 @@ Los manejadores de `tick_end` forman un paso aparte después de procesar los mun
 
 Así que ni la llamada ni los manejadores que vienen después en el mismo paso leen sus escrituras: `block_get` justo después de `block_set` da el estado anterior. El host no puede mostrar una escritura antes de fijarla, porque lo que deja `setBlock` puede diferir del estado pedido. La arena fijada en el aire cae, una antorcha sin nada debajo salta, y el `onPlace` de un bloque puede cambiarlo. Fijar los bloques solo después de que la llamada tenga éxito también significa que una llamada que falla a medias deja el mundo como estaba.
 
+## Spawners de desafío y bóvedas {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` y `Vault.read` leen cada uno un bloque cargado y su entidad de bloque guardada en la región actual o en el servidor con `whole_world`. El bloque aporta `phase` y `ominous`. Las instantáneas solo contienen estos valores, los tiempos y los alcances. Se omiten las listas de jugadores y las recompensas.
+
+`cooldown_ends_at`, `next_mob_spawns_at` y `state_updating_resumes_at` de la bóveda son ticks absolutos de juego. Cero indica que no hay plazo. Pasa el mismo valor de `server_tick()` a `ticks_until` para todos los plazos. Si el plazo ya venció, devuelve cero. La fecha por sí sola no permite predecir una aparición ni una recompensa.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+En el spawner, `target_cooldown_length` vale 36 000 ticks y `required_player_range` 14 bloques (1–128) de forma predeterminada. En la bóveda, `activation_range` y `deactivation_range` valen 4 y 4,5 bloques. Para `decode(state, bytes)` usa los `BlockData` correspondientes y la etiqueta guardada completa del mismo tick, de hasta 1 MiB. Si los tipos no coinciden se obtiene `bad_argument`. Los tiempos o alcances no válidos dan `bad_layout`.
+
 ## Restaurar cambios {#restoring-changes}
 
 La API 1.5 añade `world_restore(world, plan)`, que deshace un grupo de cambios relacionados, como un cofre roto, los objetos que soltó y lo que los jugadores recogieron de ellos. Solo los cambia si los bloques, los objetos y las ranuras siguen teniendo lo que el plan espera. Si no, informa de un conflicto y no cambia nada.

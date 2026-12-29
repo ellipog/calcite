@@ -325,6 +325,27 @@ Funkcje obsługujące `tick_end` tworzą osobny krok po zakończeniu ticka świa
 
 Ani samo wywołanie, ani kolejne funkcje obsługi w tym samym kroku nie widzą jeszcze zgłoszonych w nim zmian. Funkcja `block_get` wywołana tuż po `block_set` zwraca stary stan. Host nie może wcześniej pokazać wyniku zapisu, bo stan po wykonaniu `setBlock` może się różnić od żądanego. Piasek umieszczony w powietrzu spadnie, pochodnia bez podpory odpadnie, a blok może zmienić swój stan we własnej funkcji `onPlace`. Ponieważ serwer ustawia bloki dopiero po pomyślnym zakończeniu wywołania, świat pozostaje bez zmian nawet wtedy, gdy wywołanie zawiedzie w połowie.
 
+## Próbne przywoływacze i skarbce {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` i `Vault.read` odczytują wczytany blok i jego zapisaną jednostkę bloku w bieżącym regionie lub na serwerze z uprawnieniem `whole_world`. Blok określa `phase` i `ominous`. Migawki zawierają tylko te wartości, czasy i zasięgi. Nie zawierają list graczy ani nagród.
+
+`cooldown_ends_at`, `next_mob_spawns_at` i `state_updating_resumes_at` skarbca to bezwzględne wartości czasu gry w tickach. Zero oznacza brak terminu. Przekaż tę samą wartość `server_tick()` do `ticks_until` dla każdego terminu. Po upływie terminu funkcja zwraca zero. Sam termin nie pozwala przewidzieć pojawienia się moba ani wydania nagrody.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Domyślna wartość `target_cooldown_length` przywoływacza to 36 000 ticków, a `required_player_range` to 14 bloków (1–128). Dla skarbca wartości `activation_range` i `deactivation_range` wynoszą domyślnie 4 i 4,5 bloku. Do `decode(state, bytes)` przekaż pasujące do siebie `BlockData` i pełny zapisany tag z tego samego ticka, do 1 MiB. Niezgodność typów daje `bad_argument`, a nieprawidłowe czasy lub zasięgi dają `bad_layout`.
+
 ## Cofanie zmian {#restoring-changes}
 
 Od wersji 1.5 API funkcja `world_restore(world, plan)` pozwala cofnąć grupę powiązanych zmian. Możesz na przykład przywrócić zniszczoną skrzynię i zebrać przedmioty, które z niej wypadły, również te podniesione już przez graczy. Serwer wykona plan tylko wtedy, gdy stan bloków, przedmiotów i slotów nadal odpowiada temu, czego oczekuje plan. W przeciwnym razie zgłosi konflikt i niczego nie zmieni.

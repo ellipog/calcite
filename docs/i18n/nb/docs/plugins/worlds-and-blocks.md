@@ -325,6 +325,27 @@ Håndtererne for `tick_end` utgjør et eget trinn etter at verdener og tilkoblin
 
 Verken kallet selv eller senere håndterere i samme trinn kan dermed lese endringene. `block_get` rett etter `block_set` gir den gamle tilstanden. Hosten kan ikke vise endringen på forhånd fordi resultatet av `setBlock` kan avvike fra den forespurte tilstanden. Sand i løse luften faller, en fakkel uten støtte løsner, og blokkens `onPlace` kan endre den. Siden blokkene først endres når kallet lykkes, forblir verdenen uendret hvis kallet feiler underveis.
 
+## Trial spawners og hvelv {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` og `Vault.read` leser hver sin innlastede blokk og den lagrede blokkentiteten i gjeldende region, eller på serveren med `whole_world`. Blokken gir `phase` og `ominous`. Øyeblikksbildene inneholder bare disse verdiene, tidsangivelser og rekkevidder. Spillerlister og belønninger følger ikke med.
+
+`cooldown_ends_at`, `next_mob_spawns_at` og hvelvets `state_updating_resumes_at` er absolutte spilltikk. Null betyr at tidspunktet ikke er satt. Send samme verdi fra `server_tick()` til `ticks_until` for alle fristene. Når en frist har gått ut, blir resultatet null. Tidspunktet alene kan ikke forutsi når en mob dukker opp eller en belønning blir delt ut.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+For spawneren er standardverdiene for `target_cooldown_length` og `required_player_range` henholdsvis 36 000 tikk og 14 blokker (1–128). For hvelvet er `activation_range` og `deactivation_range` som standard 4 og 4,5 blokker. Bruk `decode(state, bytes)` med tilhørende `BlockData` og hele den lagrede taggen fra samme tikk, opptil 1 MiB. Ulike typer gir `bad_argument`. Ugyldige tidsangivelser eller rekkevidder gir `bad_layout`.
+
 ## Gjenopprette endringer {#restoring-changes}
 
 API 1.5 legger til `world_restore(world, plan)`, som angrer en gruppe endringer som hører sammen, for eksempel en ødelagt kiste, itemene den mistet og det spillerne plukket opp av dem. Kallet endrer dem bare hvis blokkene, itemene og plassene fortsatt har det planen forventer. Ellers rapporterer det en konflikt og endrer ingenting.

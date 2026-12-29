@@ -325,6 +325,27 @@ Blocken sätts när steget som gjorde anropet slutar. Ett steg är ett kommando,
 
 Så varken anropet eller hanterarna efter det i samma steg läser dess skrivningar: `block_get` direkt efter `block_set` ger det gamla tillståndet. Värden kan inte visa en skrivning innan den har satts, eftersom det som `setBlock` lämnar kan skilja sig från tillståndet som begärdes. Sand som sätts i luften faller, en fackla utan något under sig lossnar, och ett blocks `onPlace` kan ändra det. Att sätta block först efter att anropet lyckats betyder också att ett anrop som misslyckas halvvägs lämnar världen som den var.
 
+## Trial spawners och valv {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` och `Vault.read` läser var sitt inläst block och dess sparade blockentitet i den aktuella regionen eller på servern med `whole_world`. Blocket ger `phase` och `ominous`. Ögonblicksbilderna innehåller bara dessa värden, tider och räckvidder. Spelarlistor och belöningar ingår inte.
+
+`cooldown_ends_at`, `next_mob_spawns_at` och valvets `state_updating_resumes_at` är absoluta speltick. Noll betyder att ingen tid har angetts. Skicka samma värde från `server_tick()` till `ticks_until` för alla tidsgränser. Om tiden har gått ut blir resultatet noll. Tiden i sig säger inte när en varelse dyker upp eller en belöning delas ut.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+För spawnern är standardvärdet för `target_cooldown_length` 36 000 tick och för `required_player_range` 14 block (1–128). För valvet är `activation_range` och `deactivation_range` som standard 4 och 4,5 block. Använd `decode(state, bytes)` med motsvarande `BlockData` och hela den sparade taggen från samma tick, upp till 1 MiB. Om typerna inte stämmer överens får du `bad_argument`. Ogiltiga tider eller räckvidder ger `bad_layout`.
+
 ## Återställa ändringar {#restoring-changes}
 
 API 1.5 lägger till `world_restore(world, plan)`, som ångrar en grupp relaterade ändringar, som en bruten kista, föremålen den spillde och vad spelare plockade upp av dem. Den ändrar dem bara om blocken, föremålen och platserna fortfarande håller det planen förväntar sig. Annars rapporterar den en konflikt och ändrar ingenting.
